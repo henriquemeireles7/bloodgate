@@ -1,5 +1,9 @@
 name: CI
 
+# GitHub Actions is only a mirror here: the real gate is `bloodgate gate`,
+# the same declared steps from bloodgate.json that agents run locally and
+# that `bloodgate land` runs before every push to main.
+
 on:
   push:
     branches: [main]
@@ -23,22 +27,21 @@ jobs:
       - name: Install bandage analyzer
         run: |
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 https://github.com/anveld-dev/bandage/releases/download/v0.1.2/bandage-linux-x86_64.tar.gz -o /tmp/bandage.tar.gz
-          tar -xzf /tmp/bandage.tar.gz -C /tmp
-          chmod +x /tmp/bandage
-          /tmp/bandage --version
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/bandage.tar.gz -C "$HOME/.local/bin"
+          chmod +x "$HOME/.local/bin/bandage"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Check, test, bandage, and build release binary
+      - name: Bootstrap bloodgate
         env:
           BLOOD_CC: clang-18
         run: |
           blood --version
-          blood check
-          blood test
-          /tmp/bandage .
-          /tmp/bandage complexity .
           mkdir -p build
-          blood build -o build/bloodgate
+          blood build bloodgate.main -o build/bloodgate
           ./build/bloodgate version
-          ./build/bloodgate doctor . --json
-          ./build/bloodgate setup-agent --json > /dev/null
-          ./build/bloodgate check . --strict --format json
+
+      - name: bloodgate gate (bloodgate.json)
+        env:
+          BLOOD_CC: clang-18
+        run: ./build/bloodgate gate . --no-receipts

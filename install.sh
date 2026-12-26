@@ -63,6 +63,10 @@ mkdir -p "$PREFIX/bin"
 tar -xzf "$TMP/$ASSET" -C "$TMP"
 chmod 755 "$TMP/bloodgate"
 mv -f "$TMP/bloodgate" "$PREFIX/bin/bloodgate"
+if [ -f "$TMP/bloodgate-scan" ]; then
+  chmod 755 "$TMP/bloodgate-scan"
+  mv -f "$TMP/bloodgate-scan" "$PREFIX/bin/bloodgate-scan"
+fi
 
 echo "Installed $("$PREFIX/bin/bloodgate" version) -> $PREFIX/bin/bloodgate"
 case ":$PATH:" in

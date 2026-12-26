@@ -39,9 +39,11 @@ jobs:
           blood check
           blood test
           mkdir -p dist
-          blood build -o dist/bloodgate
+          blood build bloodgate.main -o dist/bloodgate
+          blood build bloodgate.scan.main -o dist/bloodgate-scan
           ./dist/bloodgate version
-          tar -czf "${{ matrix.asset }}" -C dist bloodgate
+          ./dist/bloodgate-scan --version
+          tar -czf "${{ matrix.asset }}" -C dist bloodgate bloodgate-scan
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
           else
