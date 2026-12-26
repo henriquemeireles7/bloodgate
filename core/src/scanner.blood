@@ -1,6 +1,6 @@
 namespace bloodgate
 
-priv fn scan_one_file(root_slash: str, idx: u64, rel: str, cfg: Config, pow_top: u64, mut buf: std.bytes.Bytes, mut stats: ScanStats) needs { std.sys.Fs } {
+priv fn scan_one_file(lits: DefaultLits, root_slash: str, idx: u64, rel: str, cfg: Config, pow_top: u64, mut buf: std.bytes.Bytes, mut stats: ScanStats) needs { std.sys.Fs } {
     let full = "${root_slash}${rel}"
     buf.clear()
     let ok = try {
@@ -32,7 +32,7 @@ priv fn scan_one_file(root_slash: str, idx: u64, rel: str, cfg: Config, pow_top:
     }
     stats.files_scanned = stats.files_scanned + 1u64
     stats.bytes_scanned = stats.bytes_scanned + data.len()
-    scan_file_bytes(rel, data, cfg, mut stats.findings)
+    scan_file_bytes_with(lits, rel, data, cfg, mut stats.findings)
     if cfg.duplication && !is_test_path(rel) && !rel.ends_with(".json") && !rel.ends_with(".lock") {
         extract_dup_windows(idx.to_u32(), data, cfg.duplication_min_lines, pow_top, mut stats.dup_windows)
     }
@@ -44,8 +44,9 @@ priv fn scan_one_file(root_slash: str, idx: u64, rel: str, cfg: Config, pow_top:
 priv fn scan_serial(root_slash: str, files: [str], cfg: Config, pow_top: u64) -> ScanStats needs { std.sys.Fs } {
     let stats = ScanStats {}
     let buf = std.bytes.Bytes.with_capacity(131072)
+    let lits = default_lits()
     for idx in 0..files.len() {
-        scan_one_file(root_slash, idx, files[idx], cfg, pow_top, mut buf, mut stats)
+        scan_one_file(lits, root_slash, idx, files[idx], cfg, pow_top, mut buf, mut stats)
     }
     stats.dup_batches.push(DupBatch { to: stats.dup_windows.len() })
     stats
@@ -54,6 +55,7 @@ priv fn scan_serial(root_slash: str, files: [str], cfg: Config, pow_top: u64) ->
 priv fn scan_worker(root_slash: str, files: [str], cfg: Config, pow_top: u64, next_idx: std.sync.Atomic<u64>) -> ScanStats needs { std.sys.Fs } {
     let stats = ScanStats {}
     let buf = std.bytes.Bytes.with_capacity(131072)
+    let lits = default_lits()
     let total = files.len()
     let batch: u64 = 32
     loop {
@@ -62,7 +64,7 @@ priv fn scan_worker(root_slash: str, files: [str], cfg: Config, pow_top: u64, ne
         let end = if start + batch > total { total } else { start + batch }
         let from = stats.dup_windows.len()
         for idx in start..end {
-            scan_one_file(root_slash, idx, files[idx], cfg, pow_top, mut buf, mut stats)
+            scan_one_file(lits, root_slash, idx, files[idx], cfg, pow_top, mut buf, mut stats)
         }
         if stats.dup_windows.len() > from { stats.dup_batches.push(DupBatch { first_file: start, from, to: stats.dup_windows.len() }) }
     }

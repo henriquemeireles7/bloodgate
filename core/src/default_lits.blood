@@ -1,0 +1,121 @@
+namespace bloodgate
+
+// The default line checks, as bit positions in a group mask.
+pub const DG_TODO: u64 = 0
+pub const DG_DEBUG: u64 = 1
+pub const DG_SWALLOW: u64 = 2
+pub const DG_SECRET: u64 = 3
+pub const DG_CHEAT: u64 = 4
+pub const DG_CONFLICT: u64 = 5
+pub const DG_ENTROPY: u64 = 6
+
+// What a keyword does for its group: turn the check on for the file, mark its line, or both.
+priv const DL_FLAG: u64 = 8
+priv const DL_CAND: u64 = 16
+priv const DL_BOTH: u64 = 24
+
+// Every keyword the default checks key on, in one matcher over the original bytes. Lowercase
+// keywords for the case-blind checks are folded. Built once per scan worker.
+pub struct DefaultLits {
+    pub lits: MultiLit
+    pub meta: Vec<u64>
+    // Folded flag keywords that only count in one case of the original: "" or the uppercase form.
+    pub upper: Vec<str>
+}
+
+// Groups found in a file (bit mask) and the start of every line a found group can fire on.
+pub struct DefaultHits {
+    pub groups: u64 = 0
+    pub starts: Vec<u64> = []
+}
+
+priv struct DlTable {
+    words: Vec<str> = []
+    meta: Vec<u64> = []
+    fold: Vec<bool> = []
+    upper: Vec<str> = []
+}
+
+priv fn dl_add(mut t: DlTable, words: [str], group: u64, role: u64) {
+    for w in words {
+        t.words.push(w.clone())
+        t.meta.push(group | role)
+        t.fold.push(false)
+        t.upper.push("")
+    }
+}
+
+// Lowercase keywords matched in any case; `one_case` ones must match all-lower or all-upper.
+priv fn dl_add_folded(mut t: DlTable, words: [str], group: u64, role: u64, one_case: bool) {
+    for w in words {
+        t.words.push(w.clone())
+        t.meta.push(group | role)
+        t.fold.push(true)
+        t.upper.push(if one_case { std.text.upper(w) } else { "" })
+    }
+}
+
+pub fn default_lits() -> DefaultLits {
+    let t = DlTable {}
+    dl_add(mut t, ["TODO", "FIXME", "XXX", "HACK"], DG_TODO, DL_BOTH)
+    dl_add(mut t, ["catch"], DG_SWALLOW, DL_BOTH)
+    dl_add(mut t, ["-----BEGIN ", "sk_live_", "ghp_", "gho_", "xoxb-", "AKIA"], DG_SECRET, DL_BOTH)
+    dl_add(mut t, ["<<<<<<<", ">>>>>>>"], DG_CONFLICT, DL_BOTH)
+    dl_add(mut t, ["\n=======\n"], DG_CONFLICT, DL_FLAG)
+    dl_add(mut t, ["======="], DG_CONFLICT, DL_CAND)
+    dl_add(mut t, [".only(", "xit(", "xdescribe(", "# noqa"], DG_CHEAT, DL_BOTH) // bloodgate-ok: anti-cheat rule literal
+    dl_add(mut t, ["ignore", "-disable", "kip(", "@ts-expect"], DG_CHEAT, DL_FLAG)
+    dl_add(mut t, [".skip(", "t.Skip(", "#[ignore]", "@ts-ignore", "@ts-expect-error"], DG_CHEAT, DL_CAND) // bloodgate-ok: anti-cheat rule literal
+    dl_add(mut t, ["eslint-disable", "oxlint-disable", "biome-ignore"], DG_CHEAT, DL_CAND) // bloodgate-ok: anti-cheat rule literal
+    dl_add_folded(mut t, ["console.", "print(", "set_trace(", "breakpoint("], DG_DEBUG, DL_BOTH, false)
+    dl_add_folded(mut t, ["api_key", "apikey", "secret", "token", "password", "private_key", "bearer"], DG_ENTROPY, DL_CAND, false)
+    dl_add_folded(mut t, ["ecret", "oken", "assword", "pi_key", "pikey", "earer"], DG_ENTROPY, DL_FLAG, true)
+    DefaultLits { lits: multi_lit_folded(t.words, t.fold), meta: t.meta, upper: t.upper }
+}
+
+priv fn dl_case_ok(lits: DefaultLits, data: [u8], e: u64, p: u64) -> bool {
+    let up = lits.upper[e]
+    up.is_empty() || starts_at(data, p, lits.lits.needles[e]) || starts_at(data, p, up)
+}
+
+priv fn has_quote(data: [u8]) -> bool {
+    let n = data.len()
+    std.bytes.find_byte(data, 0, n, 34u8) < n || std.bytes.find_byte(data, 0, n, 39u8) < n
+}
+
+// Groups present in `data` among `enabled`, and the sorted start of each line that holds a
+// candidate keyword of a present group. Same answer as one search per keyword, in one pass.
+pub fn default_hits(lits: DefaultLits, data: [u8], enabled: u64) -> DefaultHits {
+    let entropy = 1u64 << DG_ENTROPY
+    let on = if (enabled & entropy) != 0u64 && !has_quote(data) { enabled ^ entropy } else { enabled }
+    if on == 0u64 { return DefaultHits {} }
+    let groups: u64 = 0
+    let raw: Vec<u64> = []
+    let line_start: u64 = 1
+    let line_end: u64 = 0
+    let line_groups: u64 = 0
+    multi_lit_each(lits.lits, data, |e, p| {
+        let g = lits.meta[e] & 7u64
+        let bit = 1u64 << g
+        if (on & bit) != 0u64 {
+            if (lits.meta[e] & DL_FLAG) != 0u64 && dl_case_ok(lits, data, e, p) { groups = groups | bit }
+            if (lits.meta[e] & DL_CAND) != 0u64 {
+                if p < line_start || p > line_end {
+                    line_start = match std.bytes.rfind_byte(data[0..p], 10u8) { .Some(nl) => nl + 1u64, .None => 0u64 }
+                    line_end = std.bytes.find_byte(data, p, data.len(), 10u8)
+                    line_groups = 0u64
+                }
+                // One record per line and group: a line keeps its place when any of its groups is found.
+                if (line_groups & bit) == 0u64 {
+                    line_groups = line_groups | bit
+                    raw.push(line_start * 8u64 + g)
+                }
+            }
+        }
+    })
+    let kept: Vec<u64> = []
+    for s in raw {
+        if (groups & (1u64 << (s & 7u64))) != 0u64 { kept.push(s / 8u64) }
+    }
+    DefaultHits { groups, starts: sorted_starts(move kept) }
+}

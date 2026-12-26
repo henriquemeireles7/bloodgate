@@ -5,9 +5,11 @@ namespace bloodgate
 // commonest bytes in code and prose). Windows are sorted and cut into 16 buckets; each window byte
 // sets its bucket bit in a low-nibble and a high-nibble table. Twelve table lookups per 32-byte
 // block flag every offset where some window may sit; only those get an exact compare.
-// Literals need 3+ bytes.
+// Literals need 3+ bytes. A folded literal (written in lowercase) matches ASCII letters in either
+// case: its window bytes mark both cases in the tables and the exact compare ignores case.
 pub struct MultiLit {
     pub needles: Vec<str>
+    pub fold: Vec<bool>
     pub offs: Vec<u64>
     pub lo: Vec<u8>
     pub hi: Vec<u8>
@@ -15,6 +17,11 @@ pub struct MultiLit {
 }
 
 pub fn multi_lit(needles: [str]) -> MultiLit {
+    let fold: Vec<bool> = [false for _n in needles]
+    multi_lit_folded(needles, fold)
+}
+
+pub fn multi_lit_folded(needles: [str], fold: [bool]) -> MultiLit {
     let offs: Vec<u64> = [ml_window(n) for n in needles]
     let keys: Vec<str> = []
     for e in 0u64..needles.len() { keys.push(ml_key(needles[e], offs[e])) }
@@ -26,9 +33,9 @@ pub fn multi_lit(needles: [str]) -> MultiLit {
     for e in 0u64..needles.len() {
         let b = ml_rank(sorted, keys[e]) * 16u64 / sorted.len()
         buckets[b].push(e)
-        ml_mark(mut lo, mut hi, needles[e], offs[e], b)
+        ml_mark(mut lo, mut hi, needles[e], offs[e], b, fold[e])
     }
-    MultiLit { needles: [s.clone() for s in needles], offs, lo, hi, buckets }
+    MultiLit { needles: [s.clone() for s in needles], fold: [x for x in fold], offs, lo, hi, buckets }
 }
 
 priv fn ml_window(needle: str) -> u64 {
@@ -53,19 +60,26 @@ priv fn ml_rank(sorted: [str], s: str) -> u64 {
     0u64
 }
 
-priv fn ml_mark(mut lo: Vec<u8>, mut hi: Vec<u8>, needle: str, off: u64, b: u64) {
-    let bits: [u8; 8] = [1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8]
+priv fn ml_mark(mut lo: Vec<u8>, mut hi: Vec<u8>, needle: str, off: u64, b: u64, fold: bool) {
     let nb: [u8] = needle
-    let base = (b / 8u64) * 96u64
-    let bit = bits[b % 8u64]
     for c in 0u64..3u64 {
-        let l = (nb[off + c] & 15u8).to_u64()
-        let h = (nb[off + c] >> 4u8).to_u64()
-        for half in [0u64, 16u64] {
-            let at = base + c * 32u64 + half
-            lo[at + l] = lo[at + l] | bit
-            hi[at + h] = hi[at + h] | bit
-        }
+        let x = nb[off + c]
+        ml_mark_byte(mut lo, mut hi, x, b, c)
+        if fold && is_lower_alpha(x | 32u8) { ml_mark_byte(mut lo, mut hi, x ^ 32u8, b, c) }
+    }
+}
+
+// Window byte `c` of a bucket-`b` literal may be `x`. Both cases of a letter share the low
+// nibble, so folding adds one high-nibble mark and lets through nothing but the other case.
+priv fn ml_mark_byte(mut lo: Vec<u8>, mut hi: Vec<u8>, x: u8, b: u64, c: u64) {
+    let bits: [u8; 8] = [1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8]
+    let bit = bits[b % 8u64]
+    let l = (x & 15u8).to_u64()
+    let h = (x >> 4u8).to_u64()
+    for half in [0u64, 16u64] {
+        let at = (b / 8u64) * 96u64 + c * 32u64 + half
+        lo[at + l] = lo[at + l] | bit
+        hi[at + h] = hi[at + h] | bit
     }
 }
 
@@ -119,9 +133,13 @@ priv fn ml_verify(m: MultiLit, hay: [u8], q: u64, bits: u8, first: u64, seen: (u
         left = left & (left - 1u8)
         for e in m.buckets[b] {
             let k = m.offs[e]
-            if q >= k && starts_at(hay, q - k, m.needles[e]) { seen(e, q - k) }
+            if q >= k && ml_same(m, hay, q - k, e) { seen(e, q - k) }
         }
     }
+}
+
+priv fn ml_same(m: MultiLit, hay: [u8], at: u64, e: u64) -> bool {
+    if m.fold[e] { starts_at_ci(hay, at, m.needles[e]) } else { starts_at(hay, at, m.needles[e]) }
 }
 
 // The start of every line holding an enabled literal goes to `starts`; `found[e]` turns true for

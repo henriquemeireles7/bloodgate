@@ -302,115 +302,23 @@ pub fn has_high_entropy_secret(line: [u8]) -> bool {
     has_tok && line_has_secret_key(line)
 }
 
+// Line count (only when over the cap matters) and the default check groups present in the file.
 pub struct DefaultPrefilter {
     pub lines: u64
-    pub check_todo: bool
-    pub check_debug: bool
-    pub check_swallow: bool
-    pub check_secret: bool
-    pub check_cheat: bool
-    pub check_conflict: bool
-    pub check_entropy: bool
+    pub groups: u64
 }
 
-// SIMD-accelerated whole-file prefilters (zero per-byte scalar branches!).
-priv fn simd_prefilter_secret(data: [u8]) -> bool {
-    let n = data.len()
-    std.bytes.find(data, 0, n, b"sk_live_") < n
-        || std.bytes.find(data, 0, n, b"ghp_") < n
-        || std.bytes.find(data, 0, n, b"gho_") < n
-        || std.bytes.find(data, 0, n, b"xoxb-") < n
-        || std.bytes.find(data, 0, n, b"AKIA") < n
-        || std.bytes.find(data, 0, n, b"-----BEGIN ") < n
-}
+priv fn dg_on(sum: DefaultPrefilter, g: u64) -> bool { (sum.groups & (1u64 << g)) != 0u64 }
 
-priv fn simd_prefilter_todo(data: [u8]) -> bool {
-    let n = data.len()
-    std.bytes.find(data, 0, n, b"TODO") < n
-        || std.bytes.find(data, 0, n, b"FIXME") < n
-        || std.bytes.find(data, 0, n, b"XXX") < n
-        || std.bytes.find(data, 0, n, b"HACK") < n
-}
-
-priv fn simd_prefilter_cheat(data: [u8]) -> bool {
-    let n = data.len()
-    std.bytes.find(data, 0, n, b"ignore") < n
-        || std.bytes.find(data, 0, n, b"-disable") < n
-        || std.bytes.find(data, 0, n, b"kip(") < n
-        || std.bytes.find(data, 0, n, b".only(") < n // bloodgate-ok: prefilter literal
-        || std.bytes.find(data, 0, n, b"@ts-expect") < n
-        || std.bytes.find(data, 0, n, b"xit(") < n // bloodgate-ok: prefilter literal
-        || std.bytes.find(data, 0, n, b"xdescribe(") < n // bloodgate-ok: prefilter literal
-        || std.bytes.find(data, 0, n, b"# noqa") < n // bloodgate-ok: prefilter literal
-}
-
-priv fn simd_prefilter_conflict(data: [u8]) -> bool {
-    let n = data.len()
-    std.bytes.find(data, 0, n, b"<<<<<<<") < n
-        || std.bytes.find(data, 0, n, b">>>>>>>") < n
-        || std.bytes.find(data, 0, n, b"\n=======\n") < n
-}
-
-priv fn simd_prefilter_entropy(data: [u8]) -> bool {
-    let n = data.len()
-    let has_quote = std.bytes.find_byte(data, 0, n, 34u8) < n || std.bytes.find_byte(data, 0, n, 39u8) < n
-    if !has_quote { return false }
-    std.bytes.find(data, 0, n, b"ecret") < n
-        || std.bytes.find(data, 0, n, b"ECRET") < n
-        || std.bytes.find(data, 0, n, b"oken") < n
-        || std.bytes.find(data, 0, n, b"OKEN") < n
-        || std.bytes.find(data, 0, n, b"assword") < n
-        || std.bytes.find(data, 0, n, b"ASSWORD") < n
-        || std.bytes.find(data, 0, n, b"pi_key") < n
-        || std.bytes.find(data, 0, n, b"PI_KEY") < n
-        || std.bytes.find(data, 0, n, b"pikey") < n
-        || std.bytes.find(data, 0, n, b"PIKEY") < n
-        || std.bytes.find(data, 0, n, b"earer") < n
-        || std.bytes.find(data, 0, n, b"EARER") < n
-}
-
-// Fast SIMD pivot scan for case-insensitive debug calls: jumps directly to '.' or '(' via find_byte!
-priv fn simd_prefilter_debug(data: [u8]) -> bool {
-    let n = data.len()
-    let pos: u64 = 0
-    while pos < n {
-        let dot = std.bytes.find_byte(data, pos, n, 46u8)
-        if dot >= n { break }
-        if dot >= 7u64 && starts_at_ci(data, dot - 7u64, b"console") { return true }
-        pos = dot + 1u64
-    }
-    pos = 0u64
-    while pos < n {
-        let lp = std.bytes.find_byte(data, pos, n, 40u8)
-        if lp >= n { break }
-        if (lp >= 5u64 && starts_at_ci(data, lp - 5u64, b"print"))
-            || (lp >= 9u64 && starts_at_ci(data, lp - 9u64, b"set_trace"))
-            || (lp >= 10u64 && starts_at_ci(data, lp - 10u64, b"breakpoint"))
-        {
-            return true
-        }
-        pos = lp + 1u64
-    }
-    false
-}
-
-pub fn fused_default_summary(data: [u8], cfg: Config, want_swallow: bool, is_test: bool) -> DefaultPrefilter {
-    let n = data.len()
-    if n == 0u64 {
-        return DefaultPrefilter {
-            lines: 0, check_todo: false, check_debug: false, check_swallow: false,
-            check_secret: false, check_cheat: false, check_conflict: false, check_entropy: false
-        }
-    }
-    let lines = if cfg.max_file_lines > 0u64 && n > cfg.max_file_lines { count_lines_only(data) } else { 0u64 }
-    let check_todo = !is_test && simd_prefilter_todo(data)
-    let check_debug = !is_test && simd_prefilter_debug(data)
-    let check_swallow = !is_test && want_swallow && std.bytes.find(data, 0, n, b"catch") < n
-    let check_secret = !is_test && simd_prefilter_secret(data)
-    let check_cheat = cfg.anti_cheat && simd_prefilter_cheat(data)
-    let check_conflict = cfg.hygiene && simd_prefilter_conflict(data)
-    let check_entropy = !is_test && cfg.entropy_secrets && simd_prefilter_entropy(data)
-    DefaultPrefilter { lines, check_todo, check_debug, check_swallow, check_secret, check_cheat, check_conflict, check_entropy }
+// Default check groups that may run on this file at all.
+priv fn default_enabled(cfg: Config, want_swallow: bool, is_test: bool) -> u64 {
+    let on: u64 = 0
+    if !is_test { on = on | (1u64 << DG_TODO) | (1u64 << DG_DEBUG) | (1u64 << DG_SECRET) }
+    if !is_test && want_swallow { on = on | (1u64 << DG_SWALLOW) }
+    if cfg.anti_cheat { on = on | (1u64 << DG_CHEAT) }
+    if cfg.hygiene { on = on | (1u64 << DG_CONFLICT) }
+    if !is_test && cfg.entropy_secrets { on = on | (1u64 << DG_ENTROPY) }
+    on
 }
 
 priv fn rule_applies(rule: CustomRule, path: str, is_test: bool) -> bool {
@@ -480,7 +388,7 @@ priv fn scan_custom_rule(rule: CustomRule, path: str, data: [u8], mut out: Vec<F
 }
 
 priv fn check_non_escapable_line(path: str, line_no: u64, line: [u8], sum: DefaultPrefilter, mut out: Vec<Finding>) {
-    if sum.check_secret && has_hardcoded_secret(line) {
+    if dg_on(sum, DG_SECRET) && has_hardcoded_secret(line) {
         out.push(Finding {
             rule: "security/hardcoded-secret"
             file: path.clone()
@@ -491,7 +399,7 @@ priv fn check_non_escapable_line(path: str, line_no: u64, line: [u8], sum: Defau
             fix: "Move the secret to an environment variable or vault and rotate the exposed key."
         })
     }
-    if sum.check_conflict && has_conflict_marker(line) {
+    if dg_on(sum, DG_CONFLICT) && has_conflict_marker(line) {
         out.push(Finding {
             rule: "hygiene/conflict-marker"
             file: path.clone()
@@ -505,11 +413,11 @@ priv fn check_non_escapable_line(path: str, line_no: u64, line: [u8], sum: Defau
 }
 
 priv fn check_escapable_line(path: str, line_no: u64, line: [u8], sum: DefaultPrefilter, mut out: Vec<Finding>) {
-    let hit_todo = sum.check_todo && has_todo_comment(line) && !has_ticket(line)
-    let hit_debug = sum.check_debug && has_debug_output(line)
-    let hit_swallow = sum.check_swallow && has_swallowed_error(line)
-    let hit_cheat = sum.check_cheat && has_anti_cheat_tamper(line)
-    let hit_entropy = sum.check_entropy && has_high_entropy_secret(line)
+    let hit_todo = dg_on(sum, DG_TODO) && has_todo_comment(line) && !has_ticket(line)
+    let hit_debug = dg_on(sum, DG_DEBUG) && has_debug_output(line)
+    let hit_swallow = dg_on(sum, DG_SWALLOW) && has_swallowed_error(line)
+    let hit_cheat = dg_on(sum, DG_CHEAT) && has_anti_cheat_tamper(line)
+    let hit_entropy = dg_on(sum, DG_ENTROPY) && has_high_entropy_secret(line)
     if !(hit_todo || hit_debug || hit_swallow || hit_cheat || hit_entropy) { return }
     if has_escape(line) { return }
     if hit_todo {
@@ -569,27 +477,6 @@ priv fn check_escapable_line(path: str, line_no: u64, line: [u8], sum: DefaultPr
     }
 }
 
-// Every line a default check can fire on holds one of its keywords: visit only those lines.
-priv fn default_candidate_lines(data: [u8], sum: DefaultPrefilter) -> Vec<u64> {
-    let starts: Vec<u64> = []
-    if sum.check_todo { let _t = lines_with_any(data, ["TODO", "FIXME", "XXX", "HACK"], mut starts) }
-    if sum.check_swallow { let _s = lines_with_any(data, ["catch"], mut starts) }
-    if sum.check_secret { let _k = lines_with_any(data, ["-----BEGIN ", "sk_live_", "ghp_", "gho_", "xoxb-", "AKIA"], mut starts) }
-    if sum.check_conflict { let _c = lines_with_any(data, ["<<<<<<<", ">>>>>>>", "======="], mut starts) }
-    if sum.check_cheat {
-        let cheat: Vec<str> = [
-            ".skip(", ".only(", "t.Skip(", "#[ignore]", "xit(", "xdescribe(", // bloodgate-ok: anti-cheat rule literal
-            "@ts-ignore", "@ts-expect-error", "eslint-disable", "oxlint-disable", "biome-ignore", "# noqa" // bloodgate-ok: anti-cheat rule literal
-        ]
-        let _a = lines_with_any(data, cheat, mut starts)
-    }
-    let ci: Vec<str> = []
-    if sum.check_debug { for k in ["console.", "print(", "set_trace(", "breakpoint("] { ci.push(k.clone()) } }
-    if sum.check_entropy { for k in ["api_key", "apikey", "secret", "token", "password", "private_key", "bearer"] { ci.push(k.clone()) } }
-    if !ci.is_empty() { let _l = lines_with_any_ci(data, ci, mut starts) }
-    sorted_starts(move starts)
-}
-
 priv fn scan_every_line(path: str, data: [u8], sum: DefaultPrefilter, mut out: Vec<Finding>) {
     let n = data.len()
     let pos: u64 = 0
@@ -604,12 +491,13 @@ priv fn scan_every_line(path: str, data: [u8], sum: DefaultPrefilter, mut out: V
     }
 }
 
-priv fn scan_default_lines(path: str, data: [u8], sum: DefaultPrefilter, mut out: Vec<Finding>) {
+// Every line a default check can fire on holds one of its keywords: visit only those lines.
+priv fn scan_default_lines(path: str, data: [u8], sum: DefaultPrefilter, starts: [u64], mut out: Vec<Finding>) {
     if has_exotic_line_breaks(data) && has_real_line_breaks(data) { return scan_every_line(path, data, sum, mut out) }
     let n = data.len()
     let line_no: u64 = 1
     let at: u64 = 0
-    for ls in default_candidate_lines(data, sum) {
+    for ls in starts {
         line_no = line_no + std.bytes.count_byte(data[at..ls], 10u8)
         at = ls
         let line = data[ls..std.bytes.find_byte(data, ls, n, 10u8)]
@@ -630,7 +518,7 @@ priv fn push_file_lines_finding(path: str, lines: u64, limit: u64, mut out: Vec<
     })
 }
 
-priv fn scan_default_file(path: str, data: [u8], cfg: Config, is_test: bool, mut out: Vec<Finding>) {
+priv fn scan_default_file(lits: DefaultLits, path: str, data: [u8], cfg: Config, is_test: bool, mut out: Vec<Finding>) {
     if cfg.hygiene && is_sensitive_filename(path) {
         out.push(Finding {
             rule: "hygiene/sensitive-file"
@@ -653,21 +541,27 @@ priv fn scan_default_file(path: str, data: [u8], cfg: Config, is_test: bool, mut
             fix: "Rename after the domain concept this file owns."
         })
     }
-    let sum = fused_default_summary(data, cfg, has_js_ext(path), is_test)
-    if cfg.max_file_lines > 0u64 && sum.lines > cfg.max_file_lines {
-        push_file_lines_finding(path, sum.lines, cfg.max_file_lines, mut out)
+    let n = data.len()
+    let lines = if cfg.max_file_lines > 0u64 && n > cfg.max_file_lines { count_lines_only(data) } else { 0u64 }
+    if cfg.max_file_lines > 0u64 && lines > cfg.max_file_lines {
+        push_file_lines_finding(path, lines, cfg.max_file_lines, mut out)
     }
-    let need_lines = sum.check_todo || sum.check_debug || sum.check_swallow
-        || sum.check_secret || sum.check_cheat || sum.check_conflict || sum.check_entropy
-    if need_lines {
-        scan_default_lines(path, data, sum, mut out)
+    if n == 0u64 { return }
+    let hits = default_hits(lits, data, default_enabled(cfg, has_js_ext(path), is_test))
+    if hits.groups != 0u64 {
+        scan_default_lines(path, data, DefaultPrefilter { lines, groups: hits.groups }, hits.starts, mut out)
     }
 }
 
 pub fn scan_file_bytes(path: str, data: [u8], cfg: Config, mut out: Vec<Finding>) {
+    scan_file_bytes_with(default_lits(), path, data, cfg, mut out)
+}
+
+// `scan_file_bytes` with the keyword matchers built once by the caller.
+pub fn scan_file_bytes_with(lits: DefaultLits, path: str, data: [u8], cfg: Config, mut out: Vec<Finding>) {
     let is_test = is_test_path(path)
     if cfg.defaults {
-        scan_default_file(path, data, cfg, is_test, mut out)
+        scan_default_file(lits, path, data, cfg, is_test, mut out)
     }
     for rule in cfg.rules {
         if rule_applies(rule, path, is_test) {

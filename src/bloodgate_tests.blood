@@ -207,6 +207,29 @@ test "anti-cheat gate catches test skips and lint suppressions on both test and 
     assert out[2].rule == "guard/test-tamper" && out[2].line == 3u64
 }
 
+test "one keyword pass keeps the exact-case and own-line rules of the default checks" {
+    let fake_tok = "aB3x9K2mQ7pL4vN8wZ5yR1cT6uF0jH2d"
+    let cfg = default_config()
+    let mixed: Vec<Finding> = []
+    scan_file_bytes("src/a.ts", "const Api_Key = \"${fake_tok}\"\n", cfg.clone(), mut mixed)
+    assert mixed.len() == 0u64
+    let upper: Vec<Finding> = []
+    scan_file_bytes("src/b.ts", "const API_KEY = \"${fake_tok}\"\n", cfg.clone(), mut upper)
+    assert upper.len() == 1u64 && upper[0].rule == "security/high-entropy"
+    let inline: Vec<Finding> = []
+    scan_file_bytes("src/c.ts", "const s = \"=======\"\n", cfg.clone(), mut inline)
+    assert inline.len() == 0u64
+    let shared: Vec<Finding> = []
+    scan_file_bytes("src/g.ts", "const s = \"=======\" // TODO fix\n", cfg.clone(), mut shared)
+    assert shared.len() == 1u64 && shared[0].rule == "deslop/untracked-todo"
+    let pad = "// pad pad pad pad pad pad pad pad 12\n"
+    let mix: Vec<Finding> = []
+    scan_file_bytes("src/f.ts", "const k = 'xoxb-12345678901234567890'\n${pad}// TODO here", cfg, mut mix)
+    assert mix.len() == 2u64
+    assert mix[0].rule == "security/hardcoded-secret" && mix[0].line == 1u64
+    assert mix[1].rule == "deslop/untracked-todo" && mix[1].line == 3u64
+}
+
 test "repo hygiene catches conflict markers and sensitive filenames while allowing env examples" {
     let lt = "<<<"
     let gt = ">>>"
@@ -429,4 +452,21 @@ test "default checks visit keyword lines only, with exact line numbers across UT
     let crlf: Vec<Finding> = []
     scan_file_bytes("src/b.ts", "a\r\n// TODO x\r\n", cfg, mut crlf)
     assert crlf.len() == 1u64 && crlf[0].line == 2u64
+}
+
+test "line counter agrees on plain, Unicode and exotic line breaks" {
+    assert count_lines_only("") == 0u64
+    assert count_lines_only("a") == 1u64
+    assert count_lines_only("a\n") == 1u64
+    assert count_lines_only("a\nb") == 2u64
+    assert count_lines_only("\n\n") == 2u64
+    assert count_lines_only("café — x\ny") == 2u64
+    assert count_lines_only("a\r\nb") == 2u64
+    assert count_lines_only("a\rb\n") == 2u64
+    let ls: Vec<u8> = [0x61u8, 0xE2u8, 0x80u8, 0xA8u8, 0x62u8]
+    assert count_lines_only(ls.view_of()) == 2u64
+    let fs_only: Vec<u8> = [0x61u8, 0x1Cu8, 0x62u8]
+    assert count_lines_only(fs_only.view_of()) == 1u64
+    let fs_dash: Vec<u8> = [0xE2u8, 0x80u8, 0x94u8, 0x1Cu8, 0x62u8]
+    assert count_lines_only(fs_dash.view_of()) == 2u64
 }

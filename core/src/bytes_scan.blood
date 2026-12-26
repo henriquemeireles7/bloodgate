@@ -360,21 +360,14 @@ pub fn next_line_fast(data: [u8], at: u64, exotic: bool) -> (u64, u64) {
     if nl < n { (nl, nl + 1u64) } else { (n, n) }
 }
 
-// Fast exact line counter: uses AVX2 SIMD find_byte(10) on ordinary LF-only files,
-// falling back to full exotic-break scanning only when \r or non-ASCII/control breaks appear.
+// Exact line count. Without a real exotic break (CR, VT, FF, FS/GS/RS, NEL, LS, PS) that is the
+// SIMD newline count plus an unterminated last line; other files walk every byte.
 pub fn count_lines_only(data: [u8]) -> u64 {
     let n = data.len()
     if n == 0u64 { return 0u64 }
-    if !has_exotic_line_breaks(data) {
-        let lines: u64 = 0
-        let pos: u64 = 0
-        while pos < n {
-            let nl = std.bytes.find_byte(data, pos, n, 10u8)
-            lines = lines + 1u64
-            if nl == n { break }
-            pos = nl + 1u64
-        }
-        return lines
+    if !has_exotic_line_breaks(data) || !has_real_line_breaks(data) {
+        let tail = if data[n - 1u64] == 10u8 { 0u64 } else { 1u64 }
+        return std.bytes.count_byte(data, 10u8) + tail
     }
     let lines: u64 = 0
     let last_ended: u64 = 0
@@ -420,44 +413,6 @@ pub fn lines_with_any(hay: [u8], kws: [str], mut starts: Vec<u64>) -> bool {
             let e = std.bytes.find_byte(hay, p, n, 10u8)
             p = if e >= n { n } else { std.bytes.find(hay, e + 1u64, n, kb) }
         }
-    }
-    hit
-}
-
-// `lines_with_any` for lowercase `kws`, matched ASCII case-insensitively. It lowers 64 KiB
-// windows (overlapping by the longest keyword) into one small buffer, so memory stays flat.
-pub fn lines_with_any_ci(hay: [u8], kws: [str], mut starts: Vec<u64>) -> bool {
-    let n = hay.len()
-    let over: u64 = 0
-    for k in kws { if k.len() > over { over = k.len() } }
-    let window: u64 = 65536
-    let buf = std.Vec.zeroed_u8(window + over)
-    let hit = false
-    let c0: u64 = 0
-    while c0 < n {
-        let core = if n - c0 < window { n - c0 } else { window }
-        let len = if n - c0 < core + over { n - c0 } else { core + over }
-        let i: u64 = 0
-        while i + 32u64 <= len {
-            std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(hay, c0 + i)), mut buf, i)
-            i = i + 32u64
-        }
-        while i < len {
-            buf[i] = to_lower(hay[c0 + i])
-            i = i + 1u64
-        }
-        let lb = buf.view_range(0u64, len)
-        for k in kws {
-            let kb: [u8] = k
-            let p = std.bytes.find(lb, 0u64, len, kb)
-            while p < core {
-                hit = true
-                starts.push(match std.bytes.rfind_byte(hay[0..c0 + p], 10u8) { .Some(nl) => nl + 1u64, .None => 0u64 })
-                let e = std.bytes.find_byte(lb, p, len, 10u8)
-                p = if e >= len { len } else { std.bytes.find(lb, e + 1u64, len, kb) }
-            }
-        }
-        c0 = c0 + core
     }
     hit
 }
