@@ -1,0 +1,117 @@
+namespace bloodgate
+
+// Which linters `bloodgate lint` runs. Presets switch on only when the repo already uses the tool
+// (its config file and, for JS tools, its local node_modules/.bin entry), so nothing is downloaded
+// and nothing new is enforced. Tools in bloodgate.json `lint_tools` come first and replace a
+// preset with the same id. `{files}` in a command becomes the quoted file list; a command without
+// it runs once for the whole project (tsc).
+
+pub struct LintSpec {
+    pub id: str
+    pub cmd: str
+    pub fix_cmd: str = ""
+    pub globs: Vec<str> = []
+    pub dir: str = "."
+    pub parser: str = "gnu"
+    pub configs: Vec<str> = []
+    pub preset: bool = false
+}
+
+priv fn lint_js_globs() -> Vec<str> { ["*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"] }
+
+priv fn lint_any_exists(root: str, names: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for n in names {
+        if std.sys.Fs.exists(std.path.join(root, n)) ?? false { out.push(n.clone()) }
+    }
+    out
+}
+
+// Runs a node_modules/.bin JS entry under node, or under bun when node is absent.
+pub fn lint_js_runner(name: str) -> str {
+    "\"$${BLOODGATE_JS:-$$(command -v node || command -v bun)}\" node_modules/.bin/$name"
+}
+
+priv fn lint_has_bin(root: str, name: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(std.path.join(root, "node_modules/.bin"), name)) ?? false
+}
+
+priv fn lint_on_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var_non_empty("PATH") ?? ""
+    for d in std.text.split(path, ":") {
+        if !d.is_empty() && (std.sys.Fs.exists(std.path.join(d, name)) ?? false) { return true }
+    }
+    false
+}
+
+priv fn lint_js_preset(root: str, id: str, conf_names: [str], need_conf: bool, args: str, fix_args: str, parser: str) -> Option<LintSpec> needs { std.sys.Fs } {
+    let confs = lint_any_exists(root, conf_names)
+    if !lint_has_bin(root, id) || (need_conf && confs.len() == 0u64) { return .None }
+    confs.push("package.json")
+    let js = lint_js_runner(id)
+    let fix = if fix_args.is_empty() { "" } else { "$js $fix_args" }
+    .Some(LintSpec { id: id.clone(), cmd: "$js $args", fix_cmd: fix, globs: lint_js_globs(), parser: parser.clone(), configs: confs, preset: true })
+}
+
+priv fn lint_ruff_preset(root: str) -> Option<LintSpec> needs { std.sys.Fs, std.sys.Env } {
+    let confs = lint_any_exists(root, ["ruff.toml", ".ruff.toml"])
+    if confs.len() == 0u64 && std.text.contains(read_text_or_empty(std.path.join(root, "pyproject.toml")), "[tool.ruff") { confs.push("pyproject.toml") }
+    if confs.len() == 0u64 { return .None }
+    let bin = if std.sys.Fs.exists(std.path.join(root, ".venv/bin/ruff")) ?? false { ".venv/bin/ruff" } else if lint_on_path("ruff") { "ruff" } else { "" }
+    if bin.is_empty() { return .None }
+    .Some(LintSpec { id: "ruff", cmd: "$bin check --force-exclude --output-format=concise {files}", fix_cmd: "$bin check --force-exclude --fix {files}", globs: ["*.{py,pyi}"], configs: confs, preset: true })
+}
+
+pub fn lint_presets(root: str) -> Vec<LintSpec> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<LintSpec> = []
+    let eslint_conf: Vec<str> = ["eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts", ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml"]
+    let cands: Vec<Option<LintSpec>> = [
+        lint_js_preset(root, "eslint", eslint_conf, true, "--format json {files}", "--fix {files}", "eslint-json"),
+        lint_js_preset(root, "oxlint", [".oxlintrc.json", "oxlintrc.json"], false, "--format=unix {files}", "--fix {files}", "gnu"),
+        lint_js_preset(root, "biome", ["biome.json", "biome.jsonc"], true, "lint --reporter=github {files}", "lint --write {files}", "github"),
+        lint_js_preset(root, "tsc", ["tsconfig.json"], true, "--noEmit --pretty false", "", "tsc"),
+        lint_ruff_preset(root)
+    ]
+    for c in cands {
+        if c is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+pub fn lint_spec_from_cfg(c: LintToolCfg) -> LintSpec {
+    LintSpec { id: c.id.clone(), cmd: c.cmd.clone(), fix_cmd: c.fix_cmd.clone(), globs: [g.clone() for g in c.glob], dir: if c.dir.is_empty() { "." } else { c.dir.clone() }, parser: c.parser.clone() }
+}
+
+pub fn lint_specs(root: str, ext: ExtConfig, only: [str]) -> Vec<LintSpec> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<LintSpec> = []
+    for c in ext.lint_tools {
+        if !c.id.is_empty() && !c.cmd.is_empty() { out.push(lint_spec_from_cfg(c)) }
+    }
+    if ext.lint_presets {
+        for p in lint_presets(root) {
+            let taken = false
+            for s in out {
+                if s.id == p.id { taken = true }
+            }
+            if !taken { out.push(p.clone()) }
+        }
+    }
+    if only.len() == 0u64 { return out }
+    let picked: Vec<LintSpec> = []
+    for s in out {
+        if list_has(only, s.id) { picked.push(s.clone()) }
+    }
+    picked
+}
+
+// Files this tool should see, relative to its own directory.
+pub fn lint_files_for(s: LintSpec, files: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let pre = if s.dir == "." || s.dir.is_empty() { "" } else if s.dir.ends_with("/") { s.dir.clone() } else { "${s.dir}/" }
+    for f in files {
+        if !pre.is_empty() && !f.starts_with(pre) { continue }
+        let rel = if pre.is_empty() { f.clone() } else { glob.drop_bytes(f, pre.len()) }
+        if s.globs.len() == 0u64 || glob.matches_list(s.globs, rel) { out.push(rel) }
+    }
+    out
+}

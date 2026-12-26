@@ -120,7 +120,7 @@ pub fn ext_changed_files(a: ExtArgs, root: str) -> (str, Vec<str>) needs { std.s
 priv fn ext_default_base(root: str) -> str needs { std.sys.Process, std.sys.Clock } {
     for r in ["origin/main", "origin/master", "main", "master"] {
         let mb = px_git_out(root, ["merge-base", "HEAD", r.clone()])
-        if !mb.is_empty() && mb != px_git_out(root, ["rev-parse", "HEAD"]) { return mb }
+        if !mb.is_empty() { return mb }
     }
     "HEAD"
 }
@@ -229,6 +229,7 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     if first == "act" { return cmd_act(a, root) }
     if first == "secrets" { return cmd_secrets(a, root, ext) }
     if first == "rules" { return cmd_rules(a, root, ext) }
+    if first == "lint" { return cmd_lint(a, root, ext) }
     emit_cli_error(ext_format(a), "unknown command '$first $sub'", "This command is not available.", "Run `bloodgate --help`.")
     2u8
 }

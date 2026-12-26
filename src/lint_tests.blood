@@ -1,0 +1,73 @@
+namespace bloodgate
+
+priv fn lint_one(parser: str, dir: str, out: str) -> UFinding {
+    let fs = lint_parse(parser, "t", "/r", dir, out)
+    assert fs.len() == 1u64
+    fs[0].clone()
+}
+
+priv fn lint_tool(id: str, cmd: str, fix_cmd: str) -> LintSpec {
+    LintSpec { id: id.clone(), cmd: cmd.clone(), fix_cmd: fix_cmd.clone(), globs: ["**/*.txt"], dir: ".", parser: "gnu" }
+}
+
+priv fn lint_status(rep: LintReport, id: str) -> str {
+    for t in rep.tools {
+        if t.id == id { return t.status.clone() }
+    }
+    ""
+}
+
+test "lint: gnu, oxlint, ruff, tsc, biome and eslint output become one finding shape" {
+    let ox = lint_one("gnu", ".", "./src/a.ts:3:5: Debugger statement is not allowed [Warning/eslint(no-debugger)]")
+    assert ox.file == "src/a.ts" && ox.line == 3u64 && ox.col == 5u64 && ox.severity == "warning"
+    assert ox.rule == "eslint(no-debugger)" && ox.message == "Debugger statement is not allowed"
+    let ruff = lint_one("gnu", "py", "app/m.py:1:8: F401 [*] `os` imported but unused")
+    assert ruff.file == "py/app/m.py" && ruff.rule == "F401" && ruff.severity == "error" && ruff.message == "`os` imported but unused"
+    let grep = lint_one("gnu", ".", "/r/notes.txt:2:TODO later")
+    assert grep.file == "notes.txt" && grep.col == 0u64 && grep.rule == "t" && grep.message == "TODO later"
+    let gcc = lint_one("gnu", ".", "x.c:9:1: warning: unused variable")
+    assert gcc.severity == "warning" && gcc.message == "unused variable"
+    let tsc = lint_one("tsc", "web", "src/b.ts(12,7): error TS2322: Type 'string' is not assignable")
+    assert tsc.file == "web/src/b.ts" && tsc.line == 12u64 && tsc.col == 7u64 && tsc.rule == "TS2322"
+    let bio = lint_one("github", ".", "::warning title=lint/style/useConst,file=src/c.ts,line=4,col=2::This let can be const")
+    assert bio.rule == "lint/style/useConst" && bio.file == "src/c.ts" && bio.line == 4u64 && bio.severity == "warning"
+    let es = lint_parse("eslint-json", "eslint", "/r", ".", "[{\"filePath\":\"/r/a.js\",\"messages\":[{\"ruleId\":\"no-undef\",\"severity\":2,\"message\":\"x is not defined\",\"line\":1,\"column\":3},{\"ruleId\":null,\"severity\":1,\"message\":\"File ignored because of a matching ignore pattern\"}]}]")
+    assert es.len() == 1u64 && es[0].rule == "no-undef" && es[0].file == "a.js" && es[0].col == 3u64
+    assert lint_parse("gnu", "t", "/r", ".", "Found 3 errors.\nhttp://x: y\nmy file.ts:1:2: nope").len() == 0u64
+    assert lint_parse("eslint-json", "t", "/r", ".", "Oops! Something went wrong").len() == 0u64
+}
+
+test "lint: files are scoped to a tool's dir and globs and quoted into the command" {
+    let s = LintSpec { id: "w", cmd: "x {files}", globs: ["*.ts", "!*.d.ts"], dir: "web/" }
+    assert lint_files_for(s, ["web/a.ts", "web/a.d.ts", "api/b.ts", "web/c.js"]) == ["a.ts"]
+    assert lint_script("lint {files}", ["a b.ts", "c.ts"]) == "lint 'a b.ts' 'c.ts'"
+    assert lint_rel("/r", "web", "/r/web/a.ts") == "web/a.ts"
+}
+
+test "lint: user tools override presets, results replay from cache, and --fix reruns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-lint-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        let counter = std.test.TempDir.join(tmp, "runs")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "a.txt", "ok\nTODO x\n")
+        let ext = ExtConfig { lint_tools: [LintToolCfg { id: "oxlint", cmd: "true {files}" }] }
+        let specs = lint_specs(repo, ext, [])
+        assert specs.len() == 1u64 && specs[0].cmd == "true {files}"
+        assert lint_specs(repo, ext, ["nope"]).len() == 0u64
+        let todo = lint_tool("todo", "echo run >> '$counter'; grep -Hn TODO {files}; test $$? -eq 1", "sed -i s/TODO/DONE/ {files}")
+        let tools: Vec<LintSpec> = [todo, lint_tool("crash", "echo boom >&2; exit 3", ""), lint_tool("gone", "no-such-linter-zz {files}", "")]
+        let files: Vec<str> = ["a.txt", "missing.txt"]
+        let r1 = run_lint(repo, tools, files, LintOptions {})
+        assert !r1.ok && lint_status(r1, "todo") == "fail" && lint_status(r1, "crash") == "error" && lint_status(r1, "gone") == "error"
+        assert r1.findings.len() == 3u64 && r1.findings[0].line == 2u64 && r1.findings[0].file == "a.txt"
+        let r2 = run_lint(repo, [tools[0].clone()], files, LintOptions {})
+        assert lint_status(r2, "todo") == "cached" && r2.findings.len() == 1u64 && count_lines(counter) == 1u64
+        let r3 = run_lint(repo, [tools[0].clone()], files, LintOptions { fix: true })
+        assert r3.ok && lint_status(r3, "todo") == "pass" && count_lines(counter) == 2u64
+        let r4 = run_lint(repo, [tools[0].clone()], files, LintOptions { no_cache: true })
+        assert r4.ok && count_lines(counter) == 3u64
+    }
+}

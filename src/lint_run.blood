@@ -1,0 +1,224 @@
+namespace bloodgate
+
+// `bloodgate lint`: run the repo's own linters on changed files (or all / given files), in
+// parallel, with one finding format and a content-hash cache. A cache entry keys on the command,
+// the tool's config files and every linted file's bytes, and replays the stored findings, so a
+// re-run on unchanged files costs a hash pass instead of a linter start-up.
+
+@derive(std.Json)
+pub struct LintToolRun {
+    pub id: str = ""
+    pub status: str = "pass"
+    pub files: u64 = 0
+    pub ms: u64 = 0
+    pub findings: u64 = 0
+    pub cached: bool = false
+    pub note: str = ""
+}
+
+@derive(std.Json)
+pub struct LintReport {
+    pub ok: bool = true
+    pub files: u64 = 0
+    pub ms: u64 = 0
+    pub tools: Vec<LintToolRun> = []
+    pub findings: Vec<UFinding> = []
+}
+
+pub struct LintOptions {
+    pub fix: bool = false
+    pub no_cache: bool = false
+    pub width: u64 = 4
+}
+
+// One tool's share of the run: its files, cache key and the job ids that cover it.
+priv struct LintPlan {
+    ti: u64
+    files: Vec<str>
+    key: str = ""
+    jobs: Vec<u64> = []
+}
+
+priv fn lint_chunk_size() -> u64 { 200u64 }
+
+priv fn lint_tool_dir(root: str, s: LintSpec) -> str {
+    if s.dir == "." || s.dir.is_empty() { root.clone() } else { std.path.join(root, s.dir) }
+}
+
+pub fn lint_key(root: str, s: LintSpec, files: [str]) -> str needs { std.sys.Fs } {
+    let out = std.text.Builder.new()
+    out.push_line("lint-v1\n${s.cmd}\n${s.parser}\n${s.dir}")
+    let dir = lint_tool_dir(root, s)
+    for c in s.configs { out.push_line("$c:${sha256_hex(std.sys.Fs.read(std.path.join(root, c)) ?? [])}") }
+    for f in files { out.push_line("$f:${sha256_hex(std.sys.Fs.read(std.path.join(dir, f)) ?? [])}") }
+    let text = out.finish()
+    let b: [u8] = text
+    sha256_hex(b)
+}
+
+priv fn lint_cache_file(state: str, id: str, key: str) -> str {
+    std.path.join(std.path.join(std.path.join(state, "lint"), act_slug(id)), "$key.json")
+}
+
+priv fn lint_cached(path: str) -> Option<Vec<UFinding>> needs { std.sys.Fs } {
+    let raw = read_text_or_empty(path)
+    if raw.is_empty() { return .None }
+    try { .Some(std.json.decode<Vec<UFinding>>(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn lint_store(path: str, fs: [UFinding]) needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    let owned: Vec<UFinding> = [f.clone() for f in fs]
+    let _ok = try { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text(path, std.json.encode(owned))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn lint_script(cmd: str, files: [str]) -> str {
+    std.text.replace(cmd, "{files}", sh_join(files))
+}
+
+priv fn lint_existing(root: str, s: LintSpec, files: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let dir = lint_tool_dir(root, s)
+    let out: Vec<str> = []
+    for f in lint_files_for(s, files) {
+        if std.sys.Fs.exists(std.path.join(dir, f)) ?? false { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn lint_add_jobs(root: str, s: LintSpec, cmd: str, files: [str], mut jobs: Vec<PxJob>) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let whole = !std.text.contains(cmd, "{files}")
+    let n = if whole { 1u64 } else { (files.len() + lint_chunk_size() - 1u64) / lint_chunk_size() }
+    for c in 0u64..n {
+        let lo = c * lint_chunk_size()
+        let hi = if lo + lint_chunk_size() > files.len() { files.len() } else { lo + lint_chunk_size() }
+        let part: Vec<str> = [files[k].clone() for k in lo..hi]
+        ids.push(jobs.len())
+        jobs.push(PxJob { id: "${s.id}#$c", cwd: lint_tool_dir(root, s), script: if whole { cmd.clone() } else { lint_script(cmd, part) }, timeout_ms: 600000u64 })
+    }
+    ids
+}
+
+// Findings from a tool's jobs; a crash with nothing parseable becomes one `tool-failed` finding.
+priv fn lint_collect(root: str, s: LintSpec, results: [PxResult], ids: [u64], mut run: LintToolRun) -> Vec<UFinding> {
+    let out: Vec<UFinding> = []
+    for j in ids {
+        let r = results[j]
+        let fs = lint_parse(s.parser, s.id, root, s.dir, r.out)
+        if s.parser != "eslint-json" {
+            for f in lint_parse(s.parser, s.id, root, s.dir, r.err) { fs.push(f.clone()) }
+        }
+        if !r.ok && fs.len() == 0u64 {
+            run.status = "error"
+            let why = if r.code == 127u64 { "command not found" } else if r.timed_out { "timed out" } else { "exit ${r.code}: ${std.text.trim(px_tail("${r.err}${r.out}", 3u64))}" }
+            run.note = why.clone()
+            fs.push(UFinding { tool: s.id.clone(), rule: "tool-failed", file: s.dir.clone(), message: "${s.id} failed ($why)" })
+        }
+        if r.ms > run.ms { run.ms = r.ms }
+        for f in fs { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn lint_plan(root: str, specs: [LintSpec], files: [str], opts: LintOptions, state: str, mut rep: LintReport, mut plans: Vec<LintPlan>) needs { std.sys.Fs } {
+    for ti in 0u64..specs.len() {
+        let s = specs[ti]
+        let fl = lint_existing(root, s, files)
+        if fl.len() == 0u64 {
+            rep.tools.push(LintToolRun { id: s.id.clone(), status: "skipped", note: "no matching files" })
+            continue
+        }
+        let whole = !std.text.contains(s.cmd, "{files}")
+        let key = if whole || opts.no_cache { "" } else { lint_key(root, s, fl) }
+        if !key.is_empty() && !(opts.fix && !s.fix_cmd.is_empty()) {
+            if lint_cached(lint_cache_file(state, s.id, key)) is .Some(fs) {
+                rep.tools.push(LintToolRun { id: s.id.clone(), files: fl.len(), findings: fs.len(), cached: true, status: "cached" })
+                for f in fs { rep.findings.push(f.clone()) }
+                continue
+            }
+        }
+        plans.push(LintPlan { ti, files: fl, key })
+    }
+}
+
+// Run each tool's fix command, then re-key its cache entry on the fixed content.
+priv fn lint_fix_pass(root: str, specs: [LintSpec], width: u64, mut plans: Vec<LintPlan>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let fix_jobs: Vec<PxJob> = []
+    for p in plans {
+        let s = specs[p.ti]
+        if !s.fix_cmd.is_empty() { let _ids = lint_add_jobs(root, s, s.fix_cmd, p.files, mut fix_jobs) }
+    }
+    let _fixed = px_run_all(fix_jobs, width)
+    for p in mut plans {
+        if !p.key.is_empty() { p.key = lint_key(root, specs[p.ti], p.files) }
+    }
+}
+
+priv fn lint_finish(root: str, s: LintSpec, p: LintPlan, results: [PxResult], state: str, mut rep: LintReport) needs { std.sys.Fs } {
+    let run = LintToolRun { id: s.id.clone(), files: p.files.len() }
+    let fs = lint_collect(root, s, results, p.jobs, mut run)
+    run.findings = fs.len()
+    if run.status != "error" {
+        run.status = "pass"
+        for f in fs {
+            if f.severity == "error" { run.status = "fail" }
+        }
+        if !p.key.is_empty() { lint_store(lint_cache_file(state, s.id, p.key), fs) }
+    }
+    rep.tools.push(run)
+    for f in fs { rep.findings.push(f.clone()) }
+}
+
+pub fn run_lint(root: str, specs: [LintSpec], files: [str], opts: LintOptions) -> LintReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let state = resolve_state_dir(root)
+    let rep = LintReport { files: files.len() }
+    let plans: Vec<LintPlan> = []
+    lint_plan(root, specs, files, opts, state, mut rep, mut plans)
+    if opts.fix { lint_fix_pass(root, specs, opts.width, mut plans) }
+    let jobs: Vec<PxJob> = []
+    for p in mut plans { p.jobs = lint_add_jobs(root, specs[p.ti], specs[p.ti].cmd, p.files, mut jobs) }
+    let results = px_run_all(jobs, opts.width)
+    for p in plans { lint_finish(root, specs[p.ti], p, results, state, mut rep) }
+    for f in rep.findings {
+        if f.severity == "error" { rep.ok = false }
+    }
+    rep.ms = (std.sys.Clock.now() - t0) / 1000000u64
+    rep
+}
+
+pub fn format_lint_text(rep: LintReport) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(format_findings_text(rep.findings))
+    for t in rep.tools {
+        let extra = if t.cached { "  (cached)" } else if t.note.is_empty() { "" } else { "  (${t.note})" }
+        out.push_line("  ${t.id}  ${t.status}  ${t.files} files  ${t.findings} findings  ${t.ms} ms$extra")
+    }
+    out.push_line("lint: ${rep.findings.len()} finding(s) from ${rep.tools.len()} tools on ${rep.files} files, ${rep.ms} ms")
+    out.finish()
+}
+
+priv fn format_lint_specs(specs: [LintSpec]) -> str {
+    let out = std.text.Builder.new()
+    for s in specs { out.push_line("${s.id}  ${if s.preset { "preset" } else { "bloodgate.json" }}  dir=${s.dir}  ${s.cmd}") }
+    if specs.len() == 0u64 { out.push_line("no linters found; add lint_tools to bloodgate.json or install eslint/oxlint/biome/tsc/ruff in the repo") }
+    out.finish()
+}
+
+pub fn cmd_lint(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let only_raw = a.get("tool")
+    let only: Vec<str> = if only_raw.is_empty() { [] } else { std.text.split(only_raw, ",") }
+    let specs = lint_specs(root, ext, only)
+    if a.word(0u64, "") == "list" {
+        write_stdout(format_lint_specs(specs))
+        return 0u8
+    }
+    let paths: Vec<str> = [w.clone() for w in a.words]
+    let files = if a.has("all-files") || paths.len() > 0u64 { sec_worktree_files(root, paths) } else { let (_b, fs) = ext_changed_files(a, root); fs }
+    let opts = LintOptions { fix: a.has("fix"), no_cache: a.has("no-cache"), width: a.num("jobs", std.tasks.Tasks.width()) }
+    let rep = run_lint(root, specs, files, opts)
+    let kind = ext_output_kind(a)
+    if kind == "sarif" { write_stdout("${sarif_encode(rep.findings, [])}\n") }
+    else { ext_emit(a, std.json.encode(rep), format_lint_text(rep)) }
+    if rep.ok { 0u8 } else { 1u8 }
+}

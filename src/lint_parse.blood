@@ -1,0 +1,168 @@
+namespace bloodgate
+
+// Linter output -> UFinding. Parsers:
+//   gnu     `file:line[:col]: [error:|warning:] message` (oxlint --format=unix, ruff concise, gcc,
+//           golangci-lint, shellcheck -f gcc, mypy, ...); a trailing `[Warning/rule]` or a leading
+//           `F401` style code becomes the rule
+//   tsc     `file(line,col): error TS2322: message`
+//   github  `::error file=a.ts,line=3,col=5,title=rule::message` (biome --reporter=github, ...)
+//   eslint-json  `eslint --format json`
+// Paths come back relative to the repo root whether the tool printed them absolute, relative to
+// its own directory, or with a leading `./`.
+
+@derive(std.Json)
+pub struct EslintMsg {
+    pub ruleId: Option<str> = .None
+    pub severity: u64 = 2
+    pub message: str = ""
+    pub line: u64 = 0
+    pub column: u64 = 0
+}
+
+@derive(std.Json)
+pub struct EslintFile {
+    pub filePath: str = ""
+    pub messages: Vec<EslintMsg> = []
+}
+
+pub fn lint_rel(root: str, dir: str, p: str) -> str {
+    let q = if p.starts_with("./") { glob.drop_bytes(p, 2u64) } else { p.clone() }
+    let pre = "$root/"
+    if q.starts_with(pre) { return glob.drop_bytes(q, pre.len()) }
+    if q.starts_with("/") || dir.is_empty() || dir == "." { return q }
+    std.path.join(dir, q)
+}
+
+priv fn lint_digits(b: [u8], i: u64) -> (u64, u64) {
+    let v = 0u64
+    let j = i
+    while j < b.len() && std.text.is_ascii_digit(b[j]) {
+        v = v * 10u64 + (b[j] - 48u8).to_u64()
+        j = j + 1u64
+    }
+    (v, j)
+}
+
+priv fn lint_after(s: str, from: u64) -> str {
+    let b: [u8] = s
+    if from >= b.len() { return "" }
+    std.text.trim(std.text.from_utf8_lossy(b[from..b.len()]))
+}
+
+// `[Warning/eslint(no-debugger)]` at the end of an oxlint line -> (severity, rule, message).
+priv fn lint_bracket_tail(msg: str) -> (str, str, str) {
+    let b: [u8] = msg
+    if !msg.ends_with("]") { return ("", "", msg.clone()) }
+    let open = match std.bytes.rfind_byte(b, 91u8) { .Some(i) => i, .None => b.len() }
+    if open >= b.len() { return ("", "", msg.clone()) }
+    let inner = std.text.from_utf8_lossy(b[(open + 1u64)..(b.len() - 1u64)])
+    let slash = text_find(inner, "/") ?? 0u64
+    if slash == 0u64 { return ("", "", msg.clone()) }
+    let ib: [u8] = inner
+    let sev = std.text.lower(std.text.from_utf8_lossy(ib[0..slash]))
+    if sev != "warning" && sev != "error" && sev != "info" { return ("", "", msg.clone()) }
+    (sev, std.text.from_utf8_lossy(ib[(slash + 1u64)..ib.len()]), std.text.trim(std.text.from_utf8_lossy(b[0..open])))
+}
+
+// `F401 [*] message` (ruff) or `SC2086: message` -> (rule, message).
+priv fn lint_code_head(msg: str) -> (str, str) {
+    let b: [u8] = msg
+    let i = 0u64
+    while i < b.len() && b[i] >= 65u8 && b[i] <= 90u8 { i = i + 1u64 }
+    let (_n, j) = lint_digits(b, i)
+    if i == 0u64 || j == i || j >= b.len() || (b[j] != 32u8 && b[j] != 58u8) { return ("", msg.clone()) }
+    let rest = lint_after(msg, j + 1u64)
+    let clean = if rest.starts_with("[*] ") { glob.drop_bytes(rest, 4u64) } else { rest }
+    (std.text.from_utf8_lossy(b[0..j]), clean)
+}
+
+priv fn lint_sev_head(msg: str) -> (str, str) {
+    for s in ["error", "warning", "note", "info"] {
+        if msg.starts_with("$s:") { return (if s == "note" { "info" } else { s.clone() }, lint_after(msg, s.len() + 1u64)) }
+    }
+    ("", msg.clone())
+}
+
+pub fn lint_line_gnu(tool: str, root: str, dir: str, line: str) -> Option<UFinding> {
+    let b: [u8] = line
+    if b.len() < 4u64 { return .None }
+    let c1 = std.bytes.find_byte(b, 1u64, b.len(), 58u8)
+    if c1 >= b.len() { return .None }
+    let (ln, j) = lint_digits(b, c1 + 1u64)
+    if ln == 0u64 || j >= b.len() || b[j] != 58u8 { return .None }
+    let (col, k) = lint_digits(b, j + 1u64)
+    let msg_at = if col > 0u64 && k < b.len() && b[k] == 58u8 { k + 1u64 } else { j + 1u64 }
+    let file = std.text.from_utf8_lossy(b[0..c1])
+    if std.text.contains(file, " ") { return .None }
+    let (sev1, m1) = lint_sev_head(lint_after(line, msg_at))
+    let (sev2, rule2, m2) = lint_bracket_tail(m1)
+    let (rule3, m3) = if rule2.is_empty() { lint_code_head(m2) } else { (rule2.clone(), m2.clone()) }
+    let sev = if !sev1.is_empty() { sev1 } else if !sev2.is_empty() { sev2 } else { "error" }
+    .Some(UFinding { tool: tool.clone(), rule: if rule3.is_empty() { tool.clone() } else { rule3 }, file: lint_rel(root, dir, file), line: ln, col: if msg_at == j + 1u64 { 0u64 } else { col }, severity: sev, message: m3 })
+}
+
+pub fn lint_line_tsc(tool: str, root: str, dir: str, line: str) -> Option<UFinding> {
+    let b: [u8] = line
+    let open = text_find(line, "(") ?? b.len()
+    let close = text_find(line, "): ") ?? b.len()
+    if open == 0u64 || open >= close || close >= b.len() { return .None }
+    let (ln, j) = lint_digits(b, open + 1u64)
+    if ln == 0u64 || j >= b.len() || b[j] != 44u8 { return .None }
+    let (col, _k) = lint_digits(b, j + 1u64)
+    let rest = lint_after(line, close + 3u64)
+    let sev = if rest.starts_with("warning") { "warning" } else { "error" }
+    let after_sev = lint_after(rest, (text_find(rest, " ") ?? 0u64) + 1u64)
+    let (rule, msg) = lint_code_head(after_sev)
+    .Some(UFinding { tool: tool.clone(), rule: if rule.is_empty() { "tsc" } else { rule }, file: lint_rel(root, dir, std.text.from_utf8_lossy(b[0..open])), line: ln, col, severity: sev.clone(), message: msg })
+}
+
+priv fn lint_param(params: [str], key: str) -> str {
+    for p in params {
+        if p.starts_with("$key=") { return glob.drop_bytes(p, key.len() + 1u64) }
+    }
+    ""
+}
+
+pub fn lint_line_github(tool: str, root: str, dir: str, line: str) -> Option<UFinding> {
+    let kinds: Vec<str> = ["error", "warning", "notice"]
+    for k in kinds {
+        let head = "::$k "
+        if !line.starts_with(head) { continue }
+        let body = glob.drop_bytes(line, head.len())
+        let sep = text_find(body, "::") ?? 0u64
+        if sep == 0u64 { return .None }
+        let bb: [u8] = body
+        let params = std.text.split(std.text.from_utf8_lossy(bb[0..sep]), ",")
+        let file = lint_param(params, "file")
+        if file.is_empty() { return .None }
+        let title = lint_param(params, "title")
+        let sev = if k == "notice" { "info" } else { k.clone() }
+        let ln = std.text.parse_u64(lint_param(params, "line")) ?? 0u64
+        let col = std.text.parse_u64(lint_param(params, "col")) ?? 0u64
+        return .Some(UFinding { tool: tool.clone(), rule: if title.is_empty() { tool.clone() } else { title }, file: lint_rel(root, dir, file), line: ln, col, severity: sev, message: lint_after(body, sep + 2u64) })
+    }
+    .None
+}
+
+pub fn lint_parse_eslint(tool: str, root: str, dir: str, out: str) -> Vec<UFinding> {
+    let fs: Vec<UFinding> = []
+    let files = try { std.json.decode<Vec<EslintFile>>(out)? } catch { std.json.Bad { .. } => { return fs } }
+    for f in files {
+        for m in f.messages {
+            if m.message.starts_with("File ignored") { continue }
+            fs.push(UFinding { tool: tool.clone(), rule: m.ruleId.clone() ?? "eslint", file: lint_rel(root, dir, f.filePath), line: m.line, col: m.column, severity: if m.severity >= 2u64 { "error" } else { "warning" }, message: m.message.clone() })
+        }
+    }
+    fs
+}
+
+pub fn lint_parse(parser: str, tool: str, root: str, dir: str, out: str) -> Vec<UFinding> {
+    if parser == "eslint-json" { return lint_parse_eslint(tool, root, dir, out) }
+    let fs: Vec<UFinding> = []
+    for l in std.text.lines(out) {
+        let t = std.text.trim(l)
+        let f = if parser == "tsc" { lint_line_tsc(tool, root, dir, t) } else if parser == "github" { lint_line_github(tool, root, dir, t) } else { lint_line_gnu(tool, root, dir, t) }
+        if f is .Some(x) { fs.push(x) }
+    }
+    fs
+}
