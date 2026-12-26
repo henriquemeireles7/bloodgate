@@ -1,0 +1,57 @@
+namespace bloodgate
+
+priv fn sg_count(pat: str, code: str) -> u64 {
+    sg_find_all(sg_pattern(pat), sg_src(sg_lex(code, false, false))).len()
+}
+
+priv fn sg_rule_yaml(body: str) -> SgRuleSet {
+    let set = SgRuleSet {}
+    sg_rules_from_yaml("rules:\n$body", "t.yml", mut set)
+    set
+}
+
+test "rules: lexer drops comments and keeps strings and regex literals whole" {
+    let t = sg_lex("a(/* x */ \"s(\" , /re(/g) // c\n#x", false, false)
+    assert [x.text.clone() for x in t] == ["a", "(", "\"s(\"", ",", "/re(/g", ")", "#", "x"]
+    assert t[6].nl && !t[1].nl
+    let py = sg_lex("x = '''a\nb''' # note\ny // 2", true, false)
+    assert [x.text.clone() for x in py] == ["x", "=", "'''a\nb'''", "y", "//", "2"]
+    assert [x.kind for x in sg_lex("$$X ... a?.b", false, true)] == [5u8, 6u8, 1u8, 4u8, 1u8]
+}
+
+test "rules: metavariables, ellipses and member anchoring" {
+    assert sg_count("eval(...)", "eval(x); obj.eval(y); evaluate(z)") == 1u64
+    assert sg_count("f($$A, ..., k=1, ...)", "f(a, k=1) f(a, b, k=1, c) f(a, b)") == 2u64
+    assert sg_count("$$X == $$X", "a.b == a.b; c == d; x + a == a; a == a + 1; (q == q)") == 2u64
+    assert sg_count("$$X == $$X", "r = / == /g") == 0u64
+    assert sg_count("setTimeout(\"...\", ...)", "setTimeout('go()', 1); setTimeout(fn, 1)") == 1u64
+    assert sg_count("q(`...`)", "q(`a$${b}`); q(\"a\")") == 1u64
+    let h = sg_find_all(sg_pattern("$$OBJ.send($$MSG)"), sg_src(sg_lex("sock.send(make(1, 2))", false, false)))
+    assert h.len() == 1u64
+    assert sg_interp("$$OBJ sent $$MSG", h[0].binds) == "sock sent make(1,2)"
+    assert sg_keywords(sg_pattern("$$X.query(`...`, ...)")) == ["query"]
+}
+
+test "rules: config and Semgrep YAML loading" {
+    let set = sg_rule_yaml("  - id: a\n    languages: [typescript]\n    severity: WARNING\n    message: m $$F\n    patterns:\n      - pattern: $$F(...)\n      - pattern-not: ok(...)\n  - id: b\n    message: x\n    patterns:\n      - pattern-inside: function f() { ... }\n      - pattern: g()\n  - id: c\n    pattern-regex: TODO\\(\\w+\\)\n    paths:\n      include: [src/]\n      exclude: ['*.test.ts']\n")
+    assert set.rules.len() == 2u64
+    assert set.skipped == ["b: uses pattern-inside"]
+    let a = set.rules[0]
+    assert a.severity == "warning" && a.exts == ["ts", "tsx", "mts", "cts"] && a.nots.len() == 1u64
+    let c = set.rules[1]
+    assert sg_applies(c, "src/x/y.go", "go") && !sg_applies(c, "src/x.test.ts", "ts") && !sg_applies(c, "lib/x.go", "go")
+    let cfg = sg_rule_from_cfg(StructuralRuleCfg { id: "n", pattern: "console.log(...)", paths: ["src/**", "!src/gen/**"] })
+    assert cfg.message == "n" && cfg.include == ["src/**"] && cfg.exclude == ["src/gen/**"]
+    assert sg_file_ext("a/B.TSX") == "tsx" && sg_file_ext("Makefile") == ""
+}
+
+test "rules: scanning honours pattern-not, silencing comments and regex columns" {
+    let set = sg_rule_yaml("  - id: log\n    message: stray\n    pattern: console.log(...)\n    pattern-not: console.log(\"ok\")\n  - id: todo\n    severity: INFO\n    message: todo\n    pattern-regex: TODO\n")
+    let rxs: Vec<rx.Regex> = [rx.compile(r.regex) for r in set.rules]
+    let code = "console.log(a)\nconsole.log(\"ok\")\n// nosemgrep\nconsole.log(b)\nconsole.log(c) // bloodgate-ok\nx() // TODO later\n"
+    let fs = sg_scan_text(set.rules, rxs, "src/a.js", code)
+    assert fs.len() == 2u64
+    assert fs[1].rule == "todo" && fs[1].line == 6u64 && fs[1].col == 8u64 && fs[1].severity == "info"
+    assert fs[0].rule == "log" && fs[0].line == 1u64 && fs[0].fingerprint == "src/a.js:log:1"
+    assert sg_scan_text(set.rules, rxs, "img/a.png", code).len() == 1u64
+}

@@ -10,7 +10,7 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" }
     if a == "queue" { return b == "approve" || b == "train" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" }
-    a == "graph" || a == "cache" || a == "affected" || a == "task" || a == "secrets" || a == "lint" || a == "act" || a == "train"
+    a == "graph" || a == "cache" || a == "affected" || a == "task" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train"
 }
 
 priv fn ext_bool_flags() -> Vec<str> {
@@ -228,6 +228,7 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     if first == "affected" { return cmd_affected(a, root) }
     if first == "act" { return cmd_act(a, root) }
     if first == "secrets" { return cmd_secrets(a, root, ext) }
+    if first == "rules" { return cmd_rules(a, root, ext) }
     emit_cli_error(ext_format(a), "unknown command '$first $sub'", "This command is not available.", "Run `bloodgate --help`.")
     2u8
 }

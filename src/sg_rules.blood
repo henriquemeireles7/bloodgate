@@ -1,0 +1,198 @@
+namespace bloodgate
+
+// Structural rules: from `structural_rules` in bloodgate.json and from Semgrep YAML files listed in
+// `semgrep_rule_files`. Supported Semgrep keys: pattern, pattern-either, patterns (pattern /
+// pattern-not / pattern-either), pattern-not, pattern-regex, message, severity, languages,
+// paths.include/exclude, fix. A rule using anything else (pattern-inside, metavariable-regex,
+// focus-metavariable, ...) is skipped and reported, never half-applied, so no rule can quietly
+// fire more often than its author meant.
+
+pub struct SgRule {
+    pub id: str
+    pub severity: str = "error"
+    pub exts: Vec<str> = []
+    pub any: Vec<Vec<SgTok>> = []
+    pub keywords: Vec<Vec<str>> = []
+    pub nots: Vec<Vec<SgTok>> = []
+    pub regex: str = ""
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = []
+    pub message: str = ""
+    pub fix: str = ""
+    pub origin: str = "bloodgate.json"
+}
+
+pub struct SgRuleSet {
+    pub rules: Vec<SgRule> = []
+    pub skipped: Vec<str> = []
+}
+
+priv fn sg_lang_exts(lang: str) -> Vec<str> {
+    let l = std.text.lower(lang)
+    if l == "js" || l == "javascript" { return ["js", "jsx", "mjs", "cjs"] }
+    if l == "ts" || l == "typescript" { return ["ts", "tsx", "mts", "cts"] }
+    if l == "py" || l == "python" { return ["py", "pyi"] }
+    if l == "rust" || l == "rs" { return ["rs"] }
+    if l == "ruby" || l == "rb" { return ["rb"] }
+    if l == "sh" || l == "bash" { return ["sh", "bash"] }
+    if l == "kotlin" || l == "kt" { return ["kt", "kts"] }
+    if l == "csharp" || l == "c#" || l == "cs" { return ["cs"] }
+    if l == "cpp" || l == "c++" { return ["cc", "cpp", "cxx", "hpp", "hh"] }
+    if l == "c" { return ["c", "h"] }
+    if l == "yaml" { return ["yml", "yaml"] }
+    if l == "generic" || l == "none" || l == "regex" { return [] }
+    [l]
+}
+
+priv fn sg_known_exts() -> Vec<str> {
+    ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "py", "pyi", "go", "rs", "java", "rb", "sh", "bash", "kt", "kts", "swift", "php", "cs", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "scala", "lua", "blood", "vue", "svelte"]
+}
+
+pub fn sg_file_ext(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    let b: [u8] = name
+    match std.bytes.rfind_byte(b, 46u8) {
+        .Some(i) => std.text.lower(std.text.from_utf8_lossy(b[(i + 1u64)..b.len()]))
+        .None => ""
+    }
+}
+
+priv fn sg_hash_comments(ext: str) -> bool {
+    list_has(["py", "pyi", "rb", "sh", "bash", "yml", "yaml", "toml", "pl", "r"], ext)
+}
+
+priv fn sg_norm_severity(s: str) -> str {
+    let l = std.text.lower(s)
+    if l == "warning" || l == "warn" { return "warning" }
+    if l == "info" || l == "note" || l == "inventory" || l == "experiment" { return "info" }
+    "error"
+}
+
+priv fn sg_add_pattern(mut r: SgRule, src: str) {
+    let p = sg_pattern(src)
+    if p.len() == 0u64 { return }
+    r.keywords.push(sg_keywords(p))
+    r.any.push(p)
+}
+
+priv fn sg_set_langs(mut r: SgRule, langs: [str]) {
+    for l in langs {
+        for e in sg_lang_exts(l) { r.exts.push(e.clone()) }
+    }
+}
+
+pub fn sg_rule_from_cfg(c: StructuralRuleCfg) -> SgRule {
+    let r = SgRule { id: c.id.clone(), severity: sg_norm_severity(c.severity), regex: c.pattern_regex.clone(), message: c.message.clone(), fix: c.fix.clone() }
+    sg_set_langs(mut r, c.languages)
+    if !c.pattern.is_empty() { sg_add_pattern(mut r, c.pattern) }
+    for p in c.patterns_any { sg_add_pattern(mut r, p) }
+    for p in c.pattern_not { r.nots.push(sg_pattern(p)) }
+    for g in c.paths {
+        if g.starts_with("!") { r.exclude.push(glob.drop_bytes(g, 1u64)) } else { r.include.push(g.clone()) }
+    }
+    if r.message.is_empty() { r.message = r.id.clone() }
+    r
+}
+
+priv fn sg_either(mut r: SgRule, n: yml.Node) -> str {
+    for alt in n.items() {
+        if alt.has("pattern") { sg_add_pattern(mut r, alt.get("pattern").str_val()) }
+        else if alt.has("pattern-regex") && r.regex.is_empty() { r.regex = alt.get("pattern-regex").str_val() }
+        else { return "pattern-either entry" }
+    }
+    ""
+}
+
+// Unsupported key name, or "" when the `patterns:` list only uses what we implement.
+priv fn sg_patterns_list(mut r: SgRule, n: yml.Node) -> str {
+    let positives = 0u64
+    for item in n.items() {
+        for e in item.entries() {
+            if e.key == "pattern" { sg_add_pattern(mut r, e.val.str_val()); positives = positives + 1u64 }
+            else if e.key == "pattern-not" { r.nots.push(sg_pattern(e.val.str_val())) }
+            else if e.key == "pattern-either" {
+                let bad = sg_either(mut r, e.val)
+                if !bad.is_empty() { return bad }
+                positives = positives + 1u64
+            }
+            else { return e.key.clone() }
+        }
+    }
+    if positives > 1u64 { "several positive patterns (AND)" } else { "" }
+}
+
+priv fn sg_known_key(k: str) -> bool {
+    list_has(["id", "message", "severity", "languages", "metadata", "paths", "fix", "pattern", "pattern-either", "patterns", "pattern-not", "pattern-regex", "options", "min-version", "max-version"], k)
+}
+
+// Returns the rule, or Err with the reason it was skipped.
+pub fn sg_rule_from_yaml(n: yml.Node, origin: str) -> Result<SgRule, str> {
+    let id = n.get("id").str_val()
+    let r = SgRule { id: id.clone(), severity: sg_norm_severity(n.get("severity").str_or("ERROR")), message: n.get("message").str_val(), fix: n.get("fix").str_val(), regex: n.get("pattern-regex").str_val(), origin: origin.clone() }
+    for e in n.entries() {
+        if !sg_known_key(e.key) { return .Err("$id: uses ${e.key}") }
+    }
+    sg_set_langs(mut r, n.get("languages").str_list())
+    if n.has("pattern") { sg_add_pattern(mut r, n.get("pattern").str_val()) }
+    if n.has("pattern-either") {
+        let bad = sg_either(mut r, n.get("pattern-either"))
+        if !bad.is_empty() { return .Err("$id: uses $bad") }
+    }
+    if n.has("patterns") {
+        let bad = sg_patterns_list(mut r, n.get("patterns"))
+        if !bad.is_empty() { return .Err("$id: uses $bad") }
+    }
+    for p in n.get("pattern-not").str_list() { r.nots.push(sg_pattern(p)) }
+    r.include = n.get("paths").get("include").str_list()
+    r.exclude = n.get("paths").get("exclude").str_list()
+    if r.any.len() == 0u64 && r.regex.is_empty() { return .Err("$id: no pattern") }
+    if r.message.is_empty() { r.message = id.clone() }
+    .Ok(r)
+}
+
+pub fn sg_rules_from_yaml(src: str, origin: str, mut set: SgRuleSet) {
+    for n in yml.parse(src).get("rules").items() {
+        match sg_rule_from_yaml(n, origin) {
+            .Ok(r) => set.rules.push(r)
+            .Err(why) => set.skipped.push(why)
+        }
+    }
+}
+
+pub fn sg_load_rules(root: str, ext: ExtConfig) -> SgRuleSet needs { std.sys.Fs } {
+    let set = SgRuleSet {}
+    for c in ext.structural_rules { set.rules.push(sg_rule_from_cfg(c)) }
+    for f in ext.semgrep_rule_files {
+        let path = if f.starts_with("/") { f.clone() } else { std.path.join(root, f) }
+        let src = read_text_or_empty(path)
+        if src.is_empty() { set.skipped.push("$f: file not found or empty") } else { sg_rules_from_yaml(src, f, mut set) }
+    }
+    set
+}
+
+pub fn sg_applies(r: SgRule, path: str, ext: str) -> bool {
+    if r.exts.len() > 0u64 && !list_has(r.exts, ext) { return false }
+    if r.exts.len() == 0u64 && r.any.len() > 0u64 && !list_has(sg_known_exts(), ext) { return false }
+    if r.include.len() > 0u64 && !sg_path_any(r.include, path) { return false }
+    !sg_path_any(r.exclude, path)
+}
+
+// Semgrep path filters work like .gitignore: `tests/` or `*.test.ts` match at any depth.
+priv fn sg_path_hit(pat: str, path: str) -> bool {
+    let p = if pat.ends_with("/") { { let b: [u8] = pat; std.text.from_utf8_lossy(b[0..(b.len() - 1u64)]) } } else { pat.clone() }
+    if p.contains("/") {
+        let q = if p.starts_with("/") { glob.drop_bytes(p, 1u64) } else { p.clone() }
+        return glob.matches(q, path) || path.starts_with("$q/") || glob.matches("$q/**", path)
+    }
+    for seg in std.text.split(path, "/") {
+        if glob.matches(p, seg) { return true }
+    }
+    false
+}
+
+priv fn sg_path_any(pats: [str], path: str) -> bool {
+    for p in pats {
+        if sg_path_hit(p, path) { return true }
+    }
+    false
+}

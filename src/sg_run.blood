@@ -1,0 +1,184 @@
+namespace bloodgate
+
+// `bloodgate rules`: run structural rules over the worktree, changed files or given paths.
+// A `nosemgrep` or `bloodgate-ok` comment on the matched line or the line above silences it.
+
+@derive(std.Json)
+pub struct RulesReport {
+    pub ok: bool = true
+    pub rules: u64 = 0
+    pub skipped: Vec<str> = []
+    pub scanned: u64 = 0
+    pub ms: u64 = 0
+    pub findings: Vec<UFinding> = []
+}
+
+priv fn sg_line_bounds(b: [u8], off: u64) -> (u64, u64) {
+    let s = off
+    while s > 0u64 && b[s - 1u64] != 10u8 { s = s - 1u64 }
+    (s, std.bytes.find_byte(b, off, b.len(), 10u8))
+}
+
+priv fn sg_silenced(b: [u8], off: u64) -> bool {
+    let (s, e) = sg_line_bounds(b, off)
+    let line = std.text.from_utf8_lossy(b[s..e])
+    if std.text.contains(line, "nosemgrep") || std.text.contains(line, "bloodgate-ok") { return true }
+    if s == 0u64 { return false }
+    let (ps, pe) = sg_line_bounds(b, s - 1u64)
+    let prev = std.text.trim(std.text.from_utf8_lossy(b[ps..pe]))
+    let comment_only = prev.starts_with("//") || prev.starts_with("#") || prev.starts_with("/*") || prev.starts_with("*") || prev.starts_with("--")
+    comment_only && (std.text.contains(prev, "nosemgrep") || std.text.contains(prev, "bloodgate-ok"))
+}
+
+// Whole-word search, so `eval` does not send every file with "evaluate" to the tokenizer.
+priv fn sg_has_word(b: [u8], w: str) -> bool {
+    let wb: [u8] = w
+    let i = 0u64
+    while i < b.len() {
+        let k = std.bytes.find(b, i, b.len(), wb)
+        if k >= b.len() { return false }
+        let e = k + wb.len()
+        if (k == 0u64 || !sg_word_byte(b[k - 1u64])) && (e >= b.len() || !sg_word_byte(b[e])) { return true }
+        i = k + 1u64
+    }
+    false
+}
+
+priv fn sg_keywords_in(text: str, kws: [str]) -> bool {
+    let b: [u8] = text
+    for k in kws {
+        if !sg_has_word(b, k) { return false }
+    }
+    true
+}
+
+priv fn sg_hit_finding(r: SgRule, path: str, line: u64, col: u64, binds: [str]) -> UFinding {
+    let fix = if r.fix.is_empty() { "" } else { " (fix: ${sg_interp(r.fix, binds)})" }
+    UFinding { tool: "bloodgate-rules", rule: r.id.clone(), file: path.clone(), line, col, severity: r.severity.clone(), message: "${sg_interp(r.message, binds)}$fix", fingerprint: "$path:${r.id}:$line" }
+}
+
+priv fn sg_not_at(r: SgRule, src: SgSrc, at: u64) -> bool {
+    for n in r.nots {
+        if sg_match_at(n, src, at) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn sg_regex_hits(r: SgRule, re: rx.Regex, path: str, text: str, mut out: Vec<UFinding>) {
+    let n = 0u64
+    let b: [u8] = text
+    let off = 0u64
+    for l in std.text.lines(text) {
+        n = n + 1u64
+        if re.find(l) is .Some((s, _e)) {
+            if !sg_silenced(b, off + s) { out.push(sg_hit_finding(r, path, n, s + 1u64, [])) }
+        }
+        off = off + l.len() + 1u64
+    }
+}
+
+pub fn sg_scan_text(rules: [SgRule], rxs: [rx.Regex], path: str, text: str) -> Vec<UFinding> {
+    let out: Vec<UFinding> = []
+    let ext = sg_file_ext(path)
+    let b: [u8] = text
+    let lexed = false
+    let src = SgSrc { toks: [], jump: [] }
+    for i in 0u64..rules.len() {
+        let r = rules[i]
+        if !sg_applies(r, path, ext) { continue }
+        if !r.regex.is_empty() { sg_regex_hits(r, rxs[i], path, text, mut out) }
+        let lines: Set<u64> = Set.new()
+        for j in 0u64..r.any.len() {
+            if !sg_keywords_in(text, r.keywords[j]) { continue }
+            if !lexed { src = sg_src(sg_lex(text, sg_hash_comments(ext), false)); lexed = true }
+            for h in sg_find_all(r.any[j], src) {
+                let off = src.toks[h.start].off
+                let line = sg_line_of(b, off)
+                if lines.contains(line) || sg_not_at(r, src, h.start) || sg_silenced(b, off) { continue }
+                lines.insert(line)
+                let (ls, _le) = sg_line_bounds(b, off)
+                out.push(sg_hit_finding(r, path, line, off - ls + 1u64, h.binds))
+            }
+        }
+    }
+    out
+}
+
+priv fn sg_scan_file(rules: [SgRule], rxs: [rx.Regex], root: str, rel: str) -> Vec<UFinding> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(std.path.join(root, rel)) ?? []
+    if bytes.len() == 0u64 || bytes.len() > 2000000u64 || sec_is_binary(bytes) { return [] }
+    sg_scan_text(rules, rxs, rel, std.text.from_utf8_lossy(bytes))
+}
+
+priv fn sg_worker(rules: [SgRule], rxs: [rx.Regex], root: str, files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<UFinding> needs { std.sys.Fs } {
+    let out: Vec<UFinding> = []
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= files.len() { break }
+        for f in sg_scan_file(rules, rxs, root, files[i]) { out.push(f.clone()) }
+    }
+    out
+}
+
+pub fn sg_scan_files(rules: [SgRule], root: str, files: [str], width: u64) -> Vec<UFinding> needs { std.sys.Fs, std.tasks.Tasks } {
+    let rxs: Vec<rx.Regex> = [rx.compile(r.regex) for r in rules]
+    let w = if width > files.len() / 64u64 + 1u64 { files.len() / 64u64 + 1u64 } else { width }
+    let next_idx = std.sync.Atomic.new(0u64)
+    if w <= 1u64 { return sg_worker(rules, rxs, root, files, next_idx) }
+    let out: Vec<UFinding> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<UFinding>, std.tasks.NoError>> = []
+        for _wi in 0u64..w { tasks.push(fork { sg_worker(rules, rxs, root, files, next_idx) }) }
+        for t in move tasks {
+            for f in move std.tasks.Task.join_ok(move t) { out.push(f.clone()) }
+        }
+    }
+    out
+}
+
+pub fn format_rules_text(rep: RulesReport) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(format_findings_text(rep.findings))
+    let sk = if rep.skipped.len() == 0u64 { "" } else { ", ${rep.skipped.len()} skipped" }
+    out.push_line("rules: ${rep.findings.len()} finding(s) in ${rep.scanned} files, ${rep.rules} rules$sk, ${rep.ms} ms")
+    for s in rep.skipped { out.push_line("  skipped $s (not supported; the rule was not run)") }
+    out.finish()
+}
+
+priv fn format_rule_list(set: SgRuleSet) -> str {
+    let out = std.text.Builder.new()
+    for r in set.rules { out.push_line("${r.id}  ${r.severity}  ${r.origin}  ${r.message}") }
+    for s in set.skipped { out.push_line("skipped: $s") }
+    out.push_line("${set.rules.len()} rules, ${set.skipped.len()} skipped")
+    out.finish()
+}
+
+priv fn sg_adhoc(a: ExtArgs) -> SgRuleSet {
+    let c = StructuralRuleCfg { id: "pattern", pattern: a.get("pattern"), message: a.get("message"), severity: "warning" }
+    let lang = a.get("lang")
+    if !lang.is_empty() { c.languages = [lang] }
+    if c.message.is_empty() { c.message = "matches ${c.pattern}" }
+    SgRuleSet { rules: [sg_rule_from_cfg(c)] }
+}
+
+pub fn cmd_rules(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let set = if a.get("pattern").is_empty() { sg_load_rules(root, ext) } else { sg_adhoc(a) }
+    if a.word(0u64, "") == "list" {
+        write_stdout(format_rule_list(set))
+        return 0u8
+    }
+    let paths: Vec<str> = [w.clone() for w in a.words]
+    let files = if a.has("staged") || a.has("changed") { let (_b, fs) = ext_changed_files(a, root); fs } else { sec_worktree_files(root, paths) }
+    let rep = RulesReport { rules: set.rules.len(), skipped: [s.clone() for s in set.skipped], scanned: files.len() }
+    rep.findings = sg_scan_files(set.rules, root, files, a.num("jobs", std.tasks.Tasks.width()))
+    for f in rep.findings {
+        if f.severity == "error" { rep.ok = false }
+    }
+    rep.ms = (std.sys.Clock.now() - t0) / 1000000u64
+    let kind = ext_output_kind(a)
+    if kind == "sarif" { write_stdout("${sarif_encode(rep.findings, ["${r.id}=${r.message}" for r in set.rules])}\n") }
+    else if set.rules.len() == 0u64 && kind == "text" { write_stdout("rules: none configured; add structural_rules or semgrep_rule_files to bloodgate.json, or pass --pattern\n") }
+    else { ext_emit(a, std.json.encode(rep), format_rules_text(rep)) }
+    if rep.ok { 0u8 } else { 1u8 }
+}

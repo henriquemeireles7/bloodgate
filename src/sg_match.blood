@@ -1,0 +1,205 @@
+namespace bloodgate
+
+// Semgrep-style matching on token streams:
+//   `$X`   one expression: the shortest run of balanced units, never crossing `,` `;` or a closer;
+//          a second `$X` must match the same text
+//   `...`  zero or more balanced units (lazy), staying inside the current brackets
+//   `"..."` any string literal; every other token must match exactly
+// A pattern that starts with an identifier or `$X` never starts right after `.`, `?.`, `::` or
+// `->`, so `eval(...)` does not fire on `obj.eval(x)` and `$X == $X` not on `a.b == b`.
+
+pub struct SgHit {
+    pub start: u64
+    pub end: u64
+    pub binds: Vec<str>
+}
+
+priv fn sg_meta_limit() -> u64 { 48u64 }
+
+priv fn sg_ellipsis_limit() -> u64 { 4096u64 }
+
+priv fn sg_sep(t: SgTok) -> bool {
+    t.kind == 4u8 && (t.text == "," || t.text == ";")
+}
+
+priv fn sg_string_body(t: str) -> str {
+    let b: [u8] = t
+    if b.len() >= 6u64 && b[0] == b[1] && b[1] == b[2] { return std.text.from_utf8_lossy(b[3..(b.len() - 3u64)]) }
+    if b.len() >= 2u64 { return std.text.from_utf8_lossy(b[1..(b.len() - 1u64)]) }
+    t.clone()
+}
+
+priv fn sg_tok_eq(p: SgTok, s: SgTok) -> bool {
+    if p.kind == 3u8 {
+        if s.kind != 3u8 { return false }
+        let body = sg_string_body(p.text)
+        if body != "..." { return body == sg_string_body(s.text) }
+        return p.text.starts_with("`") == s.text.starts_with("`")
+    }
+    p.kind == s.kind && p.text == s.text
+}
+
+priv fn sg_ellipsis(p: [SgTok], pi: u64, s: SgSrc, si: u64, binds: Vec<str>) -> Option<SgHit> {
+    let k = si
+    for _n in 0u64..sg_ellipsis_limit() {
+        let r = sg_m(p, pi + 1u64, s, k, binds)
+        if r is .Some(_) { return r }
+        if k >= s.toks.len() || sg_is_close(s.toks[k]) { return .None }
+        k = s.jump[k]
+    }
+    .None
+}
+
+// An expression starts with an operand, a bracket or a prefix operator, never with `==` or `|`.
+priv fn sg_expr_start(t: SgTok) -> bool {
+    if t.kind != 4u8 { return t.kind != 6u8 }
+    sg_is_open(t) || list_has(["!", "-", "+", "~", "&", "*", "@", "...", "++", "--"], t.text)
+}
+
+priv fn sg_expr_last(t: SgTok) -> bool {
+    t.kind == 1u8 || t.kind == 2u8 || t.kind == 3u8 || t.kind == 7u8 || sg_is_close(t) || (t.kind == 4u8 && (t.text == "++" || t.text == "--"))
+}
+
+// The next pattern token is a plain token that s.toks[end] must equal (cheap rejection).
+priv fn sg_next_fixed(p: [SgTok], pi: u64) -> bool {
+    if pi + 1u64 >= p.len() { return false }
+    let n = p[pi + 1u64]
+    if n.kind == 5u8 || n.kind == 6u8 { return false }
+    !(sg_comma(n) && pi + 2u64 < p.len() && p[pi + 2u64].kind == 6u8)
+}
+
+priv fn sg_meta(p: [SgTok], pi: u64, s: SgSrc, si: u64, binds: Vec<str>) -> Option<SgHit> {
+    let name = p[pi].text
+    let bound = kv_get(binds, name)
+    if si >= s.toks.len() || !sg_expr_start(s.toks[si]) { return .None }
+    let fixed = sg_next_fixed(p, pi)
+    let end = si
+    for _n in 0u64..sg_meta_limit() {
+        if end >= s.toks.len() || sg_is_close(s.toks[end]) || sg_sep(s.toks[end]) { return .None }
+        end = s.jump[end]
+        if !sg_expr_last(s.toks[end - 1u64]) { continue }
+        if fixed && (end >= s.toks.len() || !sg_tok_eq(p[pi + 1u64], s.toks[end])) { continue }
+        let txt = sg_join(s.toks, si, end)
+        let nb = binds.clone()
+        let ok = match bound {
+            .Some(v) => v == txt
+            .None => { kv_set(mut nb, name, txt); true }
+        }
+        if ok {
+            let r = sg_m(p, pi + 1u64, s, end, nb)
+            if r is .Some(_) { return r }
+        }
+    }
+    .None
+}
+
+priv fn sg_comma(t: SgTok) -> bool {
+    t.kind == 4u8 && t.text == ","
+}
+
+priv fn sg_m(p: [SgTok], pi: u64, s: SgSrc, si: u64, binds: Vec<str>) -> Option<SgHit> {
+    if pi >= p.len() { return .Some(SgHit { start: 0, end: si, binds: binds.clone() }) }
+    let pt = p[pi]
+    // `, ...` and `..., ` in argument lists also stand for no arguments at all, commas included.
+    if pi + 1u64 < p.len() && ((sg_comma(pt) && p[pi + 1u64].kind == 6u8) || (pt.kind == 6u8 && sg_comma(p[pi + 1u64]))) {
+        let r = sg_m(p, pi + 2u64, s, si, binds)
+        if r is .Some(_) { return r }
+    }
+    if pt.kind == 6u8 { return sg_ellipsis(p, pi, s, si, binds) }
+    if si >= s.toks.len() { return .None }
+    if pt.kind == 5u8 { return sg_meta(p, pi, s, si, binds) }
+    if !sg_tok_eq(pt, s.toks[si]) { return .None }
+    sg_m(p, pi + 1u64, s, si + 1u64, binds)
+}
+
+// Pattern tokens with leading ellipses dropped: a match is reported where its first real token is.
+pub fn sg_pattern(src: str) -> Vec<SgTok> {
+    let toks = sg_lex(src, false, true)
+    let i = 0u64
+    while i < toks.len() && toks[i].kind == 6u8 { i = i + 1u64 }
+    [toks[k].clone() for k in i..toks.len()]
+}
+
+priv fn sg_member_before(s: SgSrc, si: u64) -> bool {
+    if si == 0u64 { return false }
+    let t = s.toks[si - 1u64]
+    t.kind == 4u8 && (t.text == "." || t.text == "?." || t.text == "::" || t.text == "->")
+}
+
+// A pattern that starts with `$X` only starts where an expression can begin at low precedence,
+// so `$X == $X` does not take `a` out of `x + a == a`.
+priv fn sg_loose_before(s: SgSrc, si: u64) -> bool {
+    if si == 0u64 || s.toks[si].nl { return true }
+    let t = s.toks[si - 1u64]
+    if t.kind == 1u8 { return list_has(["return", "yield", "throw", "case", "else", "do", "in", "of", "if", "elif", "while", "and", "or", "not", "assert"], t.text) }
+    t.kind == 4u8 && list_has(["(", "[", "{", "}", ",", ";", "=", "=>", ":", "?", "&&", "||", "??", "+=", "-=", "*=", "/=", "??=", "||=", "&&=", ":="], t.text)
+}
+
+// ...and one that ends with `$X` only ends where the expression stops, so `a == a + 1` is no match.
+priv fn sg_loose_after(s: SgSrc, end: u64) -> bool {
+    if end >= s.toks.len() || s.toks[end].nl { return true }
+    let t = s.toks[end]
+    if t.kind == 1u8 { return list_has(["and", "or", "if", "else", "then", "for"], t.text) }
+    t.kind == 4u8 && list_has([")", "]", "}", ",", ";", ":", "?", "&&", "||", "??", "=>"], t.text)
+}
+
+// Match anchored at si.
+pub fn sg_match_at(p: [SgTok], s: SgSrc, si: u64) -> Option<SgHit> {
+    if p.len() == 0u64 || si >= s.toks.len() { return .None }
+    let first = p[0]
+    if first.kind != 5u8 && !sg_tok_eq(first, s.toks[si]) { return .None }
+    if (first.kind == 1u8 || first.kind == 5u8) && sg_member_before(s, si) { return .None }
+    if first.kind == 5u8 && !sg_loose_before(s, si) { return .None }
+    match sg_m(p, 0u64, s, si, []) {
+        .Some(h) => {
+            if p[p.len() - 1u64].kind == 5u8 && !sg_loose_after(s, h.end) { return .None }
+            .Some(SgHit { start: si, end: h.end, binds: h.binds.clone() })
+        }
+        .None => .None
+    }
+}
+
+// Every match start, skipping starts inside an earlier match of the same pattern.
+pub fn sg_find_all(p: [SgTok], s: SgSrc) -> Vec<SgHit> {
+    let out: Vec<SgHit> = []
+    let si = 0u64
+    while si < s.toks.len() {
+        match sg_match_at(p, s, si) {
+            .Some(h) => {
+                let next = if h.end > si { h.end } else { si + 1u64 }
+                out.push(h)
+                si = next
+            }
+            .None => { si = si + 1u64 }
+        }
+    }
+    out
+}
+
+// Identifiers a file must contain for the pattern to possibly match (a cheap text prefilter).
+pub fn sg_keywords(p: [SgTok]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in p {
+        if t.kind == 1u8 && t.text.len() > 1u64 && !list_has(out, t.text) { out.push(t.text.clone()) }
+    }
+    out
+}
+
+// `$X` in a message or fix replaced by what it matched; longer names first so `$XY` beats `$X`.
+pub fn sg_interp(msg: str, binds: [str]) -> str {
+    let order: Vec<str> = [b.clone() for b in binds]
+    let out = msg.clone()
+    while order.len() > 0u64 {
+        let best = 0u64
+        for k in 1u64..order.len() {
+            if kv_key(order[k]).len() > kv_key(order[best]).len() { best = k }
+        }
+        out = std.text.replace(out, kv_key(order[best]), kv_val(order[best]))
+        let rest: Vec<str> = []
+        for k in 0u64..order.len() {
+            if k != best { rest.push(order[k].clone()) }
+        }
+        order = rest
+    }
+    out
+}
