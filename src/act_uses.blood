@@ -40,7 +40,7 @@ priv fn with_vals(r: ActRun, st: ActStep) -> Vec<str> {
 priv fn act_setup(mut r: ActRun, tool: str, want: str, name: str) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let flag = if tool == "go" { "version" } else if tool == "java" { "-version" } else { "--version" }
     let env = act_step_env(mut r, [], [])
-    let res = px_run(PxJob { id: tool.clone(), cwd: r.work.clone(), script: "command -v $tool >/dev/null && $tool $flag 2>&1 | head -n 1", env: .Some(env), timeout_ms: 20000u64 })
+    let res = px_run_in(PxJob { id: tool.clone(), cwd: r.work.clone(), script: "command -v $tool >/dev/null && $tool $flag 2>&1 | head -n 1", env: .Some(env), timeout_ms: 20000u64 }, .None)
     if !res.ok {
         return ActStepResult { name: name.clone(), status: "fail", detail: "$tool is not installed on this machine", code: 127u64 }
     }
@@ -67,7 +67,7 @@ priv fn act_artifact(mut r: ActRun, upload: bool, with: [str], name: str) -> Act
         cmds.push("mkdir -p ${sh_quote(dest)} && cp -R ${sh_quote(store)}/. ${sh_quote(dest)}/")
     }
     if cmds.len() == 0u64 { return ActStepResult { name: name.clone(), status: "fail", detail: "upload-artifact needs `path`" } }
-    let res = px_run(PxJob { id: "artifact", cwd: r.work.clone(), script: std.text.join(cmds, " && "), timeout_ms: 600000u64 })
+    let res = px_run_in(PxJob { id: "artifact", cwd: r.work.clone(), script: std.text.join(cmds, " && "), timeout_ms: 600000u64 }, .Some(r.host.env.clone()))
     let what = if upload { "saved to $store" } else { "restored from $store" }
     ActStepResult { name: name.clone(), status: if res.ok { "stand-in" } else { "fail" }, detail: if res.ok { what } else { "copy failed: ${std.text.trim(res.err)}" }, ms: res.ms }
 }
@@ -106,7 +106,7 @@ priv fn act_local_action(mut r: ActRun, st: ActStep, name: str, mut out: Vec<Act
     if using.starts_with("node") {
         let main = std.path.join(std.path.join(r.work, st.uses), doc.get("runs").get("main").str_val())
         let env = act_step_env(mut r, st.env, inputs)
-        let res = px_run(PxJob { id: name.clone(), cwd: r.work.clone(), script: "node ${sh_quote(main)}", env: .Some(env), timeout_ms: 3600000u64 })
+        let res = px_run_in(PxJob { id: name.clone(), cwd: r.work.clone(), script: "node ${sh_quote(main)}", env: .Some(env), timeout_ms: 3600000u64 }, .None)
         r.log.push("== $name ==\n${res.out}${res.err}")
         return ActStepResult { name: name.clone(), status: if res.ok { "ok" } else { "fail" }, detail: if res.ok { "local node action" } else { "exit ${res.code}" }, ms: res.ms, code: res.code }
     }
@@ -138,16 +138,16 @@ pub fn act_isolate(host: ActHost, slug: str) -> str needs { std.sys.Fs, std.sys.
     let root = sh_quote(host.root)
     let q = sh_quote(wt)
     let script = "git -C $root worktree remove --force $q >/dev/null 2>&1; rm -rf $q; mkdir -p \"$$(dirname $q)\" && git -C $root worktree add --detach $q HEAD >/dev/null && git -C $root diff --binary HEAD > ${sh_quote(patch)} && if [ -s ${sh_quote(patch)} ]; then git -C $q apply ${sh_quote(patch)}; fi && cd $root && git ls-files -z --others --exclude-standard | tar --null -T - -cf - | tar -xf - -C $q"
-    let res = px_run(PxJob { id: "isolate", cwd: host.root.clone(), script, timeout_ms: 120000u64 })
+    let res = px_run_in(PxJob { id: "isolate", cwd: host.root.clone(), script, timeout_ms: 120000u64 }, .Some(host.env.clone()))
     if !res.ok { return host.root.clone() }
     let nm = std.path.join(host.root, "node_modules")
     if std.sys.Fs.exists(nm) ?? false {
-        let _c = px_run(PxJob { id: "cow", cwd: ".", script: cow_copy_cmd(nm, std.path.join(wt, "node_modules")), timeout_ms: 600000u64 })
+        let _c = px_run_in(PxJob { id: "cow", cwd: ".", script: cow_copy_cmd(nm, std.path.join(wt, "node_modules")), timeout_ms: 600000u64 }, .Some(host.env.clone()))
     }
     wt
 }
 
 pub fn act_unisolate(host: ActHost, wt: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if wt == host.root { return }
-    let _u = px_run(PxJob { id: "unisolate", cwd: host.root.clone(), script: "git worktree remove --force ${sh_quote(wt)}", timeout_ms: 120000u64 })
+    let _u = px_run_in(PxJob { id: "unisolate", cwd: host.root.clone(), script: "git worktree remove --force ${sh_quote(wt)}", timeout_ms: 120000u64 }, .Some(host.env.clone()))
 }

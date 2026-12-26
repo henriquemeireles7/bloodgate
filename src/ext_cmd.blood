@@ -21,7 +21,7 @@ priv fn ext_sub_start(first: str) -> u64 {
     if first == "hooks" || first == "queue" || first == "wt" { 2u64 } else { 1u64 }
 }
 
-pub fn ext_root(a: ExtArgs) -> str needs { std.sys.Process, std.sys.Clock } {
+pub fn ext_root(a: ExtArgs) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let given = a.get("root")
     let start = if given.is_empty() { "." } else { given }
     let top = px_git_out(start, ["rev-parse", "--show-toplevel"])
@@ -32,7 +32,7 @@ pub fn ext_emit(a: ExtArgs, json: str, text: str) needs { std.sys.Stdio } {
     write_stdout(if a.is_json() { "$json\n" } else { text.clone() })
 }
 
-priv fn cmd_hooks_run(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_hooks_run(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let files = a.all("file")
     for w in a.words {
         if w != a.words[0] { files.push(w.clone()) }
@@ -98,7 +98,7 @@ priv fn cmd_queue_approve(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.s
     }
 }
 
-priv fn cmd_graph(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_graph(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let g = ws_load_graph(root)
     let text = if a.has("dot") { format_graph_dot(g) } else { format_graph_text(g) }
     ext_emit(a, std.json.encode(g), text)
@@ -106,7 +106,7 @@ priv fn cmd_graph(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
 }
 
 // Changed files for --staged, --changed REF (default: merge-base with origin/main, else HEAD).
-pub fn ext_changed_files(a: ExtArgs, root: str) -> (str, Vec<str>) needs { std.sys.Process, std.sys.Clock } {
+pub fn ext_changed_files(a: ExtArgs, root: str) -> (str, Vec<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     if a.has("staged") { return ("index", px_nonempty_lines(px_git_out(root, ["diff", "--cached", "--name-only"]))) }
     let given = a.get("changed")
     let base = if !given.is_empty() { given } else { ext_default_base(root) }
@@ -117,7 +117,7 @@ pub fn ext_changed_files(a: ExtArgs, root: str) -> (str, Vec<str>) needs { std.s
     (base, files)
 }
 
-priv fn ext_default_base(root: str) -> str needs { std.sys.Process, std.sys.Clock } {
+priv fn ext_default_base(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     for r in ["origin/main", "origin/master", "main", "master"] {
         let mb = px_git_out(root, ["merge-base", "HEAD", r.clone()])
         if !mb.is_empty() { return mb }

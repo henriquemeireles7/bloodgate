@@ -2,10 +2,9 @@ namespace bloodgate
 
 // Real-git tests for `gate`, `land` and `ci`: each builds throwaway repos under a temp dir.
 
-priv fn sh_ok(cwd: str, script: str) -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command("sh")
+priv fn sh_ok(cwd: str, script: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("sh", cwd)
     cmd.args = ["-c", script.clone()]
-    cmd.cwd = cwd.clone()
     try {
         let res = std.sys.Process.run_status(cmd)?
         match res.status {
@@ -22,11 +21,11 @@ priv fn count_lines(path: str) -> u64 needs { std.sys.Fs } {
     text.lines().len()
 }
 
-priv fn git_init_repo(dir: str) -> bool needs { std.sys.Process } {
+priv fn git_init_repo(dir: str) -> bool needs { std.sys.Process, std.sys.Env } {
     sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false")
 }
 
-priv fn commit_file(dir: str, rel: str, body: str) -> bool needs { std.sys.Process } {
+priv fn commit_file(dir: str, rel: str, body: str) -> bool needs { std.sys.Process, std.sys.Env } {
     sh_ok(dir, "mkdir -p \"$(dirname '$rel')\" && printf '%s\\n' '$body' > '$rel' && git add -A && git commit -qm 'chore: $rel'")
 }
 
@@ -109,11 +108,11 @@ test "gate enforces the test-count floor and declared outputs" {
     }
 }
 
-priv fn land_fixture(base: str) -> bool needs { std.sys.Process } {
+priv fn land_fixture(base: str) -> bool needs { std.sys.Process, std.sys.Env } {
     sh_ok(base, "git init -q --bare -b main origin.git && git init -q -b main seed && cd seed && git config user.name t && git config user.email t@example.invalid && printf 'v1\\n' > a.txt && git add -A && git commit -qm 'feat: seed' && git push -q ../origin.git main && cd .. && git clone -q origin.git alice && git clone -q origin.git bob && for d in alice bob; do git -C $$d config user.name t; git -C $$d config user.email t@example.invalid; done")
 }
 
-priv fn origin_main(base: str) -> str needs { std.sys.Process } {
+priv fn origin_main(base: str) -> str needs { std.sys.Process, std.sys.Env } {
     git_rev(std.path.join(base, "origin.git"), "refs/heads/main")
 }
 

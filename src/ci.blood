@@ -48,7 +48,7 @@ pub fn ci_status_of(state_dir: str, sha: str) -> str needs { std.sys.Fs } {
 }
 
 // Walk first-parent history from `rev` and return the newest commit CI passed.
-pub fn ci_latest_green(root: str, state_dir: str, rev: str, depth: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+pub fn ci_latest_green(root: str, state_dir: str, rev: str, depth: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let results = load_ci_results(state_dir)
     let (ok, out) = run_git_ok(root, ["rev-list", "--first-parent", "-n", "$depth", rev.clone()])
     if !ok { return "" }
@@ -58,7 +58,7 @@ pub fn ci_latest_green(root: str, state_dir: str, rev: str, depth: u64) -> str n
     ""
 }
 
-priv fn ensure_ci_checkout(root: str, dir: str, sha: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+priv fn ensure_ci_checkout(root: str, dir: str, sha: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let exists = try { std.sys.Fs.exists(std.path.join(dir, ".git"))? } catch { std.sys.IoError { .. } => false }
     if !exists {
         let _ = run_git_ok(root, ["worktree", "prune"])

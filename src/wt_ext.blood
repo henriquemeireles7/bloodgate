@@ -73,7 +73,7 @@ pub fn wt_read_meta(wt: str) -> WtMeta needs { std.sys.Fs } {
     try { std.json.decode<WtMeta>(raw)? } catch { std.json.Bad { .. } => WtMeta {} }
 }
 
-priv fn wt_common_dir(root: str) -> str needs { std.sys.Process, std.sys.Clock } {
+priv fn wt_common_dir(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let d = px_git_out(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
     if d.is_empty() { std.path.join(root, ".git") } else { d }
 }
@@ -92,7 +92,7 @@ pub fn wt_pick_block(reg: PortRegistry, path: str, base: u64, span: u64, live: [
     base + k * span
 }
 
-priv fn wt_live_paths(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
+priv fn wt_live_paths(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let out: Vec<str> = []
     for l in px_nonempty_lines(px_git_out(root, ["worktree", "list", "--porcelain"])) {
         if l.starts_with("worktree ") { out.push(glob.drop_bytes(l, 9u64)) }
@@ -100,7 +100,7 @@ priv fn wt_live_paths(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Cl
     out
 }
 
-priv fn wt_claim_block(root: str, wt: str, ext: ExtConfig) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn wt_claim_block(root: str, wt: str, ext: ExtConfig) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let dir = std.path.join(wt_common_dir(root), "bloodgate")
     let reg_path = std.path.join(dir, "ports.json")
     let live = wt_live_paths(root)
@@ -126,12 +126,12 @@ priv fn wt_claim_block(root: str, wt: str, ext: ExtConfig) -> u64 needs { std.sy
     base
 }
 
-priv fn wt_main_path(root: str) -> str needs { std.sys.Process, std.sys.Clock } {
+priv fn wt_main_path(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let live = wt_live_paths(root)
     if live.len() == 0u64 { root.clone() } else { live[0].clone() }
 }
 
-priv fn wt_exclude(root: str, names: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn wt_exclude(root: str, names: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let path = std.path.join(std.path.join(wt_common_dir(root), "info"), "exclude")
     let cur = read_text_or_empty(path)
     let add = std.text.Builder.new()
@@ -158,7 +158,7 @@ priv fn wt_copy_env_files(main: str, wt: str, names: [str]) -> Vec<str> needs { 
     copied
 }
 
-pub fn wt_env(root: str, owner: str, task: str, ext: ExtConfig) -> WtEnvReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn wt_env(root: str, owner: str, task: str, ext: ExtConfig) -> WtEnvReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let wt = root.clone()
     let rep = WtEnvReport { path: wt.clone() }
     let span = if ext.wt_port_span == 0u64 { 100u64 } else { ext.wt_port_span }
@@ -214,20 +214,20 @@ pub fn format_wt_env_text(rep: WtEnvReport) -> str {
 
 // Commits only this worktree holds: reachable from HEAD but from no remote ref, no tag and no
 // other local branch. Removing the worktree would make them hard to find.
-pub fn wt_unpushed(wt: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn wt_unpushed(wt: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let script = "cur=$$(git symbolic-ref -q HEAD || true); git for-each-ref --format='^%(refname)' refs/heads refs/remotes refs/tags | grep -vxF \"^$$cur\" | git rev-list --count HEAD --stdin"
     let r = px_run(PxJob { id: "unpushed", cwd: wt.clone(), script, timeout_ms: 30000u64 })
     if !r.ok { return 1u64 }
     try { std.num.parse_u64(std.text.trim(r.out))? } catch { std.Malformed { .. } | std.Overflow { .. } => 1u64 }
 }
 
-priv fn wt_dirty_count(wt: str) -> u64 needs { std.sys.Process, std.sys.Clock } {
+priv fn wt_dirty_count(wt: str) -> u64 needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let r = px_git(wt, ["status", "--porcelain", "--untracked-files=normal"])
     if !r.ok { return 1u64 }
     px_nonempty_lines(r.out).len()
 }
 
-priv fn wt_age_s(wt: str, meta: WtMeta) -> u64 needs { std.sys.Process, std.sys.Clock } {
+priv fn wt_age_s(wt: str, meta: WtMeta) -> u64 needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let ct = px_git_out(wt, ["log", "-1", "--format=%ct"])
     let last = try { std.num.parse_u64(ct)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
     let t = if meta.created_s > last { meta.created_s } else { last }
@@ -235,7 +235,7 @@ priv fn wt_age_s(wt: str, meta: WtMeta) -> u64 needs { std.sys.Process, std.sys.
     if t == 0u64 || t > now { 0u64 } else { now - t }
 }
 
-pub fn wt_list_all(root: str) -> Vec<WtInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn wt_list_all(root: str) -> Vec<WtInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let out: Vec<WtInfo> = []
     for l in std.text.lines(px_git_out(root, ["worktree", "list", "--porcelain"])) {
         if l.starts_with("worktree ") {
@@ -270,7 +270,7 @@ pub fn wt_keep_reason(w: WtInfo, max_age_s: u64) -> str {
     ""
 }
 
-pub fn wt_gc(root: str, max_age_s: u64, dry_run: bool) -> Vec<WtInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn wt_gc(root: str, max_age_s: u64, dry_run: bool) -> Vec<WtInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let all = wt_list_all(root)
     for i in 0u64..all.len() {
         if all[i].action == "prunable" { continue }
@@ -310,7 +310,7 @@ priv fn wt_cow_defaults() -> Vec<str> {
     ["node_modules", "dist", "build", ".next", ".turbo", "target", ".venv", "coverage"]
 }
 
-pub fn wt_cow(root: str, from: str, paths: [str], ext: ExtConfig) -> Vec<WtCowItem> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn wt_cow(root: str, from: str, paths: [str], ext: ExtConfig) -> Vec<WtCowItem> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let src_root = if from.is_empty() { wt_main_path(root) } else { from.clone() }
     let wanted: Vec<str> = if paths.len() > 0u64 { paths.to_vec() } else if ext.wt_cow_paths.len() > 0u64 { ext.wt_cow_paths.clone() } else { wt_cow_defaults() }
     let out: Vec<WtCowItem> = []

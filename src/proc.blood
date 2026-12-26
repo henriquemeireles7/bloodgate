@@ -24,10 +24,53 @@ pub struct PxResult {
     pub spawned: bool = true
 }
 
-// The current environment with `K=V` overrides applied (later entries win).
-pub fn px_env_with(extra: [str]) -> Vec<str> needs { std.sys.Env } {
+// Git exports GIT_DIR (and friends) to hooks, pointing at the hook's own repository; pre-commit also
+// gets GIT_INDEX_FILE. Inherited by a git or a test that runs in another checkout, they silently act
+// on the wrong repository, so children start without them and find the repository from their cwd.
+// Only bloodgate's own git calls keep GIT_INDEX_FILE: a partial `git commit FILE` stages into it.
+priv fn px_repo_env_keys(scripts: bool) -> Vec<str> {
+    let keys: Vec<str> = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_PREFIX"]
+    if scripts {
+        keys.push("GIT_INDEX_FILE")
+        keys.push("GIT_OBJECT_DIRECTORY")
+        keys.push("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+    }
+    keys
+}
+
+// .None (inherit everything) unless a repository variable is set; then the environment without them.
+priv fn px_env_for(scripts: bool) -> Option<Vec<str>> needs { std.sys.Env } {
+    let keys = px_repo_env_keys(scripts)
+    let set = false
+    for k in keys {
+        if std.sys.Env.var(k) is .Some(_) { set = true }
+    }
+    if !set { return .None }
+    .Some(px_env_without(keys, []))
+}
+
+// The environment for a script or test runner (`sh -c`, gate steps, worker pools).
+pub fn px_child_env() -> Option<Vec<str>> needs { std.sys.Env } { px_env_for(true) }
+
+pub fn px_command(program: str, cwd: str) -> std.sys.Command needs { std.sys.Env } {
+    px_command_env(program, cwd, px_env_for(program != "git"))
+}
+
+// Worker threads cannot read the environment, so forks get it precomputed with px_child_env().
+pub fn px_command_env(program: str, cwd: str, env: Option<Vec<str>>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
+    cmd
+}
+
+// The script environment with `K=V` overrides applied (later entries win).
+pub fn px_env_with(extra: [str]) -> Vec<str> needs { std.sys.Env } { px_env_without(px_repo_env_keys(true), extra) }
+
+priv fn px_env_without(drop: [str], extra: [str]) -> Vec<str> needs { std.sys.Env } {
     let keys: Set<str> = Set.new()
     for e in extra { keys.insert(px_env_key(e)) }
+    for k in drop { keys.insert(k.clone()) }
     let out: Vec<str> = []
     for kv in std.sys.Env.vars() {
         if !keys.contains(kv.0) { out.push("${kv.0}=${kv.1}") }
@@ -66,11 +109,15 @@ priv fn px_exec(cmd: std.sys.Command, id: str, timeout_ms: u64) -> PxResult need
     }
 }
 
-pub fn px_run(job: PxJob) -> PxResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    let cmd = std.sys.command("sh")
+pub fn px_run(job: PxJob) -> PxResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    px_run_in(job, px_child_env())
+}
+
+// Runs one job; a job without its own environment gets `base` (.None inherits this process's).
+pub fn px_run_in(job: PxJob, base: Option<Vec<str>>) -> PxResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let env = if job.env is .Some(_) { job.env.clone() } else { base.clone() }
+    let cmd = px_command_env("sh", job.cwd, env)
     cmd.args = ["-c", job.script.clone()]
-    cmd.cwd = job.cwd.clone()
-    cmd.env = job.env.clone()
     if job.timeout_ms > 0u64 { std.sys.timeout(mut cmd, job.timeout_ms * 1000000u64) }
     let r = px_exec(cmd, job.id, job.timeout_ms)
     if !job.log_path.is_empty() {
@@ -79,18 +126,17 @@ pub fn px_run(job: PxJob) -> PxResult needs { std.sys.Process, std.sys.Clock, st
     r
 }
 
-pub fn px_argv(cwd: str, program: str, move args: Vec<str>) -> PxResult needs { std.sys.Process, std.sys.Clock } {
-    let cmd = std.sys.command(program)
+pub fn px_argv(cwd: str, program: str, move args: Vec<str>) -> PxResult needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let cmd = px_command(program, cwd)
     cmd.args = move args
-    cmd.cwd = cwd.clone()
     px_exec(cmd, program, 0u64)
 }
 
-pub fn px_git(cwd: str, move args: Vec<str>) -> PxResult needs { std.sys.Process, std.sys.Clock } {
+pub fn px_git(cwd: str, move args: Vec<str>) -> PxResult needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     px_argv(cwd, "git", move args)
 }
 
-pub fn px_git_out(cwd: str, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } {
+pub fn px_git_out(cwd: str, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let r = px_git(cwd, move args)
     if r.ok { std.text.trim(r.out) } else { "" }
 }
@@ -104,18 +150,18 @@ pub fn px_nonempty_lines(text: str) -> Vec<str> {
     out
 }
 
-priv fn px_worker(jobs: [PxJob], next_idx: std.sync.Atomic<u64>) -> Vec<(u64, PxResult)> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn px_worker(jobs: [PxJob], base: Option<Vec<str>>, next_idx: std.sync.Atomic<u64>) -> Vec<(u64, PxResult)> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let out: Vec<(u64, PxResult)> = []
     loop {
         let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
         if i >= jobs.len() { break }
-        out.push((i, px_run(jobs[i])))
+        out.push((i, px_run_in(jobs[i], base)))
     }
     out
 }
 
 // Runs every job with at most `width` at once; results keep the input order.
-pub fn px_run_all(jobs: [PxJob], width: u64) -> Vec<PxResult> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+pub fn px_run_all(jobs: [PxJob], width: u64) -> Vec<PxResult> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.sys.Env } {
     let results: Vec<PxResult> = [PxResult {} for _j in jobs]
     if width <= 1u64 || jobs.len() <= 1u64 {
         for i in 0u64..jobs.len() { results[i] = px_run(jobs[i]) }
@@ -123,9 +169,10 @@ pub fn px_run_all(jobs: [PxJob], width: u64) -> Vec<PxResult> needs { std.sys.Pr
     }
     let w = if width > jobs.len() { jobs.len() } else { width }
     let next_idx = std.sync.Atomic.new(0u64)
+    let base = px_child_env()
     scope {
         let tasks: Vec<std.tasks.Task<Vec<(u64, PxResult)>, std.tasks.NoError>> = []
-        for _wi in 0u64..w { tasks.push(fork { px_worker(jobs, next_idx) }) }
+        for _wi in 0u64..w { tasks.push(fork { px_worker(jobs, base, next_idx) }) }
         for t in move tasks {
             for pair in move std.tasks.Task.join_ok(move t) { results[pair.0] = pair.1.clone() }
         }

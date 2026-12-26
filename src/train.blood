@@ -50,7 +50,7 @@ priv struct TrainCtx {
     opts: TrainOptions
 }
 
-priv fn tr_fetch(root: str, opts: TrainOptions) -> Result<str, str> needs { std.sys.Process } {
+priv fn tr_fetch(root: str, opts: TrainOptions) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
     let refspec = "+refs/heads/${opts.target}:refs/remotes/${opts.remote}/${opts.target}"
     let (ok, msg) = run_git_ok(root, ["fetch", "--quiet", "--no-tags", opts.remote.clone(), move refspec])
     if !ok { return .Err(msg) }
@@ -59,7 +59,7 @@ priv fn tr_fetch(root: str, opts: TrainOptions) -> Result<str, str> needs { std.
 }
 
 // The policy for `target` as written on the target branch itself (last matching entry wins).
-pub fn tr_policy_at(root: str, rev: str, target: str) -> BranchPolicyCfg needs { std.sys.Process } {
+pub fn tr_policy_at(root: str, rev: str, target: str) -> BranchPolicyCfg needs { std.sys.Process, std.sys.Env } {
     let (ok, raw) = run_git_ok(root, ["show", "$rev:bloodgate.json"])
     if !ok { return BranchPolicyCfg {} }
     let ext = try { std.json.decode<ExtConfig>(raw)? } catch { std.json.Bad { .. } => ExtConfig {} }
@@ -97,7 +97,7 @@ pub fn tr_codeowned(codeowners: str, path: str) -> bool {
     owned
 }
 
-priv fn tr_codeowners_at(root: str, rev: str) -> str needs { std.sys.Process } {
+priv fn tr_codeowners_at(root: str, rev: str) -> str needs { std.sys.Process, std.sys.Env } {
     for p in [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"] {
         let (ok, text) = run_git_ok(root, ["show", "$rev:$p"])
         if ok { return text }
@@ -126,7 +126,7 @@ pub fn tr_is_approved(state_dir: str, branch: str, sha: str) -> bool needs { std
 }
 
 // "" when the car may run, else why it is held for review.
-pub fn tr_hold_reason(root: str, state_dir: str, pol: BranchPolicyCfg, base: str, car: TrainCar) -> str needs { std.sys.Fs, std.sys.Process } {
+pub fn tr_hold_reason(root: str, state_dir: str, pol: BranchPolicyCfg, base: str, car: TrainCar) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if pol.require_review_paths.len() == 0u64 && !pol.require_codeowners { return "" }
     if tr_is_approved(state_dir, car.branch, car.head) { return "" }
     let (ok, changed) = run_git_ok(root, ["diff", "--name-only", "$base...${car.head}"])
@@ -157,7 +157,7 @@ pub fn tr_policy_breach(pol: BranchPolicyCfg, rep: GateReport) -> str {
     ""
 }
 
-priv fn tr_prepare_wt(ctx: TrainCtx) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn tr_prepare_wt(ctx: TrainCtx) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let exists = std.sys.Fs.exists(std.path.join(ctx.wt, ".git")) ?? false
     if !exists {
         let _ = run_git_ok(ctx.root, ["worktree", "prune"])
@@ -172,7 +172,7 @@ priv fn tr_prepare_wt(ctx: TrainCtx) -> bool needs { std.sys.Fs, std.sys.Process
 }
 
 // Replays the car's own commits (base..head, no merges) onto the train worktree.
-priv fn tr_apply(ctx: TrainCtx, car: TrainCar) -> str needs { std.sys.Process } {
+priv fn tr_apply(ctx: TrainCtx, car: TrainCar) -> str needs { std.sys.Process, std.sys.Env } {
     let (ok, list) = run_git_ok(ctx.root, ["rev-list", "--reverse", "--no-merges", "${ctx.base}..${car.head}"])
     if !ok { return "could not list commits: $list" }
     let shas: Vec<str> = []
@@ -205,7 +205,7 @@ priv fn tr_gate(mut ctx: TrainCtx) -> (bool, str) needs { std.sys.Fs, std.sys.Pr
     (breach.is_empty(), breach)
 }
 
-priv fn tr_push(mut ctx: TrainCtx) -> str needs { std.sys.Process } {
+priv fn tr_push(mut ctx: TrainCtx) -> str needs { std.sys.Process, std.sys.Env } {
     if ctx.opts.dry_run { return "" }
     let (ok, msg) = run_git_ok(ctx.wt, ["push", "--porcelain", "--quiet", ctx.opts.remote.clone(), "HEAD:refs/heads/${ctx.opts.target}"])
     if ok { return "" }
@@ -221,7 +221,7 @@ priv fn tr_mark(mut cars: Vec<TrainCar>, idx: [u64], status: str, detail: str) {
 }
 
 // Applies the group; returns the indices that applied, recording each car's sha on the tip.
-priv fn tr_apply_group(ctx: TrainCtx, mut cars: Vec<TrainCar>, idx: [u64]) -> Vec<u64> needs { std.sys.Process } {
+priv fn tr_apply_group(ctx: TrainCtx, mut cars: Vec<TrainCar>, idx: [u64]) -> Vec<u64> needs { std.sys.Process, std.sys.Env } {
     let applied: Vec<u64> = []
     for i in idx {
         let err = tr_apply(ctx, cars[i])
@@ -270,7 +270,7 @@ priv fn tr_land_group(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, idx: [u64]) ne
     tr_land_group(mut ctx, mut cars, right)
 }
 
-priv fn tr_load_cars(root: str, state_dir: str, pol: BranchPolicyCfg, base: str, branches: [str]) -> Vec<TrainCar> needs { std.sys.Fs, std.sys.Process } {
+priv fn tr_load_cars(root: str, state_dir: str, pol: BranchPolicyCfg, base: str, branches: [str]) -> Vec<TrainCar> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let cars: Vec<TrainCar> = []
     for b in branches {
         let head = git_rev(root, "refs/heads/$b")
@@ -364,7 +364,7 @@ pub fn record_approval(root: str, branch: str, by: str) -> Result<TrainApproval,
     .Ok(a)
 }
 
-priv fn git_config_name(root: str) -> str needs { std.sys.Process } {
+priv fn git_config_name(root: str) -> str needs { std.sys.Process, std.sys.Env } {
     let (ok, name) = run_git_ok(root, ["config", "user.name"])
     if ok && !name.is_empty() { name } else { "unknown" }
 }

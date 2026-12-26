@@ -1,13 +1,13 @@
 namespace bloodgate
 
-priv fn collect_target_files(p: ParsedArgs, cfg: Config, need_sorted: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+priv fn collect_target_files(p: ParsedArgs, cfg: Config, need_sorted: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     if !p.files_list.is_empty() { return load_files_from_list(p.files_list)? }
     if p.staged { return discover_staged_files(p.root, cfg)? }
     if !p.changed_ref.is_empty() { return discover_changed_files(p.root, p.changed_ref, cfg)? }
     discover_files(p.root, cfg, need_sorted, !p.serial)
 }
 
-priv fn append_extra_findings(p: ParsedArgs, cfg: Config, mut stats: ScanStats) needs { std.sys.Process } {
+priv fn append_extra_findings(p: ParsedArgs, cfg: Config, mut stats: ScanStats) needs { std.sys.Process, std.sys.Env } {
     if p.staged {
         let staged_all = try { discover_staged_paths(p.root)? } catch { std.sys.IoError { .. } => [] }
         let scope_f = check_diff_scope(p.root, "", staged_all, cfg, p.allow_protected, p.max_files_override, p.max_diff_lines_override)
@@ -21,7 +21,7 @@ priv fn append_extra_findings(p: ParsedArgs, cfg: Config, mut stats: ScanStats) 
     }
 }
 
-priv fn run_check_report(p: ParsedArgs, cfg: Config, baseline_opt: Option<Baseline>) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+priv fn run_check_report(p: ParsedArgs, cfg: Config, baseline_opt: Option<Baseline>) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let workers = active_workers(p)
     let t0 = std.sys.Clock.now()
     let files = collect_target_files(p, cfg, false)?
@@ -99,7 +99,7 @@ priv fn write_updated_baseline(p: ParsedArgs, base_path: str, existing: Baseline
     if rep.ratchet_breaches > 0u64 && !p.force { 1u8 } else { 0u8 }
 }
 
-priv fn cmd_ratchet(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_ratchet(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
     let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
     let .Ok(base_opt) = load_baseline_or_emit(p, base_path) else { return 2u8 }
@@ -118,7 +118,7 @@ priv fn cmd_ratchet(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, st
     if rep.ratchet_breaches == 0u64 { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_check(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_check(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
     let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
     let .Ok(baseline_opt) = load_baseline_or_emit(p, base_path) else { return 2u8 }
@@ -139,7 +139,7 @@ priv fn cmd_check(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_hooks(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn cmd_hooks(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
     match run_hooks_action(p.root, p.hooks_action, p.dry_run) {
         .Err(msg) => {
             emit_cli_error(p.format, msg, "Git hooks require a valid git repository.", "Run inside a git repository root.")
@@ -218,7 +218,7 @@ priv fn cmd_commit_msg(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_paths(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_paths(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
     let listing = try {
         if !p.listing_path.is_empty() { load_files_from_list(p.listing_path)? } else { list_tracked_files(p.root)? }
@@ -247,7 +247,7 @@ priv fn cmd_paths(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
     if rep.ok || !p.strict { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_loc(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_loc(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
     let files = try {
         collect_target_files(p, cfg, false)?
@@ -267,7 +267,7 @@ priv fn cmd_loc(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     0u8
 }
 
-priv fn cmd_hash(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_hash(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
     let t0 = std.sys.Clock.now()
     let files = try {
@@ -296,7 +296,7 @@ priv fn cmd_hash(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
     0u8
 }
 
-priv fn cmd_run(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_run(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
     let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
     let qpath = if p.queue_path.is_empty() { std.path.join(p.root, ".bloodgate-queue.json") } else { p.queue_path.clone() }
@@ -415,7 +415,7 @@ priv fn cmd_queue_status(p: ParsedArgs, qpath: str, store: QueueStore) -> u8 nee
     0u8
 }
 
-priv fn cmd_queue_enqueue(p: ParsedArgs, qpath: str, cfg: Config, mut store: QueueStore) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_queue_enqueue(p: ParsedArgs, qpath: str, cfg: Config, mut store: QueueStore) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let files = try {
         collect_target_files(p, cfg, false)?
     } catch {
@@ -448,7 +448,7 @@ priv fn cmd_queue_enqueue(p: ParsedArgs, qpath: str, cfg: Config, mut store: Que
     0u8
 }
 
-priv fn process_one_queue_item(p: ParsedArgs, cfg: Config, baseline_opt: Option<Baseline>, receipts: [QueueReceipt], it: QueueItem) -> QueueReceipt needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn process_one_queue_item(p: ParsedArgs, cfg: Config, baseline_opt: Option<Baseline>, receipts: [QueueReceipt], it: QueueItem) -> QueueReceipt needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
     let t0 = std.sys.Clock.now()
     if find_cached_receipt(receipts, it.tree_hash, it.gate_cmd).is_some() {
         return QueueReceipt {
@@ -489,7 +489,7 @@ priv fn format_queue_run(fmt: OutputFormat, processed: Vec<QueueReceipt>) -> str
     std.text.from_utf8_lossy(b.view_of())
 }
 
-priv fn cmd_queue_run(p: ParsedArgs, qpath: str, cfg: Config, mut store: QueueStore) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_queue_run(p: ParsedArgs, qpath: str, cfg: Config, mut store: QueueStore) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
     let baseline_opt: Option<Baseline> = try { load_baseline_if_exists(base_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None }
     let any_failed = false
@@ -511,7 +511,7 @@ priv fn cmd_queue_run(p: ParsedArgs, qpath: str, cfg: Config, mut store: QueueSt
     if any_failed { 1u8 } else { 0u8 }
 }
 
-priv fn run_queue_unlocked(p: ParsedArgs, qpath: str, cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_queue_unlocked(p: ParsedArgs, qpath: str, cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let store = try {
         load_queue_store(qpath)?
     } catch {
@@ -527,7 +527,7 @@ priv fn run_queue_unlocked(p: ParsedArgs, qpath: str, cfg: Config) -> u8 needs {
     }
 }
 
-priv fn cmd_queue(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_queue(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let qpath = if p.queue_path.is_empty() { std.path.join(p.root, ".bloodgate-queue.json") } else { p.queue_path.clone() }
     let lock_path = "${qpath}.lock"
     let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }

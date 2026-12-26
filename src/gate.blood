@@ -61,12 +61,12 @@ pub fn resolve_state_dir(root: str) -> str needs { std.sys.Env, std.sys.Process 
     std.path.join(common, "bloodgate")
 }
 
-pub fn git_tree_clean(root: str) -> bool needs { std.sys.Process } {
+pub fn git_tree_clean(root: str) -> bool needs { std.sys.Process, std.sys.Env } {
     let (ok, out) = run_git_ok(root, ["status", "--porcelain", "--untracked-files=normal"])
     ok && out.is_empty()
 }
 
-pub fn git_rev(root: str, rev: str) -> str needs { std.sys.Process } {
+pub fn git_rev(root: str, rev: str) -> str needs { std.sys.Process, std.sys.Env } {
     let (ok, out) = run_git_ok(root, ["rev-parse", "--verify", "--quiet", rev.clone()])
     if ok { out } else { "" }
 }
@@ -76,7 +76,7 @@ priv fn trim_trailing_slash(p: str) -> str {
 }
 
 // The git object ids of a step's inputs at HEAD: the whole tree when it names none.
-pub fn step_input_fingerprint(root: str, inputs: [str]) -> Option<str> needs { std.sys.Process } {
+pub fn step_input_fingerprint(root: str, inputs: [str]) -> Option<str> needs { std.sys.Process, std.sys.Env } {
     if inputs.len() == 0u64 {
         let tree = git_rev(root, "HEAD^{tree}")
         return if tree.is_empty() { .None } else { .Some(tree) }
@@ -167,10 +167,9 @@ pub fn tail_lines(text: str, n: u64) -> str {
     std.text.join(out, "\n")
 }
 
-priv fn exec_step(root: str, step: StepConfig) -> StepRun needs { std.sys.Process } {
-    let cmd = std.sys.command("sh")
+priv fn exec_step(root: str, step: StepConfig, env: Option<Vec<str>>) -> StepRun needs { std.sys.Process } {
+    let cmd = px_command_env("sh", root, env)
     cmd.args = ["-c", step.cmd.clone()]
-    cmd.cwd = root.clone()
     cmd.timeout_ns = step.timeout_s * 1000000000u64
     try {
         let res = std.sys.Process.run_status(cmd)?
@@ -184,15 +183,16 @@ priv fn exec_step(root: str, step: StepConfig) -> StepRun needs { std.sys.Proces
     }
 }
 
-priv fn exec_parallel(root: str, steps: [StepConfig], jobs: u64) -> Vec<StepRun> needs { std.sys.Process, std.tasks.Tasks } {
+priv fn exec_parallel(root: str, steps: [StepConfig], jobs: u64) -> Vec<StepRun> needs { std.sys.Process, std.tasks.Tasks, std.sys.Env } {
     let out: Vec<StepRun> = []
     let width = if jobs == 0u64 { 1u64 } else { jobs }
     let i: u64 = 0
+    let env = px_child_env()
     while i < steps.len() {
         let end = if i + width > steps.len() { steps.len() } else { i + width }
         scope {
             let tasks: Vec<std.tasks.Task<StepRun, std.tasks.NoError>> = []
-            for j in i..end { tasks.push(fork { exec_step(root, steps[j]) }) }
+            for j in i..end { tasks.push(fork { exec_step(root, steps[j], env) }) }
             for t in move tasks { out.push(std.tasks.Task.join_ok(move t)) }
         }
         i = end
@@ -204,7 +204,7 @@ priv fn step_result(id: str, status: str, detail: str) -> StepResult {
     StepResult { id: id.clone(), status: status.clone(), elapsed_ms: 0.0, tests: 0, detail: detail.clone(), tail: "" }
 }
 
-priv fn finish_step(root: str, state_dir: str, step: StepConfig, run: StepRun, key: str, now_s: u64) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn finish_step(root: str, state_dir: str, step: StepConfig, run: StepRun, key: str, now_s: u64) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let tests = parse_test_count(run.output)
     let floor_breached = run.ok && step.min_tests > 0u64 && tests < step.min_tests
     let missing_outputs = run.ok && !outputs_present(root, step.outputs)
@@ -230,7 +230,7 @@ priv fn finish_step(root: str, state_dir: str, step: StepConfig, run: StepRun, k
     }
 }
 
-priv fn receipt_key_for(root: str, step: StepConfig, use_receipts: bool) -> str needs { std.sys.Process } {
+priv fn receipt_key_for(root: str, step: StepConfig, use_receipts: bool) -> str needs { std.sys.Process, std.sys.Env } {
     if !use_receipts { return "" }
     match step_input_fingerprint(root, step.inputs) {
         .Some(fp) => step_receipt_key(step, fp)
@@ -238,7 +238,7 @@ priv fn receipt_key_for(root: str, step: StepConfig, use_receipts: bool) -> str 
     }
 }
 
-priv fn run_ready(root: str, state_dir: str, ready: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_ready(root: str, state_dir: str, ready: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
     let out: Vec<StepResult> = []
     let to_run: Vec<StepConfig> = []
     let keys: Vec<str> = []
@@ -306,7 +306,7 @@ priv fn order_results(steps: [StepConfig], results: [StepResult]) -> Vec<StepRes
     out
 }
 
-priv fn schedule_waves(root: str, state_dir: str, selected: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn schedule_waves(root: str, state_dir: str, selected: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
     let ids: Set<str> = Set.new()
     for s in selected { let _ = ids.insert(s.id.clone()) }
     let done: Map<str, str> = Map.new()

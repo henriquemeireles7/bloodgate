@@ -113,10 +113,9 @@ priv fn canonical_or_self(path: str) -> str needs { std.sys.Fs } {
     try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
 }
 
-pub fn run_git_ok(cwd: str, move args: Vec<str>) -> (bool, str) needs { std.sys.Process } {
-    let cmd = std.sys.command("git")
+pub fn run_git_ok(cwd: str, move args: Vec<str>) -> (bool, str) needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("git", cwd)
     cmd.args = move args
-    cmd.cwd = cwd.clone()
     try {
         let res = std.sys.Process.run_status(cmd)?
         let ok = match res.status {
@@ -130,13 +129,13 @@ pub fn run_git_ok(cwd: str, move args: Vec<str>) -> (bool, str) needs { std.sys.
     }
 }
 
-pub fn git_toplevel(root: str) -> Result<str, str> needs { std.sys.Process } {
+pub fn git_toplevel(root: str) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
     let (ok, out) = run_git_ok(root, ["rev-parse", "--show-toplevel"])
     if !ok || out.is_empty() { return .Err("not a git repository: $root") }
     .Ok(out)
 }
 
-priv fn git_toplevel_and_sha(root: str, base_ref: str) -> Result<(str, str), str> needs { std.sys.Process } {
+priv fn git_toplevel_and_sha(root: str, base_ref: str) -> Result<(str, str), str> needs { std.sys.Process, std.sys.Env } {
     let r = if base_ref.is_empty() { "HEAD" } else { base_ref.clone() }
     let (ok, out) = run_git_ok(root, ["rev-parse", "--show-toplevel", r])
     if !ok || out.is_empty() { return .Err("not a git repository or invalid ref '$base_ref': $root") }
@@ -149,7 +148,7 @@ priv fn git_toplevel_and_sha(root: str, base_ref: str) -> Result<(str, str), str
     .Ok((lines[0].clone(), lines[1].clone()))
 }
 
-priv fn git_is_dirty(wt_path: str) -> bool needs { std.sys.Process } {
+priv fn git_is_dirty(wt_path: str) -> bool needs { std.sys.Process, std.sys.Env } {
     let (ok, out) = run_git_ok(wt_path, ["status", "--porcelain"])
     !ok || !out.is_empty()
 }
@@ -209,7 +208,7 @@ priv fn copy_file_if_exists(src: str, dst: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn ensure_cached_dep(wt_dir: str, entry: LockEntry, deps_dir: str) -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Process } {
+priv fn ensure_cached_dep(wt_dir: str, entry: LockEntry, deps_dir: str) -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let cache_slot = std.path.join(deps_dir, entry.blob)
     let cached_nm = std.path.join(cache_slot, "node_modules")
     let stamp = std.path.join(cache_slot, ".bloodgate-dep-ok")
@@ -224,9 +223,8 @@ priv fn ensure_cached_dep(wt_dir: str, entry: LockEntry, deps_dir: str) -> Optio
         std.sys.IoError { .. } => false
     }
     if !ok_prep { return .None }
-    let cmd = std.sys.command("bun")
+    let cmd = px_command("bun", cache_slot)
     cmd.args = ["install", "--frozen-lockfile", "--ignore-scripts", "--silent"]
-    cmd.cwd = cache_slot.clone()
     let ok_install = try {
         let res = std.sys.Process.run_status(cmd)?
         match res.status {
@@ -259,7 +257,7 @@ priv fn link_one_node_modules(target_nm: str, cached_nm: str) -> bool needs { st
     }
 }
 
-pub fn sync_shared_deps(wt_dir: str, deps_dir: str) -> WtDepsResult needs { std.sys.Fs, std.sys.Process } {
+pub fn sync_shared_deps(wt_dir: str, deps_dir: str) -> WtDepsResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let (ok, out) = run_git_ok(wt_dir, ["ls-files", "-s", "--", "*bun.lock"])
     if !ok || out.is_empty() { return WtDepsResult { linked: 0, installed: 0, skipped: 0 } }
     let locks = parse_ls_files_locks(out)
@@ -283,7 +281,7 @@ pub fn sync_shared_deps(wt_dir: str, deps_dir: str) -> WtDepsResult needs { std.
     WtDepsResult { linked, installed, skipped }
 }
 
-priv fn reset_warm_slot(wt_path: str, sha: str) -> Result<(), str> needs { std.sys.Process } {
+priv fn reset_warm_slot(wt_path: str, sha: str) -> Result<(), str> needs { std.sys.Process, std.sys.Env } {
     let (ok1, err1) = run_git_ok(wt_path, ["reset", "--hard", sha.clone()])
     if !ok1 { return .Err("git reset failed in $wt_path: $err1") }
     let (ok2, err2) = run_git_ok(wt_path, ["clean", "-fd", "-e", "node_modules"])
@@ -291,7 +289,7 @@ priv fn reset_warm_slot(wt_path: str, sha: str) -> Result<(), str> needs { std.s
     .Ok(())
 }
 
-priv fn create_cold_worktree(repo_root: str, dest: str, sha: str) -> Result<WtOpenMode, str> needs { std.sys.Fs, std.sys.Process } {
+priv fn create_cold_worktree(repo_root: str, dest: str, sha: str) -> Result<WtOpenMode, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let parent = try { std.path.parent(dest)? } catch { std.NotFound { .. } => "." }
     let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
     let (ok, err) = run_git_ok(repo_root, ["worktree", "add", "--detach", dest.clone(), sha.clone()])
@@ -479,7 +477,7 @@ priv fn count_pool_states(slots: [WtSlot]) -> (u64, u64) {
     (warm, out)
 }
 
-priv fn prune_pool_slots(repo_root: str, move slots: Vec<WtSlot>, do_prune: bool, now_s: u64, max_age_s: u64) -> (Vec<WtSlot>, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn prune_pool_slots(repo_root: str, move slots: Vec<WtSlot>, do_prune: bool, now_s: u64, max_age_s: u64) -> (Vec<WtSlot>, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let kept: Vec<WtSlot> = []
     let pruned: u64 = 0
     for s in move slots {
@@ -497,7 +495,7 @@ priv fn prune_pool_slots(repo_root: str, move slots: Vec<WtSlot>, do_prune: bool
     (kept, pruned)
 }
 
-priv fn fill_warm_slots(repo_root: str, pool_dir: str, deps_dir: str, sha: str, target_size: u64, link_deps: bool, now_s: u64, mut slots: Vec<WtSlot>) -> u64 needs { std.sys.Fs, std.sys.Process } {
+priv fn fill_warm_slots(repo_root: str, pool_dir: str, deps_dir: str, sha: str, target_size: u64, link_deps: bool, now_s: u64, mut slots: Vec<WtSlot>) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let (cur_warm, _) = count_pool_states(slots)
     let warmed: u64 = 0
     while cur_warm < target_size {

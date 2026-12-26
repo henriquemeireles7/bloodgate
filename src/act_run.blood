@@ -225,7 +225,7 @@ priv fn act_run_script(mut r: ActRun, st: ActStep, name: str) -> ActStepResult n
     let _w = try { std.sys.write_text(file, "$body\n")?; true } catch { std.sys.IoError { .. } => false }
     let shell = if st.shell.is_empty() { r.job.shell.clone() } else { st.shell.clone() }
     let env = act_step_env(mut r, st.env, [])
-    let res = px_run(PxJob { id: name.clone(), cwd: act_cwd(r, st.wd), script: act_shell_cmd(shell, file), env: .Some(env), timeout_ms: act_timeout_ms(r, st) })
+    let res = px_run_in(PxJob { id: name.clone(), cwd: act_cwd(r, st.wd), script: act_shell_cmd(shell, file), env: .Some(env), timeout_ms: act_timeout_ms(r, st) }, .None)
     r.log.push("== $name ==\n${res.out}${res.err}")
     let detail = if res.timed_out { "timed out" } else if res.ok { "" } else { "exit ${res.code}" }
     ActStepResult { name: name.clone(), status: if res.ok { "ok" } else { "fail" }, detail, ms: res.ms, code: res.code }

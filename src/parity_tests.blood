@@ -85,3 +85,22 @@ test "graph and step cache: bun workspaces load from disk and outputs restore" {
         assert !sc_restore(repo, state, "nope", ["dist"])
     }
 }
+
+// Git exports GIT_DIR to hooks in linked worktrees; a child that inherits it acts on the wrong repository.
+test "children never inherit GIT_DIR and friends, and inherit untouched when none is set" {
+    let hooked = std.sys.EnvMap.from([("GIT_DIR", "/elsewhere/.git"), ("GIT_PREFIX", "src/"), ("GIT_INDEX_FILE", "/elsewhere/.git/index"), ("HOME", "/h")])?
+    provide { std.sys.Env.Fixed(move hooked) } {
+        let none: Vec<str> = []
+        let env = match px_child_env() {
+            .Some(e) => e
+            .None => none
+        }
+        assert env.contains("HOME=/h") && !env.contains("GIT_DIR=/elsewhere/.git") && !env.contains("GIT_PREFIX=src/") && !env.contains("GIT_INDEX_FILE=/elsewhere/.git/index")
+        let with = px_env_with(["A=1"])
+        assert with.contains("A=1") && with.contains("HOME=/h") && !with.contains("GIT_DIR=/elsewhere/.git")
+    }
+    let plain = std.sys.EnvMap.from([("HOME", "/h")])?
+    provide { std.sys.Env.Fixed(move plain) } {
+        assert px_child_env() is .None
+    }
+}

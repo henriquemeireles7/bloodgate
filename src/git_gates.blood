@@ -166,10 +166,9 @@ priv fn parse_numstat_total(text: str) -> u64 {
     total
 }
 
-priv fn git_changed_lines_count(root: str, git_ref: str) -> u64 needs { std.sys.Process } {
-    let cmd = std.sys.command("git")
+priv fn git_changed_lines_count(root: str, git_ref: str) -> u64 needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("git", root)
     cmd.args = ["diff", "--numstat", git_ref.clone()]
-    cmd.cwd = root.clone()
     try {
         let res = std.sys.Process.run_status(cmd)?
         parse_numstat_total(res.stdout)
@@ -178,7 +177,7 @@ priv fn git_changed_lines_count(root: str, git_ref: str) -> u64 needs { std.sys.
     }
 }
 
-pub fn check_diff_scope(root: str, git_ref: str, changed_files: [str], cfg: Config, allow_protected: bool, max_files_ov: Option<u64>, max_lines_ov: Option<u64>) -> Vec<Finding> needs { std.sys.Process } {
+pub fn check_diff_scope(root: str, git_ref: str, changed_files: [str], cfg: Config, allow_protected: bool, max_files_ov: Option<u64>, max_lines_ov: Option<u64>) -> Vec<Finding> needs { std.sys.Process, std.sys.Env } {
     let out: Vec<Finding> = []
     if !allow_protected && cfg.protected_paths.len() > 0u64 {
         for f in changed_files {
@@ -244,10 +243,9 @@ pub struct HooksReport {
     pub hooks: Vec<HookStatusItem>
 }
 
-priv fn resolve_git_hooks_dir(root: str) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("git")
+priv fn resolve_git_hooks_dir(root: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("git", root)
     cmd.args = ["rev-parse", "--git-path", "hooks"]
-    cmd.cwd = root.clone()
     try {
         let res = std.sys.Process.run_status(cmd)?
         let s = res.stdout.trim()
@@ -315,7 +313,7 @@ priv fn uninstall_one_hook(hooks_dir: str, name: str, dry_run: bool) -> HookStat
     HookStatusItem { hook: name.clone(), path, installed: false, has_backup: had_bak }
 }
 
-pub fn run_hooks_action(root: str, action: HooksAction, dry_run: bool) -> Result<HooksReport, str> needs { std.sys.Fs, std.sys.Process } {
+pub fn run_hooks_action(root: str, action: HooksAction, dry_run: bool) -> Result<HooksReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let .Some(hooks_dir) = resolve_git_hooks_dir(root) else {
         return .Err("not a git repository (could not resolve git hooks dir)")
     }
@@ -456,10 +454,9 @@ priv fn default_suites_for_repo(root: str) -> Vec<SuiteConfig> needs { std.sys.F
     out
 }
 
-priv fn run_shell_capture(root: str, gate_cmd: str) -> (bool, str) needs { std.sys.Process } {
-    let cmd = std.sys.command("sh")
+priv fn run_shell_capture(root: str, gate_cmd: str) -> (bool, str) needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("sh", root)
     cmd.args = ["-c", gate_cmd.clone()]
-    cmd.cwd = root.clone()
     try {
         let res = std.sys.Process.run_status(cmd)?
         let ok = match res.status {
@@ -472,7 +469,7 @@ priv fn run_shell_capture(root: str, gate_cmd: str) -> (bool, str) needs { std.s
     }
 }
 
-priv fn execute_one_suite(root: str, s: SuiteConfig, fork_sha: str, all_files: [str], base: Baseline, workers: u64, dry_run: bool, mut store: QueueStore) -> SuiteRunResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn execute_one_suite(root: str, s: SuiteConfig, fork_sha: str, all_files: [str], base: Baseline, workers: u64, dry_run: bool, mut store: QueueStore) -> SuiteRunResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
     let sfiles: Vec<str> = []
     for f in all_files {
         if matches_any_prefix(f, s.prefixes) { sfiles.push(f.clone()) }
@@ -519,7 +516,7 @@ priv fn execute_one_suite(root: str, s: SuiteConfig, fork_sha: str, all_files: [
     }
 }
 
-pub fn run_affected_suites(root: str, changed: [str], all_files: [str], cfg: Config, base: Baseline, qpath: str, workers: u64, dry_run: bool) -> RunReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub fn run_affected_suites(root: str, changed: [str], all_files: [str], cfg: Config, base: Baseline, qpath: str, workers: u64, dry_run: bool) -> RunReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
     let suites = if cfg.suites.len() > 0u64 { cfg.suites.clone() } else { default_suites_for_repo(root) }
     let store = try { load_queue_store(qpath)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => QueueStore {} }
     let fork_sha = git_head_sha(root)

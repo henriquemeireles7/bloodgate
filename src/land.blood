@@ -52,7 +52,7 @@ priv fn secs_since(t0: u64) -> f64 needs { std.sys.Clock } {
     (std.sys.Clock.now() - t0).to_f64() / 1000000000.0
 }
 
-priv fn fetch_base(root: str, opts: LandOptions) -> Result<str, str> needs { std.sys.Process } {
+priv fn fetch_base(root: str, opts: LandOptions) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
     let refspec = "+refs/heads/${opts.branch}:refs/remotes/${opts.remote}/${opts.branch}"
     let (ok, msg) = run_git_ok(root, ["fetch", "--quiet", "--no-tags", opts.remote.clone(), move refspec])
     if !ok { return .Err(msg) }
@@ -61,7 +61,7 @@ priv fn fetch_base(root: str, opts: LandOptions) -> Result<str, str> needs { std
 }
 
 // Rebase onto `base`; on conflict abort and name the conflicting files.
-priv fn rebase_onto(root: str, base: str) -> Result<(), str> needs { std.sys.Process } {
+priv fn rebase_onto(root: str, base: str) -> Result<(), str> needs { std.sys.Process, std.sys.Env } {
     let (ok, msg) = run_git_ok(root, ["rebase", "--quiet", base.clone()])
     if ok { return .Ok(()) }
     let (_, files) = run_git_ok(root, ["diff", "--name-only", "--diff-filter=U"])
@@ -91,7 +91,7 @@ priv fn gate_or_refuse(root: str, steps: [StepConfig], opts: LandOptions, base: 
     false
 }
 
-priv fn push_fast_forward(root: str, opts: LandOptions, base: str, mut a: Attempt) needs { std.sys.Process } {
+priv fn push_fast_forward(root: str, opts: LandOptions, base: str, mut a: Attempt) needs { std.sys.Process, std.sys.Env } {
     let (ok, msg) = run_git_ok(root, ["push", "--porcelain", "--quiet", opts.remote.clone(), "HEAD:refs/heads/${opts.branch}"])
     a.base = base.clone()
     a.sha = git_rev(root, "HEAD")
@@ -149,7 +149,7 @@ priv fn land_once(root: str, state_dir: str, steps: [StepConfig], opts: LandOpti
 }
 
 // Review holds from the target branch's queue_policies, checked on the commit as the agent made it.
-priv fn land_hold_reason(root: str, state_dir: str, opts: LandOptions) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn land_hold_reason(root: str, state_dir: str, opts: LandOptions) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let base = git_rev(root, "refs/remotes/${opts.remote}/${opts.branch}")
     if base.is_empty() { return "" }
     let car = TrainCar { branch: git_branch_name(root), head: git_rev(root, "HEAD") }

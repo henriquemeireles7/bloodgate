@@ -86,7 +86,7 @@ priv fn act_worker(host: ActHost, jobs: [ActJob], needs: [Vec<str>], idx: [u64],
     out
 }
 
-priv fn act_run_wave(host: ActHost, jobs: [ActJob], mut done: Vec<ActJobResult>, idx: [u64], width: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn act_run_wave(host: ActHost, jobs: [ActJob], mut done: Vec<ActJobResult>, idx: [u64], width: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
     let needs: Vec<Vec<str>> = []
     for i in idx { needs.push(act_needs_results(jobs, done, jobs[i])) }
     let w = if width > idx.len() { idx.len() } else { width }
@@ -105,8 +105,7 @@ priv fn act_run_wave(host: ActHost, jobs: [ActJob], mut done: Vec<ActJobResult>,
 }
 
 priv fn act_host(root: str, opts: ActOptions) -> ActHost needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let env: Vec<str> = []
-    for kv in std.sys.Env.vars() { env.push("${kv.0}=${kv.1}") }
+    let env = px_env_with([])
     let url = px_git_out(root, ["remote", "get-url", "origin"])
     let repo = act_repo_slug(url, root)
     let actor = px_git_out(root, ["config", "user.name"])

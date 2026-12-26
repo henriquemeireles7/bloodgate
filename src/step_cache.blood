@@ -17,7 +17,7 @@ pub fn cow_copy_cmd(src: str, dst: str) -> str {
 }
 
 // Paths are relative to the process cwd (a gate root may be "."), so the copy runs there.
-priv fn sc_copy_all(from_root: str, to_root: str, paths: [str]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn sc_copy_all(from_root: str, to_root: str, paths: [str]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let parts: Vec<str> = []
     for p in paths {
         let rel = if p.ends_with("/") { p[0u64..(p.len() - 1u64)].clone() } else { p.clone() }
@@ -27,7 +27,7 @@ priv fn sc_copy_all(from_root: str, to_root: str, paths: [str]) -> bool needs { 
     px_run(PxJob { id: "cache-copy", cwd: ".", script: std.text.join(parts, " && "), timeout_ms: 600000u64 }).ok
 }
 
-pub fn sc_save(root: str, state_dir: str, key: str, outputs: [str], log: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn sc_save(root: str, state_dir: str, key: str, outputs: [str], log: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let dir = sc_dir(state_dir, key)
     let _ = try { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text(std.path.join(dir, "log"), log)?; true } catch { std.sys.IoError { .. } => false }
     if outputs.len() == 0u64 { return }
@@ -38,7 +38,7 @@ pub fn sc_save(root: str, state_dir: str, key: str, outputs: [str], log: str) ne
 }
 
 // True when every output was restored from the cache.
-pub fn sc_restore(root: str, state_dir: str, key: str, outputs: [str]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn sc_restore(root: str, state_dir: str, key: str, outputs: [str]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     if outputs.len() == 0u64 { return false }
     let out = std.path.join(sc_dir(state_dir, key), "out")
     for o in outputs {

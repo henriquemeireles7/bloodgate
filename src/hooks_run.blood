@@ -47,7 +47,7 @@ priv fn hk_fixer_guess(j: HkJob) -> bool {
     j.run.contains("--fix") || j.run.contains("--write") || j.run.contains(" fmt") || j.run.contains("format") || list_has(j.args, "--fix") || list_has(j.args, "--write")
 }
 
-priv fn hk_input_files(root: str, opts: HkOpts) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
+priv fn hk_input_files(root: str, opts: HkOpts) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     if opts.files.len() > 0u64 { return opts.files.clone() }
     if opts.all_files { return try { list_tracked_files(root)? } catch { std.sys.IoError { .. } => [] } }
     if opts.hook == "pre-push" {
@@ -58,14 +58,14 @@ priv fn hk_input_files(root: str, opts: HkOpts) -> Vec<str> needs { std.sys.Proc
     try { discover_staged_paths(root)? } catch { std.sys.IoError { .. } => [] }
 }
 
-priv fn hk_worktree_changes(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
+priv fn hk_worktree_changes(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     px_nonempty_lines(px_git_out(root, ["diff", "--name-only"]))
 }
 
 // Saves every unstaged work-tree file as a git blob ("sha\tpath", "-\tpath" when
 // deleted) so the user's version can always be written back, even when a fixer
 // changed the same lines and the unstaged patch no longer applies.
-priv fn hk_backup_unstaged(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
+priv fn hk_backup_unstaged(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let out: Vec<str> = []
     let keep: Vec<str> = []
     for l in px_nonempty_lines(px_git_out(root, ["diff", "--name-status", "--no-renames"])) {
@@ -83,7 +83,7 @@ priv fn hk_backup_unstaged(root: str) -> Vec<str> needs { std.sys.Process, std.s
     out
 }
 
-priv fn hk_stash_unstaged(root: str, mut rep: HkReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn hk_stash_unstaged(root: str, mut rep: HkReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let diff = px_git(root, ["diff", "--binary", "--no-color", "--no-ext-diff"])
     if !diff.ok || diff.out.is_empty() { return }
     let gdir = px_git_out(root, ["rev-parse", "--absolute-git-dir"])
@@ -103,7 +103,7 @@ priv fn hk_stash_unstaged(root: str, mut rep: HkReport) needs { std.sys.Fs, std.
 
 // Writes the saved work-tree versions back verbatim: staged fixes stay in the
 // index, the user's own edits stay in the work tree, nothing is lost.
-priv fn hk_write_backup(root: str, backup: [str]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn hk_write_backup(root: str, backup: [str]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let parts: Vec<str> = []
     for e in backup {
         let tab = std.bytes.find_byte(e, 0u64, e.len(), 9u8)
@@ -116,7 +116,7 @@ priv fn hk_write_backup(root: str, backup: [str]) -> bool needs { std.sys.Fs, st
     px_run(PxJob { id: "restore", cwd: root.clone(), script: std.text.join(parts, " && "), timeout_ms: 60000u64 }).ok
 }
 
-priv fn hk_restore_unstaged(root: str, mut rep: HkReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn hk_restore_unstaged(root: str, mut rep: HkReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     if !rep.stashed { return }
     if px_git(root, ["apply", "--whitespace=nowarn", rep.patch.clone()]).ok {
         rep.restore = "applied"
@@ -146,14 +146,14 @@ priv fn hk_result(j: HkJob, r: PxResult, nfiles: u64) -> HkJobResult {
     HkJobResult { id: j.id.clone(), source: j.source.clone(), status: if r.ok { "passed" } else { "failed" }, ms: r.ms, files: nfiles, output: px_tail(std.text.trim("${r.out}\n${r.err}"), 40u64) }
 }
 
-priv fn hk_exec_one(root: str, j: HkJob, files: [str], all_files: bool) -> PxResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn hk_exec_one(root: str, j: HkJob, files: [str], all_files: bool) -> PxResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     if j.builtin == "bloodgate-check" { return hk_run_gate(root, all_files, []) }
     if !j.builtin.is_empty() { return hk_run_builtin(root, j, files) }
     let cwd = if j.root.is_empty() { root.clone() } else { std.path.join(root, j.root) }
     px_run(PxJob { id: j.id.clone(), cwd, script: hk_job_script(j, files), timeout_ms: j.timeout_ms })
 }
 
-priv fn hk_run_fixer(root: str, j: HkJob, files: [str], restage: bool) -> HkJobResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn hk_run_fixer(root: str, j: HkJob, files: [str], restage: bool) -> HkJobResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let before = hk_worktree_changes(root)
     let r = hk_exec_one(root, j, files, false)
     let res = hk_result(j, r, files.len())
@@ -176,7 +176,7 @@ priv fn hk_skip(j: HkJob, reason: str) -> HkJobResult {
     HkJobResult { id: j.id.clone(), source: j.source.clone(), status: "skipped", output: reason.clone() }
 }
 
-pub fn hk_run(root: str, opts: HkOpts, ext: ExtConfig) -> HkReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn hk_run(root: str, opts: HkOpts, ext: ExtConfig) -> HkReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let t0 = std.sys.Clock.now()
     let plan = hk_load_plan(root, opts.hook, ext)
     let files = hk_input_files(root, opts)

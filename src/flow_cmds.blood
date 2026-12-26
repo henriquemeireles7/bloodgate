@@ -18,7 +18,7 @@ priv fn steps_or_emit(p: ParsedArgs, cfg: Config) -> bool needs { std.sys.Stdio 
     false
 }
 
-pub fn gate_options_from(p: ParsedArgs, cfg: Config) -> GateOptions needs { std.sys.Process } {
+pub fn gate_options_from(p: ParsedArgs, cfg: Config) -> GateOptions needs { std.sys.Process, std.sys.Env } {
     let opts = GateOptions {
         use_receipts: !p.no_receipts, jobs: p.workers_override ?? 4u64, only: split_csv(p.only_steps),
         dry_run: p.dry_run, ttl_s: cfg.receipt_ttl_h * 3600u64
@@ -38,7 +38,7 @@ pub fn cmd_gate(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-pub fn land_options_from(p: ParsedArgs, cfg: Config) -> LandOptions needs { std.sys.Process } {
+pub fn land_options_from(p: ParsedArgs, cfg: Config) -> LandOptions needs { std.sys.Process, std.sys.Env } {
     LandOptions {
         remote: if p.remote.is_empty() { cfg.land_remote.clone() } else { p.remote.clone() },
         branch: if p.branch_name.is_empty() { cfg.land_branch.clone() } else { p.branch_name.clone() },
@@ -54,7 +54,7 @@ pub fn cmd_land(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     land_exit_code(rep.status)
 }
 
-priv fn ci_target(p: ParsedArgs, opts: LandOptions, fetch: bool) -> str needs { std.sys.Process } {
+priv fn ci_target(p: ParsedArgs, opts: LandOptions, fetch: bool) -> str needs { std.sys.Process, std.sys.Env } {
     if !p.sha.is_empty() { return git_rev(p.root, "${p.sha}^{commit}") }
     if fetch {
         let _ = run_git_ok(p.root, ["fetch", "--quiet", "--no-tags", opts.remote.clone(), "+refs/heads/${opts.branch}:refs/remotes/${opts.remote}/${opts.branch}"])

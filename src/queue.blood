@@ -161,10 +161,9 @@ pub fn save_queue_store(path: str, store: QueueStore) needs { std.sys.Fs } fails
     write_pretty_json_atomic(path, std.json.encode(store))?
 }
 
-pub fn git_head_sha(root: str) -> str needs { std.sys.Process } {
-    let cmd = std.sys.command("git")
+pub fn git_head_sha(root: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("git", root)
     cmd.args = ["rev-parse", "--short=12", "HEAD"]
-    cmd.cwd = root.clone()
     try {
         let out = std.sys.Process.run_status(cmd)?
         let s = out.stdout.trim()
@@ -174,10 +173,9 @@ pub fn git_head_sha(root: str) -> str needs { std.sys.Process } {
     }
 }
 
-pub fn git_branch_name(root: str) -> str needs { std.sys.Process } {
-    let cmd = std.sys.command("git")
+pub fn git_branch_name(root: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("git", root)
     cmd.args = ["rev-parse", "--abbrev-ref", "HEAD"]
-    cmd.cwd = root.clone()
     try {
         let out = std.sys.Process.run_status(cmd)?
         let s = out.stdout.trim()
@@ -187,11 +185,10 @@ pub fn git_branch_name(root: str) -> str needs { std.sys.Process } {
     }
 }
 
-pub fn run_shell_gate(root: str, gate_cmd: str) -> (bool, str) needs { std.sys.Process } {
+pub fn run_shell_gate(root: str, gate_cmd: str) -> (bool, str) needs { std.sys.Process, std.sys.Env } {
     if gate_cmd.is_empty() { return (true, "bloodgate-check-only") }
-    let cmd = std.sys.command("sh")
+    let cmd = px_command("sh", root)
     cmd.args = ["-c", gate_cmd.clone()]
-    cmd.cwd = root.clone()
     try {
         let res = std.sys.Process.run_status(cmd)?
         let ok = match res.status {
