@@ -25,7 +25,7 @@ Written in <a href="https://blood-lang.org">Blood</a>. One 1.4 MB binary. Zero n
 
 <br>
 
-<img src="assets/demo.svg" alt="bloodgate 1.0.0 scanning 6,607 files in 66.8 ms, opening a warm worktree in 2.6 ms, and hitting a 0.1 ms AVX2 suite receipt" width="820">
+<img src="assets/demo.svg" alt="bloodgate 0.1.1 scanning 6,607 files in 66.8 ms, opening a warm worktree in 2.6 ms, and hitting a 0.1 ms AVX2 suite receipt" width="820">
 
 </div>
 
@@ -175,7 +175,7 @@ Generate a starter config with `bloodgate init .` or copy [`examples/bloodgate.j
 
 ## Good to know
 
-`bloodgate` is v1.0 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
+`bloodgate` is v0.1 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
 
 - **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already run in Rust/Go/TS for deep AST and type checks. `bloodgate` handles fast repo-wide anti-slop, anti-cheat, hygiene, ratchets, worktree pooling, and serialized merge-queue gating alongside them.
 - **Literal matching for custom rules.** Custom rules use fast SIMD literal/substring matching (`any_of`, `unless`, `case_insensitive`) rather than backtracking regexes.
