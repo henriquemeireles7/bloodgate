@@ -400,7 +400,8 @@ priv fn assert_ok(op: u8, s: [u8], sp: u64) -> bool {
     !at_word_boundary(s, sp)
 }
 
-priv fn run_from(r: Regex, s: [u8], start: u64, mut seen: Vec<u8>) -> bool {
+// End offset of the preferred match starting at `start`, or UNBOUNDED.
+priv fn run_from(r: Regex, s: [u8], start: u64, mut seen: Vec<u8>) -> u64 {
     let width = s.len() + 1u64
     let pcs: Vec<u64> = [0u64]
     let sps: Vec<u64> = [start]
@@ -411,7 +412,7 @@ priv fn run_from(r: Regex, s: [u8], start: u64, mut seen: Vec<u8>) -> bool {
         if seen[key] == 1u8 { continue }
         seen[key] = 1u8
         let ins = r.insts[pc]
-        if ins.op == OP_MATCH { return true }
+        if ins.op == OP_MATCH { return sp }
         if ins.op == OP_SPLIT {
             pcs.push(ins.b)
             sps.push(sp)
@@ -427,18 +428,24 @@ priv fn run_from(r: Regex, s: [u8], start: u64, mut seen: Vec<u8>) -> bool {
             if next != UNBOUNDED { pcs.push(next); sps.push(sp + 1u64) }
         }
     }
-    false
+    UNBOUNDED
 }
 
 // Python `re.search` semantics: true when the pattern matches anywhere in `text`.
 pub fn Regex.search(r: Regex, text: str) -> bool {
-    if !r.ok { return false }
+    r.find(text) is .Some(_)
+}
+
+// Leftmost match as (start, end) byte offsets; the end follows the pattern's greedy/lazy preference.
+pub fn Regex.find(r: Regex, text: str) -> Option<(u64, u64)> {
+    if !r.ok { return .None }
     let s: [u8] = text
     let seen = std.Vec.zeroed_u8(r.insts.len() * (s.len() + 1u64))
     let anchored = r.insts.len() > 0u64 && r.insts[0].op == OP_BOL
     let last = if anchored { 0u64 } else { s.len() }
     for start in 0u64..(last + 1u64) {
-        if run_from(r, s, start, mut seen) { return true }
+        let end = run_from(r, s, start, mut seen)
+        if end != UNBOUNDED { return .Some((start, end)) }
     }
-    false
+    .None
 }

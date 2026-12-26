@@ -39,18 +39,25 @@ pub fn act_levels(jobs: [ActJob]) -> Vec<u64> {
         changed = false
         for i in 0u64..jobs.len() {
             if lv[i] != none { continue }
-            let best = 0u64
-            let ready = true
-            for n in jobs[i].needs {
-                for k in 0u64..jobs.len() {
-                    if jobs[k].workflow != jobs[i].workflow || jobs[k].key != n { continue }
-                    if lv[k] == none { ready = false } else if lv[k] + 1u64 > best { best = lv[k] + 1u64 }
-                }
-            }
-            if ready { lv[i] = best; changed = true }
+            let l = act_need_level(jobs, lv, i)
+            if l != none { lv[i] = l; changed = true }
         }
     }
     lv
+}
+
+// 1 + the deepest wave among job i's needs, or u64 max while one of them has no wave yet.
+priv fn act_need_level(jobs: [ActJob], lv: [u64], i: u64) -> u64 {
+    let none = 18446744073709551615u64
+    let best = 0u64
+    for n in jobs[i].needs {
+        for k in 0u64..jobs.len() {
+            if jobs[k].workflow != jobs[i].workflow || jobs[k].key != n { continue }
+            if lv[k] == none { return none }
+            if lv[k] + 1u64 > best { best = lv[k] + 1u64 }
+        }
+    }
+    best
 }
 
 priv fn act_needs_results(jobs: [ActJob], done: [ActJobResult], j: ActJob) -> Vec<str> {

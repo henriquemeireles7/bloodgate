@@ -106,20 +106,26 @@ priv fn match_from(p: [u8], pi0: u64, s: [u8], si0: u64) -> bool {
             return match_star(p, pi, s, si)
         }
         if si >= s.len() { return false }
-        if c == 63u8 {
-            if s[si] == 47u8 { return false }
-        } else if c == 91u8 && class_end(p, pi) < p.len() {
-            let end = class_end(p, pi)
-            if !class_hit(p, pi, end, s[si]) { return false }
-            pi = end
-        } else {
-            let lit = if c == 92u8 && pi + 1u64 < p.len() { pi = pi + 1u64; p[pi] } else { c }
-            if lit != s[si] { return false }
-        }
-        pi = pi + 1u64
+        let last = match_one(p, pi, s[si])
+        if last >= p.len() { return false }
+        pi = last + 1u64
         si = si + 1u64
     }
     si == s.len()
+}
+
+// Matches one path byte against the pattern token at pi (?, [class], \x or a literal).
+// Returns the index of the token's last byte, or u64 max on a mismatch.
+priv fn match_one(p: [u8], pi: u64, sc: u8) -> u64 {
+    let miss = 18446744073709551615u64
+    let c = p[pi]
+    if c == 63u8 { return if sc == 47u8 { miss } else { pi } }
+    if c == 91u8 && class_end(p, pi) < p.len() {
+        let end = class_end(p, pi)
+        return if class_hit(p, pi, end, sc) { end } else { miss }
+    }
+    let at = if c == 92u8 && pi + 1u64 < p.len() { pi + 1u64 } else { pi }
+    if p[at] == sc { at } else { miss }
 }
 
 pub fn drop_bytes(s: str, k: u64) -> str {

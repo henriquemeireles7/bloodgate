@@ -1,0 +1,79 @@
+namespace bloodgate
+
+// One finding shape for `secrets`, structural rules and `lint`, with text, JSON and SARIF 2.1.0
+// output so editors and GitHub code scanning can read any of them.
+
+@derive(std.Json, Eq, Show)
+pub struct UFinding {
+    pub tool: str = "bloodgate"
+    pub rule: str = ""
+    pub file: str = ""
+    pub line: u64 = 0
+    pub col: u64 = 0
+    pub severity: str = "error"
+    pub message: str = ""
+    pub fingerprint: str = ""
+    pub commit: str = ""
+}
+
+priv fn sarif_level(sev: str) -> str {
+    if sev == "warning" || sev == "warn" { return "warning" }
+    if sev == "info" || sev == "note" { return "note" }
+    "error"
+}
+
+priv fn sarif_rules(findings: [UFinding], descs: [str]) -> str {
+    let seen: Set<str> = Set.new()
+    let parts: Vec<str> = []
+    for f in findings {
+        if seen.contains(f.rule) { continue }
+        seen.insert(f.rule.clone())
+        let d = kv_get(descs, f.rule) ?? f.rule
+        parts.push("{\"id\":${std.json.encode(f.rule)},\"shortDescription\":{\"text\":${std.json.encode(d)}}}")
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn sarif_result(f: UFinding) -> str {
+    let line = if f.line == 0u64 { 1u64 } else { f.line }
+    let col = if f.col == 0u64 { "" } else { ",\"startColumn\":${f.col}" }
+    let fp = if f.fingerprint.is_empty() { "" } else { ",\"partialFingerprints\":{\"bloodgate/v1\":${std.json.encode(f.fingerprint)}}" }
+    "{\"ruleId\":${std.json.encode(f.rule)},\"level\":\"${sarif_level(f.severity)}\",\"message\":{\"text\":${std.json.encode(f.message)}},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":${std.json.encode(f.file)}},\"region\":{\"startLine\":$line$col}}}]$fp}"
+}
+
+// SARIF 2.1.0 with one run per tool name, in first-seen order. `descs` holds `rule=description`.
+pub fn sarif_encode(findings: [UFinding], descs: [str]) -> str {
+    let tools: Vec<str> = []
+    for f in findings {
+        if !list_has(tools, f.tool) { tools.push(f.tool.clone()) }
+    }
+    if tools.len() == 0u64 { tools.push("bloodgate") }
+    let runs: Vec<str> = []
+    for t in tools {
+        let mine: Vec<UFinding> = []
+        for f in findings {
+            if f.tool == t { mine.push(f.clone()) }
+        }
+        let results: Vec<str> = []
+        for f in mine { results.push(sarif_result(f)) }
+        runs.push("{\"tool\":{\"driver\":{\"name\":${std.json.encode(t)},\"informationUri\":\"https://github.com/henriquemeireles7/bloodgate\",\"rules\":[${sarif_rules(mine, descs)}]}},\"results\":[${std.text.join(results, ",")}]}")
+    }
+    "{\"version\":\"2.1.0\",\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"runs\":[${std.text.join(runs, ",")}]}"
+}
+
+pub fn format_findings_text(findings: [UFinding]) -> str {
+    let out = std.text.Builder.new()
+    for f in findings {
+        let at = if f.commit.is_empty() { "" } else { " @ ${f.commit[0u64..(if f.commit.len() > 8u64 { 8u64 } else { f.commit.len() })]}" }
+        let col = if f.col == 0u64 { "" } else { ":${f.col}" }
+        out.push_line("${f.file}:${f.line}$col  ${f.severity}  ${f.tool}/${f.rule}  ${f.message}$at")
+    }
+    out.finish()
+}
+
+// `--format sarif` or `--sarif` picks SARIF; `--json` picks JSON; otherwise text.
+pub fn ext_output_kind(a: ExtArgs) -> str {
+    if a.has("sarif") || a.get("format") == "sarif" { return "sarif" }
+    if a.is_json() { return "json" }
+    "text"
+}
