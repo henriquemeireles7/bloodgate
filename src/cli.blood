@@ -5,6 +5,7 @@ pub struct ParsedArgs {
     pub queue_action: QueueAction = .Status
     pub hooks_action: HooksAction = .Status
     pub wt_action: WtAction = .Status
+    pub ci_action: CiAction = .Status
     pub root: str = "."
     pub config_path: str = ""
     pub baseline_path: str = ""
@@ -20,6 +21,11 @@ pub struct ParsedArgs {
     pub wt_name: str = ""
     pub wt_base: str = ""
     pub wt_pool_dir: str = ""
+    pub only_steps: str = ""
+    pub remote: str = ""
+    pub sha: str = ""
+    pub interval_override: Option<u64> = .None
+    pub tries_override: Option<u64> = .None
     pub format: OutputFormat = .Text
     pub max_lines_override: Option<u64> = .None
     pub max_chars_override: Option<u64> = .None
@@ -45,6 +51,9 @@ pub struct ParsedArgs {
     pub recycle: bool = false
     pub prune: bool = false
     pub dry_run: bool = false
+    pub no_receipts: bool = false
+    pub allow_red: bool = false
+    pub once: bool = false
     pub error_msg: str = ""
 }
 
@@ -85,6 +94,14 @@ priv fn parse_wt_sub(sub: str) -> Option<WtAction> {
     .None
 }
 
+priv fn parse_ci_sub(sub: str) -> Option<CiAction> {
+    if sub == "run" { return .Some(.Run) }
+    if sub == "status" { return .Some(.Status) }
+    if sub == "latest-green" { return .Some(.LatestGreen) }
+    if sub == "watch" { return .Some(.Watch) }
+    .None
+}
+
 priv fn parse_two_word_cmd(first: str, args: [str], mut out: ParsedArgs) -> u64 {
     let has_sub = args.len() > 1u64
     if first == "queue" {
@@ -102,6 +119,11 @@ priv fn parse_two_word_cmd(first: str, args: [str], mut out: ParsedArgs) -> u64 
         if has_sub && parse_wt_sub(args[1]) is .Some(a) { out.wt_action = a; return 2u64 }
         return 1u64
     }
+    if first == "ci" {
+        out.cmd = .Ci
+        if has_sub && parse_ci_sub(args[1]) is .Some(a) { out.ci_action = a; return 2u64 }
+        return 1u64
+    }
     0u64
 }
 
@@ -115,6 +137,8 @@ priv fn parse_subcommand(args: [str], mut out: ParsedArgs) -> u64 {
     if first == "ratchet" { out.cmd = .Ratchet; return 1u64 }
     if first == "commit-msg" { out.cmd = .CommitMsg; return 1u64 }
     if first == "run" { out.cmd = .Run; return 1u64 }
+    if first == "gate" { out.cmd = .Gate; return 1u64 }
+    if first == "land" { out.cmd = .Land; return 1u64 }
     if first == "setup-agent" { out.cmd = .SetupAgent; return 1u64 }
     if first == "init" { out.cmd = .Init; return 1u64 }
     if first == "doctor" { out.cmd = .Doctor; return 1u64 }
@@ -138,6 +162,9 @@ priv fn apply_string_flag(flag: str, val: str, mut out: ParsedArgs) -> bool {
     if flag == "--name" { out.wt_name = val.clone(); return true }
     if flag == "--base" { out.wt_base = val.clone(); return true }
     if flag == "--pool-dir" { out.wt_pool_dir = val.clone(); return true }
+    if flag == "--only" { out.only_steps = val.clone(); return true }
+    if flag == "--remote" { out.remote = val.clone(); return true }
+    if flag == "--sha" { out.sha = val.clone(); return true }
     false
 }
 
@@ -149,6 +176,8 @@ priv fn is_value_flag(flag: str) -> bool {
         || flag == "--dup-lines" || flag == "--workers"
         || flag == "--name" || flag == "--base" || flag == "--pool-dir"
         || flag == "--size" || flag == "--max-age-min"
+        || flag == "--only" || flag == "--remote" || flag == "--sha"
+        || flag == "--interval" || flag == "--tries"
 }
 
 priv fn apply_numeric_flag(flag: str, val: str, mut out: ParsedArgs) {
@@ -171,6 +200,8 @@ priv fn apply_numeric_flag(flag: str, val: str, mut out: ParsedArgs) {
     else if flag == "--dup-lines" { out.dup_min_lines_override = .Some(v) }
     else if flag == "--size" { out.wt_size_override = .Some(v) }
     else if flag == "--max-age-min" { out.wt_max_age_override = .Some(v) }
+    else if flag == "--interval" { out.interval_override = .Some(v) }
+    else if flag == "--tries" { out.tries_override = .Some(v) }
 }
 
 priv fn apply_value_flag(flag: str, val: str, mut out: ParsedArgs) {
@@ -204,6 +235,9 @@ priv fn apply_bool_flag(flag: str, mut out: ParsedArgs) -> bool {
     if flag == "--recycle" { out.recycle = true; return true }
     if flag == "--prune" { out.prune = true; return true }
     if flag == "--dry-run" { out.dry_run = true; return true }
+    if flag == "--no-receipts" { out.no_receipts = true; return true }
+    if flag == "--allow-red" { out.allow_red = true; return true }
+    if flag == "--once" { out.once = true; return true }
     false
 }
 

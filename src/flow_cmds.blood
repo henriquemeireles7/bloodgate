@@ -1,0 +1,117 @@
+namespace bloodgate
+
+// CLI front for the after-code, before-deploy flow: `gate`, `land` and `ci`.
+
+priv fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in move std.text.split(raw, ",") {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn steps_or_emit(p: ParsedArgs, cfg: Config) -> bool needs { std.sys.Stdio } {
+    if cfg.steps.len() > 0u64 { return true }
+    emit_cli_error(p.format, "no_steps", "bloodgate.json declares no `steps` to gate on.",
+        "Add steps, e.g. {\"steps\":[{\"id\":\"test\",\"cmd\":\"bun test\",\"inputs\":[\"src/\"]}]}.")
+    false
+}
+
+pub fn gate_options_from(p: ParsedArgs, cfg: Config) -> GateOptions needs { std.sys.Process } {
+    let opts = GateOptions {
+        use_receipts: !p.no_receipts, jobs: p.workers_override ?? 4u64, only: split_csv(p.only_steps),
+        dry_run: p.dry_run, ttl_s: cfg.receipt_ttl_h * 3600u64
+    }
+    if !p.changed_ref.is_empty() {
+        opts.changed = try { discover_all_changed_paths(p.root, p.changed_ref)? } catch { std.sys.IoError { .. } => [] }
+        opts.filter_changed = true
+    }
+    opts
+}
+
+pub fn cmd_gate(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
+    if !steps_or_emit(p, cfg) { return 2u8 }
+    let rep = run_gate(p.root, cfg.steps, gate_options_from(p, cfg))
+    write_stdout(if p.format == .Json { "${std.json.encode(rep)}\n" } else { format_gate_text(rep) })
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+pub fn land_options_from(p: ParsedArgs, cfg: Config) -> LandOptions needs { std.sys.Process } {
+    LandOptions {
+        remote: if p.remote.is_empty() { cfg.land_remote.clone() } else { p.remote.clone() },
+        branch: if p.branch_name.is_empty() { cfg.land_branch.clone() } else { p.branch_name.clone() },
+        tries: p.tries_override ?? 5u64, allow_red: p.allow_red, gate: gate_options_from(p, cfg)
+    }
+}
+
+pub fn cmd_land(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
+    if !steps_or_emit(p, cfg) { return 2u8 }
+    let rep = run_land(p.root, cfg.steps, land_options_from(p, cfg))
+    write_stdout(if p.format == .Json { "${std.json.encode(rep)}\n" } else { format_land_text(rep) })
+    land_exit_code(rep.status)
+}
+
+priv fn ci_target(p: ParsedArgs, opts: LandOptions, fetch: bool) -> str needs { std.sys.Process } {
+    if !p.sha.is_empty() { return git_rev(p.root, "${p.sha}^{commit}") }
+    if fetch {
+        let _ = run_git_ok(p.root, ["fetch", "--quiet", "--no-tags", opts.remote.clone(), "+refs/heads/${opts.branch}:refs/remotes/${opts.remote}/${opts.branch}"])
+    }
+    let tip = git_rev(p.root, "refs/remotes/${opts.remote}/${opts.branch}")
+    if tip.is_empty() { git_rev(p.root, "HEAD") } else { tip }
+}
+
+priv fn ci_run_and_print(p: ParsedArgs, sha: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    match run_ci_once(p.root, sha, !p.no_receipts, p.workers_override ?? 4u64) {
+        .Err(m) => {
+            emit_cli_error(p.format, "ci_error: $m", "CI could not run this commit.", "Check that the commit exists and declares steps in bloodgate.json.")
+            2u8
+        }
+        .Ok(r) => {
+            write_stdout(if p.format == .Json { "${std.json.encode(r)}\n" } else { format_ci_result(r) })
+            if r.status == "pass" { 0u8 } else { 1u8 }
+        }
+    }
+}
+
+priv fn ci_watch(p: ParsedArgs, opts: LandOptions) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let state_dir = resolve_state_dir(p.root)
+    let interval = p.interval_override ?? 30u64
+    let code = 0u8
+    loop {
+        let tip = ci_target(p, opts, true)
+        if !tip.is_empty() && ci_status_of(state_dir, tip).is_empty() { code = ci_run_and_print(p, tip) }
+        if p.once { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: (interval * 1000000000u64).to_i64() })
+    }
+    code
+}
+
+// Exit codes for `status` and `latest-green`: 0 green, 1 red, 3 never ran.
+pub fn cmd_ci(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
+    let opts = land_options_from(p, cfg)
+    let state_dir = resolve_state_dir(p.root)
+    match p.ci_action {
+        .Run => {
+            let sha = ci_target(p, opts, p.sha.is_empty())
+            if sha.is_empty() { emit_cli_error(p.format, "unknown_commit", "No commit to run CI on.", "Pass --sha REV or fetch the main branch."); return 2u8 }
+            ci_run_and_print(p, sha)
+        }
+        .Watch => ci_watch(p, opts)
+        .LatestGreen => {
+            let green = ci_latest_green(p.root, state_dir, ci_target(p, opts, false), 200u64)
+            write_stdout(if p.format == .Json { "{\"sha\":\"$green\"}\n" } else if green.is_empty() { "no green commit in the last 200\n" } else { "$green\n" })
+            if green.is_empty() { 3u8 } else { 0u8 }
+        }
+        .Status => {
+            let sha = ci_target(p, opts, false)
+            let st = ci_status_of(state_dir, sha)
+            let shown = if st.is_empty() { "unknown" } else { st.clone() }
+            write_stdout(if p.format == .Json { "{\"sha\":\"$sha\",\"status\":\"$shown\"}\n" } else { "$shown $sha\n" })
+            if st == "pass" { 0u8 } else if st == "fail" { 1u8 } else { 3u8 }
+        }
+    }
+}
