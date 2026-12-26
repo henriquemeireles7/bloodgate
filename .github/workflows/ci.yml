@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang 18 and lld
+        run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18
+
+      - name: Install pinned Blood 0.0.23
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install bandage analyzer
+        run: |
+          curl -fsSL https://github.com/anveld-dev/bandage/releases/download/v0.1.2/bandage-linux-x86_64.tar.gz -o /tmp/bandage.tar.gz
+          tar -xzf /tmp/bandage.tar.gz -C /tmp
+          chmod +x /tmp/bandage
+          /tmp/bandage --version
+
+      - name: Check, test, bandage, and build release binary
+        env:
+          BLOOD_CC: clang-18
+        run: |
+          blood --version
+          blood check
+          blood test
+          /tmp/bandage .
+          mkdir -p build
+          blood build -o build/bloodgate
+          ./build/bloodgate version
+          ./build/bloodgate doctor . --json
+          ./build/bloodgate check . --format json

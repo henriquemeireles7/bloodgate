@@ -1,0 +1,153 @@
+namespace bloodgate
+
+pub fn format_text_report(rep: Report) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    for f in rep.findings {
+        b.push_str("${f.severity}  ${f.file}:${f.line}  [${f.rule}]  ${f.violation}\n")
+        b.push_str("  fix: ${f.fix}\n")
+    }
+    for r in rep.ratchets {
+        if r.status == "breached" {
+            b.push_str("RATCHET BREACH  ${r.rule}: ${r.current} > baseline ${r.baseline} (+${r.delta})\n")
+            b.push_str("  fix: ${r.fix}\n")
+        } else if r.status == "can_tighten" {
+            b.push_str("ratchet tighten ${r.rule}: ${r.current} < baseline ${r.baseline} (${r.delta})\n")
+        }
+    }
+    let verdict = if rep.ok { "PASS" } else { "FAIL" }
+    b.push_str("\nbloodgate ${rep.version}: $verdict | ${rep.files_scanned} files (${rep.bytes_scanned / 1024u64} KiB) in ${rep.elapsed_ms} ms (${rep.workers} workers) | errors=${rep.errors} warnings=${rep.warnings} ratchet_breaches=${rep.ratchet_breaches}\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+@derive(std.Json)
+priv struct SarifMessage {
+    text: str
+}
+
+@derive(std.Json)
+priv struct SarifArtifactLocation {
+    uri: str
+}
+
+@derive(std.Json)
+priv struct SarifRegion {
+    startLine: u64
+}
+
+@derive(std.Json)
+priv struct SarifPhysicalLocation {
+    artifactLocation: SarifArtifactLocation
+    r#region: SarifRegion
+}
+
+@derive(std.Json)
+priv struct SarifLocation {
+    physicalLocation: SarifPhysicalLocation
+}
+
+@derive(std.Json)
+priv struct SarifResult {
+    ruleId: str
+    level: str
+    message: SarifMessage
+    locations: Vec<SarifLocation>
+}
+
+@derive(std.Json)
+priv struct SarifDriver {
+    name: str
+    version: str
+    informationUri: str
+}
+
+@derive(std.Json)
+priv struct SarifTool {
+    driver: SarifDriver
+}
+
+@derive(std.Json)
+priv struct SarifRun {
+    tool: SarifTool
+    results: Vec<SarifResult>
+}
+
+@derive(std.Json)
+priv struct SarifLog {
+    version: str
+    runs: Vec<SarifRun>
+}
+
+pub fn format_sarif_report(rep: Report) -> str {
+    let results: Vec<SarifResult> = []
+    for f in rep.findings {
+        let lvl = if f.severity == "error" { "error" } else if f.severity == "warn" { "warning" } else { "note" }
+        let locs: Vec<SarifLocation> = [
+            SarifLocation {
+                physicalLocation: SarifPhysicalLocation {
+                    artifactLocation: SarifArtifactLocation { uri: f.file.clone() }
+                    r#region: SarifRegion { startLine: f.line }
+                }
+            }
+        ]
+        results.push(SarifResult {
+            ruleId: f.rule.clone()
+            level: lvl
+            message: SarifMessage { text: "${f.violation} Fix: ${f.fix}" }
+            locations: locs
+        })
+    }
+    let log = SarifLog {
+        version: "2.1.0"
+        runs: [
+            SarifRun {
+                tool: SarifTool {
+                    driver: SarifDriver {
+                        name: "bloodgate"
+                        version: VERSION
+                        informationUri: "https://github.com/henriquemeireles7/bloodgate"
+                    }
+                }
+                results
+            }
+        ]
+    }
+    "${std.json.encode(log)}\n"
+}
+
+pub fn starter_config_json() -> str {
+    let cfg = Config {
+        version: 1
+        max_file_lines: 800
+        max_file_bytes: 4194304
+        defaults: true
+        skip_dirs: default_skip_dirs()
+        rules: [
+            CustomRule {
+                id: "arch/no-internal-import-in-public"
+                kind: "arch"
+                severity: "error"
+                any_of: ["../internal/", "packages/private/"]
+                unless: []
+                case_insensitive: false
+                escape: true
+                tests: "skip"
+                include_prefixes: ["src/", "apps/"]
+                exclude_prefixes: []
+                extensions: [".ts", ".tsx", ".js", ".jsx"]
+                violation: "public module imports private internal layer"
+                why: "Cross-layer imports couple public code to private internals."
+                fix: "Import from the public shared package entrypoint instead."
+            }
+        ]
+    }
+    let raw = std.json.encode(cfg)
+    try {
+        "${std.json.format_pretty(raw)?}\n"
+    } catch {
+        std.json.Bad { .. } => "${raw}\n"
+    }
+}
+
+pub fn help_text() -> str {
+    "bloodgate ${VERSION} - The 100ms local gate, ratchet & merge-queue engine for AI-coded repos (written in Blood)\n\nUsage:\n  bloodgate check [DIR] [OPTIONS]     Scan repo for anti-slop, secrets, custom & arch rules, and ratchets\n  bloodgate ratchet [DIR] [OPTIONS]   Inspect or monotonically tighten .bloodgate-baseline.json\n  bloodgate queue <ACT> [DIR] [OPTS]  Local serialized merge queue & SHA-256 fork-point receipt cache\n                                      Actions: enqueue | run | status\n  bloodgate init [DIR] [--dry-run]    Write a starter bloodgate.json config\n  bloodgate doctor [DIR]              Read-only health check of environment, config, and baseline\n  bloodgate version                   Print version\n\nCheck, Ratchet & Queue Options:\n  --config PATH        Config file path (default: <DIR>/bloodgate.json)\n  --baseline PATH      Ratchet baseline path (default: <DIR>/.bloodgate-baseline.json)\n  --changed REF        Only scan files changed since git REF plus untracked files\n  --files PATH         Read newline-separated relative file paths from PATH\n  --format FMT         Output format: text (default), json, or sarif\n  --max-lines N        Override max lines per file (default: 800, 0 disables)\n  --no-defaults        Run only custom rules from bloodgate.json\n  --strict             Treat warnings as blocking errors (exit 1)\n  --serial             Force single-threaded execution\n  --workers N          Explicit worker count\n  --update             (ratchet) Write tightened baseline (monotonic: never raises without --force)\n  --force              (ratchet) Allow raising baseline ceilings intentionally\n  --queue PATH         (queue) Queue store path (default: <DIR>/.bloodgate-queue.json)\n  --branch NAME        (queue enqueue) Branch name (default: current git branch)\n  --fork SHA           (queue enqueue) Fork-point SHA (default: current HEAD)\n  --cmd SHELL          (queue enqueue) Optional shell test/build command to run after bloodgate check\n  --dry-run            Preview writes or queue runs without modifying files\n\nExit codes: 0 ok, 1 blocking findings or queue/ratchet failure, 2 usage or config error\n"
+}

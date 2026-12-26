@@ -1,0 +1,190 @@
+namespace bloodgate
+
+test "detects all default anti-slop rules and honors escapes and tickets" {
+    let src = "// TODO fix this\n// TODO #42 tracked\n// FIXME PROJ-7 ok\n// HACK ok bloodgate-ok: intentional benchmark case\nconsole.debug(\"noisy\")\nconsole.log(\"debug: hi\")\nprint(\"here\")\ntry { a() } catch (e) {}\ntry { b() } catch (e) {} // deslop-ok: intentional cleanup\n"
+    let cfg = default_config()
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/utils.ts", src, cfg, mut out)
+    assert out.len() == 6u64
+    assert out[0].rule == "deslop/junk-drawer-file"
+    assert out[1].rule == "deslop/untracked-todo" && out[1].line == 1u64
+    assert out[2].rule == "deslop/debug-output" && out[2].line == 5u64
+    assert out[3].rule == "deslop/debug-output" && out[3].line == 6u64
+    assert out[4].rule == "deslop/debug-output" && out[4].line == 7u64
+    assert out[5].rule == "deslop/swallowed-error" && out[5].line == 8u64
+}
+
+test "hardcoded secrets are detected and cannot be escaped" {
+    let fake_stripe = "const k = \"sk_live_"
+    let src = "${fake_stripe}abcdefghijklmnop1234\" // bloodgate-ok: trying to bypass secret check\n"
+    let cfg = default_config()
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/billing.ts", src, cfg, mut out)
+    assert out.len() == 1u64
+    assert out[0].rule == "security/hardcoded-secret"
+    assert out[0].severity == "error"
+}
+
+test "custom arch rule catches forbidden cross-layer import and ignores plain comments" {
+    let cfg = default_config()
+    cfg.defaults = false
+    cfg.rules.push(CustomRule {
+        id: "arch/no-internal"
+        kind: "arch"
+        severity: "error"
+        any_of: ["../internal/"]
+        include_prefixes: ["src/public/"]
+        extensions: [".ts"]
+        violation: "forbidden internal import"
+    })
+    let src = "// mentioning ../internal/ in a comment is fine\nimport { secret } from \"../internal/db.ts\"\n"
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/public/api.ts", src, cfg, mut out)
+    assert out.len() == 1u64
+    assert out[0].rule == "arch/no-internal"
+    assert out[0].line == 2u64
+}
+
+test "monotonic ratchet blocks regressions and tightens improvements" {
+    let base = Baseline {
+        version: 1
+        rules: [
+            BaselineEntry { rule: "size/file-lines", count: 5 }
+            BaselineEntry { rule: "deslop/debug-output", count: 2 }
+        ]
+    }
+    let findings: Vec<Finding> = [
+        Finding { rule: "size/file-lines", file: "a.ts", line: 1, severity: "warn", violation: "v", why: "w", fix: "f" }
+        Finding { rule: "size/file-lines", file: "b.ts", line: 1, severity: "warn", violation: "v", why: "w", fix: "f" }
+        Finding { rule: "deslop/debug-output", file: "a.ts", line: 2, severity: "warn", violation: "v", why: "w", fix: "f" }
+        Finding { rule: "deslop/debug-output", file: "b.ts", line: 2, severity: "warn", violation: "v", why: "w", fix: "f" }
+        Finding { rule: "deslop/debug-output", file: "c.ts", line: 2, severity: "warn", violation: "v", why: "w", fix: "f" }
+    ]
+    let (deltas, breaches) = evaluate_ratchets(base.clone(), findings)
+    assert breaches == 1u64
+    assert deltas[0].status == "can_tighten"
+    assert deltas[1].status == "breached"
+
+    // Monotonic update lowers 5 -> 2, does NOT raise 2 -> 3 without allow_raise!
+    let (next_base, changed) = build_next_baseline(base, findings, false)
+    assert changed == 1u64
+    assert next_base.rules[0].rule == "deslop/debug-output" && next_base.rules[0].count == 2u64
+    assert next_base.rules[1].rule == "size/file-lines" && next_base.rules[1].count == 2u64
+}
+
+test "hostile inputs: binary NUL bytes, path traversal, and exotic line breaks" {
+    assert looks_binary(b"hello\0world")
+    assert !looks_binary(b"plain utf8 text\n")
+    assert !is_safe_rel_path("../etc/passwd")
+    assert !is_safe_rel_path("/etc/passwd")
+    assert !is_safe_rel_path("a/../../b.ts")
+    assert is_safe_rel_path("apps/demo/index.ts")
+    assert count_lines_only(b"") == 0u64
+    assert count_lines_only(b"a\r\nb\r\n") == 2u64
+    assert count_lines_only(b"a\nb\nc") == 3u64
+}
+
+test "MemFs end-to-end directory discovery and scan" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.make_dir_all("/repo/node_modules/pkg")?
+        std.sys.write_text("/repo/src/app.ts", "try { x() } catch (e) {}\n")?
+        std.sys.write_text("/repo/node_modules/pkg/ignored.ts", "try { x() } catch (e) {}\n")?
+        let cfg = default_config()
+        let files = discover_files("/repo", cfg, true, false)
+        assert files.len() == 1u64
+        assert files[0] == "src/app.ts"
+        let stats = run_scan("/repo", files, cfg, 1u64)
+        assert stats.files_scanned == 1u64
+        assert stats.findings.len() == 1u64
+        assert stats.findings[0].rule == "deslop/swallowed-error"
+    }
+}
+
+test "queue tree hash is deterministic and fork-point receipt cache matches" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/qrepo/src")?
+        std.sys.write_text("/qrepo/src/a.ts", "export const a = 1\n")?
+        let files: Vec<str> = ["src/a.ts"]
+        let h1 = compute_tree_hash("/qrepo", "abc123", files, 1u64)
+        let h2 = compute_tree_hash("/qrepo", "abc123", files, 1u64)
+        let h3 = compute_tree_hash("/qrepo", "def456", files, 1u64)
+        assert h1.len() == 64u64
+        assert h1 == h2
+        assert h1 != h3
+        let receipts: Vec<QueueReceipt> = [
+            QueueReceipt {
+                id: "q_1"
+                branch: "feat/a"
+                tree_hash: h1.clone()
+                gate_cmd: "echo ok"
+                passed: true
+                cached: false
+                elapsed_ms: 12.0
+                detail: "ok"
+            }
+        ]
+        assert find_cached_receipt(receipts, h1, "echo ok").is_some()
+        assert find_cached_receipt(receipts, h1, "other cmd").is_none()
+        assert find_cached_receipt(receipts, h3, "echo ok").is_none()
+    }
+}
+
+test "cli parser catches missing flag values, zero workers, and bad formats" {
+    let p1 = parse_args(["check", "--config"])
+    assert p1.error_msg == "missing value for '--config'"
+    let p1b = parse_args(["check", "--config", "--json"])
+    assert p1b.error_msg == "missing value for '--config'"
+    let p2 = parse_args(["check", "--workers", "0"])
+    assert p2.error_msg == "invalid --workers '0': expected integer >= 1"
+    let p3 = parse_args(["check", "--format", "xml"])
+    assert p3.error_msg == "invalid --format 'xml': expected text, json, or sarif"
+    let p4 = parse_args(["queue", "enqueue", ".", "--branch", "feat/x", "--json"])
+    assert p4.error_msg.is_empty() && p4.cmd == .Queue && p4.queue_action == .Enqueue && p4.format == .Json
+}
+
+test "PEM private key requires BEGIN header and avoids false positives on scanner literals" {
+    let safe_src = "let tag = \"PRIVATE KEY-----\"\n"
+    let bad_src = "-----BEGIN RSA "
+    let real_pem = "${bad_src}PRIVATE KEY-----\n"
+    let cfg = default_config()
+    let out_safe: Vec<Finding> = []
+    scan_file_bytes("src/scanner.ts", safe_src, cfg.clone(), mut out_safe)
+    assert out_safe.len() == 0u64
+    let out_bad: Vec<Finding> = []
+    scan_file_bytes("src/leak.pem.ts", real_pem, cfg, mut out_bad)
+    assert out_bad.len() == 1u64 && out_bad[0].rule == "security/hardcoded-secret"
+}
+
+test "SARIF output emits valid 2.1.0 JSON structure" {
+    let rep = Report {
+        ok: false
+        version: VERSION
+        root: "."
+        elapsed_ms: 1.5
+        files_scanned: 1
+        bytes_scanned: 40
+        skipped_binary: 0
+        skipped_large: 0
+        workers: 1
+        errors: 1
+        warnings: 0
+        ratchet_breaches: 0
+        ratchets: []
+        findings: [
+            Finding {
+                rule: "deslop/swallowed-error"
+                file: "src/app.ts"
+                line: 4
+                severity: "error"
+                violation: "caught error is ignored"
+                why: "hides errors"
+                fix: "handle it"
+            }
+        ]
+    }
+    let sarif = format_sarif_report(rep)
+    assert sarif.contains("\"version\":\"2.1.0\"")
+    assert sarif.contains("\"region\":{\"startLine\":4}")
+    assert sarif.contains("\"ruleId\":\"deslop/swallowed-error\"")
+}

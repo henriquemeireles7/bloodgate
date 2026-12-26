@@ -1,0 +1,556 @@
+namespace bloodgate
+
+pub struct ParsedArgs {
+    pub cmd: CommandKind = .Check
+    pub queue_action: QueueAction = .Status
+    pub root: str = "."
+    pub config_path: str = ""
+    pub baseline_path: str = ""
+    pub queue_path: str = ""
+    pub changed_ref: str = ""
+    pub files_list: str = ""
+    pub branch_name: str = ""
+    pub fork_sha: str = ""
+    pub gate_cmd: str = ""
+    pub format: OutputFormat = .Text
+    pub max_lines_override: Option<u64> = .None
+    pub no_defaults: bool = false
+    pub strict: bool = false
+    pub serial: bool = false
+    pub workers_override: Option<u64> = .None
+    pub update: bool = false
+    pub force: bool = false
+    pub dry_run: bool = false
+    pub error_msg: str = ""
+}
+
+priv fn parse_format(s: str) -> Option<OutputFormat> {
+    if s == "text" { return .Some(.Text) }
+    if s == "json" { return .Some(.Json) }
+    if s == "sarif" { return .Some(.Sarif) }
+    .None
+}
+
+priv fn parse_u64_opt(raw: str) -> Option<u64> {
+    try {
+        Option.Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None
+    }
+}
+
+priv fn parse_subcommand(args: [str], mut out: ParsedArgs) -> u64 {
+    if args.len() == 0u64 { return 0u64 }
+    let first = args[0]
+    if first == "check" { out.cmd = .Check; return 1u64 }
+    if first == "ratchet" { out.cmd = .Ratchet; return 1u64 }
+    if first == "init" { out.cmd = .Init; return 1u64 }
+    if first == "doctor" { out.cmd = .Doctor; return 1u64 }
+    if first == "version" || first == "--version" || first == "-V" { out.cmd = .Version; return args.len() }
+    if first == "help" || first == "--help" || first == "-h" { out.cmd = .Help; return args.len() }
+    if first == "queue" {
+        out.cmd = .Queue
+        if args.len() > 1u64 {
+            let sub = args[1]
+            if sub == "enqueue" { out.queue_action = .Enqueue; return 2u64 }
+            if sub == "run" { out.queue_action = .Run; return 2u64 }
+            if sub == "status" { out.queue_action = .Status; return 2u64 }
+        }
+        return 1u64
+    }
+    0u64
+}
+
+priv fn apply_string_flag(flag: str, val: str, mut out: ParsedArgs) -> bool {
+    if flag == "--config" { out.config_path = val.clone(); return true }
+    if flag == "--baseline" { out.baseline_path = val.clone(); return true }
+    if flag == "--queue" { out.queue_path = val.clone(); return true }
+    if flag == "--branch" { out.branch_name = val.clone(); return true }
+    if flag == "--fork" { out.fork_sha = val.clone(); return true }
+    if flag == "--cmd" { out.gate_cmd = val.clone(); return true }
+    if flag == "--changed" { out.changed_ref = val.clone(); return true }
+    if flag == "--files" { out.files_list = val.clone(); return true }
+    false
+}
+
+priv fn is_value_flag(flag: str) -> bool {
+    flag == "--config"
+        || flag == "--baseline"
+        || flag == "--queue"
+        || flag == "--branch"
+        || flag == "--fork"
+        || flag == "--cmd"
+        || flag == "--changed"
+        || flag == "--files"
+        || flag == "--format"
+        || flag == "--max-lines"
+        || flag == "--workers"
+}
+
+priv fn apply_value_flag(flag: str, val: str, mut out: ParsedArgs) {
+    if apply_string_flag(flag, val, mut out) { return }
+    if flag == "--format" {
+        match parse_format(val) {
+            .Some(fmt) => { out.format = fmt }
+            .None => { out.error_msg = "invalid --format '$val': expected text, json, or sarif" }
+        }
+        return
+    }
+    if flag == "--max-lines" {
+        match parse_u64_opt(val) {
+            .Some(v) => { out.max_lines_override = .Some(v) }
+            .None => { out.error_msg = "invalid --max-lines '$val': expected non-negative integer" }
+        }
+        return
+    }
+    if flag == "--workers" {
+        match parse_u64_opt(val) {
+            .Some(v) if v >= 1u64 => { out.workers_override = .Some(v) }
+            _ => { out.error_msg = "invalid --workers '$val': expected integer >= 1" }
+        }
+    }
+}
+
+priv fn apply_bool_flag(flag: str, mut out: ParsedArgs) -> bool {
+    if flag == "--json" { out.format = .Json; return true }
+    if flag == "--sarif" { out.format = .Sarif; return true }
+    if flag == "--no-defaults" { out.no_defaults = true; return true }
+    if flag == "--strict" { out.strict = true; return true }
+    if flag == "--serial" { out.serial = true; return true }
+    if flag == "--update" { out.update = true; return true }
+    if flag == "--force" { out.force = true; return true }
+    if flag == "--dry-run" { out.dry_run = true; return true }
+    false
+}
+
+pub fn parse_args(args: [str]) -> ParsedArgs {
+    let out = ParsedArgs {}
+    let i = parse_subcommand(args, mut out)
+    let root_set = false
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" { out.cmd = .Help; return out }
+        if is_value_flag(a) {
+            if i + 1u64 >= args.len() || (a != "--cmd" && args[i + 1u64].starts_with("-")) {
+                out.error_msg = "missing value for '$a'"
+                return out
+            }
+            apply_value_flag(a, args[i + 1u64], mut out)
+            if !out.error_msg.is_empty() { return out }
+            i = i + 2u64
+            continue
+        }
+        if apply_bool_flag(a, mut out) {
+            i = i + 1u64
+            continue
+        }
+        if a.starts_with("-") {
+            out.error_msg = "unknown flag '$a'"
+            return out
+        }
+        if !root_set {
+            out.root = a.clone()
+            root_set = true
+            i = i + 1u64
+        } else {
+            out.error_msg = "unexpected extra argument '$a'"
+            return out
+        }
+    }
+    out
+}
+
+priv fn emit_cli_error(fmt: OutputFormat, violation: str, why: str, fix: str) needs { std.sys.Stdio } {
+    let msg = if fmt == .Json {
+        "${std.json.encode(CliError { ok: false, violation: violation.clone(), why: why.clone(), fix: fix.clone() })}\n"
+    } else {
+        "error: $violation\nwhy: $why\nfix: $fix\n"
+    }
+    try { std.sys.Stdio.write_out(msg)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn resolve_config_or_emit(p: ParsedArgs) -> Option<Config> needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = if p.config_path.is_empty() { std.path.join(p.root, "bloodgate.json") } else { p.config_path.clone() }
+    let loaded: Option<Config> = try {
+        let c = match load_config_if_exists(cfg_path)? {
+            .Some(v) => v
+            .None => default_config()
+        }
+        Option.Some(c)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None
+    }
+    let .Some(cfg) = loaded else {
+        emit_cli_error(p.format, "invalid_config", "Could not read or parse bloodgate.json.", "Fix JSON syntax in bloodgate.json or run `bloodgate init --dry-run`.")
+        return .None
+    }
+    if cfg.skip_dirs.len() == 0u64 { cfg.skip_dirs = default_skip_dirs() }
+    if p.max_lines_override is .Some(v) { cfg.max_file_lines = v }
+    if p.no_defaults { cfg.defaults = false }
+    .Some(cfg)
+}
+
+priv fn load_baseline_or_emit(p: ParsedArgs, base_path: str) -> Result<Option<Baseline>, ()> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        Result.Ok(load_baseline_if_exists(base_path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            emit_cli_error(p.format, "invalid_baseline: $base_path", "Baseline file is malformed JSON.", "Fix $base_path or run `bloodgate ratchet --update --force`.")
+            Result.Err(())
+        }
+    }
+}
+
+priv fn collect_target_files(p: ParsedArgs, cfg: Config, need_sorted: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    if !p.files_list.is_empty() { return load_files_from_list(p.files_list)? }
+    if !p.changed_ref.is_empty() { return discover_changed_files(p.root, p.changed_ref, cfg)? }
+    discover_files(p.root, cfg, need_sorted, !p.serial)
+}
+
+priv fn active_workers(p: ParsedArgs) -> u64 needs { std.tasks.Tasks } {
+    if p.serial { return 1u64 }
+    match p.workers_override {
+        .Some(w) => if w == 0u64 { 1u64 } else { w }
+        .None => std.tasks.Tasks.width()
+    }
+}
+
+priv fn run_check_report(p: ParsedArgs, cfg: Config, baseline_opt: Option<Baseline>) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let workers = active_workers(p)
+    let t0 = std.sys.Clock.now()
+    let files = collect_target_files(p, cfg, false)?
+    let stats = run_scan(p.root, files, cfg, workers)
+    let t1 = std.sys.Clock.now()
+    let elapsed_ms = (t1 - t0).to_f64() / 1000000.0
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for f in stats.findings {
+        if f.severity == severity_str(.Error) { errors = errors + 1u64 }
+        else if f.severity == severity_str(.Warn) { warnings = warnings + 1u64 }
+    }
+    let empty_ratchets: Vec<RatchetDelta> = []
+    let (ratchets, breaches) = match baseline_opt {
+        .Some(base) => evaluate_ratchets(base, stats.findings)
+        .None => (empty_ratchets, 0u64)
+    }
+    let ok = match baseline_opt {
+        .Some(_) => breaches == 0u64
+        .None => errors == 0u64 && (!p.strict || warnings == 0u64)
+    }
+    Report {
+        ok
+        version: VERSION
+        root: p.root.clone()
+        elapsed_ms
+        files_scanned: stats.files_scanned
+        bytes_scanned: stats.bytes_scanned
+        skipped_binary: stats.skipped_binary
+        skipped_large: stats.skipped_large
+        workers
+        errors
+        warnings
+        ratchet_breaches: breaches
+        ratchets
+        findings: stats.findings
+    }
+}
+
+@derive(std.Json)
+priv struct DoctorReport {
+    ok: bool
+    version: str
+    root: str
+    root_exists: bool
+    config_path: str
+    config_exists: bool
+    baseline_path: str
+    baseline_exists: bool
+    workers_available: u64
+    network_access: str
+}
+
+priv fn cmd_doctor(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let cfg_path = if p.config_path.is_empty() { std.path.join(p.root, "bloodgate.json") } else { p.config_path.clone() }
+    let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
+    let root_ok = try { std.sys.Fs.exists(p.root)? } catch { std.sys.IoError { .. } => false }
+    let cfg_ok = try { std.sys.Fs.exists(cfg_path)? } catch { std.sys.IoError { .. } => false }
+    let base_ok = try { std.sys.Fs.exists(base_path)? } catch { std.sys.IoError { .. } => false }
+    let doc = DoctorReport {
+        ok: root_ok
+        version: VERSION
+        root: p.root.clone()
+        root_exists: root_ok
+        config_path: cfg_path
+        config_exists: cfg_ok
+        baseline_path: base_path
+        baseline_exists: base_ok
+        workers_available: std.tasks.Tasks.width()
+        network_access: "disabled_at_compile_time"
+    }
+    let out = if p.format == .Json {
+        "${std.json.encode(doc)}\n"
+    } else {
+        "bloodgate doctor (${VERSION})\n  root: ${doc.root} (exists=${doc.root_exists})\n  config: ${doc.config_path} (exists=${doc.config_exists})\n  baseline: ${doc.baseline_path} (exists=${doc.baseline_exists})\n  workers: ${doc.workers_available}\n  network: ${doc.network_access}\n"
+    }
+    write_stdout(out)
+    if root_ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_init(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = if p.config_path.is_empty() { std.path.join(p.root, "bloodgate.json") } else { p.config_path.clone() }
+    let content = starter_config_json()
+    if p.dry_run { write_stdout(content); return 0u8 }
+    let exists = try { std.sys.Fs.exists(cfg_path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        emit_cli_error(p.format, "config_already_exists: $cfg_path", "Refusing to overwrite an existing bloodgate.json.", "Pass --dry-run to preview or remove $cfg_path first.")
+        return 2u8
+    }
+    let written = try { std.sys.write_text(cfg_path, content)?; true } catch { std.sys.IoError { .. } => false }
+    if !written {
+        emit_cli_error(p.format, "write_failed: $cfg_path", "Could not write starter config file.", "Check directory permissions for ${p.root}.")
+        return 2u8
+    }
+    write_stdout("Wrote $cfg_path\n")
+    0u8
+}
+
+priv fn write_updated_baseline(p: ParsedArgs, base_path: str, existing: Baseline, rep: Report) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (next_base, changed) = build_next_baseline(existing, rep.findings, p.force)
+    let raw = std.json.encode(next_base)
+    let pretty = try { "${std.json.format_pretty(raw)?}\n" } catch { std.json.Bad { .. } => "${raw}\n" }
+    if p.dry_run { write_stdout(pretty); return 0u8 }
+    let ok_write = try { std.sys.write_text(base_path, pretty)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok_write {
+        emit_cli_error(p.format, "write_failed: $base_path", "Could not write baseline file.", "Check write permissions.")
+        return 2u8
+    }
+    let note = if p.format == .Json { pretty } else { "Updated $base_path ($changed rule ceiling(s) changed)\n" }
+    write_stdout(note)
+    if rep.ratchet_breaches > 0u64 && !p.force { 1u8 } else { 0u8 }
+}
+
+priv fn cmd_ratchet(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
+    let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
+    let .Ok(base_opt) = load_baseline_or_emit(p, base_path) else { return 2u8 }
+    let existing = base_opt ?? Baseline {}
+    let rep = try {
+        run_check_report(p, cfg, .Some(existing.clone()))?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            emit_cli_error(p.format, "scan_failed", "Could not enumerate target files.", "Verify the target path and git ref.")
+            return 2u8
+        }
+    }
+    if p.update { return write_updated_baseline(p, base_path, existing, rep) }
+    let out_str = if p.format == .Json { "${std.json.encode(rep)}\n" } else { format_text_report(rep) }
+    write_stdout(out_str)
+    if rep.ratchet_breaches == 0u64 { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_check(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
+    let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
+    let .Ok(baseline_opt) = load_baseline_or_emit(p, base_path) else { return 2u8 }
+    let rep = try {
+        run_check_report(p, cfg, baseline_opt)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            emit_cli_error(p.format, "scan_failed", "Could not read files or run git diff.", "Check the directory path, --files path, or --changed git ref.")
+            return 2u8
+        }
+    }
+    let out_str = match p.format {
+        .Json => "${std.json.encode(rep)}\n"
+        .Sarif => format_sarif_report(rep)
+        .Text => format_text_report(rep)
+    }
+    write_stdout(out_str)
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+@derive(std.Json)
+priv struct QueueStatusReport {
+    ok: bool
+    queue_path: str
+    pending: u64
+    passed: u64
+    failed: u64
+    cached_hits: u64
+    receipts: Vec<QueueReceipt>
+}
+
+priv fn cmd_queue_status(p: ParsedArgs, qpath: str, store: QueueStore) -> u8 needs { std.sys.Stdio } {
+    let pending: u64 = 0
+    for it in store.items {
+        if it.state == queue_state_str(.Pending) { pending = pending + 1u64 }
+    }
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let cached_hits: u64 = 0
+    for r in store.receipts {
+        if r.passed { passed = passed + 1u64 } else { failed = failed + 1u64 }
+        if r.cached { cached_hits = cached_hits + 1u64 }
+    }
+    let st = QueueStatusReport { ok: true, queue_path: qpath.clone(), pending, passed, failed, cached_hits, receipts: store.receipts.clone() }
+    let out = if p.format == .Json {
+        "${std.json.encode(st)}\n"
+    } else {
+        "bloodgate queue (${st.queue_path}): pending=${st.pending} passed=${st.passed} failed=${st.failed} cached_hits=${st.cached_hits}\n"
+    }
+    write_stdout(out)
+    0u8
+}
+
+priv fn cmd_queue_enqueue(p: ParsedArgs, qpath: str, cfg: Config, mut store: QueueStore) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let files = try {
+        collect_target_files(p, cfg, false)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            emit_cli_error(p.format, "scan_failed", "Could not enumerate files for queue hash.", "Verify the target path.")
+            return 2u8
+        }
+    }
+    let branch = if p.branch_name.is_empty() { git_branch_name(p.root) } else { p.branch_name.clone() }
+    let fork = if p.fork_sha.is_empty() { git_head_sha(p.root) } else { p.fork_sha.clone() }
+    let tree_hash = compute_tree_hash(p.root, fork, files, active_workers(p))
+    let item = QueueItem {
+        id: "q_${tree_hash[0..10]}"
+        branch
+        fork_sha: fork
+        tree_hash
+        gate_cmd: p.gate_cmd.clone()
+        state: queue_state_str(.Pending)
+        created_ns: std.sys.Clock.now()
+    }
+    if !p.dry_run {
+        store.items.push(item.clone())
+        let saved = try { save_queue_store(qpath, store)?; true } catch { std.sys.IoError { .. } => false }
+        if !saved {
+            emit_cli_error(p.format, "queue_write_failed: $qpath", "Could not save queue store.", "Check write permissions.")
+            return 2u8
+        }
+    }
+    let out = if p.format == .Json {
+        "${std.json.encode(item)}\n"
+    } else {
+        "enqueued ${item.id} branch=${item.branch} fork=${item.fork_sha} hash=${item.tree_hash[0..12]}\n"
+    }
+    write_stdout(out)
+    0u8
+}
+
+priv fn process_one_queue_item(p: ParsedArgs, cfg: Config, baseline_opt: Option<Baseline>, receipts: [QueueReceipt], it: QueueItem) -> QueueReceipt needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    if find_cached_receipt(receipts, it.tree_hash, it.gate_cmd).is_some() {
+        return QueueReceipt {
+            id: it.id.clone()
+            branch: it.branch.clone()
+            tree_hash: it.tree_hash.clone()
+            gate_cmd: it.gate_cmd.clone()
+            passed: true
+            cached: true
+            elapsed_ms: 0.1
+            detail: "reused verified fork-point receipt"
+        }
+    }
+    let rep_ok = try {
+        let r = run_check_report(p, cfg, baseline_opt)?
+        r.ok
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => false
+    }
+    let (cmd_ok, cmd_detail) = if !rep_ok {
+        (false, "bloodgate check failed")
+    } else if p.dry_run {
+        (true, "dry-run skipped shell command")
+    } else {
+        run_shell_gate(p.root, it.gate_cmd)
+    }
+    let t1 = std.sys.Clock.now()
+    QueueReceipt {
+        id: it.id.clone()
+        branch: it.branch.clone()
+        tree_hash: it.tree_hash.clone()
+        gate_cmd: it.gate_cmd.clone()
+        passed: rep_ok && cmd_ok
+        cached: false
+        elapsed_ms: (t1 - t0).to_f64() / 1000000.0
+        detail: cmd_detail
+    }
+}
+
+priv fn format_queue_run(fmt: OutputFormat, processed: Vec<QueueReceipt>) -> str {
+    if fmt == .Json { return "${std.json.encode(processed)}\n" }
+    if processed.len() == 0u64 { return "bloodgate queue: 0 pending items\n" }
+    let b = std.bytes.Bytes.with_capacity(512)
+    for r in processed {
+        let tag = if !r.passed { "FAIL" } else if r.cached { "CACHED" } else { "PASS" }
+        b.push_str("$tag  ${r.id}  branch=${r.branch}  ${r.elapsed_ms}ms  (${r.detail})\n")
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn cmd_queue_run(p: ParsedArgs, qpath: str, cfg: Config, mut store: QueueStore) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
+    let baseline_opt: Option<Baseline> = try { load_baseline_if_exists(base_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None }
+    let any_failed = false
+    let processed: Vec<QueueReceipt> = []
+    for idx in 0..store.items.len() {
+        let it = store.items[idx].clone()
+        if it.state != queue_state_str(.Pending) { continue }
+        let receipt = process_one_queue_item(p, cfg.clone(), baseline_opt.clone(), store.receipts, it)
+        if !receipt.passed { any_failed = true }
+        let next_state = if receipt.passed { QueueItemState.Passed } else { QueueItemState.Failed }
+        store.items[idx].state = queue_state_str(next_state)
+        store.receipts.push(receipt.clone())
+        processed.push(move receipt)
+    }
+    if !p.dry_run {
+        let _ = try { save_queue_store(qpath, store)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    write_stdout(format_queue_run(p.format, processed))
+    if any_failed { 1u8 } else { 0u8 }
+}
+
+priv fn cmd_queue(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let qpath = if p.queue_path.is_empty() { std.path.join(p.root, ".bloodgate-queue.json") } else { p.queue_path.clone() }
+    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
+    let store = try {
+        load_queue_store(qpath)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            emit_cli_error(p.format, "invalid_queue: $qpath", "Queue store is unreadable or malformed JSON.", "Repair or remove $qpath.")
+            return 2u8
+        }
+    }
+    match p.queue_action {
+        .Status => cmd_queue_status(p, qpath, store)
+        .Enqueue => cmd_queue_enqueue(p, qpath, cfg, mut store)
+        .Run => cmd_queue_run(p, qpath, cfg, mut store)
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = parse_args(std.os.args())
+        if !p.error_msg.is_empty() {
+            emit_cli_error(p.format, p.error_msg, "Invalid command-line usage.", "Run `bloodgate --help` to see valid commands and flags.")
+            std.sys.Process.exit(2u8)
+        }
+        let code = match p.cmd {
+            .Help => { write_stdout(help_text()); 0u8 }
+            .Version => { write_stdout("bloodgate ${VERSION}\n"); 0u8 }
+            .Doctor => cmd_doctor(p)
+            .Init => cmd_init(p)
+            .Ratchet => cmd_ratchet(p)
+            .Queue => cmd_queue(p)
+            .Check => cmd_check(p)
+        }
+        if code != 0u8 { std.sys.Process.exit(code) }
+    }
+}

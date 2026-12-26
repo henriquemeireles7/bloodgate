@@ -1,0 +1,101 @@
+namespace bloodgate
+
+pub fn count_by_rule(findings: [Finding]) -> Map<str, u64> {
+    let counts: Map<str, u64> = Map.new()
+    for f in findings {
+        let prev = counts.lookup(f.rule) ?? 0u64
+        counts.insert(f.rule.clone(), prev + 1u64)
+    }
+    counts
+}
+
+pub fn evaluate_ratchets(baseline: Baseline, findings: [Finding]) -> (Vec<RatchetDelta>, u64) {
+    let counts = count_by_rule(findings)
+    let out: Vec<RatchetDelta> = []
+    let breaches: u64 = 0
+    for entry in baseline.rules {
+        let cur = counts.lookup(entry.rule) ?? 0u64
+        let delta = cur.to_i64() - entry.count.to_i64()
+        let state = if cur > entry.count {
+            breaches = breaches + 1u64
+            RatchetState.Breached
+        } else if cur < entry.count {
+            RatchetState.CanTighten
+        } else {
+            RatchetState.Ok
+        }
+        let status = ratchet_state_str(state)
+        let fix = match state {
+            .Breached => "Remove ${cur - entry.count} finding(s) for ${entry.rule} to stay at or below baseline ${entry.count}."
+            .CanTighten => "Run `bloodgate ratchet --update` to lock baseline down from ${entry.count} to $cur."
+            .Ok => "No action needed."
+        }
+        out.push(RatchetDelta {
+            rule: entry.rule.clone()
+            baseline: entry.count
+            current: cur
+            delta
+            status
+            fix
+        })
+    }
+    (out, breaches)
+}
+
+// Monotonic update: lowers ceilings when findings dropped; never raises them unless `allow_raise` is true.
+pub fn build_next_baseline(existing: Baseline, findings: [Finding], allow_raise: bool) -> (Baseline, u64) {
+    let counts = count_by_rule(findings)
+    let seen: Set<str> = Set.new()
+    let entries: Vec<BaselineEntry> = []
+    let changed: u64 = 0
+    for old in existing.rules {
+        seen.insert(old.rule.clone())
+        let cur = counts.lookup(old.rule) ?? 0u64
+        let next = if cur < old.count {
+            changed = changed + 1u64
+            cur
+        } else if cur > old.count && allow_raise {
+            changed = changed + 1u64
+            cur
+        } else {
+            old.count
+        }
+        if next > 0u64 {
+            entries.push(BaselineEntry { rule: old.rule.clone(), count: next })
+        } else if old.count > 0u64 {
+            // Keep zeroed entry removed so baseline shrinks cleanly
+        }
+    }
+    if existing.rules.len() == 0u64 || allow_raise {
+        let keys: Vec<str> = []
+        for k in counts.keys_view() {
+            if !seen.contains(k) { keys.push(k.clone()) }
+        }
+        keys.sort()
+        for k in move keys {
+            let cur = counts.lookup(k) ?? 0u64
+            if cur > 0u64 {
+                entries.push(BaselineEntry { rule: move k, count: cur })
+                changed = changed + 1u64
+            }
+        }
+    }
+    entries.sort_by { (a: BaselineEntry, b: BaselineEntry) -> std.Ordering => std.bytes.cmp(a.rule, b.rule) }
+    (Baseline { version: 1, rules: entries }, changed)
+}
+
+pub fn load_baseline_if_exists(path: str) -> Option<Baseline> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let exists = std.sys.Fs.exists(path)?
+    if !exists { return .None }
+    let text = std.sys.Fs.read_text(path)?
+    let parsed = std.json.decode<Baseline>(text)?
+    .Some(parsed)
+}
+
+pub fn load_config_if_exists(path: str) -> Option<Config> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let exists = std.sys.Fs.exists(path)?
+    if !exists { return .None }
+    let text = std.sys.Fs.read_text(path)?
+    let parsed = std.json.decode<Config>(text)?
+    .Some(parsed)
+}

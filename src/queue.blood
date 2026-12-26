@@ -1,0 +1,193 @@
+namespace bloodgate
+
+@derive(std.Json, Eq, Show)
+pub struct QueueItem {
+    pub id: str
+    pub branch: str
+    pub fork_sha: str
+    pub tree_hash: str
+    pub gate_cmd: str
+    pub state: str
+    pub created_ns: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QueueReceipt {
+    pub id: str
+    pub branch: str
+    pub tree_hash: str
+    pub gate_cmd: str
+    pub passed: bool
+    pub cached: bool
+    pub elapsed_ms: f64
+    pub detail: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QueueStore {
+    pub version: u64 = 1
+    pub items: Vec<QueueItem> = []
+    pub receipts: Vec<QueueReceipt> = []
+}
+
+priv fn hex_char(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for b in digest {
+        out.push_byte(hex_char((b >> 4u8) & 15u8))
+        out.push_byte(hex_char(b & 15u8))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv struct HashedEntry {
+    rel: str
+    digest: str
+}
+
+priv fn hash_worker(root_slash: str, files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<HashedEntry> needs { std.sys.Fs } {
+    let out: Vec<HashedEntry> = []
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let total = files.len()
+    let batch: u64 = 64
+    loop {
+        let start = next_idx.fetch_add(batch, std.sync.Ordering.Relaxed)
+        if start >= total { break }
+        let end = if start + batch > total { total } else { start + batch }
+        for idx in start..end {
+            let rel = files[idx]
+            let full = "${root_slash}${rel}"
+            buf.clear()
+            let ok = try {
+                std.sys.Fs.read_into(full, mut buf)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if ok {
+                out.push(HashedEntry { rel: rel.clone(), digest: sha256_hex(buf.view_of()) })
+            }
+        }
+    }
+    out
+}
+
+// Compute a deterministic content hash over relative paths + file contents (keyed to fork point) in parallel.
+pub fn compute_tree_hash(root: str, fork_sha: str, files: [str], workers: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    let w = if workers <= 1u64 || files.len() < 64u64 { 1u64 } else { workers }
+    let entries: Vec<HashedEntry> = if w == 1u64 {
+        let one: Vec<HashedEntry> = []
+        let buf = std.bytes.Bytes.with_capacity(65536)
+        for rel in files {
+            let full = "${root_slash}${rel}"
+            buf.clear()
+            let ok = try { std.sys.Fs.read_into(full, mut buf)?; true } catch { std.sys.IoError { .. } => false }
+            if ok { one.push(HashedEntry { rel: rel.clone(), digest: sha256_hex(buf.view_of()) }) }
+        }
+        one
+    } else {
+        let next_idx = std.sync.Atomic.new(0u64)
+        let merged: Vec<HashedEntry> = []
+        scope {
+            let tasks: Vec<std.tasks.Task<Vec<HashedEntry>, std.tasks.NoError>> = []
+            for _wi in 0..w {
+                tasks.push(fork { hash_worker(root_slash, files, next_idx) })
+            }
+            for t in move tasks {
+                let part = std.tasks.Task.join_ok(move t)
+                for e in move part { merged.push(move e) }
+            }
+        }
+        merged
+    }
+    entries.sort_by { (a: HashedEntry, b: HashedEntry) -> std.Ordering => std.bytes.cmp(a.rel, b.rel) }
+    let acc = std.bytes.Bytes.with_capacity(entries.len() * 80u64 + 64u64)
+    acc.push_str("v1\0fork:")
+    acc.push_str(fork_sha)
+    acc.push_byte(0u8)
+    for e in entries {
+        acc.push_str(e.rel)
+        acc.push_byte(58u8)
+        acc.push_str(e.digest)
+        acc.push_byte(10u8)
+    }
+    sha256_hex(acc.view_of())
+}
+
+pub fn find_cached_receipt(receipts: [QueueReceipt], tree_hash: str, gate_cmd: str) -> Option<QueueReceipt> {
+    let i = receipts.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let r = receipts[i]
+        if r.passed && r.tree_hash == tree_hash && r.gate_cmd == gate_cmd {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+pub fn load_queue_store(path: str) -> QueueStore needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let exists = std.sys.Fs.exists(path)?
+    if !exists { return QueueStore {} }
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<QueueStore>(text)?
+}
+
+pub fn save_queue_store(path: str, store: QueueStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(parent)?
+    let raw = std.json.encode(store)
+    let pretty = try { "${std.json.format_pretty(raw)?}\n" } catch { std.json.Bad { .. } => "${raw}\n" }
+    let tmp = "${path}.tmp"
+    std.sys.write_text(tmp, pretty)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+pub fn git_head_sha(root: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["rev-parse", "--short=12", "HEAD"]
+    cmd.cwd = root.clone()
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        let s = out.stdout.trim()
+        if s.is_empty() { "unknown" } else { s }
+    } catch {
+        std.sys.IoError { .. } => "unknown"
+    }
+}
+
+pub fn git_branch_name(root: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["rev-parse", "--abbrev-ref", "HEAD"]
+    cmd.cwd = root.clone()
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        let s = out.stdout.trim()
+        if s.is_empty() { "detached" } else { s }
+    } catch {
+        std.sys.IoError { .. } => "detached"
+    }
+}
+
+pub fn run_shell_gate(root: str, gate_cmd: str) -> (bool, str) needs { std.sys.Process } {
+    if gate_cmd.is_empty() { return (true, "bloodgate-check-only") }
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", gate_cmd.clone()]
+    cmd.cwd = root.clone()
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        let ok = match res.status {
+            .Code(c) => c == 0
+            _ => false
+        }
+        let detail = if ok { "gate command exited 0" } else { "gate command failed" }
+        (ok, detail)
+    } catch {
+        std.sys.IoError { .. } => (false, "could not spawn gate command")
+    }
+}

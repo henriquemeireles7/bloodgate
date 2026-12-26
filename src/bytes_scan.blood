@@ -1,0 +1,316 @@
+namespace bloodgate
+
+pub fn to_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+pub fn is_word_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+pub fn is_lower_alpha(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+pub fn is_upper_alpha(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+pub fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn is_alnum(b: u8) -> bool {
+    is_upper_alpha(b) || is_lower_alpha(b) || is_digit(b)
+}
+
+pub fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn starts_at(buf: [u8], pos: u64, needle: [u8]) -> bool {
+    let n = needle.len()
+    if pos + n > buf.len() { return false }
+    for i in 0..n {
+        if buf[pos + i] != needle[i] { return false }
+    }
+    true
+}
+
+pub fn starts_at_ci(buf: [u8], pos: u64, needle: [u8]) -> bool {
+    let n = needle.len()
+    if pos + n > buf.len() { return false }
+    for i in 0..n {
+        if to_lower(buf[pos + i]) != to_lower(needle[i]) { return false }
+    }
+    true
+}
+
+pub fn contains_bytes(buf: [u8], needle: [u8], ci: bool) -> bool {
+    let m = needle.len()
+    let n = buf.len()
+    if m == 0u64 || m > n { return false }
+    if !ci {
+        return std.bytes.find(buf, 0, n, needle) < n
+    }
+    let f0 = to_lower(needle[0])
+    let f0_up = if f0 >= 97u8 && f0 <= 122u8 { f0 - 32u8 } else { f0 }
+    let limit = n - m
+    let i: u64 = 0
+    while i <= limit {
+        let c = buf[i]
+        if c == f0 || c == f0_up {
+            if starts_at_ci(buf, i, needle) { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// Check first 8 KiB for NUL bytes (fast binary detector).
+pub fn looks_binary(data: [u8]) -> bool {
+    let probe = if data.len() > 8192u64 { 8192u64 } else { data.len() }
+    std.bytes.find_byte(data, 0, probe, 0u8) < probe
+}
+
+pub fn has_js_ext(path: str) -> bool {
+    path.ends_with(".ts")
+        || path.ends_with(".tsx")
+        || path.ends_with(".js")
+        || path.ends_with(".jsx")
+        || path.ends_with(".mjs")
+        || path.ends_with(".cjs")
+}
+
+pub fn is_code_ext(path: str) -> bool {
+    let b: [u8] = path
+    let n = b.len()
+    let dot = last_dot(b)
+    if dot >= n { return false }
+    let ext = b[dot..n]
+    let elen = ext.len()
+    if elen == 3u64 {
+        return eq_bytes(ext, b".ts")
+            || eq_bytes(ext, b".js")
+            || eq_bytes(ext, b".py")
+            || eq_bytes(ext, b".sh")
+            || eq_bytes(ext, b".rs")
+            || eq_bytes(ext, b".go")
+            || eq_bytes(ext, b".rb")
+            || eq_bytes(ext, b".kt")
+    }
+    if elen == 4u64 {
+        return eq_bytes(ext, b".tsx")
+            || eq_bytes(ext, b".jsx")
+            || eq_bytes(ext, b".mjs")
+            || eq_bytes(ext, b".cjs")
+            || eq_bytes(ext, b".css")
+            || eq_bytes(ext, b".sql")
+            || eq_bytes(ext, b".yml")
+    }
+    if elen == 5u64 {
+        return eq_bytes(ext, b".json")
+            || eq_bytes(ext, b".html")
+            || eq_bytes(ext, b".yaml")
+            || eq_bytes(ext, b".toml")
+            || eq_bytes(ext, b".java")
+    }
+    if elen == 6u64 {
+        return eq_bytes(ext, b".swift") || eq_bytes(ext, b".blood")
+    }
+    false
+}
+
+priv fn is_test_dir_seg(seg: [u8]) -> bool {
+    eq_bytes(seg, b"test")
+        || eq_bytes(seg, b"tests")
+        || eq_bytes(seg, b"__tests__")
+        || eq_bytes(seg, b"fixture")
+        || eq_bytes(seg, b"fixtures")
+        || eq_bytes(seg, b"cases")
+}
+
+priv fn is_test_basename(seg: [u8]) -> bool {
+    if seg.len() > 5u64 && starts_at(seg, 0, b"test_") {
+        return true
+    }
+    let dot = last_dot(seg)
+    if dot >= seg.len() || dot + 1u64 >= seg.len() {
+        return false
+    }
+    for m in (dot + 1u64)..seg.len() {
+        if !is_lower_alpha(seg[m]) { return false }
+    }
+    let has_test = dot >= 5u64 && starts_at(seg, dot - 5u64, b".test")
+    let has_spec = dot >= 5u64 && starts_at(seg, dot - 5u64, b".spec")
+    let has_blood = dot >= 6u64 && starts_at(seg, dot - 6u64, b"_tests")
+    has_test || has_spec || has_blood
+}
+
+pub fn last_dot(name: [u8]) -> u64 {
+    let k = name.len()
+    while k > 0u64 {
+        k = k - 1u64
+        if name[k] == 46u8 { return k }
+    }
+    name.len()
+}
+
+pub fn basename_start(b: [u8]) -> u64 {
+    let seg_start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == 47u8 { seg_start = i + 1u64 }
+    }
+    seg_start
+}
+
+pub fn is_test_path(path: str) -> bool {
+    let b: [u8] = path
+    let n = b.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || b[i] == 47u8 {
+            let seg = b[seg_start..i]
+            if is_test_dir_seg(seg) { return true }
+            if i == n && is_test_basename(seg) { return true }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn is_junk_drawer(path: str) -> bool {
+    let b: [u8] = path
+    let name = b[basename_start(b)..b.len()]
+    let dot = last_dot(name)
+    if dot >= name.len() { return false }
+    let stem = name[0..dot]
+    let ext = name[dot..name.len()]
+    let stem_ok = eq_bytes(stem, b"util")
+        || eq_bytes(stem, b"utils")
+        || eq_bytes(stem, b"helper")
+        || eq_bytes(stem, b"helpers")
+        || eq_bytes(stem, b"misc")
+        || eq_bytes(stem, b"common")
+        || eq_bytes(stem, b"stuff")
+    if !stem_ok { return false }
+    eq_bytes(ext, b".py")
+        || eq_bytes(ext, b".js")
+        || eq_bytes(ext, b".ts")
+        || eq_bytes(ext, b".mjs")
+        || eq_bytes(ext, b".tsx")
+        || eq_bytes(ext, b".go")
+        || eq_bytes(ext, b".rs")
+}
+
+pub fn matches_any_prefix(path: str, prefixes: [str]) -> bool {
+    if prefixes.len() == 0u64 { return true }
+    for p in prefixes {
+        if path == p || path.starts_with(p) { return true }
+    }
+    false
+}
+
+pub fn excluded_by_prefix(path: str, prefixes: [str]) -> bool {
+    for p in prefixes {
+        if path == p || path.starts_with(p) { return true }
+    }
+    false
+}
+
+pub fn matches_any_ext(path: str, exts: [str]) -> bool {
+    if exts.len() == 0u64 { return true }
+    for e in exts {
+        if path.ends_with(e) { return true }
+    }
+    false
+}
+
+// Returns byte width of an exotic line break at `data[i]`, or 0 if not a break.
+pub fn line_break_width(data: [u8], i: u64) -> u64 {
+    let n = data.len()
+    let b = data[i]
+    if b == 10u8 { return 1u64 }
+    if b == 13u8 {
+        if i + 1u64 < n && data[i + 1u64] == 10u8 { return 2u64 }
+        return 1u64
+    }
+    if b == 11u8 || b == 12u8 || (b >= 28u8 && b <= 30u8) { return 1u64 }
+    if b == 0xC2u8 && i + 1u64 < n && data[i + 1u64] == 0x85u8 { return 2u64 }
+    if b == 0xE2u8 && i + 2u64 < n && data[i + 1u64] == 0x80u8 && (data[i + 2u64] == 0xA8u8 || data[i + 2u64] == 0xA9u8) {
+        return 3u64
+    }
+    0u64
+}
+
+pub fn next_line_span(data: [u8], at: u64) -> (u64, u64) {
+    let n = data.len()
+    let i = at
+    while i < n {
+        let b = data[i]
+        if b == 10u8 { return (i, i + 1u64) }
+        if b < 32u8 || b >= 0xC2u8 {
+            let w = line_break_width(data, i)
+            if w > 0u64 { return (i, i + w) }
+        }
+        i = i + 1u64
+    }
+    (n, n)
+}
+
+// Fast exact line counter: uses AVX2 SIMD find_byte(10) on ordinary LF-only files,
+// falling back to full exotic-break scanning only when \r or non-ASCII/control breaks appear.
+pub fn count_lines_only(data: [u8]) -> u64 {
+    let n = data.len()
+    if n == 0u64 { return 0u64 }
+    let has_cr = std.bytes.find_byte(data, 0, n, 13u8) < n
+    let has_vt = std.bytes.find_byte(data, 0, n, 11u8) < n
+    let has_ff = std.bytes.find_byte(data, 0, n, 12u8) < n
+    let has_c2 = std.bytes.find_byte(data, 0, n, 0xC2u8) < n
+    let has_e2 = std.bytes.find_byte(data, 0, n, 0xE2u8) < n
+    if !has_cr && !has_vt && !has_ff && !has_c2 && !has_e2 {
+        let lines: u64 = 0
+        let pos: u64 = 0
+        while pos < n {
+            let nl = std.bytes.find_byte(data, pos, n, 10u8)
+            lines = lines + 1u64
+            if nl == n { break }
+            pos = nl + 1u64
+        }
+        return lines
+    }
+    let lines: u64 = 0
+    let last_ended: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = data[i]
+        if b == 10u8 {
+            lines = lines + 1u64
+            i = i + 1u64
+            last_ended = i
+        } else if b < 32u8 || b >= 0xC2u8 {
+            let w = line_break_width(data, i)
+            if w > 0u64 {
+                lines = lines + 1u64
+                i = i + w
+                last_ended = i
+            } else {
+                i = i + 1u64
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    if last_ended < n { lines = lines + 1u64 }
+    lines
+}

@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "max_file_lines": 800,
+  "max_file_bytes": 4194304,
+  "defaults": true,
+  "skip_dirs": [
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+    "target",
+    "vendor",
+    "__pycache__",
+    "DerivedData"
+  ],
+  "rules": [
+    {
+      "id": "arch/no-internal-in-public",
+      "kind": "arch",
+      "severity": "error",
+      "any_of": ["../internal/", "packages/private/"],
+      "unless": [],
+      "case_insensitive": false,
+      "escape": true,
+      "tests": "skip",
+      "include_prefixes": ["src/", "apps/"],
+      "exclude_prefixes": [],
+      "extensions": [".ts", ".tsx", ".js", ".jsx"],
+      "violation": "public module imports private internal layer",
+      "why": "Cross-layer imports couple public code to private internals.",
+      "fix": "Import from the public shared package entrypoint instead."
+    },
+    {
+      "id": "policy/no-legacy-board-writes",
+      "kind": "pattern",
+      "severity": "error",
+      "any_of": ["tools/legacy-board.ts"],
+      "unless": ["legacy-migration-ok"],
+      "case_insensitive": false,
+      "escape": true,
+      "tests": "skip",
+      "include_prefixes": ["src/", "tools/"],
+      "exclude_prefixes": [],
+      "extensions": [".ts", ".tsx", ".md"],
+      "violation": "references retired legacy board script",
+      "why": "All tasks must use the unified work board.",
+      "fix": "Replace with the unified work CLI."
+    }
+  ]
+}

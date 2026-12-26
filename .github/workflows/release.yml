@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            asset: bloodgate-linux-x86_64.tar.gz
+            cc: clang-18
+          - os: macos-15
+            asset: bloodgate-macos-arm64.tar.gz
+            cc: clang
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18
+
+      - name: Install pinned Blood 0.0.23
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build and archive
+        env:
+          BLOOD_CC: ${{ matrix.cc }}
+        run: |
+          blood check
+          blood test
+          mkdir -p dist
+          blood build -o dist/bloodgate
+          ./dist/bloodgate version
+          tar -czf "${{ matrix.asset }}" -C dist bloodgate
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+          else
+            shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: |
+            ${{ matrix.asset }}
+            ${{ matrix.asset }}.sha256
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd artifacts
+          cat *.sha256 > SHA256SUMS
+          gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --generate-notes *.tar.gz SHA256SUMS || \
+          gh release upload "${{ github.ref_name }}" --clobber *.tar.gz SHA256SUMS

@@ -1,0 +1,211 @@
+namespace bloodgate
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_MAX_FILE_LINES: u64 = 800
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 4194304
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Severity {
+    Error
+    Warn
+    Info
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Text
+    Json
+    Sarif
+}
+
+@derive(Copy, Eq, Show)
+pub enum TestScope {
+    Skip
+    Only
+    All
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandKind {
+    Check
+    Ratchet
+    Queue
+    Init
+    Doctor
+    Version
+    Help
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueueAction {
+    Status
+    Enqueue
+    Run
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueueItemState {
+    Pending
+    Passed
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum RatchetState {
+    Ok
+    CanTighten
+    Breached
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Finding {
+    pub rule: str
+    pub file: str
+    pub line: u64
+    pub severity: str
+    pub violation: str
+    pub why: str
+    pub fix: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CustomRule {
+    pub id: str
+    pub kind: str = "pattern"
+    pub severity: str = "error"
+    pub any_of: Vec<str> = []
+    pub unless: Vec<str> = []
+    pub case_insensitive: bool = false
+    pub escape: bool = true
+    pub tests: str = "skip"
+    pub include_prefixes: Vec<str> = []
+    pub exclude_prefixes: Vec<str> = []
+    pub extensions: Vec<str> = []
+    pub violation: str = ""
+    pub why: str = ""
+    pub fix: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Config {
+    pub version: u64 = 1
+    pub max_file_lines: u64 = 800
+    pub max_file_bytes: u64 = 4194304
+    pub defaults: bool = true
+    pub skip_dirs: Vec<str> = []
+    pub rules: Vec<CustomRule> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BaselineEntry {
+    pub rule: str
+    pub count: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Baseline {
+    pub version: u64 = 1
+    pub rules: Vec<BaselineEntry> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RatchetDelta {
+    pub rule: str
+    pub baseline: u64
+    pub current: u64
+    pub delta: i64
+    pub status: str
+    pub fix: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Report {
+    pub ok: bool
+    pub version: str
+    pub root: str
+    pub elapsed_ms: f64
+    pub files_scanned: u64
+    pub bytes_scanned: u64
+    pub skipped_binary: u64
+    pub skipped_large: u64
+    pub workers: u64
+    pub errors: u64
+    pub warnings: u64
+    pub ratchet_breaches: u64
+    pub ratchets: Vec<RatchetDelta>
+    pub findings: Vec<Finding>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CliError {
+    pub ok: bool = false
+    pub violation: str
+    pub why: str
+    pub fix: str
+}
+
+pub struct ScanStats {
+    pub files_scanned: u64 = 0
+    pub bytes_scanned: u64 = 0
+    pub skipped_binary: u64 = 0
+    pub skipped_large: u64 = 0
+    pub findings: Vec<Finding> = []
+}
+
+pub fn default_skip_dirs() -> Vec<str> {
+    [
+        ".git",
+        "node_modules",
+        "dist",
+        "build",
+        ".next",
+        ".turbo",
+        "target",
+        "vendor",
+        "__pycache__",
+        "DerivedData",
+        ".blood",
+        ".cache",
+    ]
+}
+
+pub fn default_config() -> Config {
+    Config {
+        version: 1
+        max_file_lines: DEFAULT_MAX_FILE_LINES
+        max_file_bytes: DEFAULT_MAX_FILE_BYTES
+        defaults: true
+        skip_dirs: default_skip_dirs()
+        rules: []
+    }
+}
+
+pub fn parse_test_scope(s: str) -> TestScope {
+    if s == "only" { return .Only }
+    if s == "all" { return .All }
+    .Skip
+}
+
+pub fn severity_str(s: Severity) -> str {
+    match s {
+        .Error => "error"
+        .Warn => "warn"
+        .Info => "info"
+    }
+}
+
+pub fn ratchet_state_str(s: RatchetState) -> str {
+    match s {
+        .Ok => "ok"
+        .CanTighten => "can_tighten"
+        .Breached => "breached"
+    }
+}
+
+pub fn queue_state_str(s: QueueItemState) -> str {
+    match s {
+        .Pending => "pending"
+        .Passed => "passed"
+        .Failed => "failed"
+    }
+}

@@ -1,0 +1,92 @@
+namespace bloodgate
+
+priv fn scan_one_file(root_slash: str, rel: str, cfg: Config, mut buf: std.bytes.Bytes, mut stats: ScanStats) needs { std.sys.Fs } {
+    let full = "${root_slash}${rel}"
+    buf.clear()
+    let ok = try {
+        std.sys.Fs.read_into(full, mut buf)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok { return }
+    let data = buf.view_of()
+    if cfg.max_file_bytes > 0u64 && data.len() > cfg.max_file_bytes {
+        stats.skipped_large = stats.skipped_large + 1u64
+        return
+    }
+    if looks_binary(data) {
+        stats.skipped_binary = stats.skipped_binary + 1u64
+        return
+    }
+    stats.files_scanned = stats.files_scanned + 1u64
+    stats.bytes_scanned = stats.bytes_scanned + data.len()
+    scan_file_bytes(rel, data, cfg, mut stats.findings)
+}
+
+priv fn scan_serial(root_slash: str, files: [str], cfg: Config) -> ScanStats needs { std.sys.Fs } {
+    let stats = ScanStats {}
+    let buf = std.bytes.Bytes.with_capacity(131072)
+    for idx in 0..files.len() {
+        scan_one_file(root_slash, files[idx], cfg, mut buf, mut stats)
+    }
+    stats
+}
+
+priv fn scan_worker(root_slash: str, files: [str], cfg: Config, next_idx: std.sync.Atomic<u64>) -> ScanStats needs { std.sys.Fs } {
+    let stats = ScanStats {}
+    let buf = std.bytes.Bytes.with_capacity(131072)
+    let total = files.len()
+    let batch: u64 = 32
+    loop {
+        let start = next_idx.fetch_add(batch, std.sync.Ordering.Relaxed)
+        if start >= total { break }
+        let end = if start + batch > total { total } else { start + batch }
+        for idx in start..end {
+            scan_one_file(root_slash, files[idx], cfg, mut buf, mut stats)
+        }
+    }
+    stats
+}
+
+priv fn cmp_finding(a: Finding, b: Finding) -> std.Ordering {
+    let c1 = std.bytes.cmp(a.file, b.file)
+    if c1 != .Equal { return c1 }
+    if a.line < b.line { return .Less }
+    if a.line > b.line { return .Greater }
+    std.bytes.cmp(a.rule, b.rule)
+}
+
+pub fn run_scan(root: str, files: [str], cfg: Config, workers: u64) -> ScanStats needs { std.sys.Fs, std.tasks.Tasks } {
+    let total = files.len()
+    if total == 0u64 { return ScanStats {} }
+    let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    let w = if workers <= 1u64 { 1u64 } else if workers > total { total } else { workers }
+    let merged = if w == 1u64 {
+        scan_serial(root_slash, files, cfg)
+    } else {
+        let next_idx = std.sync.Atomic.new(0u64)
+        let out = ScanStats {}
+        scope {
+            let tasks: Vec<std.tasks.Task<ScanStats, std.tasks.NoError>> = []
+            for _wi in 0..w {
+                tasks.push(fork { scan_worker(root_slash, files, cfg, next_idx) })
+            }
+            for t in move tasks {
+                let part = std.tasks.Task.join_ok(move t)
+                out.files_scanned = out.files_scanned + part.files_scanned
+                out.bytes_scanned = out.bytes_scanned + part.bytes_scanned
+                out.skipped_binary = out.skipped_binary + part.skipped_binary
+                out.skipped_large = out.skipped_large + part.skipped_large
+                for f in move part.findings {
+                    out.findings.push(move f)
+                }
+            }
+        }
+        out
+    }
+    if merged.findings.len() > 1u64 {
+        merged.findings.sort_by { (a: Finding, b: Finding) -> std.Ordering => cmp_finding(a, b) }
+    }
+    merged
+}
