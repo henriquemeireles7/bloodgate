@@ -198,32 +198,78 @@ priv struct ExportCands {
     len: u64
 }
 
+// Bit j set when byte `at + j` is a letter or `_` (an identifier may start there), and when it is
+// any word byte. Bytes past the end read as 0, which is neither.
+priv fn ident_masks(data: [u8], at: u64) -> (u64, u64) {
+    let v = std.simd.u8x32.load_tail(data, at, 0u8)
+    let alpha = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(std.simd.u8x32.to_ascii_lower(v), 97u8, 122u8))
+    let under = std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(95u8))
+    let digit = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 48u8, 57u8))
+    ((alpha | under).to_u64(), (alpha | under | digit).to_u64())
+}
+
+// Hash of the identifier `data[from..to]`, eight bytes at a time. Export names and the identifiers
+// found in files go through this same function, so equal names always meet in the candidate map.
+pub fn ident_hash(data: [u8], from: u64, to: u64) -> u64 {
+    let h: u64 = (to - from).wrapping_mul(11400714819323198485u64)
+    let at = from
+    while at + 8u64 <= to {
+        h = (h ^ std.bytes.load_u64_le(data, at)).wrapping_mul(1099511628211u64)
+        h = h ^ (h >> 32u64)
+        at = at + 8u64
+    }
+    if at < to {
+        let rest = to - at
+        let w: u64 = 0
+        if at + 8u64 <= data.len() {
+            w = std.bytes.load_u64_le(data, at) & ((1u64 << (rest * 8u64)) - 1u64)
+        } else {
+            for k in 0u64..rest { w = w | (data[at + k].to_u64() << (k * 8u64)) }
+        }
+        h = (h ^ w).wrapping_mul(1099511628211u64)
+    }
+    h = (h ^ (h >> 29u64)).wrapping_mul(13787848793156543929u64)
+    h ^ (h >> 32u64)
+}
+
+// First set bit of the 32-bit `mask` at or after `pos`, or 32 when there is none.
+priv fn first_bit_from(mask: u64, pos: u64) -> u64 {
+    let m = mask & (4294967295u64 << pos) & 4294967295u64
+    if m == 0u64 { 32u64 } else { std.u64.trailing_zeros(m) }
+}
+
+priv fn count_ident(data: [u8], from: u64, to: u64, cands: ExportCands, stamp: u32, mut seen: Vec<u32>, mut counts: Vec<u32>) {
+    if to - from < 3u64 { return }
+    let h = ident_hash(data, from, to)
+    let slot = h & 262143u64
+    if (cands.bits[slot >> 6u64] & (1u64 << (slot & 63u64))) == 0u64 { return }
+    if cands.map.lookup(h) is .Some(cid) {
+        let ci = cid.to_u64()
+        if seen[ci] != stamp {
+            seen[ci] = stamp
+            counts[ci] = counts[ci] + 1u32
+        }
+    }
+}
+
+// Each run of word bytes holds one identifier: from its first letter or `_` to the end of the run
+// (so "9abc" reads as "abc"). Masks of 32 bytes at a time jump straight between identifiers.
 priv fn scan_idents_into_counts(data: [u8], cands: ExportCands, stamp: u32, mut seen: Vec<u32>, mut counts: Vec<u32>) {
     let n = data.len()
-    let i: u64 = 0
-    while i < n {
-        let c = data[i]
-        if is_lower_alpha(c) || is_upper_alpha(c) || c == 95u8 {
-            let start = i
-            let h: u64 = (14695981039346656037u64 ^ c.to_u64()).wrapping_mul(1099511628211u64)
-            i = i + 1u64
-            while i < n && is_word_byte(data[i]) {
-                h = (h ^ data[i].to_u64()).wrapping_mul(1099511628211u64)
-                i = i + 1u64
-            }
-            let slot = h & 262143u64
-            if i - start >= 3u64 && (cands.bits[slot >> 6u64] & (1u64 << (slot & 63u64))) != 0u64 {
-                if cands.map.lookup(h) is .Some(cid) {
-                    let ci = cid.to_u64()
-                    if seen[ci] != stamp {
-                        seen[ci] = stamp
-                        counts[ci] = counts[ci] + 1u32
-                    }
-                }
-            }
-        } else {
-            i = i + 1u64
+    let at: u64 = 0
+    let inside = false
+    let start: u64 = 0
+    // One block past the end closes an identifier that runs to the last byte.
+    while at < n || inside {
+        let (starts, word) = ident_masks(data, at)
+        let pos: u64 = 0
+        while pos < 32u64 {
+            pos = first_bit_from(if inside { word ^ 4294967295u64 } else { starts }, pos)
+            if pos == 32u64 { break }
+            if inside { count_ident(data, start, at + pos, cands, stamp, mut seen, mut counts) } else { start = at + pos }
+            inside = !inside
         }
+        at = at + 32u64
     }
 }
 
@@ -268,7 +314,8 @@ priv fn export_pass2_worker(root_slash: str, files: [str], cands: ExportCands, m
 priv fn build_cand_map(decls: [ExportDecl]) -> ExportCands {
     let c = ExportCands { map: Map.new(), bits: [0u64 for _w in 0u64..4096u64], len: 0 }
     for d in decls {
-        let h = fnv1a_64(d.name)
+        let nb: [u8] = d.name
+        let h = ident_hash(nb, 0u64, nb.len())
         if c.map.lookup(h).is_none() {
             c.map.insert(h, c.len.to_u32())
             c.len = c.len + 1u64
@@ -299,7 +346,8 @@ pub fn resolve_unused_exports(root: str, files: [str], decls: [ExportDecl], max_
         }
     }
     for d in decls {
-        let h = fnv1a_64(d.name)
+        let nb: [u8] = d.name
+        let h = ident_hash(nb, 0u64, nb.len())
         let cid = (cands.map.lookup(h) ?? 0u32).to_u64()
         let refs = total_counts[cid].to_u64()
         if refs <= 1u64 {

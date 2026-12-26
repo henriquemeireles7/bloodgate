@@ -297,11 +297,32 @@ test "unused-export scanner flags orphaned exports and keeps referenced exports 
     }
 }
 
+test "identifier scan finds names across 32-byte edges, at the file end and after digits" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/edrepo/src")?
+        std.sys.write_text("/edrepo/src/names.ts", "export const crossEdge = 1\nexport const endsAt32x = 2\nexport const shadow = 3\nexport const eightchr = 4\nexport const sixteenCharsName = 5\nexport const prefixOnly = 6\nexport const tailWord = 7\nexport const tailWord2 = 8\nexport const lonelyName = 9\n")?
+        // 96 bytes: names start at 28, end exactly at 64, follow a digit or a UTF-8 letter, and end the file.
+        std.sys.write_text("/edrepo/src/a.ts", "                            crossEdge                  endsAt32x 9shadow éeightchr sixteenCharsName prefixOnlyMore     tailWord")?
+        std.sys.write_text("/edrepo/src/b.ts", "x = tailWord2")?
+        let cfg = default_config()
+        cfg.defaults = false
+        cfg.unused_exports = true
+        let files: Vec<str> = ["src/names.ts", "src/a.ts", "src/b.ts"]
+        let stats = run_scan("/edrepo", files, cfg, 1u64)
+        let got: Vec<str> = [x.violation.clone() for x in stats.findings]
+        got.sort()
+        assert got.len() == 2u64
+        assert got[0].contains("'lonelyName'")
+        assert got[1].contains("'prefixOnly'")
+    }
+}
+
 test "parallel --deep scan reports the same duplicates and unused exports as one worker" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/parrepo/src")?
         let files: Vec<str> = []
-        for i in 0u64..90u64 {
+        // 60 files keep the VM run (which emulates SIMD lanes one by one) inside its step budget.
+        for i in 0u64..60u64 {
             let g = i % 7u64
             let blk = "export function calc${g}(x: number) {\n  const base = x * ${g}00\n  const rate = base > 500 ? 18 : ${g}\n  const fee = Math.floor(base * rate / 100)\n  const net = base - fee\n  const bonus = net > 1000 ? 25 : ${g}\n  return net + bonus\n}\n"
             let tail = if i % 5u64 == 0u64 { "export const lonely${i} = ${i}\n" } else { "export const used${i} = calc${g}(${i})\n" }
@@ -319,7 +340,7 @@ test "parallel --deep scan reports the same duplicates and unused exports as one
         let b: Vec<str> = ["${x.file}:${x.line}:${x.rule}:${x.violation}" for x in many.findings]
         a.sort()
         b.sort()
-        assert a.len() > 90u64
+        assert a.len() > 60u64
         assert a.len() == b.len()
         for k in 0u64..a.len() { assert a[k] == b[k] }
     }
