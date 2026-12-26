@@ -1,0 +1,201 @@
+namespace bloodgate
+
+// Real-git tests for `gate`, `land` and `ci`: each builds throwaway repos under a temp dir.
+
+priv fn sh_ok(cwd: str, script: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", script.clone()]
+    cmd.cwd = cwd.clone()
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        match res.status {
+            .Code(c) => c == 0
+            _ => false
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn count_lines(path: str) -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    text.lines().len()
+}
+
+priv fn git_init_repo(dir: str) -> bool needs { std.sys.Process } {
+    sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false")
+}
+
+priv fn commit_file(dir: str, rel: str, body: str) -> bool needs { std.sys.Process } {
+    sh_ok(dir, "mkdir -p \"$(dirname '$rel')\" && printf '%s\\n' '$body' > '$rel' && git add -A && git commit -qm 'chore: $rel'")
+}
+
+priv fn step(id: str, cmd: str, inputs: Vec<str>) -> StepConfig {
+    StepConfig { id: id.clone(), cmd: cmd.clone(), inputs: inputs.clone() }
+}
+
+priv fn status_of(rep: GateReport, id: str) -> str {
+    for s in rep.steps {
+        if s.id == id { return s.status.clone() }
+    }
+    ""
+}
+
+test "gate reuses a receipt only while the step's input content is unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-gate-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        let counter = std.test.TempDir.join(tmp, "runs-a")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "a/x.txt", "one")
+        assert commit_file(repo, "b/y.txt", "one")
+        let steps: Vec<StepConfig> = [step("a", "echo run >> '$counter'", ["a/"])]
+        let r1 = run_gate(repo, steps, GateOptions {})
+        assert r1.ok && r1.receipts && status_of(r1, "a") == "pass" && count_lines(counter) == 1u64
+        let r2 = run_gate(repo, steps, GateOptions {})
+        assert r2.ok && status_of(r2, "a") == "cached" && count_lines(counter) == 1u64
+        assert commit_file(repo, "b/y.txt", "two")
+        let r3 = run_gate(repo, steps, GateOptions {})
+        assert status_of(r3, "a") == "cached" && count_lines(counter) == 1u64
+        assert commit_file(repo, "a/x.txt", "two")
+        let r4 = run_gate(repo, steps, GateOptions {})
+        assert status_of(r4, "a") == "pass" && count_lines(counter) == 2u64
+        let r5 = run_gate(repo, steps, GateOptions { use_receipts: false })
+        assert status_of(r5, "a") == "pass" && count_lines(counter) == 3u64
+    }
+}
+
+test "gate blocks dependents of a failed step, runs the rest, and turns receipts off on a dirty tree" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-gate-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        let counter = std.test.TempDir.join(tmp, "runs-ok")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "src/x.txt", "one")
+        let deploy = step("deploy", "true", [])
+        deploy.after = ["build"]
+        let steps: Vec<StepConfig> = [step("build", "echo boom; exit 3", []), deploy, step("lint", "echo run >> '$counter'", [])]
+        let r = run_gate(repo, steps, GateOptions {})
+        assert !r.ok && r.failed == 2u64 && r.ran == 2u64
+        assert status_of(r, "build") == "fail" && status_of(r, "deploy") == "blocked" && status_of(r, "lint") == "pass"
+        assert r.steps[0].tail.contains("boom")
+        std.sys.write_text(std.path.join(repo, "scratch.txt"), "dirty\n")?
+        let rd = run_gate(repo, [step("lint", "echo run >> '$counter'", [])], GateOptions {})
+        assert !rd.clean && !rd.receipts && status_of(rd, "lint") == "pass" && count_lines(counter) == 2u64
+    }
+}
+
+test "gate enforces the test-count floor and declared outputs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-gate-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "src/x.txt", "one")
+        let tests = step("test", "echo ' 3 pass'", [])
+        tests.min_tests = 5u64
+        let artifact = step("build", "true", [])
+        artifact.outputs = ["out/bin"]
+        let r = run_gate(repo, [tests, artifact], GateOptions {})
+        assert !r.ok && status_of(r, "test") == "fail" && status_of(r, "build") == "fail"
+        assert r.steps[0].tests == 3u64 && r.steps[0].detail.contains("floor")
+        let only = run_gate(repo, [step("a", "true", []), step("b", "false", [])], GateOptions { only: ["a"] })
+        assert only.ok && only.steps.len() == 1u64
+    }
+}
+
+priv fn land_fixture(base: str) -> bool needs { std.sys.Process } {
+    sh_ok(base, "git init -q --bare -b main origin.git && git init -q -b main seed && cd seed && git config user.name t && git config user.email t@example.invalid && printf 'v1\\n' > a.txt && git add -A && git commit -qm 'feat: seed' && git push -q ../origin.git main && cd .. && git clone -q origin.git alice && git clone -q origin.git bob && for d in alice bob; do git -C $$d config user.name t; git -C $$d config user.email t@example.invalid; done")
+}
+
+priv fn origin_main(base: str) -> str needs { std.sys.Process } {
+    git_rev(std.path.join(base, "origin.git"), "refs/heads/main")
+}
+
+test "land rebases onto a moved main, gates, and fast-forwards origin" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-land-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        assert land_fixture(base)
+        let alice = std.path.join(base, "alice")
+        let bob = std.path.join(base, "bob")
+        assert commit_file(bob, "b.txt", "bob")
+        assert sh_ok(bob, "git push -q origin HEAD:main")
+        let bob_tip = origin_main(base)
+        assert commit_file(alice, "c.txt", "alice")
+        let rep = run_land(alice, [step("test", "test -f b.txt && test -f c.txt", [])], LandOptions {})
+        assert rep.ok && rep.status == "landed" && rep.tries == 1u64
+        assert origin_main(base) == git_rev(alice, "HEAD") && rep.base == bob_tip
+        assert git_rev(alice, "HEAD~1") == bob_tip
+        let again = run_land(alice, [step("test", "true", [])], LandOptions {})
+        assert again.ok && again.status == "noop"
+        assert count_lines(std.path.join(resolve_state_dir(alice), "lands.jsonl")) == 2u64
+    }
+}
+
+test "land refuses a failing gate, a dirty tree and a red main without touching origin" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-land-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        assert land_fixture(base)
+        let alice = std.path.join(base, "alice")
+        let before = origin_main(base)
+        assert commit_file(alice, "c.txt", "alice")
+        let failing = run_land(alice, [step("test", "exit 1", [])], LandOptions {})
+        assert !failing.ok && failing.status == "gate_fail" && failing.failed_steps == ["test"]
+        assert land_exit_code(failing.status) == 1u8 && origin_main(base) == before
+        std.sys.write_text(std.path.join(alice, "wip.txt"), "x\n")?
+        let dirty = run_land(alice, [step("test", "true", [])], LandOptions {})
+        assert dirty.status == "dirty_tree" && origin_main(base) == before
+        std.sys.Fs.remove(std.path.join(alice, "wip.txt"))?
+        let red = CiResult { sha: before.clone(), status: "fail", seconds: 1.0, at_s: 1, ran: 1, cached: 0 }
+        append_line(ci_ledger_path(resolve_state_dir(alice)), std.json.encode(red))
+        let blocked = run_land(alice, [step("test", "true", [])], LandOptions {})
+        assert blocked.status == "red_main" && origin_main(base) == before
+        let fix = run_land(alice, [step("test", "true", [])], LandOptions { allow_red: true })
+        assert fix.ok && origin_main(base) == git_rev(alice, "HEAD")
+    }
+}
+
+test "ci runs a commit in its own checkout and latest-green skips red tips" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-ci-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "bloodgate.json", "{\"steps\":[{\"id\":\"t\",\"cmd\":\"test -f ok.txt\"}]}")
+        assert commit_file(repo, "ok.txt", "fine")
+        let green = git_rev(repo, "HEAD")
+        let r1 = run_ci_once(repo, green, true, 2u64)
+        assert r1 is .Ok(a) && a.status == "pass"
+        assert sh_ok(repo, "git rm -q ok.txt && git commit -qm 'fix: drop ok'")
+        let red = git_rev(repo, "HEAD")
+        let r2 = run_ci_once(repo, red, true, 2u64)
+        assert r2 is .Ok(b) && b.status == "fail" && b.failed_steps == ["t"]
+        let state = resolve_state_dir(repo)
+        assert ci_status_of(state, green) == "pass" && ci_status_of(state, red) == "fail"
+        assert ci_status_of(state, "0000000000000000000000000000000000000000").is_empty()
+        assert ci_latest_green(repo, state, "HEAD", 50u64) == green
+        assert git_tree_clean(repo)
+    }
+}
+
+test "cli parser handles gate, land and ci" {
+    let g = parse_args(["gate", ".", "--only", "test,lint", "--no-receipts", "--workers", "8", "--json"])
+    assert g.error_msg.is_empty() && g.cmd == .Gate && g.no_receipts && g.only_steps == "test,lint" && g.format == .Json
+    let l = parse_args(["land", "--remote", "up", "--branch", "trunk", "--tries", "3", "--allow-red"])
+    assert l.error_msg.is_empty() && l.cmd == .Land && l.remote == "up" && l.branch_name == "trunk" && l.allow_red
+    assert l.tries_override is .Some(3)
+    let c = parse_args(["ci", "watch", ".", "--interval", "10", "--once"])
+    assert c.error_msg.is_empty() && c.cmd == .Ci && c.ci_action == .Watch && c.once
+    let s = parse_args(["ci", "latest-green", "--sha", "HEAD"])
+    assert s.error_msg.is_empty() && s.ci_action == .LatestGreen && s.sha == "HEAD"
+}
