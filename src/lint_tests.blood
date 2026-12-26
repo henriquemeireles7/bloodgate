@@ -57,7 +57,8 @@ test "lint: user tools override presets, results replay from cache, and --fix re
         let specs = lint_specs(repo, ext, [])
         assert specs.len() == 1u64 && specs[0].cmd == "true {files}"
         assert lint_specs(repo, ext, ["nope"]).len() == 0u64
-        let todo = lint_tool("todo", "echo run >> '$counter'; grep -Hn TODO {files}; test $$? -eq 1", "sed -i s/TODO/DONE/ {files}")
+        // perl -pi edits in place the same way on GNU and BSD systems (macOS sed -i needs an argument).
+        let todo = lint_tool("todo", "echo run >> '$counter'; grep -Hn TODO {files}; test $$? -eq 1", "perl -pi -e s/TODO/DONE/ {files}")
         let tools: Vec<LintSpec> = [todo, lint_tool("crash", "echo boom >&2; exit 3", ""), lint_tool("gone", "no-such-linter-zz {files}", "")]
         let files: Vec<str> = ["a.txt", "missing.txt"]
         let r1 = run_lint(repo, tools, files, LintOptions {})

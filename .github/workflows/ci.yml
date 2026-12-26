@@ -45,3 +45,23 @@ jobs:
         env:
           BLOOD_CC: clang-18
         run: ./build/bloodgate gate . --no-receipts
+
+  # Release builds run `blood test` on macOS too; catch BSD-only differences
+  # (sed, stat, cp) here instead of at tag time.
+  macos-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Blood 0.0.23
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: blood check and test
+        env:
+          BLOOD_CC: clang
+        run: |
+          blood check
+          blood test
