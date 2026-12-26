@@ -197,6 +197,23 @@ priv fn paths_worker(root_slash: str, files: [str], prefixes: [str], known: Set<
     PathsChunk { findings: out, files_scanned: scanned, bytes_scanned: bytes }
 }
 
+// Test files hold example paths on purpose (fixtures of missing files), so a walked tree skips them.
+// A `--files` list is taken as given: the caller already chose what to scan.
+pub fn paths_scan_targets(files: [str], explicit: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in files {
+        if explicit || !is_test_path(f) { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn cmp_path_finding(a: Finding, b: Finding) -> std.Ordering {
+    let c = std.bytes.cmp(a.file, b.file)
+    if c != .Equal { return c }
+    if a.line != b.line { return if a.line < b.line { .Less } else { .Greater } }
+    std.bytes.cmp(a.violation, b.violation)
+}
+
 pub fn run_paths_scan(root: str, files: [str], listing: [str], prefixes: [str], workers: u64) -> Report needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
     let known = build_path_index(listing)
@@ -225,6 +242,8 @@ pub fn run_paths_scan(root: str, files: [str], listing: [str], prefixes: [str], 
             }
         }
     }
+    // Workers finish in any order: sort so every run prints the same report.
+    all_findings.sort_by { (a: Finding, b: Finding) -> std.Ordering => cmp_path_finding(a, b) }
     let t1 = std.sys.Clock.now()
     let elapsed_ms = (t1 - t0).to_f64() / 1000000.0
     let warnings = all_findings.len()

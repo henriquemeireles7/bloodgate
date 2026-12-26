@@ -126,7 +126,7 @@ BLOODGATE_BIN=./build/bloodgate bun benchmarks/bench.ts /path/to/your/repo
 | `size/file-lines` | warn | Files over 800 lines (exact LF, CRLF, and Unicode line breaks) | Config (`--max-lines`) |
 | `deslop/duplication` | warn | Copy-pasted 12+ line blocks across files (`--duplication` or `--deep`) | Config (`--dup-lines`) |
 | `deslop/unused-export` | warn | Exported functions/types/consts never referenced in another file (`--unused-exports` or `--deep`) | `bloodgate-ok:` |
-| `drift/missing-path` | warn | Quoted repo paths naming no tracked file (`bloodgate paths`) | `bloodgate-ok:` |
+| `drift/missing-path` | warn | Quoted repo paths naming no tracked file (`bloodgate paths`; test files are skipped unless named in `--files`) | `bloodgate-ok:` |
 | Custom `pattern` & `arch` | custom | Literal/case-insensitive rules or forbidden `import`/`require(` layer boundaries in `bloodgate.json` | Configurable |
 
 Inline escapes require a reason of at least 8 characters: `// bloodgate-ok: intentional benchmark fixture` (also accepts `deslop-ok:`).

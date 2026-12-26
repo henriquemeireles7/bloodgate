@@ -237,7 +237,8 @@ priv fn cmd_paths(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
         }
     }
     let prefixes = if p.prefixes_csv.is_empty() { default_path_prefixes() } else { parse_csv_list(p.prefixes_csv) }
-    let rep = run_paths_scan(p.root, files, listing, prefixes, active_workers(p))
+    let targets = paths_scan_targets(files, !p.files_list.is_empty())
+    let rep = run_paths_scan(p.root, targets, listing, prefixes, active_workers(p))
     let out = match p.format {
         .Json => "${std.json.encode(rep)}\n"
         .Sarif => format_sarif_report(rep)

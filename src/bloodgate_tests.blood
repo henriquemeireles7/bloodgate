@@ -432,6 +432,32 @@ test "paths scanner detects missing quoted repo paths and honors tail index and 
     assert out[0].violation == "`tools/missing.ts` names no tracked file"
 }
 
+test "paths skips test files of a walked tree but keeps every file of a --files list" {
+    let walked: Vec<str> = ["tools/ref.ts", "tools/ref.test.ts", "tests/fixture.ts", "src/gate_tests.blood", "src/latest.ts"]
+    let kept = paths_scan_targets(walked, false)
+    assert kept.len() == 2u64
+    assert kept[0] == "tools/ref.ts" && kept[1] == "src/latest.ts"
+    assert paths_scan_targets(walked, true).len() == 5u64
+}
+
+test "paths report lists findings by file, line and text whatever order files are read in" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/pathrepo/tools")?
+        let files: Vec<str> = []
+        for i in 0u64..70u64 {
+            let rel = "tools/f${100u64 - i}.ts"
+            std.sys.write_text("/pathrepo/${rel}", "const a = [\"tools/zz.ts\", \"tools/aa.ts\"]\n")?
+            files.push(rel)
+        }
+        let rep = run_paths_scan("/pathrepo", files, files, default_path_prefixes(), 4u64)
+        assert rep.findings.len() == 140u64
+        assert rep.findings[0].file == "tools/f100.ts" && rep.findings[0].violation.contains("tools/aa.ts")
+        assert rep.findings[1].file == "tools/f100.ts" && rep.findings[1].violation.contains("tools/zz.ts")
+        assert rep.findings[2].file == "tools/f31.ts"
+        assert rep.findings[139].file == "tools/f99.ts"
+    }
+}
+
 test "commit-msg opts enforce max-chars, strict trailers, and exempt Merge and Revert" {
     let trailers: Vec<str> = ["Task:", "Why:", "Verified:", "Unchecked:"]
     let good = "Add fast gate\n\nTask: j_1234567890\nWhy: Faster local checks.\nVerified: Unit tests pass.\nUnchecked: None.\n"
