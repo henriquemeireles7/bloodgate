@@ -45,12 +45,12 @@ priv fn lint_tool_dir(root: str, s: LintSpec) -> str {
     if s.dir == "." || s.dir.is_empty() { root.clone() } else { std.path.join(root, s.dir) }
 }
 
-pub fn lint_key(root: str, s: LintSpec, files: [str]) -> str needs { std.sys.Fs } {
+pub fn lint_key(root: str, s: LintSpec, files: [str], width: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     let out = std.text.Builder.new()
     out.push_line("lint-v1\n${s.cmd}\n${s.parser}\n${s.dir}")
     let dir = lint_tool_dir(root, s)
     for c in s.configs { out.push_line("$c:${sha256_hex(std.sys.Fs.read(std.path.join(root, c)) ?? [])}") }
-    for f in files { out.push_line("$f:${sha256_hex(std.sys.Fs.read(std.path.join(dir, f)) ?? [])}") }
+    for e in hash_files_parallel(dir, files, width) { out.push_line("${e.file}:${e.sha256}") }
     let text = out.finish()
     let b: [u8] = text
     sha256_hex(b)
@@ -120,7 +120,7 @@ priv fn lint_collect(root: str, s: LintSpec, results: [PxResult], ids: [u64], mu
     out
 }
 
-priv fn lint_plan(root: str, specs: [LintSpec], files: [str], opts: LintOptions, state: str, mut rep: LintReport, mut plans: Vec<LintPlan>) needs { std.sys.Fs } {
+priv fn lint_plan(root: str, specs: [LintSpec], files: [str], opts: LintOptions, state: str, mut rep: LintReport, mut plans: Vec<LintPlan>) needs { std.sys.Fs, std.tasks.Tasks } {
     for ti in 0u64..specs.len() {
         let s = specs[ti]
         let fl = lint_existing(root, s, files)
@@ -129,7 +129,7 @@ priv fn lint_plan(root: str, specs: [LintSpec], files: [str], opts: LintOptions,
             continue
         }
         let whole = !std.text.contains(s.cmd, "{files}")
-        let key = if whole || opts.no_cache { "" } else { lint_key(root, s, fl) }
+        let key = if whole || opts.no_cache { "" } else { lint_key(root, s, fl, opts.width) }
         if !key.is_empty() && !(opts.fix && !s.fix_cmd.is_empty()) {
             if lint_cached(lint_cache_file(state, s.id, key)) is .Some(fs) {
                 rep.tools.push(LintToolRun { id: s.id.clone(), files: fl.len(), findings: fs.len(), cached: true, status: "cached" })
@@ -150,7 +150,7 @@ priv fn lint_fix_pass(root: str, specs: [LintSpec], width: u64, mut plans: Vec<L
     }
     let _fixed = px_run_all(fix_jobs, width)
     for p in mut plans {
-        if !p.key.is_empty() { p.key = lint_key(root, specs[p.ti], p.files) }
+        if !p.key.is_empty() { p.key = lint_key(root, specs[p.ti], p.files, width) }
     }
 }
 
