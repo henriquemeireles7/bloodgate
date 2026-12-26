@@ -21,6 +21,7 @@ Written in <a href="https://blood-lang.org">Blood</a>. No package grants <code>.
   <a href="#fast-worktrees-wt">Worktree pool</a> ·
   <a href="#gate-land--ci">Gate, land &amp; CI</a> ·
   <a href="#merge-queue--affected-suites">Merge queue &amp; suites</a> ·
+  <a href="#parity-toolkit">Parity toolkit</a> ·
   <a href="#good-to-know">Good to know</a>
 </p>
 
@@ -199,6 +200,72 @@ bloodgate queue run .
 bloodgate queue status . --json
 ```
 
+## Parity Toolkit
+
+The jobs teams usually spread over `act`, pre-commit/lefthook, Turborepo/Nx, gitleaks, Semgrep, a lint runner and a merge queue, in the same binary and with the same zero-network rule. Each command takes `--json`, and the finding commands also take `--sarif`.
+
+```sh
+# GitHub Actions on this machine: needs order, matrix, if:, GITHUB_ENV/OUTPUT, no Docker
+bloodgate act --list
+bloodgate act --workflow ci --job test --event push
+
+# Your existing .pre-commit-config.yaml or lefthook.yml, run on the staged snapshot
+bloodgate hooks run pre-commit            # --all-files, --no-fix, --no-stash, --jobs N
+bloodgate hooks list
+
+# Workspace graph and affected packages (package.json, pnpm, tsconfig references, workspace.blood)
+bloodgate graph --dot
+bloodgate affected --changed origin/main --run "bun test"
+bloodgate cache log test                  # replay the log of a cached gate step
+
+# Secrets: gitleaks-level rule pack, entropy, git history, baseline and .gitleaksignore
+bloodgate secrets                         # --staged, --changed, PATHS
+bloodgate secrets --history --since v0.2.0 --update-baseline
+
+# Structural rules: Semgrep-style patterns with $X metavariables and ... ellipses
+bloodgate rules --pattern 'eval(...)' --lang ts
+bloodgate rules list
+
+# The repo's own linters (eslint, oxlint, biome, tsc, ruff), changed files, one finding format
+bloodgate lint                            # --all-files, --tool oxlint,tsc, --fix, --no-cache
+bloodgate lint list
+
+# Worktrees for many agents: own ports + .env, listing, safe cleanup, copy-on-write outputs
+bloodgate wt env . --owner claude-1 --task payments && set -a && . ./.bloodgate-wt.env && set +a
+bloodgate wt list
+bloodgate wt gc --max-age-h 24 --dry-run
+bloodgate wt cow                          # node_modules, dist, ... from the main worktree
+
+# Merge train: gate branches together, bisect a red batch, fast-forward the green ones
+bloodgate train feat/a feat/b feat/c --batch 4
+bloodgate queue approve feat/a --by alice
+```
+
+- **`act`** runs `run:` steps natively. `actions/checkout`, `cache`, `upload-artifact`/`download-artifact` and `setup-node`/`python`/`go`/`java` have local stand-ins; any other `uses:` step is reported as skipped, never fetched.
+- **`hooks run`** saves unstaged edits to a patch, runs fixers one at a time and checkers in parallel, then puts the patch back. If the patch conflicts, it keeps the file and prints its path, so no edit is lost. Hooks from remote pre-commit repos run through built-in stand-ins (`trailing-whitespace`, `end-of-file-fixer`, `check-merge-conflict`, `detect-private-key`, `check-added-large-files`, `check-json`). A remote hook without a stand-in is reported as "needs network" and is not run.
+- **`affected`** marks the packages under the changed files plus everything that depends on them. A root lockfile or shared manifest marks every package. `--run` runs a command in each one, in dependency waves, and a failure blocks only its dependents.
+- **`secrets`** skips placeholders, code expressions and test fixtures in its generic entropy rule. Known-format tokens (cloud keys, GitHub/Stripe/Slack tokens, private keys) still fire everywhere.
+- **`rules`** reads `structural_rules` from `bloodgate.json` and Semgrep YAML files listed in `semgrep_rule_files`. A rule that uses a Semgrep feature bloodgate does not support, such as `pattern-inside` or more than one positive pattern, is skipped and listed with the reason. It is never half-applied. Silence one hit with `nosemgrep` or `bloodgate-ok:` on the line or the line above.
+- **`lint`** finds each linter by its config file and its binary in `node_modules/.bin` or `.venv/bin`, and it never installs anything. It caches results by the content of the files and config, so an unchanged tree returns in about 0.1 s. A linter that crashes or is missing shows up as a `tool-failed` finding; it does not count as a pass.
+- **`train`** reads the policy of the target branch (`queue_policies`: required steps, test floor, review paths, CODEOWNERS) from the target branch, never from the branch under test.
+
+```json
+{
+  "structural_rules": [
+    { "id": "no-eval", "languages": ["ts", "js"], "pattern": "eval(...)", "message": "eval runs untrusted code" },
+    { "id": "self-compare", "pattern": "$X === $X", "paths": ["src/**", "!src/**/*.test.ts"] }
+  ],
+  "lint_tools": [
+    { "id": "shellcheck", "cmd": "shellcheck -f gcc {files}", "glob": ["**/*.sh"], "parser": "gnu" }
+  ],
+  "queue_policies": [
+    { "branch": "main", "required": ["test"], "min_tests": 400, "require_review_paths": ["payments/**"] }
+  ],
+  "wt_port_base": 20000,
+  "wt_copy_env": [".env", ".env.local"]
+}
+```
+
 ## Configuration
 
 Generate a starter config with `bloodgate init .` or copy [`examples/bloodgate.json`](examples/bloodgate.json).
@@ -219,8 +286,9 @@ bloodgate's own [workflow](.github/workflows/ci.yml) is just a build and `bloodg
 
 `bloodgate` is v0.3 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
 
-- **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already run in Rust/Go/TS for deep AST and type checks. `bloodgate` handles fast repo-wide anti-slop, anti-cheat, hygiene, ratchets, worktree pooling, and serialized merge-queue gating alongside them.
-- **Literal matching for custom rules.** Custom rules use fast SIMD literal/substring matching (`any_of`, `unless`, `case_insensitive`) rather than backtracking regexes.
+- **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already do deep AST and type checks. `bloodgate lint` runs them on the right files and caches their results; it does not reimplement them.
+- **Token patterns, not a full parser.** `check` custom rules use SIMD literal matching. `rules` matches tokens with bracket balancing, so it handles the common Semgrep patterns. It has no type information and no `pattern-inside`, and it says which rules it skipped. Its regexes run in linear time.
+- **`act` is not a container runner.** Jobs run on this machine with its tools. `container:` jobs run here with a note, `services:` are not started and Docker actions are skipped, all reported in the run.
 - **Platform floor.** Prebuilt binaries target Linux x86-64 (AVX2, glibc 2.28+) and macOS 15+ Apple Silicon.
 
 ## License
