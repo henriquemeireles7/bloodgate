@@ -139,11 +139,10 @@ pub fn scan_bytes_missing_paths(file: str, data: [u8], prefixes: [str], known: S
     let n = data.len()
     if n == 0u64 || looks_binary(data) { return }
     let needles: Vec<str> = ["$p/" for p in prefixes]
-    let starts: Set<u64> = Set.new()
+    let starts: Vec<u64> = []
     if !lines_with_any(data, needles, mut starts) { return }
     if has_exotic_line_breaks(data) { scan_all_lines_missing_paths(file, data, prefixes, known, mut out); return }
-    let sorted: Vec<u64> = [x for x in starts.items_view()]
-    sorted.sort()
+    let sorted = sorted_starts(move starts)
     let line_no = 1u64
     let at = 0u64
     for ls in sorted {

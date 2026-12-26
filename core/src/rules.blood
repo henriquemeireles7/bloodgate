@@ -571,7 +571,7 @@ priv fn check_escapable_line(path: str, line_no: u64, line: [u8], sum: DefaultPr
 
 // Every line a default check can fire on holds one of its keywords: visit only those lines.
 priv fn default_candidate_lines(data: [u8], sum: DefaultPrefilter) -> Vec<u64> {
-    let starts: Set<u64> = Set.new()
+    let starts: Vec<u64> = []
     if sum.check_todo { let _t = lines_with_any(data, ["TODO", "FIXME", "XXX", "HACK"], mut starts) }
     if sum.check_swallow { let _s = lines_with_any(data, ["catch"], mut starts) }
     if sum.check_secret { let _k = lines_with_any(data, ["-----BEGIN ", "sk_live_", "ghp_", "gho_", "xoxb-", "AKIA"], mut starts) }
@@ -587,9 +587,7 @@ priv fn default_candidate_lines(data: [u8], sum: DefaultPrefilter) -> Vec<u64> {
     if sum.check_debug { for k in ["console.", "print(", "set_trace(", "breakpoint("] { ci.push(k.clone()) } }
     if sum.check_entropy { for k in ["api_key", "apikey", "secret", "token", "password", "private_key", "bearer"] { ci.push(k.clone()) } }
     if !ci.is_empty() { let _l = lines_with_any_ci(data, ci, mut starts) }
-    let sorted: Vec<u64> = [x for x in starts.items_view()]
-    sorted.sort()
-    sorted
+    sorted_starts(move starts)
 }
 
 priv fn scan_every_line(path: str, data: [u8], sum: DefaultPrefilter, mut out: Vec<Finding>) {

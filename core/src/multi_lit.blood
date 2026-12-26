@@ -1,0 +1,142 @@
+namespace bloodgate
+
+// Finds many literals in one pass over the bytes (the "Teddy" technique). Each literal is keyed
+// by one 3-byte window, the one with the most bytes that are not lowercase letters (those are the
+// commonest bytes in code and prose). Windows are sorted and cut into 16 buckets; each window byte
+// sets its bucket bit in a low-nibble and a high-nibble table. Twelve table lookups per 32-byte
+// block flag every offset where some window may sit; only those get an exact compare.
+// Literals need 3+ bytes.
+pub struct MultiLit {
+    pub needles: Vec<str>
+    pub offs: Vec<u64>
+    pub lo: Vec<u8>
+    pub hi: Vec<u8>
+    pub buckets: Vec<Vec<u64>>
+}
+
+pub fn multi_lit(needles: [str]) -> MultiLit {
+    let offs: Vec<u64> = [ml_window(n) for n in needles]
+    let keys: Vec<str> = []
+    for e in 0u64..needles.len() { keys.push(ml_key(needles[e], offs[e])) }
+    let sorted: Vec<str> = [k.clone() for k in keys]
+    sorted.sort()
+    let lo = std.Vec.zeroed_u8(192u64)
+    let hi = std.Vec.zeroed_u8(192u64)
+    let buckets: Vec<Vec<u64>> = [[] for _b in 0u64..16u64]
+    for e in 0u64..needles.len() {
+        let b = ml_rank(sorted, keys[e]) * 16u64 / sorted.len()
+        buckets[b].push(e)
+        ml_mark(mut lo, mut hi, needles[e], offs[e], b)
+    }
+    MultiLit { needles: [s.clone() for s in needles], offs, lo, hi, buckets }
+}
+
+priv fn ml_window(needle: str) -> u64 {
+    let nb: [u8] = needle
+    let best: u64 = 0
+    let best_score: u64 = 0
+    for k in 0u64..(nb.len() - 2u64) {
+        let score: u64 = 0
+        for c in 0u64..3u64 { if !is_lower_alpha(nb[k + c]) { score = score + 1u64 } }
+        if score > best_score { best = k; best_score = score }
+    }
+    best
+}
+
+priv fn ml_key(needle: str, off: u64) -> str {
+    let nb: [u8] = needle
+    std.text.from_utf8_lossy(nb[off..(off + 3u64)])
+}
+
+priv fn ml_rank(sorted: [str], s: str) -> u64 {
+    for i in 0u64..sorted.len() { if sorted[i] == s { return i } }
+    0u64
+}
+
+priv fn ml_mark(mut lo: Vec<u8>, mut hi: Vec<u8>, needle: str, off: u64, b: u64) {
+    let bits: [u8; 8] = [1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8]
+    let nb: [u8] = needle
+    let base = (b / 8u64) * 96u64
+    let bit = bits[b % 8u64]
+    for c in 0u64..3u64 {
+        let l = (nb[off + c] & 15u8).to_u64()
+        let h = (nb[off + c] >> 4u8).to_u64()
+        for half in [0u64, 16u64] {
+            let at = base + c * 32u64 + half
+            lo[at + l] = lo[at + l] | bit
+            hi[at + h] = hi[at + h] | bit
+        }
+    }
+}
+
+// Bucket bits per lane for buckets 8g..8g+7: lane j is nonzero when a window may sit at `at + j`.
+priv fn ml_block(m: MultiLit, v: [simd<u8, 32>; 3], g: u64) -> simd<u8, 32> {
+    let nib = std.simd.u8x32.splat(15u8)
+    let four = std.simd.u8x32.splat(4u8)
+    let r = std.simd.u8x32.splat(255u8)
+    for c in 0u64..3u64 {
+        let at = g * 96u64 + c * 32u64
+        let lo = std.simd.u8x32.swizzle(std.simd.u8x32.load(m.lo, at), v[c] & nib)
+        let hi = std.simd.u8x32.swizzle(std.simd.u8x32.load(m.hi, at), (v[c] >> four) & nib)
+        r = r & lo & hi
+    }
+    r
+}
+
+priv fn ml_load3(hay: [u8], at: u64) -> [simd<u8, 32>; 3] {
+    if at + 34u64 <= hay.len() {
+        return [std.simd.u8x32.load(hay, at), std.simd.u8x32.load(hay, at + 1u64), std.simd.u8x32.load(hay, at + 2u64)]
+    }
+    [std.simd.u8x32.load_tail(hay, at, 0u8), std.simd.u8x32.load_tail(hay, at + 1u64, 0u8), std.simd.u8x32.load_tail(hay, at + 2u64, 0u8)]
+}
+
+// Calls `seen` for every literal occurrence as (literal index, start offset).
+pub fn multi_lit_each(m: MultiLit, hay: [u8], seen: (u64, u64) -> ()) {
+    let n = hay.len()
+    if n < 3u64 { return }
+    let zero = std.simd.u8x32.splat(0u8)
+    let at: u64 = 0
+    while at + 2u64 < n {
+        let v = ml_load3(hay, at)
+        let ra = ml_block(m, v, 0u64)
+        let rb = ml_block(m, v, 1u64)
+        let mask = (std.simd.boolx32.bitmask(ra == zero) & std.simd.boolx32.bitmask(rb == zero)) ^ 4294967295u32
+        while mask != 0u32 {
+            let j = std.u32.trailing_zeros(mask).to_u64()
+            mask = mask & (mask - 1u32)
+            ml_verify(m, hay, at + j, std.simd.u8x32.lane(ra, j), 0u64, seen)
+            ml_verify(m, hay, at + j, std.simd.u8x32.lane(rb, j), 8u64, seen)
+        }
+        at = at + 32u64
+    }
+}
+
+// Exact check of each literal in the flagged buckets whose window would sit at `q`.
+priv fn ml_verify(m: MultiLit, hay: [u8], q: u64, bits: u8, first: u64, seen: (u64, u64) -> ()) {
+    let left = bits
+    while left != 0u8 {
+        let b = first + std.u8.trailing_zeros(left).to_u64()
+        left = left & (left - 1u8)
+        for e in m.buckets[b] {
+            let k = m.offs[e]
+            if q >= k && starts_at(hay, q - k, m.needles[e]) { seen(e, q - k) }
+        }
+    }
+}
+
+// The start of every line holding an enabled literal goes to `starts`; `found[e]` turns true for
+// each enabled literal `e` that occurs. Same lines as `lines_with_any` per literal, in one pass.
+pub fn multi_lit_lines(m: MultiLit, hay: [u8], on: [bool], mut found: Vec<bool>, mut starts: Vec<u64>) {
+    let line_start: u64 = 1
+    let line_end: u64 = 0
+    multi_lit_each(m, hay, |e, p| {
+        if on[e] {
+            found[e] = true
+            if p < line_start || p > line_end {
+                line_start = match std.bytes.rfind_byte(hay[0..p], 10u8) { .Some(nl) => nl + 1u64, .None => 0u64 }
+                line_end = std.bytes.find_byte(hay, p, hay.len(), 10u8)
+                starts.push(line_start)
+            }
+        }
+    })
+}

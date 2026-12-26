@@ -404,7 +404,7 @@ pub fn count_lines_only(data: [u8]) -> u64 {
 
 // Records the start of every line holding one of `kws` in `starts`; true when any was found.
 // Scanners use it to visit only the lines that can match instead of every line.
-pub fn lines_with_any(hay: [u8], kws: [str], mut starts: Set<u64>) -> bool {
+pub fn lines_with_any(hay: [u8], kws: [str], mut starts: Vec<u64>) -> bool {
     let n = hay.len()
     let hit = false
     for k in kws {
@@ -416,7 +416,7 @@ pub fn lines_with_any(hay: [u8], kws: [str], mut starts: Set<u64>) -> bool {
                 .Some(nl) => nl + 1u64
                 .None => 0u64
             }
-            starts.insert(ls)
+            starts.push(ls)
             let e = std.bytes.find_byte(hay, p, n, 10u8)
             p = if e >= n { n } else { std.bytes.find(hay, e + 1u64, n, kb) }
         }
@@ -426,7 +426,7 @@ pub fn lines_with_any(hay: [u8], kws: [str], mut starts: Set<u64>) -> bool {
 
 // `lines_with_any` for lowercase `kws`, matched ASCII case-insensitively. It lowers 64 KiB
 // windows (overlapping by the longest keyword) into one small buffer, so memory stays flat.
-pub fn lines_with_any_ci(hay: [u8], kws: [str], mut starts: Set<u64>) -> bool {
+pub fn lines_with_any_ci(hay: [u8], kws: [str], mut starts: Vec<u64>) -> bool {
     let n = hay.len()
     let over: u64 = 0
     for k in kws { if k.len() > over { over = k.len() } }
@@ -452,7 +452,7 @@ pub fn lines_with_any_ci(hay: [u8], kws: [str], mut starts: Set<u64>) -> bool {
             let p = std.bytes.find(lb, 0u64, len, kb)
             while p < core {
                 hit = true
-                starts.insert(match std.bytes.rfind_byte(hay[0..c0 + p], 10u8) { .Some(nl) => nl + 1u64, .None => 0u64 })
+                starts.push(match std.bytes.rfind_byte(hay[0..c0 + p], 10u8) { .Some(nl) => nl + 1u64, .None => 0u64 })
                 let e = std.bytes.find_byte(lb, p, len, 10u8)
                 p = if e >= len { len } else { std.bytes.find(lb, e + 1u64, len, kb) }
             }
@@ -460,6 +460,22 @@ pub fn lines_with_any_ci(hay: [u8], kws: [str], mut starts: Set<u64>) -> bool {
         c0 = c0 + core
     }
     hit
+}
+
+// ASCII-lowercased copy of `hay`, 32 bytes per step; same length, so offsets carry over.
+pub fn ascii_lower_copy(hay: [u8]) -> Vec<u8> {
+    let n = hay.len()
+    let out = std.Vec.zeroed_u8(n)
+    let i: u64 = 0
+    while i + 32u64 <= n {
+        std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(hay, i)), mut out, i)
+        i = i + 32u64
+    }
+    while i < n {
+        out[i] = to_lower(hay[i])
+        i = i + 1u64
+    }
+    out
 }
 
 // True when a byte the exotic line splitter breaks on is present, beyond plain UTF-8 text.
@@ -473,4 +489,14 @@ pub fn has_real_line_breaks(data: [u8]) -> bool {
         i = std.bytes.find_byte2(data, i + 1u64, n, 0xC2u8, 0xE2u8)
     }
     false
+}
+
+// Sorts line starts gathered by `lines_with_any` and drops repeats (one line, many keywords).
+pub fn sorted_starts(move starts: Vec<u64>) -> Vec<u64> {
+    starts.sort()
+    let out: Vec<u64> = []
+    for x in starts {
+        if out.is_empty() || out[out.len() - 1u64] != x { out.push(x) }
+    }
+    out
 }
