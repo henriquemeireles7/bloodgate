@@ -1,0 +1,87 @@
+namespace bloodgate
+
+priv fn pkg(name: str, dir: str, deps: [str]) -> WsPackage {
+    WsPackage { name: name.clone(), dir: dir.clone(), manifest: "$dir/package.json", deps: [d.clone() for d in deps] }
+}
+
+priv fn aff_names(rep: AffectedReport) -> Vec<str> {
+    ["${p.name}:${p.why}" for p in rep.packages]
+}
+
+priv fn gate_one(status: str, tests: u64) -> GateReport {
+    let st = StepResult { id: "test", status: status.clone(), elapsed_ms: 0.0, tests, detail: "", tail: "" }
+    GateReport { ok: true, version: "", root: ".", head: "", clean: true, receipts: true, elapsed_ms: 0.0, ran: 1u64, cached: 0u64, failed: 0u64, steps: [st] }
+}
+
+test "graph: jsonc, blood members and dependency order with cycles" {
+    assert strip_jsonc("{\"a\": 1, // c\n \"b\": \"x//y\", /* z */ \"c\": [1,],}") == "{\"a\": 1, \n \"b\": \"x//y\",  \"c\": [1]}"
+    assert ws_blood_members("workspace {\n  members: [\"core\", \"./scan/\", \".\"]\n}") == ["core", "scan", "."]
+    let pkgs: Vec<WsPackage> = [pkg("app", "apps/app", ["ui", "left-pad"]), pkg("ui", "pkgs/ui", ["core"]), pkg("core", "pkgs/core", [])]
+    let (order, cyc) = ws_topo(pkgs)
+    assert order == [2u64, 1u64, 0u64] && cyc.len() == 0u64
+    let ring: Vec<WsPackage> = [pkg("a", "a", ["b"]), pkg("b", "b", ["a"]), pkg("c", "c", [])]
+    let (o2, c2) = ws_topo(ring)
+    assert o2 == [2u64] && c2 == ["a", "b"]
+}
+
+test "affected: owners, dependents and global inputs" {
+    let g = WsGraph { root: ".", packages: [pkg("core", "pkgs/core", []), pkg("core-x", "pkgs/core-x", []), pkg("ui", "pkgs/ui", ["core"]), pkg("app", "apps/app", ["ui"]), pkg("docs", "docs", [])] }
+    assert owner_of(g.packages, "pkgs/core-x/a.ts") == .Some(1u64) && owner_of(g.packages, "README.md") == .None
+    assert aff_names(compute_affected(g, ["pkgs/core/src/a.ts"])) == ["core:changed", "ui:dependent", "app:dependent"]
+    assert aff_names(compute_affected(g, ["docs/x.md", "README.md"])) == ["docs:changed"]
+    let all = compute_affected(g, ["bun.lock", "docs/x.md"])
+    assert all.packages.len() == 5u64 && aff_names(all)[4] == "docs:changed" && aff_names(all)[0] == "core:global"
+    assert !is_global_input("pkgs/core/package.json") && is_global_input("pnpm-lock.yaml")
+}
+
+test "train: CODEOWNERS matching and branch policy breaches" {
+    assert tr_owner_glob("*.js") == "**/*.js" && tr_owner_glob("/build/") == "build/**"
+    assert tr_owner_glob("docs/") == "**/docs/**" && tr_owner_glob("apps/api") == "apps/api"
+    let co = "# owners\n* @all\n/infra/ @ops\napps/api @api\n*.md\n"
+    assert tr_codeowned(co, "src/x.ts") && tr_codeowned(co, "infra/k8s/a.yml") && tr_codeowned(co, "apps/api/main.ts")
+    assert !tr_codeowned(co, "docs/README.md") && !tr_codeowned("/infra/ @ops\n", "x/infra/a")
+    let pol = BranchPolicyCfg { required: ["test"], min_tests: 5u64 }
+    let ok = gate_one("cached", 7u64)
+    assert tr_policy_breach(pol, ok) == ""
+    let low = gate_one("pass", 3u64)
+    assert tr_policy_breach(pol, low) == "test floor breached: 3 < 5"
+    let red = gate_one("fail", 9u64)
+    assert tr_policy_breach(pol, red) == "required step `test` did not pass"
+}
+
+test "wt: port blocks, keep reasons and copy-on-write command" {
+    let reg = PortRegistry { blocks: [PortBlock { path: "/w/a", base: 4100u64, at_s: 1u64 }, PortBlock { path: "/w/gone", base: 4200u64, at_s: 1u64 }] }
+    assert wt_pick_block(reg, "/w/a", 4000u64, 100u64, ["/w/a"]) == 4100u64
+    assert wt_pick_block(reg, "/w/b", 4000u64, 100u64, ["/w/a"]) == 4200u64
+    assert wt_pick_block(reg, "/w/b", 4000u64, 100u64, ["/w/a", "/w/gone"]) == 4300u64
+    assert wt_keep_reason(WtInfo { path: "/w", main: true }, 10u64) == "main worktree"
+    assert wt_keep_reason(WtInfo { path: "/w", dirty: 2u64, age_s: 99u64 }, 10u64) == "2 uncommitted change(s)"
+    assert wt_keep_reason(WtInfo { path: "/w", unpushed: 1u64, age_s: 99u64 }, 10u64) == "1 unpushed commit(s)"
+    assert wt_keep_reason(WtInfo { path: "/w", age_s: 5u64 }, 10u64) == "active"
+    assert wt_keep_reason(WtInfo { path: "/w", age_s: 50u64 }, 10u64) == ""
+    assert cow_copy_cmd("a b", "c").contains("'a b'") && cow_copy_cmd("a", "c").starts_with("rm -rf ")
+}
+
+test "graph and step cache: bun workspaces load from disk and outputs restore" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-ws-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "package.json", "{\"workspaces\": [\"packages/*\"]}")
+        assert commit_file(repo, "packages/core/package.json", "{\"name\": \"@x/core\"}")
+        assert commit_file(repo, "packages/ui/package.json", "{\"name\": \"@x/ui\", \"dependencies\": {\"@x/core\": \"workspace:*\", \"react\": \"1\"}}")
+        let g = ws_load_graph(repo)
+        assert [p.name.clone() for p in g.packages] == ["@x/core", "@x/ui"] && g.packages[1].deps == ["@x/core"]
+        assert format_graph_dot(g).contains("\"@x/ui\" -> \"@x/core\"")
+        let state = std.test.TempDir.join(tmp, "state")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "dist"))?
+        std.sys.write_text(std.path.join(repo, "dist/out.js"), "built\n")?
+        sc_save(repo, state, "k1", ["dist"], "log text")
+        std.sys.write_text(std.path.join(repo, "dist/out.js"), "stale\n")?
+        assert sc_restore(repo, state, "k1", ["dist"]) && sc_log(state, "k1") == "log text"
+        assert std.sys.Fs.read_text(std.path.join(repo, "dist/out.js"))? == "built\n"
+        assert !sc_restore(repo, state, "nope", ["dist"])
+    }
+}

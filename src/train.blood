@@ -72,12 +72,13 @@ pub fn tr_policy_at(root: str, rev: str, target: str) -> BranchPolicyCfg needs {
 
 // CODEOWNERS patterns are gitignore-like: "/x" is anchored, "x/" is a directory anywhere.
 pub fn tr_owner_glob(pat: str) -> str {
-    let p = pat.clone()
-    let anchored = p.starts_with("/")
-    if anchored { p = glob.drop_bytes(p, 1u64) }
-    if p.ends_with("/") { p = "$p**" }
-    if !anchored && p.contains("/") && !p.starts_with("**/") && !p.starts_with("*") { return "**/$p" }
-    p
+    let anchored = pat.starts_with("/")
+    let p = if anchored { glob.drop_bytes(pat, 1u64) } else { pat.clone() }
+    let dir_only = p.ends_with("/")
+    let core = if dir_only { p[0u64..(p.len() - 1u64)].clone() } else { p }
+    // gitignore rules: a slash anywhere but the end anchors the pattern to the repo root.
+    let g = if !anchored && !core.contains("/") && !core.starts_with("**") { "**/$core" } else { core }
+    if dir_only { "$g/**" } else { g }
 }
 
 pub fn tr_codeowned(codeowners: str, path: str) -> bool {
