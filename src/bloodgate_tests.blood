@@ -366,3 +366,21 @@ test "cli parser handles v0.2 subcommands and flags" {
 }
 
 
+
+test "default checks visit keyword lines only, with exact line numbers across UTF-8, CRLF and 64 KiB windows" {
+    let cfg = default_config()
+    let pad = "a"
+    for _i in 0..16 { pad = "${pad}${pad}" }
+    let pb: [u8] = pad
+    let long = std.text.from_utf8_lossy(pb[0..65468]) // PRINT( starts at 65533 and straddles the window edge
+    let src = "const dash = \"a — b\"\nx = 1\nCONSOLE.Log(\"debug\")\n// TODO later\n${long} PRINT(\"debug\")\n"
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/app.ts", src, cfg.clone(), mut out)
+    assert out.len() == 3u64
+    assert out[0].rule == "deslop/debug-output" && out[0].line == 3u64
+    assert out[1].rule == "deslop/untracked-todo" && out[1].line == 4u64
+    assert out[2].rule == "deslop/debug-output" && out[2].line == 5u64
+    let crlf: Vec<Finding> = []
+    scan_file_bytes("src/b.ts", "a\r\n// TODO x\r\n", cfg, mut crlf)
+    assert crlf.len() == 1u64 && crlf[0].line == 2u64
+}

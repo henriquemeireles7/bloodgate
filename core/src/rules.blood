@@ -569,18 +569,54 @@ priv fn check_escapable_line(path: str, line_no: u64, line: [u8], sum: DefaultPr
     }
 }
 
-priv fn scan_default_lines(path: str, data: [u8], sum: DefaultPrefilter, mut out: Vec<Finding>) {
+// Every line a default check can fire on holds one of its keywords: visit only those lines.
+priv fn default_candidate_lines(data: [u8], sum: DefaultPrefilter) -> Vec<u64> {
+    let starts: Set<u64> = Set.new()
+    if sum.check_todo { let _t = lines_with_any(data, ["TODO", "FIXME", "XXX", "HACK"], mut starts) }
+    if sum.check_swallow { let _s = lines_with_any(data, ["catch"], mut starts) }
+    if sum.check_secret { let _k = lines_with_any(data, ["-----BEGIN ", "sk_live_", "ghp_", "gho_", "xoxb-", "AKIA"], mut starts) }
+    if sum.check_conflict { let _c = lines_with_any(data, ["<<<<<<<", ">>>>>>>", "======="], mut starts) }
+    if sum.check_cheat {
+        let cheat: Vec<str> = [
+            ".skip(", ".only(", "t.Skip(", "#[ignore]", "xit(", "xdescribe(", // bloodgate-ok: anti-cheat rule literal
+            "@ts-ignore", "@ts-expect-error", "eslint-disable", "oxlint-disable", "biome-ignore", "# noqa" // bloodgate-ok: anti-cheat rule literal
+        ]
+        let _a = lines_with_any(data, cheat, mut starts)
+    }
+    let ci: Vec<str> = []
+    if sum.check_debug { for k in ["console.", "print(", "set_trace(", "breakpoint("] { ci.push(k.clone()) } }
+    if sum.check_entropy { for k in ["api_key", "apikey", "secret", "token", "password", "private_key", "bearer"] { ci.push(k.clone()) } }
+    if !ci.is_empty() { let _l = lines_with_any_ci(data, ci, mut starts) }
+    let sorted: Vec<u64> = [x for x in starts.items_view()]
+    sorted.sort()
+    sorted
+}
+
+priv fn scan_every_line(path: str, data: [u8], sum: DefaultPrefilter, mut out: Vec<Finding>) {
     let n = data.len()
-    let exotic = has_exotic_line_breaks(data)
     let pos: u64 = 0
     let line_no: u64 = 0
     while pos < n {
-        let (end, next) = next_line_fast(data, pos, exotic)
+        let (end, next) = next_line_span(data, pos)
         line_no = line_no + 1u64
         let line = data[pos..end]
         check_non_escapable_line(path, line_no, line, sum, mut out)
         check_escapable_line(path, line_no, line, sum, mut out)
         pos = next
+    }
+}
+
+priv fn scan_default_lines(path: str, data: [u8], sum: DefaultPrefilter, mut out: Vec<Finding>) {
+    if has_exotic_line_breaks(data) && has_real_line_breaks(data) { return scan_every_line(path, data, sum, mut out) }
+    let n = data.len()
+    let line_no: u64 = 1
+    let at: u64 = 0
+    for ls in default_candidate_lines(data, sum) {
+        line_no = line_no + std.bytes.count_byte(data[at..ls], 10u8)
+        at = ls
+        let line = data[ls..std.bytes.find_byte(data, ls, n, 10u8)]
+        check_non_escapable_line(path, line_no, line, sum, mut out)
+        check_escapable_line(path, line_no, line, sum, mut out)
     }
 }
 

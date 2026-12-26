@@ -401,3 +401,76 @@ pub fn count_lines_only(data: [u8]) -> u64 {
     if last_ended < n { lines = lines + 1u64 }
     lines
 }
+
+// Records the start of every line holding one of `kws` in `starts`; true when any was found.
+// Scanners use it to visit only the lines that can match instead of every line.
+pub fn lines_with_any(hay: [u8], kws: [str], mut starts: Set<u64>) -> bool {
+    let n = hay.len()
+    let hit = false
+    for k in kws {
+        let kb: [u8] = k
+        let p = std.bytes.find(hay, 0u64, n, kb)
+        while p < n {
+            hit = true
+            let ls = match std.bytes.rfind_byte(hay[0..p], 10u8) {
+                .Some(nl) => nl + 1u64
+                .None => 0u64
+            }
+            starts.insert(ls)
+            let e = std.bytes.find_byte(hay, p, n, 10u8)
+            p = if e >= n { n } else { std.bytes.find(hay, e + 1u64, n, kb) }
+        }
+    }
+    hit
+}
+
+// `lines_with_any` for lowercase `kws`, matched ASCII case-insensitively. It lowers 64 KiB
+// windows (overlapping by the longest keyword) into one small buffer, so memory stays flat.
+pub fn lines_with_any_ci(hay: [u8], kws: [str], mut starts: Set<u64>) -> bool {
+    let n = hay.len()
+    let over: u64 = 0
+    for k in kws { if k.len() > over { over = k.len() } }
+    let window: u64 = 65536
+    let buf = std.Vec.zeroed_u8(window + over)
+    let hit = false
+    let c0: u64 = 0
+    while c0 < n {
+        let core = if n - c0 < window { n - c0 } else { window }
+        let len = if n - c0 < core + over { n - c0 } else { core + over }
+        let i: u64 = 0
+        while i + 32u64 <= len {
+            std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(hay, c0 + i)), mut buf, i)
+            i = i + 32u64
+        }
+        while i < len {
+            buf[i] = to_lower(hay[c0 + i])
+            i = i + 1u64
+        }
+        let lb = buf.view_range(0u64, len)
+        for k in kws {
+            let kb: [u8] = k
+            let p = std.bytes.find(lb, 0u64, len, kb)
+            while p < core {
+                hit = true
+                starts.insert(match std.bytes.rfind_byte(hay[0..c0 + p], 10u8) { .Some(nl) => nl + 1u64, .None => 0u64 })
+                let e = std.bytes.find_byte(lb, p, len, 10u8)
+                p = if e >= len { len } else { std.bytes.find(lb, e + 1u64, len, kb) }
+            }
+        }
+        c0 = c0 + core
+    }
+    hit
+}
+
+// True when a byte the exotic line splitter breaks on is present, beyond plain UTF-8 text.
+pub fn has_real_line_breaks(data: [u8]) -> bool {
+    let n = data.len()
+    if std.bytes.find_byte3(data, 0, n, 13u8, 11u8, 12u8) < n { return true }
+    if std.bytes.find_byte3(data, 0, n, 28u8, 29u8, 30u8) < n { return true }
+    let i = std.bytes.find_byte2(data, 0, n, 0xC2u8, 0xE2u8)
+    while i < n {
+        if line_break_width(data, i) > 0u64 { return true }
+        i = std.bytes.find_byte2(data, i + 1u64, n, 0xC2u8, 0xE2u8)
+    }
+    false
+}

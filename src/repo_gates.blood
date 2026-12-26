@@ -165,28 +165,6 @@ priv fn scan_all_lines_missing_paths(file: str, data: [u8], prefixes: [str], kno
     }
 }
 
-// Records the start of every line holding one of `kws` in `starts`; true when any was found.
-// Scanners use it to visit only the lines that can match instead of every line.
-pub fn lines_with_any(hay: [u8], kws: [str], mut starts: Set<u64>) -> bool {
-    let n = hay.len()
-    let hit = false
-    for k in kws {
-        let kb: [u8] = k
-        let p = std.bytes.find(hay, 0u64, n, kb)
-        while p < n {
-            hit = true
-            let ls = match std.bytes.rfind_byte(hay[0..p], 10u8) {
-                .Some(nl) => nl + 1u64
-                .None => 0u64
-            }
-            starts.insert(ls)
-            let e = std.bytes.find_byte(hay, p, n, 10u8)
-            p = if e >= n { n } else { std.bytes.find(hay, e + 1u64, n, kb) }
-        }
-    }
-    hit
-}
-
 priv struct PathsChunk {
     findings: Vec<Finding>
     files_scanned: u64
