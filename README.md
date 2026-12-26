@@ -36,7 +36,8 @@ GitHub CI was built for humans opening 3 PRs a day. When 5 to 20 AI coding agent
 - **Sub-100 ms full-repo gate.** Scans 6,607 TypeScript files (57.3 MB) in **66.8 ms** using **7.2 MB RAM** (39x faster and 13x less RAM on matched file lists vs. Bun/TS).
 - **AI anti-cheat gate.** Catches agents sneaking in `.skip(`, `.only(`, `xit(`, `t.Skip(`, `#[ignore]`, `@ts-ignore`, `@ts-expect-error`, `eslint-disable`, `oxlint-disable`, `biome-ignore`, or `# noqa` to pass CI.
 - **Anti-slop, repo hygiene, secrets & boundaries.** Catches oversized files, junk-drawer filenames, untracked TODOs, debug prints, swallowed `catch {}` blocks, merge-conflict markers, committed `.env`/`.pem` files, hardcoded + Shannon-entropy secrets, oversized binaries, copy-paste duplication (`--duplication`), unused exports (`--unused-exports`), and forbidden `import` layers.
-- **Diff blast-radius, protected paths & commit gates.** Blocks runaway edits over N files/lines, guards `payments/`/`auth/`/`.github/workflows/` on all file types, enforces Conventional Commits + required trailers, and installs `pre-commit`/`commit-msg`/`pre-push` hooks in one command.
+- **Broken repo-path & line-budget gates (`paths`, `loc`, `hash`).** Catches AI-hallucinated or stale quoted file paths across thousands of files in **~48 ms** (`bloodgate paths`), counts exact splitlines budgets (`bloodgate loc`), and computes parallel AVX2 SHA-256 file & tree digests (`bloodgate hash`).
+- **Diff blast-radius, protected paths & commit gates.** Blocks runaway edits over N files/lines, guards `payments/`/`auth/`/`.github/workflows/` on all file types, checks `--staged` files in <20 ms, enforces Conventional Commits + required trailers + `--max-chars`, and installs `pre-commit`/`commit-msg`/`pre-push` hooks in one command.
 - **Instant warm worktree pool (`bloodgate wt`).** Recycles clean worktrees under OS `flock` in **2.6 ms** on Linux `ext4` (with content-addressed `bun.lock` -> `node_modules` symlink caching for 0 extra dependency bytes) and supports macOS APFS.
 - **Serialized merge queue & affected suites (`queue` / `run`).** Runs affected test suites serially, verifies test-count floors so agents cannot delete tests, and reuses AVX2 SHA-256 receipts in **0.1 ms**.
 - **Offline by construction.** [`package.blood`](package.blood) grants `[.Fs, .Env, .Stdio, .Clock, .Process, .Scheduler]` with no `.Net` capability.
@@ -120,6 +121,7 @@ BLOODGATE_BIN=./build/bloodgate bun benchmarks/bench.ts /path/to/your/repo
 | `size/file-lines` | warn | Files over 800 lines (exact LF, CRLF, and Unicode line breaks) | Config (`--max-lines`) |
 | `deslop/duplication` | warn | Copy-pasted 12+ line blocks across files (`--duplication` or `--deep`) | Config (`--dup-lines`) |
 | `deslop/unused-export` | warn | Exported functions/types/consts never referenced in another file (`--unused-exports` or `--deep`) | `bloodgate-ok:` |
+| `drift/missing-path` | warn | Quoted repo paths naming no tracked file (`bloodgate paths`) | `bloodgate-ok:` |
 | Custom `pattern` & `arch` | custom | Literal/case-insensitive rules or forbidden `import`/`require(` layer boundaries in `bloodgate.json` | Configurable |
 
 Inline escapes require a reason of at least 8 characters: `// bloodgate-ok: intentional benchmark fixture` (also accepts `deslop-ok:`).
@@ -175,7 +177,7 @@ Generate a starter config with `bloodgate init .` or copy [`examples/bloodgate.j
 
 ## Good to know
 
-`bloodgate` is v0.1 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
+`bloodgate` is v0.2 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
 
 - **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already run in Rust/Go/TS for deep AST and type checks. `bloodgate` handles fast repo-wide anti-slop, anti-cheat, hygiene, ratchets, worktree pooling, and serialized merge-queue gating alongside them.
 - **Literal matching for custom rules.** Custom rules use fast SIMD literal/substring matching (`any_of`, `unless`, `case_insensitive`) rather than backtracking regexes.
