@@ -77,36 +77,79 @@ priv fn read_non_binary(full: str, max_bytes: u64, mut buf: std.bytes.Bytes) -> 
     !(max_bytes > 0u64 && data.len() > max_bytes) && !looks_binary(data)
 }
 
-pub fn resolve_dup_windows(files: [str], all_windows: [DupWindow], min_lines: u64, mut findings: Vec<Finding>) {
-    if all_windows.len() == 0u64 || min_lines < 4u64 { return }
+// Batches in file order, so the first copy of a block is the same whichever worker read it.
+priv fn dup_batches_in_file_order(parts: [ScanStats]) -> (Vec<DupBatch>, u64) {
+    let order: Vec<DupBatch> = []
+    let total: u64 = 0
+    for pi in 0u64..parts.len() {
+        for b in parts[pi].dup_batches {
+            order.push(DupBatch { first_file: b.first_file, part: pi, from: b.from, to: b.to })
+            total = total + b.to - b.from
+        }
+    }
+    order.sort_by { (a: DupBatch, b: DupBatch) -> std.Ordering => if a.first_file < b.first_file { .Less } else if a.first_file > b.first_file { .Greater } else { .Equal } }
+    (order, total)
+}
+
+priv fn dup_bit_index(h: u64, mask: u64) -> u64 { (h ^ (h >> 29u64)) & mask }
+
+// One bit per hash slot, set when two or more windows land in it. A window whose slot stays clear
+// has a hash no other window shares, so it can never be a copy or an original and skips the map.
+priv fn dup_repeated_bits(parts: [ScanStats], order: [DupBatch], total: u64) -> Vec<u64> {
+    let words: u64 = 64
+    while words * 8u64 < total && words < 262144u64 { words = words * 2u64 }
+    let mask = words * 64u64 - 1u64
+    let once: Vec<u64> = [0u64 for _w in 0u64..words]
+    let twice: Vec<u64> = [0u64 for _w in 0u64..words]
+    for span in order {
+        for wi in span.from..span.to {
+            let bi = dup_bit_index(parts[span.part].dup_windows[wi].hash, mask)
+            let bit = 1u64 << (bi & 63u64)
+            if (once[bi >> 6u64] & bit) != 0u64 { twice[bi >> 6u64] = twice[bi >> 6u64] | bit } else { once[bi >> 6u64] = once[bi >> 6u64] | bit }
+        }
+    }
+    twice
+}
+
+pub fn resolve_dup_windows(files: [str], parts: [ScanStats], min_lines: u64, mut findings: Vec<Finding>) {
+    let (order, total) = dup_batches_in_file_order(parts)
+    if total == 0u64 || min_lines < 4u64 { return }
+    let repeated = dup_repeated_bits(parts, order, total)
+    let mask = repeated.len() * 64u64 - 1u64
     let seen: Map<u64, u64> = Map.new()
-    let last_reported: Vec<u32> = []
-    for _i in 0..files.len() { last_reported.push(0u32) }
-    for dw in all_windows {
-        let packed = (dw.file_idx.to_u64() << 32u64) | dw.line.to_u64()
-        match seen.lookup(dw.hash) {
-            .None => { seen.insert(dw.hash, packed) }
-            .Some(orig) => {
-                let orig_fidx = orig >> 32u64
-                let orig_line = orig & 0xFFFFFFFFu64
-                let cur_fidx = dw.file_idx.to_u64()
-                let cur_line = dw.line.to_u64()
-                if orig_fidx == cur_fidx && cur_line <= orig_line + min_lines { continue }
-                let prev = last_reported[cur_fidx].to_u64()
-                if prev > 0u64 && cur_line <= prev + min_lines { continue }
-                last_reported[cur_fidx] = dw.line
-                findings.push(Finding {
-                    rule: "deslop/duplication"
-                    file: files[cur_fidx].clone()
-                    line: cur_line
-                    severity: severity_str(.Warn)
-                    violation: "duplicated code block ($min_lines+ lines) also at ${files[orig_fidx]}:${orig_line}"
-                    why: "Copy-pasted logic drifts over time and doubles bug-fix surface."
-                    fix: "Extract the shared logic into one reusable helper and import it in both places."
-                })
+    let last_reported: Vec<u32> = [0u32 for _f in files]
+    for span in order {
+        for wi in span.from..span.to {
+            let dw = parts[span.part].dup_windows[wi]
+            let bi = dup_bit_index(dw.hash, mask)
+            if (repeated[bi >> 6u64] & (1u64 << (bi & 63u64))) == 0u64 { continue }
+            let packed = (dw.file_idx.to_u64() << 32u64) | dw.line.to_u64()
+            match seen.lookup(dw.hash) {
+                .None => { seen.insert(dw.hash, packed) }
+                .Some(orig) => { report_dup_window(files, dw, orig, min_lines, mut last_reported, mut findings) }
             }
         }
     }
+}
+
+priv fn report_dup_window(files: [str], dw: DupWindow, orig: u64, min_lines: u64, mut last_reported: Vec<u32>, mut findings: Vec<Finding>) {
+    let orig_fidx = orig >> 32u64
+    let orig_line = orig & 0xFFFFFFFFu64
+    let cur_fidx = dw.file_idx.to_u64()
+    let cur_line = dw.line.to_u64()
+    if orig_fidx == cur_fidx && cur_line <= orig_line + min_lines { return }
+    let prev = last_reported[cur_fidx].to_u64()
+    if prev > 0u64 && cur_line <= prev + min_lines { return }
+    last_reported[cur_fidx] = dw.line
+    findings.push(Finding {
+        rule: "deslop/duplication"
+        file: files[cur_fidx].clone()
+        line: cur_line
+        severity: severity_str(.Warn)
+        violation: "duplicated code block ($min_lines+ lines) also at ${files[orig_fidx]}:${orig_line}"
+        why: "Copy-pasted logic drifts over time and doubles bug-fix surface."
+        fix: "Extract the shared logic into one reusable helper and import it in both places."
+    })
 }
 
 // --- Dead-Export Scanner (zero-alloc u64 identifier pass) ---
@@ -148,7 +191,14 @@ priv fn export_name_on_line(line: [u8]) -> Option<str> {
     .None
 }
 
-priv fn scan_idents_into_counts(data: [u8], cand_map: Map<u64, u32>, stamp: u32, mut seen: Vec<u32>, mut counts: Vec<u32>) {
+// Exported names, plus a 2^18-bit table of their hashes so most identifiers skip the map lookup.
+priv struct ExportCands {
+    map: Map<u64, u32>
+    bits: Vec<u64>
+    len: u64
+}
+
+priv fn scan_idents_into_counts(data: [u8], cands: ExportCands, stamp: u32, mut seen: Vec<u32>, mut counts: Vec<u32>) {
     let n = data.len()
     let i: u64 = 0
     while i < n {
@@ -161,8 +211,9 @@ priv fn scan_idents_into_counts(data: [u8], cand_map: Map<u64, u32>, stamp: u32,
                 h = (h ^ data[i].to_u64()).wrapping_mul(1099511628211u64)
                 i = i + 1u64
             }
-            if i - start >= 3u64 {
-                if cand_map.lookup(h) is .Some(cid) {
+            let slot = h & 262143u64
+            if i - start >= 3u64 && (cands.bits[slot >> 6u64] & (1u64 << (slot & 63u64))) != 0u64 {
+                if cands.map.lookup(h) is .Some(cid) {
                     let ci = cid.to_u64()
                     if seen[ci] != stamp {
                         seen[ci] = stamp
@@ -196,13 +247,9 @@ pub fn extract_exports_from_bytes(rel: str, data: [u8], mut out: Vec<ExportDecl>
     }
 }
 
-priv fn export_pass2_worker(root_slash: str, files: [str], cand_map: Map<u64, u32>, cand_len: u64, max_bytes: u64, next_idx: std.sync.Atomic<u64>) -> Vec<u32> needs { std.sys.Fs } {
-    let counts: Vec<u32> = []
-    let seen: Vec<u32> = []
-    for _i in 0..cand_len {
-        counts.push(0u32)
-        seen.push(0u32)
-    }
+priv fn export_pass2_worker(root_slash: str, files: [str], cands: ExportCands, max_bytes: u64, next_idx: std.sync.Atomic<u64>) -> Vec<u32> needs { std.sys.Fs } {
+    let counts: Vec<u32> = [0u32 for _i in 0u64..cands.len]
+    let seen: Vec<u32> = [0u32 for _i in 0u64..cands.len]
     let buf = std.bytes.Bytes.with_capacity(65536)
     let total = files.len()
     loop {
@@ -212,48 +259,48 @@ priv fn export_pass2_worker(root_slash: str, files: [str], cand_map: Map<u64, u3
         for idx in start..end {
             let rel = files[idx]
             if !read_non_binary("${root_slash}${rel}", max_bytes, mut buf) { continue }
-            scan_idents_into_counts(buf.view_of(), cand_map, (idx + 1u64).to_u32(), mut seen, mut counts)
+            scan_idents_into_counts(buf.view_of(), cands, (idx + 1u64).to_u32(), mut seen, mut counts)
         }
     }
     counts
 }
 
-priv fn build_cand_map(decls: [ExportDecl]) -> (Map<u64, u32>, u64) {
-    let cmap: Map<u64, u32> = Map.new()
-    let next_id: u64 = 0
+priv fn build_cand_map(decls: [ExportDecl]) -> ExportCands {
+    let c = ExportCands { map: Map.new(), bits: [0u64 for _w in 0u64..4096u64], len: 0 }
     for d in decls {
         let h = fnv1a_64(d.name)
-        if cmap.lookup(h).is_none() {
-            cmap.insert(h, next_id.to_u32())
-            next_id = next_id + 1u64
+        if c.map.lookup(h).is_none() {
+            c.map.insert(h, c.len.to_u32())
+            c.len = c.len + 1u64
+            let slot = h & 262143u64
+            c.bits[slot >> 6u64] = c.bits[slot >> 6u64] | (1u64 << (slot & 63u64))
         }
     }
-    (cmap, next_id)
+    c
 }
 
 pub fn resolve_unused_exports(root: str, files: [str], decls: [ExportDecl], max_bytes: u64, workers: u64, mut findings: Vec<Finding>) needs { std.sys.Fs, std.tasks.Tasks } {
     if decls.len() == 0u64 || files.len() < 2u64 { return }
     let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
     let w = if workers <= 1u64 { 1u64 } else if workers > files.len() { files.len() } else { workers }
-    let (cand_map, cand_len) = build_cand_map(decls)
-    let total_counts: Vec<u32> = []
-    for _i in 0..cand_len { total_counts.push(0u32) }
+    let cands = build_cand_map(decls)
+    let total_counts: Vec<u32> = [0u32 for _i in 0u64..cands.len]
     let idx2 = std.sync.Atomic.new(0u64)
     if w == 1u64 {
-        total_counts = export_pass2_worker(root_slash, files, cand_map, cand_len, max_bytes, idx2)
+        total_counts = export_pass2_worker(root_slash, files, cands, max_bytes, idx2)
     } else {
         scope {
             let tasks: Vec<std.tasks.Task<Vec<u32>, std.tasks.NoError>> = []
-            for _wi in 0..w { tasks.push(fork { export_pass2_worker(root_slash, files, cand_map, cand_len, max_bytes, idx2) }) }
+            for _wi in 0..w { tasks.push(fork { export_pass2_worker(root_slash, files, cands, max_bytes, idx2) }) }
             for t in move tasks {
                 let part = std.tasks.Task.join_ok(move t)
-                for ci in 0..cand_len { total_counts[ci] = total_counts[ci] + part[ci] }
+                for ci in 0u64..cands.len { total_counts[ci] = total_counts[ci] + part[ci] }
             }
         }
     }
     for d in decls {
         let h = fnv1a_64(d.name)
-        let cid = (cand_map.lookup(h) ?? 0u32).to_u64()
+        let cid = (cands.map.lookup(h) ?? 0u32).to_u64()
         let refs = total_counts[cid].to_u64()
         if refs <= 1u64 {
             findings.push(Finding {

@@ -47,6 +47,7 @@ priv fn scan_serial(root_slash: str, files: [str], cfg: Config, pow_top: u64) ->
     for idx in 0..files.len() {
         scan_one_file(root_slash, idx, files[idx], cfg, pow_top, mut buf, mut stats)
     }
+    stats.dup_batches.push(DupBatch { to: stats.dup_windows.len() })
     stats
 }
 
@@ -59,9 +60,11 @@ priv fn scan_worker(root_slash: str, files: [str], cfg: Config, pow_top: u64, ne
         let start = next_idx.fetch_add(batch, std.sync.Ordering.Relaxed)
         if start >= total { break }
         let end = if start + batch > total { total } else { start + batch }
+        let from = stats.dup_windows.len()
         for idx in start..end {
             scan_one_file(root_slash, idx, files[idx], cfg, pow_top, mut buf, mut stats)
         }
+        if stats.dup_windows.len() > from { stats.dup_batches.push(DupBatch { first_file: start, from, to: stats.dup_windows.len() }) }
     }
     stats
 }
@@ -74,14 +77,14 @@ priv fn cmp_finding(a: Finding, b: Finding) -> std.Ordering {
     std.bytes.cmp(a.rule, b.rule)
 }
 
-priv fn merge_scan_part(mut out: ScanStats, move part: ScanStats) {
+// Everything but the duplication windows, which stay in their worker's part (no merged copy).
+priv fn merge_scan_part(mut out: ScanStats, part: ScanStats) {
     out.files_scanned = out.files_scanned + part.files_scanned
     out.bytes_scanned = out.bytes_scanned + part.bytes_scanned
     out.skipped_binary = out.skipped_binary + part.skipped_binary
     out.skipped_large = out.skipped_large + part.skipped_large
-    for f in move part.findings { out.findings.push(move f) }
-    for dw in move part.dup_windows { out.dup_windows.push(move dw) }
-    for d in move part.export_decls { out.export_decls.push(move d) }
+    for f in part.findings { out.findings.push(f.clone()) }
+    for d in part.export_decls { out.export_decls.push(d.clone()) }
 }
 
 pub fn run_scan(root: str, files: [str], cfg: Config, workers: u64) -> ScanStats needs { std.sys.Fs, std.tasks.Tasks } {
@@ -92,24 +95,23 @@ pub fn run_scan(root: str, files: [str], cfg: Config, workers: u64) -> ScanStats
         pow_u64(1000003u64, cfg.duplication_min_lines - 1u64)
     } else { 1u64 }
     let w = if workers <= 1u64 { 1u64 } else if workers > total { total } else { workers }
-    let merged = if w == 1u64 {
-        scan_serial(root_slash, files, cfg, pow_top)
+    let parts: Vec<ScanStats> = []
+    if w == 1u64 {
+        parts.push(scan_serial(root_slash, files, cfg, pow_top))
     } else {
         let next_idx = std.sync.Atomic.new(0u64)
-        let out = ScanStats {}
         scope {
             let tasks: Vec<std.tasks.Task<ScanStats, std.tasks.NoError>> = []
             for _wi in 0..w {
                 tasks.push(fork { scan_worker(root_slash, files, cfg, pow_top, next_idx) })
             }
-            for t in move tasks {
-                merge_scan_part(mut out, move std.tasks.Task.join_ok(move t))
-            }
+            for t in move tasks { parts.push(std.tasks.Task.join_ok(move t)) }
         }
-        out
     }
+    let merged = ScanStats {}
+    for p in parts { merge_scan_part(mut merged, p) }
     if cfg.duplication {
-        resolve_dup_windows(files, merged.dup_windows, cfg.duplication_min_lines, mut merged.findings)
+        resolve_dup_windows(files, parts, cfg.duplication_min_lines, mut merged.findings)
     }
     if cfg.unused_exports {
         resolve_unused_exports(root, files, merged.export_decls, cfg.max_file_bytes, w, mut merged.findings)

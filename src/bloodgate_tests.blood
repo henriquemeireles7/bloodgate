@@ -274,6 +274,52 @@ test "unused-export scanner flags orphaned exports and keeps referenced exports 
     }
 }
 
+test "parallel --deep scan reports the same duplicates and unused exports as one worker" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/parrepo/src")?
+        let files: Vec<str> = []
+        for i in 0u64..90u64 {
+            let g = i % 7u64
+            let blk = "export function calc${g}(x: number) {\n  const base = x * ${g}00\n  const rate = base > 500 ? 18 : ${g}\n  const fee = Math.floor(base * rate / 100)\n  const net = base - fee\n  const bonus = net > 1000 ? 25 : ${g}\n  return net + bonus\n}\n"
+            let tail = if i % 5u64 == 0u64 { "export const lonely${i} = ${i}\n" } else { "export const used${i} = calc${g}(${i})\n" }
+            std.sys.write_text("/parrepo/src/f${i}.ts", "${blk}${tail}")?
+            files.push("src/f${i}.ts")
+        }
+        let cfg = default_config()
+        cfg.defaults = false
+        cfg.duplication = true
+        cfg.duplication_min_lines = 6u64
+        cfg.unused_exports = true
+        let one = run_scan("/parrepo", files, cfg.clone(), 1u64)
+        let many = run_scan("/parrepo", files, cfg, 4u64)
+        let a: Vec<str> = ["${x.file}:${x.line}:${x.rule}:${x.violation}" for x in one.findings]
+        let b: Vec<str> = ["${x.file}:${x.line}:${x.rule}:${x.violation}" for x in many.findings]
+        a.sort()
+        b.sort()
+        assert a.len() > 90u64
+        assert a.len() == b.len()
+        for k in 0u64..a.len() { assert a[k] == b[k] }
+    }
+}
+
+test "duplication keeps the earliest file as the original when workers finish out of order" {
+    let blk = "export function calcTax(x: number) {\n  const base = x * 100\n  const rate = base > 500 ? 18 : 12\n  const fee = Math.floor(base * rate / 100)\n  const net = base - fee\n  const bonus = net > 1000 ? 25 : 0\n  return net + bonus\n}\n"
+    let files: Vec<str> = ["src/a.ts", "src/b.ts"]
+    let pow_top = pow_u64(1000003u64, 5u64)
+    let late = ScanStats {}
+    extract_dup_windows(1u32, blk, 6u64, pow_top, mut late.dup_windows)
+    late.dup_batches.push(DupBatch { first_file: 1u64, to: late.dup_windows.len() })
+    let early = ScanStats {}
+    extract_dup_windows(0u32, blk, 6u64, pow_top, mut early.dup_windows)
+    early.dup_batches.push(DupBatch { first_file: 0u64, to: early.dup_windows.len() })
+    let parts: Vec<ScanStats> = [late, early]
+    let out: Vec<Finding> = []
+    resolve_dup_windows(files, parts, 6u64, mut out)
+    assert out.len() == 1u64
+    assert out[0].file == "src/b.ts"
+    assert out[0].violation.contains("src/a.ts:1")
+}
+
 test "commit-msg gate enforces conventional commits, blocks WIP, and requires trailers" {
     let trailers: Vec<str> = ["Task:", "Verified:"]
     let ok_msg = "feat(gate): add anti-cheat scanner\n\nTask: j_123\nVerified: blood test\n"
