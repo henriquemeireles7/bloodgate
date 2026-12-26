@@ -1,0 +1,198 @@
+namespace bloodgate
+
+// Scheduling for `bloodgate act`: picks jobs (with `-j`, plus every job it needs), orders them in
+// `needs:` waves, runs each wave on a worker pool, and writes the jsonl ledger.
+
+priv fn job_ident(j: ActJob) -> str { "${j.workflow}|${j.key}" }
+
+// Jobs selected by `-j` plus everything they need (transitively), in load order.
+pub fn act_select(all: [ActJob], only: str) -> Vec<ActJob> {
+    if only.is_empty() { return [j.clone() for j in all] }
+    let want: Set<str> = Set.new()
+    for j in all {
+        if j.key == only || j.label == only { want.insert(job_ident(j)) }
+    }
+    let grew = true
+    while grew {
+        grew = false
+        for j in all {
+            if !want.contains(job_ident(j)) { continue }
+            for n in j.needs {
+                let id = "${j.workflow}|$n"
+                if !want.contains(id) { want.insert(id); grew = true }
+            }
+        }
+    }
+    let out: Vec<ActJob> = []
+    for j in all {
+        if want.contains(job_ident(j)) { out.push(j.clone()) }
+    }
+    out
+}
+
+// Wave number per job: 0 for jobs without needs, else 1 + the deepest need. Cycles get u64 max.
+pub fn act_levels(jobs: [ActJob]) -> Vec<u64> {
+    let none = 18446744073709551615u64
+    let lv: Vec<u64> = [none for _ in jobs]
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0u64..jobs.len() {
+            if lv[i] != none { continue }
+            let best = 0u64
+            let ready = true
+            for n in jobs[i].needs {
+                for k in 0u64..jobs.len() {
+                    if jobs[k].workflow != jobs[i].workflow || jobs[k].key != n { continue }
+                    if lv[k] == none { ready = false } else if lv[k] + 1u64 > best { best = lv[k] + 1u64 }
+                }
+            }
+            if ready { lv[i] = best; changed = true }
+        }
+    }
+    lv
+}
+
+priv fn act_needs_results(jobs: [ActJob], done: [ActJobResult], j: ActJob) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in j.needs {
+        let st = "success"
+        let seen = false
+        for k in 0u64..jobs.len() {
+            if jobs[k].workflow != j.workflow || jobs[k].key != n { continue }
+            seen = true
+            let s = done[k].status
+            if s == "fail" { st = "failure" } else if s == "skipped" && st == "success" { st = "skipped" }
+        }
+        out.push("$n=${if seen { st } else { "skipped" }}")
+    }
+    out
+}
+
+priv fn act_worker(host: ActHost, jobs: [ActJob], needs: [Vec<str>], idx: [u64], next_idx: std.sync.Atomic<u64>) -> Vec<(u64, ActJobResult)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<(u64, ActJobResult)> = []
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= idx.len() { break }
+        out.push((idx[i], act_run_job(host, jobs[idx[i]], needs[i])))
+    }
+    out
+}
+
+priv fn act_run_wave(host: ActHost, jobs: [ActJob], mut done: Vec<ActJobResult>, idx: [u64], width: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let needs: Vec<Vec<str>> = []
+    for i in idx { needs.push(act_needs_results(jobs, done, jobs[i])) }
+    let w = if width > idx.len() { idx.len() } else { width }
+    if w <= 1u64 {
+        for k in 0u64..idx.len() { done[idx[k]] = act_run_job(host, jobs[idx[k]], needs[k]) }
+        return
+    }
+    let next_idx = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<(u64, ActJobResult)>, std.tasks.NoError>> = []
+        for _wi in 0u64..w { tasks.push(fork { act_worker(host, jobs, needs, idx, next_idx) }) }
+        for t in move tasks {
+            for pair in move std.tasks.Task.join_ok(move t) { done[pair.0] = pair.1.clone() }
+        }
+    }
+}
+
+priv fn act_host(root: str, opts: ActOptions) -> ActHost needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let env: Vec<str> = []
+    for kv in std.sys.Env.vars() { env.push("${kv.0}=${kv.1}") }
+    let url = px_git_out(root, ["remote", "get-url", "origin"])
+    let repo = act_repo_slug(url, root)
+    let actor = px_git_out(root, ["config", "user.name"])
+    ActHost {
+        root: root.clone(), state_dir: resolve_state_dir(root), env, sha: px_git_out(root, ["rev-parse", "HEAD"]),
+        branch: px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"]), repository: repo,
+        actor: if actor.is_empty() { "local" } else { actor }, event: opts.event.clone(),
+        run_id: "${now_epoch_s()}", isolate: opts.isolate, force: opts.force
+    }
+}
+
+// owner/repo from a git remote URL (https or scp-style), else local/<dir name>.
+pub fn act_repo_slug(url: str, root: str) -> str {
+    let u = if std.text.ends_with(url, ".git") { url[0u64..(url.len() - 4u64)].clone() } else { url.clone() }
+    let parts = std.text.split(std.text.replace(u, ":", "/"), "/")
+    if parts.len() >= 2u64 { return "${parts[parts.len() - 2u64]}/${parts[parts.len() - 1u64]}" }
+    "local/${(std.path.file_name(root) ?? "")}"
+}
+
+pub fn run_act(root: str, opts: ActOptions) -> ActReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let jobs = act_select(act_load_jobs(root, opts.workflow, opts.event, px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"])), opts.job)
+    let rep = ActReport { event: opts.event.clone() }
+    let host = act_host(root, opts)
+    let done: Vec<ActJobResult> = [ActJobResult { status: "pending" } for _ in jobs]
+    let lv = act_levels(jobs)
+    let max = 0u64
+    for l in lv {
+        if l != 18446744073709551615u64 && l > max { max = l }
+    }
+    for wave in 0u64..(max + 1u64) {
+        let idx: Vec<u64> = []
+        for i in 0u64..jobs.len() {
+            if lv[i] == wave { idx.push(i) }
+        }
+        if idx.len() > 0u64 { act_run_wave(host, jobs, mut done, idx, opts.width) }
+    }
+    rep.ledger = std.path.join(std.path.join(host.state_dir, "act"), "runs.jsonl")
+    for i in 0u64..jobs.len() {
+        let r = if lv[i] == 18446744073709551615u64 { act_cycle_result(jobs[i]) } else { done[i].clone() }
+        if r.status == "fail" { rep.ok = false }
+        append_line(rep.ledger, "{\"at_s\":${now_epoch_s()},\"sha\":\"${host.sha}\",\"event\":\"${opts.event}\",\"workflow\":${std.json.encode(r.workflow)},\"job\":${std.json.encode(r.label)},\"matrix\":${std.json.encode(r.matrix)},\"status\":\"${r.status}\",\"ms\":${r.ms},\"reason\":${std.json.encode(r.reason)}}")
+        rep.jobs.push(r)
+    }
+    rep.ms = (std.sys.Clock.now() - t0) / 1000000u64
+    rep
+}
+
+priv fn act_cycle_result(j: ActJob) -> ActJobResult {
+    ActJobResult { workflow: j.workflow.clone(), job: j.key.clone(), label: j.label.clone(), matrix: j.matrix.clone(), status: "fail", reason: "needs: cycle or unknown job" }
+}
+
+priv fn act_tag(s: str) -> str {
+    if s == "ok" { return "ok   " }
+    if s == "fail" { return "FAIL " }
+    if s == "stand-in" { return "local" }
+    "skip "
+}
+
+pub fn format_act_text(rep: ActReport) -> str {
+    let out = std.text.Builder.new()
+    let ok = 0u64
+    let failed = 0u64
+    let skipped = 0u64
+    for j in rep.jobs {
+        if j.status == "ok" { ok = ok + 1u64 } else if j.status == "fail" { failed = failed + 1u64 } else { skipped = skipped + 1u64 }
+    }
+    out.push_line("act: ${rep.event}, ${rep.jobs.len()} job(s): $ok ok, $failed failed, $skipped skipped in ${rep.ms} ms")
+    for j in rep.jobs {
+        let why = if j.reason.is_empty() { "" } else { "  ${j.reason}" }
+        out.push_line("${act_tag(j.status)} ${(std.path.file_name(j.workflow) ?? "")}  ${j.label}  ${j.ms} ms$why")
+        for s in j.steps {
+            let d = if s.detail.is_empty() { "" } else { "  (${s.detail})" }
+            out.push_line("    ${act_tag(s.status)} ${s.name}$d")
+        }
+        for n in j.notes { out.push_line("    note: $n") }
+        if !j.tail.is_empty() {
+            for l in std.text.lines(j.tail) { out.push_line("      | $l") }
+            out.push_line("    full log: ${j.log}")
+        }
+    }
+    if rep.jobs.len() == 0u64 { out.push_line("no workflow jobs run on '${rep.event}' (try -e or -W)") }
+    out.push_line("ledger: ${rep.ledger}")
+    out.finish()
+}
+
+pub fn format_act_list(jobs: [ActJob]) -> str {
+    let out = std.text.Builder.new()
+    let lv = act_levels(jobs)
+    for i in 0u64..jobs.len() {
+        let j = jobs[i]
+        let needs = if j.needs.len() == 0u64 { "" } else { "  needs: ${std.text.join(j.needs.clone(), ", ")}" }
+        out.push_line("wave ${lv[i]}  ${(std.path.file_name(j.workflow) ?? "")}  ${j.label}  (${j.steps.len()} steps, runs-on ${j.runs_on})$needs")
+    }
+    out.finish()
+}

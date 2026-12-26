@@ -1,0 +1,329 @@
+namespace bloodgate
+
+// `bloodgate act`: runs GitHub Actions workflows on this machine without Docker or network. Jobs
+// run in `needs:` order, independent jobs and matrix combinations in parallel; each job's steps run
+// in order with Actions semantics (`if:`, continue-on-error, timeouts, GITHUB_ENV/OUTPUT/PATH).
+// `run:` steps execute natively; common `uses:` actions have local stand-ins (act_uses.blood).
+// Every finished job appends one JSON line to <state>/act/runs.jsonl.
+
+@derive(std.Json, Eq, Show)
+pub struct ActStepResult {
+    pub name: str = ""
+    pub status: str = "ok"
+    pub detail: str = ""
+    pub ms: u64 = 0
+    pub code: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ActJobResult {
+    pub workflow: str = ""
+    pub job: str = ""
+    pub label: str = ""
+    pub matrix: Vec<str> = []
+    pub status: str = "ok"
+    pub reason: str = ""
+    pub ms: u64 = 0
+    pub steps: Vec<ActStepResult> = []
+    pub log: str = ""
+    pub tail: str = ""
+    pub notes: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ActReport {
+    pub ok: bool = true
+    pub event: str = ""
+    pub ms: u64 = 0
+    pub jobs: Vec<ActJobResult> = []
+    pub ledger: str = ""
+}
+
+pub struct ActOptions {
+    pub workflow: str = ""
+    pub job: str = ""
+    pub event: str = "push"
+    pub width: u64 = 4
+    pub isolate: bool = false
+    pub list: bool = false
+    pub force: bool = false
+}
+
+// Facts about the repo and machine shared by every job of one run.
+@derive(Eq, Show)
+pub struct ActHost {
+    pub root: str = ""
+    pub state_dir: str = ""
+    pub env: Vec<str> = []
+    pub sha: str = ""
+    pub branch: str = ""
+    pub repository: str = ""
+    pub actor: str = ""
+    pub event: str = ""
+    pub run_id: str = ""
+    pub isolate: bool = false
+    pub force: bool = false
+}
+
+// One job's mutable state while its steps run.
+pub struct ActRun {
+    pub host: ActHost
+    pub job: ActJob
+    pub work: str = ""
+    pub tmp: str = ""
+    pub env: Vec<str> = []
+    pub path_add: Vec<str> = []
+    pub ctx: AxCtx
+    pub log: Vec<str> = []
+    pub n: u64 = 0
+    pub notes: Vec<str> = []
+}
+
+pub fn runner_os() -> str { if std.os.macos() { "macOS" } else if std.os.windows() { "Windows" } else { "Linux" } }
+
+priv fn act_slug(s: str) -> str {
+    let b: [u8] = s
+    let out = std.text.Builder.new()
+    for c in b {
+        if std.text.is_ascii_alnum(c) || c == 45u8 || c == 95u8 || c == 46u8 { out.push_byte(c) } else { out.push_byte(45u8) }
+    }
+    out.finish()
+}
+
+// `KEY=value` lines plus `KEY<<DELIM` multi-line blocks, as written to $GITHUB_ENV / $GITHUB_OUTPUT.
+pub fn parse_env_file(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let ls = std.text.lines(text)
+    let i = 0u64
+    while i < ls.len() {
+        let l = ls[i].clone()
+        i = i + 1u64
+        if text_find(l, "<<") is .Some(k) {
+            let b: [u8] = l
+            let key = std.text.from_utf8_lossy(b[0..k])
+            let delim = std.text.from_utf8_lossy(b[(k + 2u64)..b.len()])
+            let body: Vec<str> = []
+            while i < ls.len() && ls[i] != delim { body.push(ls[i].clone()); i = i + 1u64 }
+            i = i + 1u64
+            out.push("$key=${std.text.join(body, "\n")}")
+            continue
+        }
+        if text_find(l, "=") is .Some(_) { out.push(l) }
+    }
+    out
+}
+
+priv fn env_merge(base: [str], extra: [str]) -> Vec<str> {
+    let keys: Set<str> = Set.new()
+    for e in extra { keys.insert(kv_key(e)) }
+    let out: Vec<str> = []
+    for e in base {
+        if !keys.contains(kv_key(e)) { out.push(e.clone()) }
+    }
+    for e in extra { out.push(e.clone()) }
+    out
+}
+
+priv fn ctx_set(mut r: ActRun, key: str, val: str) { r.ctx.vars.insert(key.clone(), val.clone()) }
+
+priv fn act_init_ctx(mut r: ActRun, needs_results: [str]) {
+    let h = r.host
+    let owner = first_or(std.text.split(h.repository, "/"), "")
+    let pairs: Vec<str> = [
+        "github.sha=${h.sha}", "github.ref=refs/heads/${h.branch}", "github.ref_name=${h.branch}",
+        "github.event_name=${h.event}", "github.workspace=${r.work}", "github.repository=${h.repository}",
+        "github.repository_owner=$owner", "github.actor=${h.actor}", "github.run_id=${h.run_id}",
+        "github.run_number=1", "github.job=${r.job.key}", "runner.os=${runner_os()}", "runner.temp=${r.tmp}",
+        "runner.arch=${if std.os.macos() { "ARM64" } else { "X64" }}", "env.ACT=true"
+    ]
+    for p in pairs { ctx_set(mut r, kv_key(p), kv_val(p)) }
+    for p in r.job.matrix { ctx_set(mut r, "matrix.${kv_key(p)}", kv_val(p)) }
+    for p in needs_results { ctx_set(mut r, "needs.${kv_key(p)}.result", kv_val(p)) }
+    for p in h.env { ctx_set(mut r, "secrets.${kv_key(p)}", kv_val(p)) }
+    for p in r.job.env {
+        let v = ax_interp(kv_val(p), r.ctx)
+        kv_set(mut r.env, kv_key(p), v)
+        ctx_set(mut r, "env.${kv_key(p)}", v)
+    }
+}
+
+priv fn act_files(r: ActRun) -> (str, str, str, str) {
+    let base = std.path.join(r.tmp, "s${r.n}")
+    ("$base.env", "$base.out", "$base.path", "$base.summary")
+}
+
+pub fn act_step_env(mut r: ActRun, step_env: [str], extra: [str]) -> Vec<str> {
+    let (envf, outf, pathf, sumf) = act_files(r)
+    let e: Vec<str> = [
+        "CI=true", "GITHUB_ACTIONS=true", "ACT=true", "BLOODGATE_ACT=1", "GITHUB_WORKSPACE=${r.work}",
+        "GITHUB_SHA=${r.host.sha}", "GITHUB_REF=refs/heads/${r.host.branch}", "GITHUB_REF_NAME=${r.host.branch}",
+        "GITHUB_EVENT_NAME=${r.host.event}", "GITHUB_REPOSITORY=${r.host.repository}", "GITHUB_ACTOR=${r.host.actor}",
+        "GITHUB_RUN_ID=${r.host.run_id}", "GITHUB_JOB=${r.job.key}", "RUNNER_OS=${runner_os()}", "RUNNER_TEMP=${r.tmp}",
+        "GITHUB_ENV=$envf", "GITHUB_OUTPUT=$outf", "GITHUB_PATH=$pathf", "GITHUB_STEP_SUMMARY=$sumf"
+    ]
+    for p in r.env { e.push(p.clone()) }
+    for p in step_env {
+        let v = ax_interp(kv_val(p), r.ctx)
+        e.push("${kv_key(p)}=$v")
+        ctx_set(mut r, "env.${kv_key(p)}", v)
+    }
+    for p in extra { e.push(p.clone()) }
+    if r.path_add.len() > 0u64 {
+        let host_path = kv_get(r.host.env, "PATH") ?? "/usr/bin:/bin"
+        e.push("PATH=${std.text.join(r.path_add.clone(), ":")}:$host_path")
+    }
+    env_merge(r.host.env, e)
+}
+
+// Reads what the step wrote to $GITHUB_ENV, $GITHUB_OUTPUT and $GITHUB_PATH.
+priv fn act_collect(mut r: ActRun, step_id: str) needs { std.sys.Fs } {
+    let (envf, outf, pathf, _s) = act_files(r)
+    for p in parse_env_file(read_text_or_empty(envf)) {
+        kv_set(mut r.env, kv_key(p), kv_val(p))
+        ctx_set(mut r, "env.${kv_key(p)}", kv_val(p))
+    }
+    if !step_id.is_empty() {
+        for p in parse_env_file(read_text_or_empty(outf)) { ctx_set(mut r, "steps.$step_id.outputs.${kv_key(p)}", kv_val(p)) }
+    }
+    let added = px_nonempty_lines(read_text_or_empty(pathf))
+    if added.len() > 0u64 {
+        for p in r.path_add { added.push(p.clone()) }
+        r.path_add = added
+    }
+}
+
+pub fn act_shell_cmd(shell: str, file: str) -> str {
+    let q = sh_quote(file)
+    if shell.is_empty() || shell == "bash" { return "bash --noprofile --norc -eo pipefail $q" }
+    if shell == "sh" { return "sh -e $q" }
+    if shell == "python" { return "\"$$(command -v python3 || command -v python)\" $q" }
+    if shell == "pwsh" || shell == "powershell" { return "pwsh -command \". $q\"" }
+    if std.text.contains(shell, "{0}") { return std.text.replace(shell, "{0}", q) }
+    "$shell $q"
+}
+
+priv fn act_step_name(st: ActStep) -> str {
+    if !st.name.is_empty() { return st.name.clone() }
+    if !st.uses.is_empty() { return st.uses.clone() }
+    let first = first_or(std.text.lines(st.run), "")
+    "Run ${std.text.trim(first)}"
+}
+
+priv fn act_timeout_ms(r: ActRun, st: ActStep) -> u64 {
+    let min = if st.timeout_min > 0u64 { st.timeout_min } else if r.job.timeout_min > 0u64 { r.job.timeout_min } else { 360u64 }
+    min * 60000u64
+}
+
+pub fn act_cwd(r: ActRun, wd: str) -> str {
+    let d = if wd.is_empty() { r.job.wd.clone() } else { wd.clone() }
+    if d.is_empty() { r.work.clone() } else if d.starts_with("/") { d } else { std.path.join(r.work, ax_interp(d, r.ctx)) }
+}
+
+priv fn act_run_script(mut r: ActRun, st: ActStep, name: str) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let file = std.path.join(r.tmp, "s${r.n}.sh")
+    let body = ax_interp(st.run, r.ctx)
+    let _w = try { std.sys.write_text(file, "$body\n")?; true } catch { std.sys.IoError { .. } => false }
+    let shell = if st.shell.is_empty() { r.job.shell.clone() } else { st.shell.clone() }
+    let env = act_step_env(mut r, st.env, [])
+    let res = px_run(PxJob { id: name.clone(), cwd: act_cwd(r, st.wd), script: act_shell_cmd(shell, file), env: .Some(env), timeout_ms: act_timeout_ms(r, st) })
+    r.log.push("== $name ==\n${res.out}${res.err}")
+    let detail = if res.timed_out { "timed out" } else if res.ok { "" } else { "exit ${res.code}" }
+    ActStepResult { name: name.clone(), status: if res.ok { "ok" } else { "fail" }, detail, ms: res.ms, code: res.code }
+}
+
+// Runs one step (or a composite action's steps) and appends results; returns false when it failed.
+pub fn act_step(mut r: ActRun, st: ActStep, prefix: str, mut out: Vec<ActStepResult>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let name = "$prefix${ax_interp(act_step_name(st), r.ctx)}"
+    r.n = r.n + 1u64
+    if !ax_cond(st.if_expr, r.ctx) {
+        let why = if st.if_expr.is_empty() { "an earlier step failed" } else { "if: ${st.if_expr}" }
+        out.push(ActStepResult { name: name.clone(), status: "skipped", detail: why })
+        return true
+    }
+    let res = if st.uses.is_empty() { act_run_script(mut r, st, name) } else { act_uses(mut r, st, name, mut out) }
+    act_collect(mut r, st.id)
+    let failed = res.status == "fail"
+    if !st.id.is_empty() {
+        let outcome = if failed { "failure" } else if res.status == "skipped" { "skipped" } else { "success" }
+        ctx_set(mut r, "steps.${st.id}.outcome", outcome)
+        ctx_set(mut r, "steps.${st.id}.conclusion", if failed && st.continue_on_error { "success" } else { outcome })
+    }
+    let shown = res.clone()
+    if failed && st.continue_on_error { shown.detail = "${res.detail} (continue-on-error)" }
+    out.push(shown)
+    !failed || st.continue_on_error
+}
+
+priv fn act_runs_on_skip(runs_on: str) -> str {
+    let l = std.text.lower(runs_on)
+    let want_win = std.text.contains(l, "windows")
+    let want_mac = std.text.contains(l, "macos")
+    if want_win && !std.os.windows() { return "runs-on $runs_on; this machine runs ${runner_os()}" }
+    if want_mac && !std.os.macos() { return "runs-on $runs_on; this machine runs ${runner_os()}" }
+    ""
+}
+
+priv fn act_job_notes(j: ActJob) -> Vec<str> {
+    let notes: Vec<str> = []
+    if !j.container.is_empty() { notes.push("ran on this machine, not in container ${j.container}") }
+    if j.services.len() > 0u64 { notes.push("services not started (need Docker): ${std.text.join(j.services.clone(), ", ")}") }
+    notes
+}
+
+priv fn act_skip_job(j: ActJob, reason: str) -> ActJobResult {
+    ActJobResult { workflow: j.workflow.clone(), job: j.key.clone(), label: j.label.clone(), matrix: j.matrix.clone(), status: "skipped", reason: reason.clone() }
+}
+
+priv fn act_needs_status(j: ActJob, needs_results: [str]) -> str {
+    for n in j.needs {
+        let st = kv_get(needs_results, n) ?? "success"
+        if st != "success" { return "failure" }
+    }
+    "success"
+}
+
+pub fn act_run_job(host: ActHost, j: ActJob, needs_results: [str]) -> ActJobResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let skip = act_runs_on_skip(ax_interp(j.runs_on, AxCtx { vars: matrix_vars(j) }))
+    if !skip.is_empty() && !host.force { return act_skip_job(j, "$skip (use --force to run anyway)") }
+    let slug = act_slug("${(std.path.file_name(j.workflow) ?? "")}-${j.label}")
+    let base = std.path.join(std.path.join(host.state_dir, "act"), "jobs")
+    let r = ActRun { host: host.clone(), job: j.clone(), work: host.root.clone(), tmp: std.path.join(base, slug), ctx: AxCtx { vars: Map.new() } }
+    let _m = try { std.sys.Fs.remove_tree(r.tmp)?; true } catch { std.sys.IoError { .. } => false }
+    let _d = try { std.sys.Fs.make_dir_all(r.tmp)?; true } catch { std.sys.IoError { .. } => false }
+    if host.isolate { r.work = act_isolate(host, slug) }
+    r.ctx.status = act_needs_status(j, needs_results)
+    act_init_ctx(mut r, needs_results)
+    if !ax_cond(j.if_expr, r.ctx) {
+        let why = if r.ctx.status != "success" { "a needed job did not succeed" } else { "if: ${j.if_expr}" }
+        return act_skip_job(j, why)
+    }
+    // A job that runs anyway (`if: failure()` / `always()`) starts its own steps from success.
+    r.ctx.status = "success"
+    let res = ActJobResult { workflow: j.workflow.clone(), job: j.key.clone(), label: j.label.clone(), matrix: j.matrix.clone(), notes: act_job_notes(j) }
+    for st in j.steps {
+        if !act_step(mut r, st, "", mut res.steps) && r.ctx.status == "success" {
+            r.ctx.status = "failure"
+            let last = res.steps[res.steps.len() - 1u64]
+            res.reason = "step \"${last.name}\" failed${if last.detail.is_empty() { "" } else { ": ${last.detail}" }}"
+            res.tail = px_tail(last_or(r.log, ""), 20u64)
+        }
+    }
+    if r.ctx.status != "success" && !j.continue_on_error { res.status = "fail" }
+    for n in r.notes { res.notes.push(n.clone()) }
+    res.log = std.path.join(r.tmp, "job.log")
+    let _l = try { std.sys.write_text(res.log, std.text.join(r.log.clone(), "\n"))?; true } catch { std.sys.IoError { .. } => false }
+    if host.isolate { act_unisolate(host, r.work) }
+    res.ms = (std.sys.Clock.now() - t0) / 1000000u64
+    res
+}
+
+pub fn matrix_vars(j: ActJob) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for p in j.matrix { m.insert("matrix.${kv_key(p)}", kv_val(p)) }
+    m
+}
+
+pub fn first_or(xs: [str], d: str) -> str { if xs.len() > 0u64 { xs[0].clone() } else { d.clone() } }
+
+pub fn last_or(xs: [str], d: str) -> str { if xs.len() > 0u64 { xs[xs.len() - 1u64].clone() } else { d.clone() } }

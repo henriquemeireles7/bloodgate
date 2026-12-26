@@ -1,0 +1,66 @@
+namespace bloodgate
+
+priv fn test_ctx(pairs: [str], status: str) -> AxCtx {
+    let m: Map<str, str> = Map.new()
+    for p in pairs { m.insert(kv_key(p), kv_val(p)) }
+    AxCtx { vars: m, status: status.clone() }
+}
+
+test "act: expressions, interpolation and implicit success()" {
+    let c = test_ctx(["matrix.node=20", "github.ref=refs/heads/main", "env.ACT=true"], "success")
+    assert ax_eval("matrix.node == 20", c) == "true"
+    assert ax_eval("matrix.node == '18' || 'fallback'", c) == "fallback"
+    assert ax_eval("startsWith(github.ref, 'refs/heads/') && !env.MISSING", c) == "true"
+    assert ax_eval("format('v{0}-{1}', matrix.node, 'x')", c) == "v20-x"
+    assert ax_interp("node $${{ matrix.node }} on $${{ github.ref }}", c) == "node 20 on refs/heads/main"
+    assert ax_cond("", c)
+    assert ax_cond("$${{ env.ACT }}", c)
+    let failed = test_ctx([], "failure")
+    assert !ax_cond("env.X == ''", failed)
+    assert ax_cond("always()", failed)
+    assert ax_cond("failure()", failed)
+    assert ax_compare("10", "<", "9") == false
+    assert ax_compare("Linux", "==", "linux")
+}
+
+test "act: matrix axes, exclude and include" {
+    let src = "jobs:\n  t:\n    runs-on: $${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu, macos]\n        node: [18, 20]\n        exclude:\n          - os: macos\n            node: 18\n        include:\n          - os: ubuntu\n            node: 20\n            extra: yes\n          - os: windows\n            node: 22\n    steps:\n      - run: echo hi\n"
+    let jobs = wf_jobs("ci.yml", src)
+    assert jobs.len() == 4u64
+    assert jobs[0].label == "t (ubuntu, 18)"
+    assert (kv_get(jobs[1].matrix, "extra") ?? "") == "yes"
+    assert jobs[2].label == "t (macos, 20)"
+    assert jobs[3].label == "t (windows, 22)"
+    assert jobs[0].steps[0].run == "echo hi"
+    assert wf_jobs("x.yml", "jobs:\n  a:\n    steps: []\n").len() == 1u64
+}
+
+test "act: triggers, branch filters and needs waves" {
+    let doc = yml.parse("on:\n  push:\n    branches: [main, 'release/**']\n  pull_request:\njobs: {}\n")
+    assert list_has(wf_events(doc), "push")
+    assert list_has(wf_events(doc), "pull_request")
+    assert wf_branch_ok(doc, "push", "release/1.2")
+    assert !wf_branch_ok(doc, "push", "feature")
+    assert wf_branch_ok(doc, "pull_request", "feature")
+    assert wf_events(yml.parse("on: [push, workflow_dispatch]\n")).len() == 2u64
+    let jobs = wf_jobs("ci.yml", "jobs:\n  a:\n    steps: []\n  b:\n    needs: a\n    steps: []\n  c:\n    needs: [a, b]\n    steps: []\n  d:\n    needs: d\n    steps: []\n")
+    let lv = act_levels(jobs)
+    assert lv[0] == 0u64 && lv[1] == 1u64 && lv[2] == 2u64
+    assert lv[3] == 18446744073709551615u64
+    let picked = act_select(jobs, "c")
+    assert picked.len() == 3u64
+}
+
+test "act: env files, shells, stand-ins and repo slugs" {
+    let pairs = parse_env_file("A=1\nMULTI<<EOF\nline one\nline two\nEOF\nB=x=y\n")
+    assert pairs.len() == 3u64
+    assert (kv_get(pairs, "MULTI") ?? "") == "line one\nline two"
+    assert (kv_get(pairs, "B") ?? "") == "x=y"
+    assert act_shell_cmd("", "/t/s.sh") == "bash --noprofile --norc -eo pipefail '/t/s.sh'"
+    assert act_shell_cmd("bash -l {0}", "/t/s.sh") == "bash -l '/t/s.sh'"
+    assert setup_tool("actions/setup-node").0 == "node"
+    assert setup_tool("actions/checkout").0 == ""
+    assert act_repo_slug("git@github.com:acme/widgets.git", "/x") == "acme/widgets"
+    assert act_repo_slug("https://github.com/acme/widgets", "/x") == "acme/widgets"
+    assert act_repo_slug("", "/home/me/proj") == "local/proj"
+}

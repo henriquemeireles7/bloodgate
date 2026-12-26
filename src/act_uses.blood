@@ -1,0 +1,153 @@
+namespace bloodgate
+
+// Local stand-ins for `uses:` steps, so `bloodgate act` needs no network and no Docker:
+// - actions/checkout: the work tree is already here.
+// - setup-node/bun/python/go/java/deno/pnpm, rust-toolchain: use the local toolchain, report its
+//   version next to the one the workflow asks for, and fail if the tool is not installed.
+// - actions/cache: files already persist between local runs.
+// - upload-artifact / download-artifact: copy to and from <state>/act/artifacts/<name>.
+// - `./path` actions: composite actions run their steps; node actions run `node <main>` locally.
+// Anything else is skipped with "needs network", never silently passed.
+
+priv fn uses_name(uses: str) -> str {
+    let at = text_find(uses, "@")
+    if at is .Some(k) {
+        let b: [u8] = uses
+        return std.text.lower(std.text.from_utf8_lossy(b[0..k]))
+    }
+    std.text.lower(uses)
+}
+
+// (tool command, version input) for a setup action, or ("", "") when it is not one.
+pub fn setup_tool(name: str) -> (str, str) {
+    if name == "actions/setup-node" { return ("node", "node-version") }
+    if name == "oven-sh/setup-bun" { return ("bun", "bun-version") }
+    if name == "actions/setup-python" { return ("python3", "python-version") }
+    if name == "actions/setup-go" { return ("go", "go-version") }
+    if name == "actions/setup-java" { return ("java", "java-version") }
+    if name == "denoland/setup-deno" { return ("deno", "deno-version") }
+    if name == "pnpm/action-setup" { return ("pnpm", "version") }
+    if name == "dtolnay/rust-toolchain" || name == "actions-rs/toolchain" { return ("rustc", "toolchain") }
+    ("", "")
+}
+
+priv fn with_vals(r: ActRun, st: ActStep) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in st.with { out.push("${kv_key(p)}=${ax_interp(kv_val(p), r.ctx)}") }
+    out
+}
+
+priv fn act_setup(mut r: ActRun, tool: str, want: str, name: str) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let flag = if tool == "go" { "version" } else if tool == "java" { "-version" } else { "--version" }
+    let env = act_step_env(mut r, [], [])
+    let res = px_run(PxJob { id: tool.clone(), cwd: r.work.clone(), script: "command -v $tool >/dev/null && $tool $flag 2>&1 | head -n 1", env: .Some(env), timeout_ms: 20000u64 })
+    if !res.ok {
+        return ActStepResult { name: name.clone(), status: "fail", detail: "$tool is not installed on this machine", code: 127u64 }
+    }
+    let asks = if want.is_empty() { "" } else { " (workflow asks $want)" }
+    ActStepResult { name: name.clone(), status: "stand-in", detail: "local ${std.text.trim(res.out)}$asks", ms: res.ms }
+}
+
+priv fn act_artifact(mut r: ActRun, upload: bool, with: [str], name: str) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let art = kv_get(with, "name") ?? "artifact"
+    let store = std.path.join(std.path.join(std.path.join(r.host.state_dir, "act"), "artifacts"), act_art_slug(art))
+    let paths = px_nonempty_lines(kv_get(with, "path") ?? "")
+    let cmds: Vec<str> = []
+    if upload {
+        // Like upload-artifact: one path stores that file or that directory's contents at the top.
+        if paths.len() == 1u64 {
+            let src = sh_quote(std.path.join(r.work, paths[0]))
+            let dst = sh_quote(store)
+            cmds.push("rm -rf $dst && mkdir -p $dst && if [ -d $src ]; then cp -R -p $src/. $dst/; else cp -p $src $dst/; fi")
+        } else {
+            for p in paths { cmds.push(cow_copy_cmd(std.path.join(r.work, p), std.path.join(store, p))) }
+        }
+    } else {
+        let dest = if paths.len() > 0u64 { std.path.join(r.work, paths[0]) } else { r.work.clone() }
+        cmds.push("mkdir -p ${sh_quote(dest)} && cp -R ${sh_quote(store)}/. ${sh_quote(dest)}/")
+    }
+    if cmds.len() == 0u64 { return ActStepResult { name: name.clone(), status: "fail", detail: "upload-artifact needs `path`" } }
+    let res = px_run(PxJob { id: "artifact", cwd: r.work.clone(), script: std.text.join(cmds, " && "), timeout_ms: 600000u64 })
+    let what = if upload { "saved to $store" } else { "restored from $store" }
+    ActStepResult { name: name.clone(), status: if res.ok { "stand-in" } else { "fail" }, detail: if res.ok { what } else { "copy failed: ${std.text.trim(res.err)}" }, ms: res.ms }
+}
+
+priv fn act_art_slug(s: str) -> str { std.text.replace(std.text.replace(s, "/", "-"), "..", "-") }
+
+priv fn local_action_doc(r: ActRun, uses: str) -> yml.Node needs { std.sys.Fs } {
+    let dir = std.path.join(r.work, uses)
+    let src = read_text_or_empty(std.path.join(dir, "action.yml"))
+    if src.is_empty() { src = read_text_or_empty(std.path.join(dir, "action.yaml")) }
+    yml.parse(src)
+}
+
+priv fn input_env_name(k: str) -> str {
+    "INPUT_${std.text.replace(std.text.ascii_upper_str(k), " ", "_")}"
+}
+
+priv fn act_local_action(mut r: ActRun, st: ActStep, name: str, mut out: Vec<ActStepResult>) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let doc = local_action_doc(r, st.uses)
+    let using = std.text.lower(doc.get("runs").get("using").str_val())
+    if using.is_empty() { return ActStepResult { name: name.clone(), status: "fail", detail: "no action.yml in ${st.uses}" } }
+    let with = with_vals(r, st)
+    let inputs: Vec<str> = []
+    for e in doc.get("inputs").entries() {
+        let v = kv_get(with, e.key) ?? ax_interp(e.val.get("default").str_val(), r.ctx)
+        ctx_set(mut r, "inputs.${e.key}", v)
+        inputs.push("${input_env_name(e.key)}=$v")
+    }
+    if using == "composite" {
+        let ok = true
+        for sub in parse_steps(doc.get("runs").get("steps")) {
+            if !act_step(mut r, sub, "$name > ", mut out) { ok = false }
+        }
+        return ActStepResult { name: name.clone(), status: if ok { "ok" } else { "fail" }, detail: "composite action" }
+    }
+    if using.starts_with("node") {
+        let main = std.path.join(std.path.join(r.work, st.uses), doc.get("runs").get("main").str_val())
+        let env = act_step_env(mut r, st.env, inputs)
+        let res = px_run(PxJob { id: name.clone(), cwd: r.work.clone(), script: "node ${sh_quote(main)}", env: .Some(env), timeout_ms: 3600000u64 })
+        r.log.push("== $name ==\n${res.out}${res.err}")
+        return ActStepResult { name: name.clone(), status: if res.ok { "ok" } else { "fail" }, detail: if res.ok { "local node action" } else { "exit ${res.code}" }, ms: res.ms, code: res.code }
+    }
+    ActStepResult { name: name.clone(), status: "skipped", detail: "action runs on $using (needs Docker)" }
+}
+
+pub fn act_uses(mut r: ActRun, st: ActStep, name: str, mut out: Vec<ActStepResult>) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let u = st.uses
+    if u.starts_with("./") { return act_local_action(mut r, st, name, mut out) }
+    let n = uses_name(u)
+    if n == "actions/checkout" { return ActStepResult { name: name.clone(), status: "stand-in", detail: "using the local work tree" } }
+    if n == "actions/cache" || n == "actions/cache/restore" || n == "actions/cache/save" {
+        return ActStepResult { name: name.clone(), status: "stand-in", detail: "files persist between local runs" }
+    }
+    let with = with_vals(r, st)
+    if n == "actions/upload-artifact" || n == "actions/download-artifact" {
+        return act_artifact(mut r, n == "actions/upload-artifact", with, name)
+    }
+    let (tool, key) = setup_tool(n)
+    if !tool.is_empty() { return act_setup(mut r, tool, kv_get(with, key) ?? "", name) }
+    let why = if u.starts_with("docker://") { "needs Docker" } else { "needs network" }
+    ActStepResult { name: name.clone(), status: "skipped", detail: "$why: uses $u" }
+}
+
+// A detached worktree at HEAD plus the current uncommitted and untracked files, for `--isolate`.
+pub fn act_isolate(host: ActHost, slug: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let wt = std.path.join(std.path.join(std.path.join(host.state_dir, "act"), "wt"), slug)
+    let patch = std.path.join(std.path.join(std.path.join(host.state_dir, "act"), "wt"), "$slug.patch")
+    let root = sh_quote(host.root)
+    let q = sh_quote(wt)
+    let script = "git -C $root worktree remove --force $q >/dev/null 2>&1; rm -rf $q; mkdir -p \"$$(dirname $q)\" && git -C $root worktree add --detach $q HEAD >/dev/null && git -C $root diff --binary HEAD > ${sh_quote(patch)} && if [ -s ${sh_quote(patch)} ]; then git -C $q apply ${sh_quote(patch)}; fi && cd $root && git ls-files -z --others --exclude-standard | tar --null -T - -cf - | tar -xf - -C $q"
+    let res = px_run(PxJob { id: "isolate", cwd: host.root.clone(), script, timeout_ms: 120000u64 })
+    if !res.ok { return host.root.clone() }
+    let nm = std.path.join(host.root, "node_modules")
+    if std.sys.Fs.exists(nm) ?? false {
+        let _c = px_run(PxJob { id: "cow", cwd: ".", script: cow_copy_cmd(nm, std.path.join(wt, "node_modules")), timeout_ms: 600000u64 })
+    }
+    wt
+}
+
+pub fn act_unisolate(host: ActHost, wt: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if wt == host.root { return }
+    let _u = px_run(PxJob { id: "unisolate", cwd: host.root.clone(), script: "git worktree remove --force ${sh_quote(wt)}", timeout_ms: 120000u64 })
+}

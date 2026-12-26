@@ -182,6 +182,26 @@ priv fn cmd_cache(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
     2u8
 }
 
+priv fn cmd_act(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let ev = a.get("event")
+    let opts = ActOptions {
+        workflow: a.get("workflow"), job: a.get("job"), event: if ev.is_empty() { "push" } else { ev },
+        width: a.num("jobs", std.tasks.Tasks.width()), isolate: a.has("isolate"), list: a.has("list"), force: a.has("force")
+    }
+    if !opts.workflow.is_empty() && wf_files(root, opts.workflow).len() == 0u64 {
+        emit_cli_error(ext_format(a), "no workflow matches '${opts.workflow}'", "Nothing under .github/workflows has that name.", "Run `bloodgate act --list`.")
+        return 2u8
+    }
+    if opts.list {
+        let jobs = act_select(act_load_jobs(root, opts.workflow, opts.event, px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"])), opts.job)
+        ext_emit(a, std.json.encode(jobs), format_act_list(jobs))
+        return 0u8
+    }
+    let rep = run_act(root, opts)
+    ext_emit(a, std.json.encode(rep), format_act_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
 pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let first = args[0]
     let sub = if args.len() > 1u64 { args[1].clone() } else { "" }
@@ -206,6 +226,7 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     if first == "wt" { return cmd_wt_ext(a, sub, root, ext) }
     if first == "cache" { return cmd_cache(a, root) }
     if first == "affected" { return cmd_affected(a, root) }
+    if first == "act" { return cmd_act(a, root) }
     emit_cli_error(ext_format(a), "unknown command '$first $sub'", "This command is not available.", "Run `bloodgate --help`.")
     2u8
 }

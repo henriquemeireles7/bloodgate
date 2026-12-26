@@ -1,0 +1,243 @@
+namespace bloodgate
+
+// Workflow model for `bloodgate act`: reads .github/workflows/*.yml into jobs and steps, filters by
+// event, and expands `strategy.matrix` (axes, include, exclude) into one job per combination.
+// Values stay raw here; `${{ }}` is resolved when a job runs, with its matrix and env in scope.
+
+@derive(std.Json, Eq, Show)
+pub struct ActStep {
+    pub id: str = ""
+    pub name: str = ""
+    pub run: str = ""
+    pub uses: str = ""
+    pub with: Vec<str> = []
+    pub env: Vec<str> = []
+    pub wd: str = ""
+    pub if_expr: str = ""
+    pub shell: str = ""
+    pub continue_on_error: bool = false
+    pub timeout_min: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ActJob {
+    pub workflow: str = ""
+    pub key: str = ""
+    pub name: str = ""
+    pub label: str = ""
+    pub needs: Vec<str> = []
+    pub if_expr: str = ""
+    pub runs_on: str = ""
+    pub env: Vec<str> = []
+    pub wd: str = ""
+    pub shell: str = ""
+    pub steps: Vec<ActStep> = []
+    pub matrix: Vec<str> = []
+    pub timeout_min: u64 = 0
+    pub continue_on_error: bool = false
+    pub container: str = ""
+    pub services: Vec<str> = []
+}
+
+pub fn kv_key(kv: str) -> str { px_env_key(kv) }
+
+pub fn kv_val(kv: str) -> str {
+    let b: [u8] = kv
+    let eq = std.bytes.find_byte(b, 0u64, b.len(), 61u8)
+    if eq >= b.len() { "" } else { std.text.from_utf8_lossy(b[(eq + 1u64)..b.len()]) }
+}
+
+pub fn kv_get(pairs: [str], key: str) -> Option<str> {
+    for p in pairs {
+        if kv_key(p) == key { return .Some(kv_val(p)) }
+    }
+    .None
+}
+
+pub fn kv_set(mut pairs: Vec<str>, key: str, val: str) {
+    for i in 0u64..pairs.len() {
+        if kv_key(pairs[i]) == key { pairs[i] = "$key=$val"; return }
+    }
+    pairs.push("$key=$val")
+}
+
+priv fn node_pairs(n: yml.Node) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in n.entries() { out.push("${e.key}=${e.val.str_val()}") }
+    out
+}
+
+// Event names a workflow listens to: `on: push`, `on: [push, pull_request]` or `on: {push: ...}`.
+pub fn wf_events(doc: yml.Node) -> Vec<str> {
+    let on = doc.get("on")
+    if on is .Null { on = doc.get("true") }
+    if on is .Map(es) {
+        let out: Vec<str> = []
+        for e in es { out.push(e.key.clone()) }
+        return out
+    }
+    on.str_list()
+}
+
+priv fn parse_step(n: yml.Node) -> ActStep {
+    ActStep {
+        id: n.get("id").str_val(), name: n.get("name").str_val(), run: n.get("run").str_val(),
+        uses: n.get("uses").str_val(), with: node_pairs(n.get("with")), env: node_pairs(n.get("env")),
+        wd: n.get("working-directory").str_val(), if_expr: n.get("if").str_val(), shell: n.get("shell").str_val(),
+        continue_on_error: n.get("continue-on-error").is_true(),
+        timeout_min: std.text.parse_u64(n.get("timeout-minutes").str_val()) ?? 0u64
+    }
+}
+
+pub fn parse_steps(n: yml.Node) -> Vec<ActStep> {
+    let out: Vec<ActStep> = []
+    for s in n.items() { out.push(parse_step(s)) }
+    out
+}
+
+priv fn combo_matches(combo: [str], pairs: [str]) -> bool {
+    for p in pairs {
+        if (kv_get(combo, kv_key(p)) ?? "\t") != kv_val(p) { return false }
+    }
+    true
+}
+
+priv fn include_fits(combo: [str], inc: [str], axes: [str]) -> bool {
+    for p in inc {
+        if !list_has(axes, kv_key(p)) { continue }
+        if (kv_get(combo, kv_key(p)) ?? "") != kv_val(p) { return false }
+    }
+    true
+}
+
+priv fn cross(combos: [Vec<str>], key: str, vals: [yml.Node]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for c in combos {
+        for v in vals {
+            let n = c.clone()
+            n.push("$key=${v.str_val()}")
+            out.push(n)
+        }
+    }
+    out
+}
+
+priv fn apply_includes(mut combos: Vec<Vec<str>>, incs: [yml.Node], axes: [str]) {
+    for inc_node in incs {
+        let inc = node_pairs(inc_node)
+        let fitted = false
+        for i in 0u64..combos.len() {
+            if !include_fits(combos[i], inc, axes) { continue }
+            fitted = true
+            for p in inc { kv_set(mut combos[i], kv_key(p), kv_val(p)) }
+        }
+        if !fitted { combos.push(inc) }
+    }
+}
+
+// Every matrix combination as `key=value` pairs; one empty combination when there is no matrix.
+pub fn expand_matrix(m: yml.Node) -> Vec<Vec<str>> {
+    let axes: Vec<str> = []
+    let combos: Vec<Vec<str>> = [[]]
+    for e in m.entries() {
+        if e.key == "include" || e.key == "exclude" { continue }
+        if e.val is .Seq(vals) {
+            axes.push(e.key.clone())
+            combos = cross(combos, e.key, vals)
+        }
+    }
+    if axes.len() == 0u64 { combos = [] }
+    let kept: Vec<Vec<str>> = []
+    for c in combos {
+        let drop = false
+        for ex in m.get("exclude").items() {
+            if combo_matches(c, node_pairs(ex)) { drop = true }
+        }
+        if !drop { kept.push(c.clone()) }
+    }
+    apply_includes(mut kept, m.get("include").items(), axes)
+    if kept.len() == 0u64 { kept.push([]) }
+    kept
+}
+
+priv fn job_label(key: str, combo: [str]) -> str {
+    if combo.len() == 0u64 { return key.clone() }
+    let vals: Vec<str> = []
+    for p in combo { vals.push(kv_val(p)) }
+    "$key (${std.text.join(vals, ", ")})"
+}
+
+priv fn job_base(wf: str, key: str, j: yml.Node, wf_env: [str], defaults: yml.Node) -> ActJob {
+    let env: Vec<str> = []
+    for p in wf_env { env.push(p.clone()) }
+    for p in node_pairs(j.get("env")) { kv_set(mut env, kv_key(p), kv_val(p)) }
+    let run_defaults = j.get("defaults").get("run")
+    let wd = run_defaults.get("working-directory").str_or(defaults.get("working-directory").str_val())
+    let svc: Vec<str> = []
+    for e in j.get("services").entries() { svc.push(e.key.clone()) }
+    let cont = j.get("container")
+    ActJob {
+        workflow: wf.clone(), key: key.clone(), name: j.get("name").str_or(key), needs: j.get("needs").str_list(),
+        if_expr: j.get("if").str_val(), runs_on: std.text.join(j.get("runs-on").str_list(), ","), env, wd,
+        shell: run_defaults.get("shell").str_or(defaults.get("shell").str_val()), steps: parse_steps(j.get("steps")),
+        timeout_min: std.text.parse_u64(j.get("timeout-minutes").str_val()) ?? 0u64,
+        continue_on_error: j.get("continue-on-error").is_true(),
+        container: if cont is .Map(_) { cont.get("image").str_val() } else { cont.str_val() }, services: svc
+    }
+}
+
+// All jobs of one workflow file, matrix-expanded, in file order.
+pub fn wf_jobs(path: str, src: str) -> Vec<ActJob> {
+    let doc = yml.parse(src)
+    let wf_env = node_pairs(doc.get("env"))
+    let defaults = doc.get("defaults").get("run")
+    let out: Vec<ActJob> = []
+    for e in doc.get("jobs").entries() {
+        let base = job_base(path, e.key, e.val, wf_env, defaults)
+        for combo in expand_matrix(e.val.get("strategy").get("matrix")) {
+            let j = base.clone()
+            j.matrix = combo.clone()
+            j.label = job_label(e.key, combo)
+            out.push(j)
+        }
+    }
+    out
+}
+
+// Workflow files under .github/workflows, sorted; `only` keeps files whose name or path matches.
+pub fn wf_files(root: str, only: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = std.path.join(root, ".github/workflows")
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for en in entries {
+        let n = en.name
+        if !(n.ends_with(".yml") || n.ends_with(".yaml")) { continue }
+        let rel = ".github/workflows/$n"
+        if only.is_empty() || only == n || only == rel || std.text.ends_with(only, "/$n") { out.push(rel) }
+    }
+    out.sort()
+    out
+}
+
+// Branch filters of a push/pull_request trigger (`branches`, `branches-ignore`); empty branch passes.
+pub fn wf_branch_ok(doc: yml.Node, event: str, branch: str) -> bool {
+    let trig = doc.get("on").get(event)
+    if branch.is_empty() || !(trig is .Map(_)) { return true }
+    let inc = trig.get("branches").str_list()
+    let exc = trig.get("branches-ignore").str_list()
+    if inc.len() > 0u64 && !glob.matches_list(inc, branch) { return false }
+    !(exc.len() > 0u64 && glob.matches_list(exc, branch))
+}
+
+// Jobs from every selected workflow that runs on `event` (or all, when `event` is empty).
+pub fn act_load_jobs(root: str, only_wf: str, event: str, branch: str) -> Vec<ActJob> needs { std.sys.Fs } {
+    let out: Vec<ActJob> = []
+    for f in wf_files(root, only_wf) {
+        let src = read_text_or_empty(std.path.join(root, f))
+        let doc = yml.parse(src)
+        let listens = list_has(wf_events(doc), event) && wf_branch_ok(doc, event, branch)
+        if !event.is_empty() && !listens && only_wf.is_empty() { continue }
+        for j in wf_jobs(f, src) { out.push(j.clone()) }
+    }
+    out
+}
