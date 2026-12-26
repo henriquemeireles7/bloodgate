@@ -4,13 +4,13 @@
 
 <p><strong>GitHub CI breaks when AI agents ship 100 commits an hour.</strong><br>
 The sub-100 ms local gate, anti-cheat linter, warm worktree pool, and serialized merge queue.<br>
-Written in <a href="https://blood-lang.org">Blood</a>. One 1.4 MB binary. Zero network access at compile time.</p>
+Written in <a href="https://blood-lang.org">Blood</a>. No package grants <code>.Net</code>, and the 0.8 MB <code>bloodgate-scan</code> cannot even start a process: the compiler proves both.</p>
 
 <p>
   <a href="https://github.com/henriquemeireles7/bloodgate/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/henriquemeireles7/bloodgate/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/henriquemeireles7/bloodgate/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/henriquemeireles7/bloodgate?color=dc1f3a&amp;label=release"></a>
   <img alt="Blood 0.0.23" src="https://img.shields.io/badge/Blood-0.0.23-dc1f3a">
-  <img alt="No Network Cap" src="https://img.shields.io/badge/network-none%20at%20compile%20time-18191b">
+  <img alt="No .Net capability" src="https://img.shields.io/badge/.Net%20cap-none-18191b">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-18191b"></a>
 </p>
 
@@ -19,6 +19,7 @@ Written in <a href="https://blood-lang.org">Blood</a>. One 1.4 MB binary. Zero n
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#what-it-catches">What it catches</a> ·
   <a href="#fast-worktrees-wt">Worktree pool</a> ·
+  <a href="#gate-land--ci">Gate, land &amp; CI</a> ·
   <a href="#merge-queue--affected-suites">Merge queue &amp; suites</a> ·
   <a href="#good-to-know">Good to know</a>
 </p>
@@ -40,7 +41,9 @@ GitHub CI was built for humans opening 3 PRs a day. When 5 to 20 AI coding agent
 - **Diff blast-radius, protected paths & commit gates.** Blocks runaway edits over N files/lines, guards `payments/`/`auth/`/`.github/workflows/` on all file types, checks `--staged` files in <20 ms, enforces Conventional Commits + required trailers + `--max-chars`, and installs `pre-commit`/`commit-msg`/`pre-push` hooks in one command.
 - **Instant warm worktree pool (`bloodgate wt`).** Recycles clean worktrees under OS `flock` in **2.6 ms** on Linux `ext4` (with content-addressed `bun.lock` -> `node_modules` symlink caching for 0 extra dependency bytes) and supports macOS APFS.
 - **Serialized merge queue & affected suites (`queue` / `run`).** Runs affected test suites serially, verifies test-count floors so agents cannot delete tests, and reuses AVX2 SHA-256 receipts in **0.1 ms**.
-- **Offline by construction.** [`package.blood`](package.blood) grants `[.Fs, .Env, .Stdio, .Clock, .Process, .Scheduler]` with no `.Net` capability.
+- **Self-hosted gate, land and CI (`gate` / `land` / `ci`).** Declared steps run in parallel waves and are skipped when git says their inputs did not change; `land` rebases, gates, takes one `flock` slot and fast-forwards main; `ci` keeps a per-commit ledger so "is main green" is a file read. bloodgate's own CI is `bloodgate gate`.
+- **No network capability, scoped honestly.** No package in [`workspace.blood`](workspace.blood) grants `.Net`, so bloodgate's own code cannot open a socket. The full `bloodgate` binary does hold `.Process`: it runs `git`, and `gate`, `land`, `ci`, `run` and `queue --cmd` run the commands *you* declare. Those commands (`bun install`, a test suite) can use the network; bloodgate cannot vouch for them.
+- **`bloodgate-scan`: the scanner with no process access, by proof.** It is built from the [`core`](core/package.blood) and [`scan`](scan/package.blood) packages, whose caps leave out `.Process` and `.Net`. If any code reachable from it could spawn a program or open a socket, `blood check` refuses to build it. Use it where you only want scanning: untrusted PRs, sandboxes, pre-receive hooks.
 
 ## Quickstart
 
@@ -75,8 +78,9 @@ git clone https://github.com/henriquemeireles7/bloodgate.git
 cd bloodgate
 blood check
 blood test
-blood build -o build/bloodgate
-./build/bloodgate check . --strict
+blood build bloodgate.main -o build/bloodgate
+blood build bloodgate.scan.main -o build/bloodgate-scan
+./build/bloodgate gate .   # what CI runs: check, test, bandage, build, self-check
 ```
 
 </details>
@@ -144,6 +148,39 @@ bloodgate wt finish /path/to/worktree --recycle
 bloodgate wt pool . --prune --max-age-min 60
 ```
 
+## Gate, Land & CI
+
+Declare the steps that must pass before code reaches main once, in `bloodgate.json`. Laptops, `land` and `ci` all run the same list.
+
+```json
+{
+  "steps": [
+    { "id": "types", "cmd": "bun run tsc --noEmit", "inputs": ["src/", "tsconfig.json"] },
+    { "id": "test", "cmd": "bun test", "inputs": ["src/", "test/"], "min_tests": 400 },
+    { "id": "build", "cmd": "bun run build", "inputs": ["src/"], "outputs": ["dist/index.js"] },
+    { "id": "smoke", "cmd": "node dist/index.js --version", "after": ["build"] }
+  ]
+}
+```
+
+- **`inputs`** are git paths. A step that passed on the same git object ids of its inputs (`git ls-tree HEAD -- inputs`, or the whole tree when empty) is not run again. The receipt lives in the git common dir, so every worktree of a clone shares it. A dirty tree never reads or writes receipts.
+- **`after`** orders steps; independent steps run in parallel (`--workers N`, default 4). A failed step blocks the steps after it.
+- **`min_tests`** refuses a pass when the suite shrank below the floor; **`outputs`** must exist after a pass.
+
+```sh
+bloodgate gate .                     # all steps; --only test,types; --changed origin/main; --no-receipts; --json
+bloodgate land .                     # rebase on origin/main, gate, take the slot, fast-forward push
+bloodgate land . --allow-red         # the fix-forward when CI recorded main red
+bloodgate ci run .                   # gate the origin/main tip in its own worktree, append to the ledger
+bloodgate ci watch . --interval 15   # keep doing that for every new tip
+bloodgate ci status .                # exit 0 green, 1 red, 3 never ran
+bloodgate ci latest-green .          # newest green first-parent commit: what to deploy
+```
+
+`land` runs the gate *before* taking the slot, so many agents pre-flight in parallel. Inside the slot it refetches; when main moved it rebases and re-gates, and unaffected steps come back from receipts. A lost push race goes round again (`--tries N`, then exit 4). Every attempt is one line in `<git-common-dir>/bloodgate/lands.jsonl`; CI verdicts go to `ci.jsonl` next to it.
+
+On bloodgate itself, a cold `bloodgate gate .` (check, 27 tests, bandage, both builds, self-check) takes about 30 s of wall time on 8 cores; the same tree again takes about 30 ms.
+
 ## Merge Queue & Affected Suites
 
 ```sh
@@ -173,7 +210,10 @@ Generate a starter config with `bloodgate init .` or copy [`examples/bloodgate.j
   run: |
     curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodgate/main/install.sh | sh
     ~/.local/bin/bloodgate check . --format sarif > bloodgate.sarif
+    ~/.local/bin/bloodgate gate . --no-receipts   # your declared steps, same as local
 ```
+
+bloodgate's own [workflow](.github/workflows/ci.yml) is just a build and `bloodgate gate`.
 
 ## Good to know
 
