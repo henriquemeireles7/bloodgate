@@ -10,7 +10,7 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" }
     if a == "queue" { return b == "approve" || b == "train" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" }
-    a == "graph" || a == "affected" || a == "task" || a == "secrets" || a == "lint" || a == "act" || a == "train"
+    a == "graph" || a == "cache" || a == "affected" || a == "task" || a == "secrets" || a == "lint" || a == "act" || a == "train"
 }
 
 priv fn ext_bool_flags() -> Vec<str> {
@@ -141,6 +141,47 @@ priv fn cmd_affected(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Pr
     if rep.ok { 0u8 } else { 1u8 }
 }
 
+priv fn cmd_wt_ext(a: ExtArgs, sub: str, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    if sub == "env" {
+        let owner = if a.has("owner") { a.get("owner") } else { std.sys.Env.var_non_empty("BLOODGATE_OWNER") ?? "" }
+        let rep = wt_env(root, owner, a.get("task"), ext)
+        ext_emit(a, std.json.encode(rep), format_wt_env_text(rep))
+        return if rep.ok { 0u8 } else { 1u8 }
+    }
+    if sub == "cow" {
+        let items = wt_cow(root, a.get("from"), a.words, ext)
+        ext_emit(a, std.json.encode(items), format_wt_cow_text(items))
+        for it in items {
+            if !it.ok { return 1u8 }
+        }
+        return 0u8
+    }
+    let ws = if sub == "gc" { wt_gc(root, a.num("max-age-h", 72u64) * 3600u64, a.has("dry-run")) } else { wt_list_all(root) }
+    ext_emit(a, std.json.encode(ws), format_wt_list_text(ws))
+    0u8
+}
+
+priv fn cmd_cache(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let id = a.word(1u64, "")
+    let cfg = match resolve_config_or_emit(ParsedArgs { root: root.clone(), format: ext_format(a) }) {
+        .Some(c) => c
+        .None => { return 2u8 }
+    }
+    for st in cfg.steps {
+        if st.id != id { continue }
+        let key = receipt_key_for(root, st, true)
+        let log = if key.is_empty() { "" } else { sc_log(resolve_state_dir(root), key) }
+        if log.is_empty() {
+            emit_cli_error(ext_format(a), "no cached log for step '$id' at this commit", "The step has not passed on these inputs yet.", "Run `bloodgate gate` first.")
+            return 1u8
+        }
+        write_stdout(log)
+        return 0u8
+    }
+    emit_cli_error(ext_format(a), "unknown step '$id'", "No such step in bloodgate.json.", "Run `bloodgate cache log <step-id>`.")
+    2u8
+}
+
 pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let first = args[0]
     let sub = if args.len() > 1u64 { args[1].clone() } else { "" }
@@ -162,6 +203,8 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     if first == "train" || (first == "queue" && sub == "train") { return cmd_train(a, root) }
     if first == "queue" && sub == "approve" { return cmd_queue_approve(a, root) }
     if first == "graph" { return cmd_graph(a, root) }
+    if first == "wt" { return cmd_wt_ext(a, sub, root, ext) }
+    if first == "cache" { return cmd_cache(a, root) }
     if first == "affected" { return cmd_affected(a, root) }
     emit_cli_error(ext_format(a), "unknown command '$first $sub'", "This command is not available.", "Run `bloodgate --help`.")
     2u8

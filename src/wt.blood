@@ -479,14 +479,15 @@ priv fn count_pool_states(slots: [WtSlot]) -> (u64, u64) {
     (warm, out)
 }
 
-priv fn prune_pool_slots(repo_root: str, move slots: Vec<WtSlot>, do_prune: bool, now_s: u64, max_age_s: u64) -> (Vec<WtSlot>, u64) needs { std.sys.Fs, std.sys.Process } {
+priv fn prune_pool_slots(repo_root: str, move slots: Vec<WtSlot>, do_prune: bool, now_s: u64, max_age_s: u64) -> (Vec<WtSlot>, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let kept: Vec<WtSlot> = []
     let pruned: u64 = 0
     for s in move slots {
         let exists = try { std.sys.Fs.exists(s.path)? } catch { std.sys.IoError { .. } => false }
         if !exists { pruned = pruned + 1u64; continue }
         let stale = do_prune && s.state == wt_slot_state_str(.CheckedOut) && max_age_s > 0u64 && now_s > s.updated_s && (now_s - s.updated_s) >= max_age_s
-        if stale && !git_is_dirty(s.path) {
+        // Never remove work: a dirty slot or one holding commits no other ref has stays.
+        if stale && !git_is_dirty(s.path) && wt_unpushed(s.path) == 0u64 {
             let _ = run_git_ok(repo_root, ["worktree", "remove", s.path.clone()])
             pruned = pruned + 1u64
             continue

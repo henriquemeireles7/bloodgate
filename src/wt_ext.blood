@@ -1,0 +1,336 @@
+namespace bloodgate
+
+// Worktree isolation and safe cleanup for many agents on one clone:
+// - `wt env`: a private port block, TMPDIR and copied .env files per worktree, written to
+//   .bloodgate-wt.env so `set -a; . ./.bloodgate-wt.env` gives each agent its own ports.
+// - `wt cow`: copy-on-write clone of build outputs (node_modules, dist, ...) from the main
+//   worktree: reflink on Linux, clonefile on macOS, plain copy elsewhere.
+// - `wt list` / `wt gc`: owner, task, age, dirty and unpushed state for every worktree; gc
+//   removes only clean, fully pushed, unlocked worktrees past the age limit.
+
+@derive(std.Json, Eq, Show)
+pub struct PortBlock {
+    pub path: str
+    pub base: u64
+    pub at_s: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PortRegistry {
+    pub blocks: Vec<PortBlock> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WtMeta {
+    pub owner: str = ""
+    pub task: str = ""
+    pub created_s: u64 = 0
+    pub port_base: u64 = 0
+    pub port_end: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WtEnvReport {
+    pub ok: bool = true
+    pub path: str = ""
+    pub port_base: u64 = 0
+    pub port_end: u64 = 0
+    pub tmp_dir: str = ""
+    pub env_file: str = ""
+    pub copied_env: Vec<str> = []
+    pub vars: Vec<str> = []
+    pub detail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WtInfo {
+    pub path: str
+    pub branch: str = ""
+    pub head: str = ""
+    pub main: bool = false
+    pub locked: bool = false
+    pub owner: str = ""
+    pub task: str = ""
+    pub age_s: u64 = 0
+    pub dirty: u64 = 0
+    pub unpushed: u64 = 0
+    pub action: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WtCowItem {
+    pub path: str
+    pub ok: bool
+    pub ms: u64
+    pub detail: str = ""
+}
+
+pub fn wt_meta_file(wt: str) -> str { std.path.join(wt, ".bloodgate-wt.json") }
+
+pub fn wt_read_meta(wt: str) -> WtMeta needs { std.sys.Fs } {
+    let raw = read_text_or_empty(wt_meta_file(wt))
+    if raw.is_empty() { return WtMeta {} }
+    try { std.json.decode<WtMeta>(raw)? } catch { std.json.Bad { .. } => WtMeta {} }
+}
+
+priv fn wt_common_dir(root: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let d = px_git_out(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if d.is_empty() { std.path.join(root, ".git") } else { d }
+}
+
+// Lowest free block not held by a live worktree; a path keeps its block across calls.
+pub fn wt_pick_block(reg: PortRegistry, path: str, base: u64, span: u64, live: [str]) -> u64 {
+    for b in reg.blocks {
+        if b.path == path { return b.base }
+    }
+    let taken: Set<u64> = Set.new()
+    for b in reg.blocks {
+        if list_has(live, b.path) { taken.insert(b.base) }
+    }
+    let k: u64 = 1
+    while taken.contains(base + k * span) { k = k + 1u64 }
+    base + k * span
+}
+
+priv fn wt_live_paths(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
+    let out: Vec<str> = []
+    for l in px_nonempty_lines(px_git_out(root, ["worktree", "list", "--porcelain"])) {
+        if l.starts_with("worktree ") { out.push(glob.drop_bytes(l, 9u64)) }
+    }
+    out
+}
+
+priv fn wt_claim_block(root: str, wt: str, ext: ExtConfig) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir = std.path.join(wt_common_dir(root), "bloodgate")
+    let reg_path = std.path.join(dir, "ports.json")
+    let live = wt_live_paths(root)
+    let span = if ext.wt_port_span == 0u64 { 100u64 } else { ext.wt_port_span }
+    let base: u64 = 0
+    let _ = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.with_lock(std.path.join(dir, "ports.lock"), .Exclusive, { =>
+            let raw = read_text_or_empty(reg_path)
+            let reg = if raw.is_empty() { PortRegistry {} } else { try { std.json.decode<PortRegistry>(raw)? } catch { std.json.Bad { .. } => PortRegistry {} } }
+            base = wt_pick_block(reg, wt, ext.wt_port_base, span, live)
+            let kept = PortRegistry {}
+            for b in reg.blocks {
+                if list_has(live, b.path) && b.path != wt { kept.blocks.push(b.clone()) }
+            }
+            kept.blocks.push(PortBlock { path: wt.clone(), base, at_s: now_epoch_s() })
+            write_pretty_json_atomic(reg_path, std.json.encode(kept))?
+        })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    base
+}
+
+priv fn wt_main_path(root: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let live = wt_live_paths(root)
+    if live.len() == 0u64 { root.clone() } else { live[0].clone() }
+}
+
+priv fn wt_exclude(root: str, names: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = std.path.join(std.path.join(wt_common_dir(root), "info"), "exclude")
+    let cur = read_text_or_empty(path)
+    let add = std.text.Builder.new()
+    for n in names {
+        if !std.text.lines(cur).contains(n) { add.push_line(n) }
+    }
+    let extra = add.finish()
+    if extra.is_empty() { return }
+    let sep = if cur.is_empty() || cur.ends_with("\n") { "" } else { "\n" }
+    let _ = try { std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?; std.sys.write_text(path, "$cur$sep$extra")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn wt_copy_env_files(main: str, wt: str, names: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let copied: Vec<str> = []
+    if main == wt { return copied }
+    for n in names {
+        let src = std.path.join(main, n)
+        let dst = std.path.join(wt, n)
+        if !(std.sys.Fs.exists(src) ?? false) || (std.sys.Fs.exists(dst) ?? false) { continue }
+        let text = read_text_or_empty(src)
+        let ok = try { std.sys.write_text(dst, text)?; true } catch { std.sys.IoError { .. } => false }
+        if ok { copied.push(n.clone()) }
+    }
+    copied
+}
+
+pub fn wt_env(root: str, owner: str, task: str, ext: ExtConfig) -> WtEnvReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let wt = root.clone()
+    let rep = WtEnvReport { path: wt.clone() }
+    let span = if ext.wt_port_span == 0u64 { 100u64 } else { ext.wt_port_span }
+    rep.port_base = wt_claim_block(root, wt, ext)
+    if rep.port_base == 0u64 {
+        rep.ok = false
+        rep.detail = "could not take the port registry lock"
+        return rep
+    }
+    rep.port_end = rep.port_base + span - 1u64
+    rep.tmp_dir = std.path.join(wt, ".bloodgate-tmp")
+    let _ = try { std.sys.Fs.make_dir_all(rep.tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    rep.copied_env = wt_copy_env_files(wt_main_path(root), wt, ext.wt_copy_env)
+    rep.vars = [
+        "PORT=${rep.port_base}", "BLOODGATE_PORT_BASE=${rep.port_base}", "BLOODGATE_PORT_END=${rep.port_end}",
+        "TMPDIR=${rep.tmp_dir}", "BLOODGATE_WT=$wt"
+    ]
+    rep.env_file = std.path.join(wt, ".bloodgate-wt.env")
+    let body = std.text.Builder.new()
+    for v in rep.vars { body.push_line(v) }
+    let prev = wt_read_meta(wt)
+    let meta = WtMeta {
+        owner: if owner.is_empty() { prev.owner.clone() } else { owner.clone() },
+        task: if task.is_empty() { prev.task.clone() } else { task.clone() },
+        created_s: if prev.created_s == 0u64 { now_epoch_s() } else { prev.created_s },
+        port_base: rep.port_base, port_end: rep.port_end
+    }
+    let ok = try {
+        std.sys.write_text(rep.env_file, body.finish())?
+        write_pretty_json_atomic(wt_meta_file(wt), std.json.encode(meta))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        rep.ok = false
+        rep.detail = "could not write ${rep.env_file}"
+    }
+    // Copied .env files are secrets: keep them out of `git add -A` and out of the dirty count.
+    let excl: Vec<str> = [".bloodgate-wt.env", ".bloodgate-wt.json", ".bloodgate-tmp/"]
+    for c in rep.copied_env { excl.push("/${c}") }
+    wt_exclude(root, excl)
+    rep
+}
+
+pub fn format_wt_env_text(rep: WtEnvReport) -> str {
+    let out = std.text.Builder.new()
+    for v in rep.vars { out.push_line("export $v") }
+    if rep.copied_env.len() > 0u64 { out.push_line("# copied from the main worktree: ${std.text.join(rep.copied_env, ", ")}") }
+    out.push_line("# ports ${rep.port_base}-${rep.port_end} reserved for ${rep.path}; load with: set -a; . ${rep.env_file}; set +a")
+    out.finish()
+}
+
+// Commits only this worktree holds: reachable from HEAD but from no remote ref, no tag and no
+// other local branch. Removing the worktree would make them hard to find.
+pub fn wt_unpushed(wt: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let script = "cur=$$(git symbolic-ref -q HEAD || true); git for-each-ref --format='^%(refname)' refs/heads refs/remotes refs/tags | grep -vxF \"^$$cur\" | git rev-list --count HEAD --stdin"
+    let r = px_run(PxJob { id: "unpushed", cwd: wt.clone(), script, timeout_ms: 30000u64 })
+    if !r.ok { return 1u64 }
+    try { std.num.parse_u64(std.text.trim(r.out))? } catch { std.Malformed { .. } | std.Overflow { .. } => 1u64 }
+}
+
+priv fn wt_dirty_count(wt: str) -> u64 needs { std.sys.Process, std.sys.Clock } {
+    let r = px_git(wt, ["status", "--porcelain", "--untracked-files=normal"])
+    if !r.ok { return 1u64 }
+    px_nonempty_lines(r.out).len()
+}
+
+priv fn wt_age_s(wt: str, meta: WtMeta) -> u64 needs { std.sys.Process, std.sys.Clock } {
+    let ct = px_git_out(wt, ["log", "-1", "--format=%ct"])
+    let last = try { std.num.parse_u64(ct)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    let t = if meta.created_s > last { meta.created_s } else { last }
+    let now = now_epoch_s()
+    if t == 0u64 || t > now { 0u64 } else { now - t }
+}
+
+pub fn wt_list_all(root: str) -> Vec<WtInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<WtInfo> = []
+    for l in std.text.lines(px_git_out(root, ["worktree", "list", "--porcelain"])) {
+        if l.starts_with("worktree ") {
+            out.push(WtInfo { path: glob.drop_bytes(l, 9u64), main: out.len() == 0u64 })
+        } else if out.len() > 0u64 {
+            let k = out.len() - 1u64
+            if l.starts_with("HEAD ") { out[k].head = glob.drop_bytes(l, 5u64) }
+            if l.starts_with("branch ") { out[k].branch = std.text.replace(glob.drop_bytes(l, 7u64), "refs/heads/", "") }
+            if l.starts_with("locked") { out[k].locked = true }
+            if l.starts_with("prunable") { out[k].action = "prunable" }
+        }
+    }
+    for i in 0u64..out.len() {
+        if !(std.sys.Fs.exists(out[i].path) ?? false) { continue }
+        let meta = wt_read_meta(out[i].path)
+        out[i].owner = meta.owner.clone()
+        out[i].task = meta.task.clone()
+        out[i].age_s = wt_age_s(out[i].path, meta)
+        out[i].dirty = wt_dirty_count(out[i].path)
+        out[i].unpushed = wt_unpushed(out[i].path)
+    }
+    out
+}
+
+// Why a worktree must stay; "" when gc may remove it.
+pub fn wt_keep_reason(w: WtInfo, max_age_s: u64) -> str {
+    if w.main { return "main worktree" }
+    if w.locked { return "locked" }
+    if w.dirty > 0u64 { return "${w.dirty} uncommitted change(s)" }
+    if w.unpushed > 0u64 { return "${w.unpushed} unpushed commit(s)" }
+    if w.age_s < max_age_s { return "active" }
+    ""
+}
+
+pub fn wt_gc(root: str, max_age_s: u64, dry_run: bool) -> Vec<WtInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let all = wt_list_all(root)
+    for i in 0u64..all.len() {
+        if all[i].action == "prunable" { continue }
+        let why = wt_keep_reason(all[i], max_age_s)
+        if !why.is_empty() {
+            all[i].action = "kept: $why"
+            continue
+        }
+        if dry_run {
+            all[i].action = "would remove"
+            continue
+        }
+        let r = px_git(root, ["worktree", "remove", all[i].path.clone()])
+        all[i].action = if r.ok { "removed" } else { "kept: ${std.text.trim(r.err)}" }
+    }
+    if !dry_run { let _ = px_git(root, ["worktree", "prune"]) }
+    all
+}
+
+priv fn fmt_age(s: u64) -> str {
+    if s < 3600u64 { "${s / 60u64}m" } else if s < 172800u64 { "${s / 3600u64}h" } else { "${s / 86400u64}d" }
+}
+
+pub fn format_wt_list_text(ws: [WtInfo]) -> str {
+    let out = std.text.Builder.new()
+    for w in ws {
+        let who = if w.owner.is_empty() { "-" } else { w.owner.clone() }
+        let task = if w.task.is_empty() { "" } else { " task=${w.task}" }
+        let br = if w.branch.is_empty() { "(detached ${w.head[0u64..(if w.head.len() > 8u64 { 8u64 } else { w.head.len() })]})" } else { w.branch.clone() }
+        let act = if w.action.is_empty() { "" } else { "  -> ${w.action}" }
+        out.push_line("${w.path}  $br  owner=$who$task  age=${fmt_age(w.age_s)}  dirty=${w.dirty}  unpushed=${w.unpushed}$act")
+    }
+    out.finish()
+}
+
+priv fn wt_cow_defaults() -> Vec<str> {
+    ["node_modules", "dist", "build", ".next", ".turbo", "target", ".venv", "coverage"]
+}
+
+pub fn wt_cow(root: str, from: str, paths: [str], ext: ExtConfig) -> Vec<WtCowItem> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let src_root = if from.is_empty() { wt_main_path(root) } else { from.clone() }
+    let wanted: Vec<str> = if paths.len() > 0u64 { paths.to_vec() } else if ext.wt_cow_paths.len() > 0u64 { ext.wt_cow_paths.clone() } else { wt_cow_defaults() }
+    let out: Vec<WtCowItem> = []
+    if src_root == root { return out }
+    for p in wanted {
+        let src = std.path.join(src_root, p)
+        if !(std.sys.Fs.exists(src) ?? false) { continue }
+        let r = px_run(PxJob { id: p.clone(), cwd: root.clone(), script: cow_copy_cmd(src, std.path.join(root, p)), timeout_ms: 900000u64 })
+        out.push(WtCowItem { path: p.clone(), ok: r.ok, ms: r.ms, detail: if r.ok { "" } else { std.text.trim(r.err) } })
+    }
+    out
+}
+
+pub fn format_wt_cow_text(items: [WtCowItem]) -> str {
+    let out = std.text.Builder.new()
+    let how = if std.os.macos() { "clonefile" } else if std.os.linux() { "reflink when the file system supports it" } else { "copy" }
+    if items.len() == 0u64 { out.push_line("wt cow: nothing to copy (no build outputs in the source worktree)") }
+    for it in items {
+        out.push_line(if it.ok { "  ok   ${it.path}  ${it.ms} ms" } else { "  FAIL ${it.path}  ${it.detail}" })
+    }
+    out.push_line("method: cp ($how)")
+    out.finish()
+}
