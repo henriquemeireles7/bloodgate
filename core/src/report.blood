@@ -1,0 +1,93 @@
+namespace bloodgate
+
+// Shared CLI plumbing and the pure half of `check`: everything here is Fs/Stdio/Clock/Tasks only, so
+// both `bloodgate` and the process-free `bloodgate-scan` build on it.
+
+pub fn emit_cli_error(fmt: OutputFormat, violation: str, why: str, fix: str) needs { std.sys.Stdio } {
+    let msg = if fmt == .Json {
+        "${std.json.encode(CliError { ok: false, violation: violation.clone(), why: why.clone(), fix: fix.clone() })}\n"
+    } else {
+        "error: $violation\nwhy: $why\nfix: $fix\n"
+    }
+    try { std.sys.Stdio.write_out(msg)? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn write_stdout(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn resolve_config_or_emit(p: ParsedArgs) -> Option<Config> needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = if p.config_path.is_empty() { std.path.join(p.root, "bloodgate.json") } else { p.config_path.clone() }
+    let loaded: Option<Config> = try {
+        let c = match load_config_if_exists(cfg_path)? {
+            .Some(v) => v
+            .None => default_config()
+        }
+        Option.Some(c)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None
+    }
+    let .Some(cfg) = loaded else {
+        emit_cli_error(p.format, "invalid_config", "Could not read or parse bloodgate.json.", "Fix JSON syntax in bloodgate.json or run `bloodgate init --dry-run`.")
+        return .None
+    }
+    if cfg.skip_dirs.len() == 0u64 { cfg.skip_dirs = default_skip_dirs() }
+    if p.max_lines_override is .Some(v) { cfg.max_file_lines = v }
+    if p.dup_min_lines_override is .Some(v) { cfg.duplication_min_lines = v }
+    if p.no_defaults { cfg.defaults = false }
+    if p.deep || p.duplication { cfg.duplication = true }
+    if p.deep || p.unused_exports { cfg.unused_exports = true }
+    .Some(cfg)
+}
+
+pub fn load_baseline_or_emit(p: ParsedArgs, base_path: str) -> Result<Option<Baseline>, ()> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        Result.Ok(load_baseline_if_exists(base_path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            emit_cli_error(p.format, "invalid_baseline: $base_path", "Baseline file is malformed JSON.", "Fix $base_path or run `bloodgate ratchet --update --force`.")
+            Result.Err(())
+        }
+    }
+}
+
+pub fn active_workers(p: ParsedArgs) -> u64 needs { std.tasks.Tasks } {
+    if p.serial { return 1u64 }
+    match p.workers_override {
+        .Some(w) => if w == 0u64 { 1u64 } else { w }
+        .None => std.tasks.Tasks.width()
+    }
+}
+
+// Count severities, apply ratchets or the strict rule, and wrap the scan into a Report.
+pub fn build_report(p: ParsedArgs, move stats: ScanStats, workers: u64, elapsed_ms: f64, baseline_opt: Option<Baseline>) -> Report {
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for f in stats.findings {
+        if f.severity == severity_str(.Error) { errors = errors + 1u64 }
+        else if f.severity == severity_str(.Warn) { warnings = warnings + 1u64 }
+    }
+    let empty_ratchets: Vec<RatchetDelta> = []
+    let (ratchets, breaches) = match baseline_opt {
+        .Some(base) => evaluate_ratchets(base, stats.findings)
+        .None => (empty_ratchets, 0u64)
+    }
+    let ok = match baseline_opt {
+        .Some(_) => breaches == 0u64
+        .None => errors == 0u64 && (!p.strict || warnings == 0u64)
+    }
+    Report {
+        ok, version: VERSION, root: p.root.clone(), elapsed_ms,
+        files_scanned: stats.files_scanned, bytes_scanned: stats.bytes_scanned,
+        skipped_binary: stats.skipped_binary, skipped_large: stats.skipped_large,
+        workers, errors, warnings, ratchet_breaches: breaches, ratchets, findings: stats.findings
+    }
+}
+
+pub fn emit_report(p: ParsedArgs, rep: Report) needs { std.sys.Stdio } {
+    write_stdout(match p.format {
+        .Json => "${std.json.encode(rep)}\n"
+        .Sarif => format_sarif_report(rep)
+        .Text => format_text_report(rep)
+    })
+}

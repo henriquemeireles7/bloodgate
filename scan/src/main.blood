@@ -1,0 +1,60 @@
+namespace bloodgate.scan
+
+// `bloodgate-scan`: the scanner alone. This package's caps leave out `.Process` and `.Net`, so the Blood
+// compiler refuses to build it if any code reachable from here could start a program or open a socket.
+// It reads files and writes a report; nothing else. For a diff, hand it the paths:
+//   git diff --name-only origin/main > changed.txt && bloodgate-scan . --files changed.txt
+
+priv fn scan_help() -> str {
+    "bloodgate-scan ${bloodgate.VERSION} - the bloodgate scanner with no process or network access (compiler-proven)\n\nUsage:\n  bloodgate-scan [DIR] [OPTIONS]\n\nOptions:\n  --files PATH   Scan only the newline-separated relative paths in PATH\n  --format FMT   text (default), json or sarif (--json / --sarif)\n  --strict       Treat warnings as blocking\n  --deep / --duplication / --unused-exports   Cross-file analyses\n  --config PATH / --baseline PATH / --max-lines N / --workers N / --serial\n\n`--changed REF` and `--staged` need git, so they live in `bloodgate check`; pass `--files` here instead.\nExit codes: 0 ok, 1 blocking findings, 2 usage or config error\n"
+}
+
+priv fn usage_error(p: bloodgate.ParsedArgs) -> str {
+    if !p.error_msg.is_empty() { return p.error_msg.clone() }
+    if !p.changed_ref.is_empty() { return "--changed needs git, which bloodgate-scan cannot run: pass --files PATH" }
+    if p.staged { return "--staged needs git, which bloodgate-scan cannot run: git diff --cached --name-only > staged.txt, then pass --files staged.txt" }
+    if p.cmd != .Check { return "bloodgate-scan only scans: use the full `bloodgate` binary for other commands" }
+    ""
+}
+
+priv fn run(p: bloodgate.ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(cfg) = bloodgate.resolve_config_or_emit(p) else { return 2u8 }
+    let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
+    let .Ok(baseline_opt) = bloodgate.load_baseline_or_emit(p, base_path) else { return 2u8 }
+    let workers = bloodgate.active_workers(p)
+    let t0 = std.sys.Clock.now()
+    let files = try {
+        if p.files_list.is_empty() { bloodgate.discover_files(p.root, cfg, false, !p.serial) } else { bloodgate.load_files_from_list(p.files_list)? }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            bloodgate.emit_cli_error(p.format, "scan_failed", "Could not read the --files list.", "Check the path passed to --files.")
+            return 2u8
+        }
+    }
+    let stats = bloodgate.run_scan(p.root, files, cfg, workers)
+    let rep = bloodgate.build_report(p, move stats, workers, (std.sys.Clock.now() - t0).to_f64() / 1000000.0, baseline_opt)
+    bloodgate.emit_report(p, rep)
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = bloodgate.parse_args(std.os.args())
+        let code = if p.cmd == .Help {
+            bloodgate.write_stdout(scan_help())
+            0u8
+        } else if p.cmd == .Version {
+            bloodgate.write_stdout("bloodgate-scan ${bloodgate.VERSION}\n")
+            0u8
+        } else {
+            let err = usage_error(p)
+            if err.is_empty() {
+                run(p)
+            } else {
+                bloodgate.emit_cli_error(p.format, err, "Invalid bloodgate-scan usage.", "Run `bloodgate-scan --help`.")
+                2u8
+            }
+        }
+        code
+    }
+}

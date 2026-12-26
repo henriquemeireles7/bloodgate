@@ -1,0 +1,56 @@
+namespace bloodgate
+
+// git-backed path discovery for `check --changed`: lives outside core because it spawns git.
+
+priv fn run_git_lines(root: str, move args: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.args = move args
+    cmd.cwd = root.clone()
+    let res = std.sys.Process.run_status(cmd)?
+    let out: Vec<str> = []
+    if res.stdout.is_empty() { return out }
+    for ln in move res.stdout.lines() {
+        let trimmed = ln.trim()
+        if !trimmed.is_empty() && is_safe_rel_path(trimmed) {
+            out.push(move trimmed)
+        }
+    }
+    out
+}
+
+pub fn discover_all_changed_paths(root: str, git_ref: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let diff_args: Vec<str> = ["diff", "--name-only", "--diff-filter=d", git_ref.clone()]
+    let untracked_args: Vec<str> = ["ls-files", "--others", "--exclude-standard"]
+    let a = run_git_lines(root, move diff_args)?
+    let b = run_git_lines(root, move untracked_args)?
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for f in move a {
+        if seen.insert(f.clone()) { out.push(move f) }
+    }
+    for f in move b {
+        if seen.insert(f.clone()) { out.push(move f) }
+    }
+    out.sort()
+    out
+}
+
+pub fn discover_changed_files(root: str, git_ref: str, cfg: Config) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    filter_scannable(discover_all_changed_paths(root, git_ref)?, cfg)
+}
+
+pub fn discover_staged_paths(root: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["diff", "--cached", "--name-only", "--diff-filter=ACMR"]
+    run_git_lines(root, move args)?
+}
+
+pub fn discover_staged_files(root: str, cfg: Config) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    filter_scannable(discover_staged_paths(root)?, cfg)
+}
+
+pub fn list_tracked_files(root: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["ls-files", "--cached", "--others", "--exclude-standard"]
+    let out = run_git_lines(root, move args)?
+    out.sort()
+    out
+}
