@@ -1,165 +1,5 @@
 namespace bloodgate
 
-pub struct ParsedArgs {
-    pub cmd: CommandKind = .Check
-    pub queue_action: QueueAction = .Status
-    pub root: str = "."
-    pub config_path: str = ""
-    pub baseline_path: str = ""
-    pub queue_path: str = ""
-    pub changed_ref: str = ""
-    pub files_list: str = ""
-    pub branch_name: str = ""
-    pub fork_sha: str = ""
-    pub gate_cmd: str = ""
-    pub format: OutputFormat = .Text
-    pub max_lines_override: Option<u64> = .None
-    pub no_defaults: bool = false
-    pub strict: bool = false
-    pub serial: bool = false
-    pub workers_override: Option<u64> = .None
-    pub update: bool = false
-    pub force: bool = false
-    pub dry_run: bool = false
-    pub error_msg: str = ""
-}
-
-priv fn parse_format(s: str) -> Option<OutputFormat> {
-    if s == "text" { return .Some(.Text) }
-    if s == "json" { return .Some(.Json) }
-    if s == "sarif" { return .Some(.Sarif) }
-    .None
-}
-
-priv fn parse_u64_opt(raw: str) -> Option<u64> {
-    try {
-        Option.Some(std.num.parse_u64(raw)?)
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => Option.None
-    }
-}
-
-priv fn parse_subcommand(args: [str], mut out: ParsedArgs) -> u64 {
-    if args.len() == 0u64 { return 0u64 }
-    let first = args[0]
-    if first == "check" { out.cmd = .Check; return 1u64 }
-    if first == "ratchet" { out.cmd = .Ratchet; return 1u64 }
-    if first == "init" { out.cmd = .Init; return 1u64 }
-    if first == "doctor" { out.cmd = .Doctor; return 1u64 }
-    if first == "version" || first == "--version" || first == "-V" { out.cmd = .Version; return args.len() }
-    if first == "help" || first == "--help" || first == "-h" { out.cmd = .Help; return args.len() }
-    if first == "queue" {
-        out.cmd = .Queue
-        if args.len() > 1u64 {
-            let sub = args[1]
-            if sub == "enqueue" { out.queue_action = .Enqueue; return 2u64 }
-            if sub == "run" { out.queue_action = .Run; return 2u64 }
-            if sub == "status" { out.queue_action = .Status; return 2u64 }
-        }
-        return 1u64
-    }
-    0u64
-}
-
-priv fn apply_string_flag(flag: str, val: str, mut out: ParsedArgs) -> bool {
-    if flag == "--config" { out.config_path = val.clone(); return true }
-    if flag == "--baseline" { out.baseline_path = val.clone(); return true }
-    if flag == "--queue" { out.queue_path = val.clone(); return true }
-    if flag == "--branch" { out.branch_name = val.clone(); return true }
-    if flag == "--fork" { out.fork_sha = val.clone(); return true }
-    if flag == "--cmd" { out.gate_cmd = val.clone(); return true }
-    if flag == "--changed" { out.changed_ref = val.clone(); return true }
-    if flag == "--files" { out.files_list = val.clone(); return true }
-    false
-}
-
-priv fn is_value_flag(flag: str) -> bool {
-    flag == "--config"
-        || flag == "--baseline"
-        || flag == "--queue"
-        || flag == "--branch"
-        || flag == "--fork"
-        || flag == "--cmd"
-        || flag == "--changed"
-        || flag == "--files"
-        || flag == "--format"
-        || flag == "--max-lines"
-        || flag == "--workers"
-}
-
-priv fn apply_value_flag(flag: str, val: str, mut out: ParsedArgs) {
-    if apply_string_flag(flag, val, mut out) { return }
-    if flag == "--format" {
-        match parse_format(val) {
-            .Some(fmt) => { out.format = fmt }
-            .None => { out.error_msg = "invalid --format '$val': expected text, json, or sarif" }
-        }
-        return
-    }
-    if flag == "--max-lines" {
-        match parse_u64_opt(val) {
-            .Some(v) => { out.max_lines_override = .Some(v) }
-            .None => { out.error_msg = "invalid --max-lines '$val': expected non-negative integer" }
-        }
-        return
-    }
-    if flag == "--workers" {
-        match parse_u64_opt(val) {
-            .Some(v) if v >= 1u64 => { out.workers_override = .Some(v) }
-            _ => { out.error_msg = "invalid --workers '$val': expected integer >= 1" }
-        }
-    }
-}
-
-priv fn apply_bool_flag(flag: str, mut out: ParsedArgs) -> bool {
-    if flag == "--json" { out.format = .Json; return true }
-    if flag == "--sarif" { out.format = .Sarif; return true }
-    if flag == "--no-defaults" { out.no_defaults = true; return true }
-    if flag == "--strict" { out.strict = true; return true }
-    if flag == "--serial" { out.serial = true; return true }
-    if flag == "--update" { out.update = true; return true }
-    if flag == "--force" { out.force = true; return true }
-    if flag == "--dry-run" { out.dry_run = true; return true }
-    false
-}
-
-pub fn parse_args(args: [str]) -> ParsedArgs {
-    let out = ParsedArgs {}
-    let i = parse_subcommand(args, mut out)
-    let root_set = false
-    while i < args.len() {
-        let a = args[i]
-        if a == "--help" || a == "-h" { out.cmd = .Help; return out }
-        if is_value_flag(a) {
-            if i + 1u64 >= args.len() || (a != "--cmd" && args[i + 1u64].starts_with("-")) {
-                out.error_msg = "missing value for '$a'"
-                return out
-            }
-            apply_value_flag(a, args[i + 1u64], mut out)
-            if !out.error_msg.is_empty() { return out }
-            i = i + 2u64
-            continue
-        }
-        if apply_bool_flag(a, mut out) {
-            i = i + 1u64
-            continue
-        }
-        if a.starts_with("-") {
-            out.error_msg = "unknown flag '$a'"
-            return out
-        }
-        if !root_set {
-            out.root = a.clone()
-            root_set = true
-            i = i + 1u64
-        } else {
-            out.error_msg = "unexpected extra argument '$a'"
-            return out
-        }
-    }
-    out
-}
-
 priv fn emit_cli_error(fmt: OutputFormat, violation: str, why: str, fix: str) needs { std.sys.Stdio } {
     let msg = if fmt == .Json {
         "${std.json.encode(CliError { ok: false, violation: violation.clone(), why: why.clone(), fix: fix.clone() })}\n"
@@ -190,7 +30,10 @@ priv fn resolve_config_or_emit(p: ParsedArgs) -> Option<Config> needs { std.sys.
     }
     if cfg.skip_dirs.len() == 0u64 { cfg.skip_dirs = default_skip_dirs() }
     if p.max_lines_override is .Some(v) { cfg.max_file_lines = v }
+    if p.dup_min_lines_override is .Some(v) { cfg.duplication_min_lines = v }
     if p.no_defaults { cfg.defaults = false }
+    if p.deep || p.duplication { cfg.duplication = true }
+    if p.deep || p.unused_exports { cfg.unused_exports = true }
     .Some(cfg)
 }
 
@@ -219,11 +62,20 @@ priv fn active_workers(p: ParsedArgs) -> u64 needs { std.tasks.Tasks } {
     }
 }
 
+priv fn append_extra_findings(p: ParsedArgs, cfg: Config, mut stats: ScanStats) needs { std.sys.Process } {
+    if !p.changed_ref.is_empty() {
+        let all_changed = try { discover_all_changed_paths(p.root, p.changed_ref)? } catch { std.sys.IoError { .. } => [] }
+        let scope_f = check_diff_scope(p.root, p.changed_ref, all_changed, cfg, p.allow_protected, p.max_files_override, p.max_diff_lines_override)
+        for f in move scope_f { stats.findings.push(move f) }
+    }
+}
+
 priv fn run_check_report(p: ParsedArgs, cfg: Config, baseline_opt: Option<Baseline>) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let workers = active_workers(p)
     let t0 = std.sys.Clock.now()
     let files = collect_target_files(p, cfg, false)?
     let stats = run_scan(p.root, files, cfg, workers)
+    append_extra_findings(p, cfg, mut stats)
     let t1 = std.sys.Clock.now()
     let elapsed_ms = (t1 - t0).to_f64() / 1000000.0
     let errors: u64 = 0
@@ -242,20 +94,10 @@ priv fn run_check_report(p: ParsedArgs, cfg: Config, baseline_opt: Option<Baseli
         .None => errors == 0u64 && (!p.strict || warnings == 0u64)
     }
     Report {
-        ok
-        version: VERSION
-        root: p.root.clone()
-        elapsed_ms
-        files_scanned: stats.files_scanned
-        bytes_scanned: stats.bytes_scanned
-        skipped_binary: stats.skipped_binary
-        skipped_large: stats.skipped_large
-        workers
-        errors
-        warnings
-        ratchet_breaches: breaches
-        ratchets
-        findings: stats.findings
+        ok, version: VERSION, root: p.root.clone(), elapsed_ms,
+        files_scanned: stats.files_scanned, bytes_scanned: stats.bytes_scanned,
+        skipped_binary: stats.skipped_binary, skipped_large: stats.skipped_large,
+        workers, errors, warnings, ratchet_breaches: breaches, ratchets, findings: stats.findings
     }
 }
 
@@ -270,6 +112,7 @@ priv struct DoctorReport {
     baseline_path: str
     baseline_exists: bool
     workers_available: u64
+    platform: str
     network_access: str
 }
 
@@ -280,21 +123,15 @@ priv fn cmd_doctor(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
     let cfg_ok = try { std.sys.Fs.exists(cfg_path)? } catch { std.sys.IoError { .. } => false }
     let base_ok = try { std.sys.Fs.exists(base_path)? } catch { std.sys.IoError { .. } => false }
     let doc = DoctorReport {
-        ok: root_ok
-        version: VERSION
-        root: p.root.clone()
-        root_exists: root_ok
-        config_path: cfg_path
-        config_exists: cfg_ok
-        baseline_path: base_path
-        baseline_exists: base_ok
-        workers_available: std.tasks.Tasks.width()
-        network_access: "disabled_at_compile_time"
+        ok: root_ok, version: VERSION, root: p.root.clone(), root_exists: root_ok,
+        config_path: cfg_path, config_exists: cfg_ok, baseline_path: base_path,
+        baseline_exists: base_ok, workers_available: std.tasks.Tasks.width(),
+        platform: wt_platform_tag(), network_access: "disabled_at_compile_time"
     }
     let out = if p.format == .Json {
         "${std.json.encode(doc)}\n"
     } else {
-        "bloodgate doctor (${VERSION})\n  root: ${doc.root} (exists=${doc.root_exists})\n  config: ${doc.config_path} (exists=${doc.config_exists})\n  baseline: ${doc.baseline_path} (exists=${doc.baseline_exists})\n  workers: ${doc.workers_available}\n  network: ${doc.network_access}\n"
+        "bloodgate doctor (${VERSION})\n  root: ${doc.root} (exists=${doc.root_exists})\n  config: ${doc.config_path} (exists=${doc.config_exists})\n  baseline: ${doc.baseline_path} (exists=${doc.baseline_exists})\n  workers: ${doc.workers_available}\n  platform: ${doc.platform}\n  network: ${doc.network_access}\n"
     }
     write_stdout(out)
     if root_ok { 0u8 } else { 1u8 }
@@ -373,6 +210,148 @@ priv fn cmd_check(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
     if rep.ok { 0u8 } else { 1u8 }
 }
 
+priv fn cmd_hooks(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match run_hooks_action(p.root, p.hooks_action, p.dry_run) {
+        .Err(msg) => {
+            emit_cli_error(p.format, msg, "Git hooks require a valid git repository.", "Run inside a git repository root.")
+            2u8
+        }
+        .Ok(rep) => {
+            if p.format == .Json {
+                write_stdout("${std.json.encode(rep)}\n")
+            } else {
+                let b = std.bytes.Bytes.with_capacity(256)
+                b.push_str("bloodgate hooks ${rep.action} (${rep.hooks_dir}):\n")
+                for h in rep.hooks {
+                    let st = if h.installed { "installed" } else { "not_installed" }
+                    b.push_str("  ${h.hook}: $st (backup=${h.has_backup})\n")
+                }
+                write_stdout(std.text.from_utf8_lossy(b.view_of()))
+            }
+            0u8
+        }
+    }
+}
+
+priv fn cmd_commit_msg(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if p.root == "." {
+        emit_cli_error(p.format, "missing_commit_msg_file", "Provide the commit message file path.", "Usage: `bloodgate commit-msg .git/COMMIT_EDITMSG`")
+        return 2u8
+    }
+    let cfg_path = if p.config_path.is_empty() { "bloodgate.json" } else { p.config_path.clone() }
+    let cfg = try {
+        match load_config_if_exists(cfg_path)? {
+            .Some(v) => v
+            .None => default_config()
+        }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => default_config()
+    }
+    let msg = try {
+        std.sys.Fs.read_text(p.root)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            emit_cli_error(p.format, "unreadable_commit_msg: ${p.root}", "Could not read commit message file.", "Pass a valid commit message file path.")
+            return 2u8
+        }
+    }
+    let findings = validate_commit_message(msg, cfg.commit_conventional, cfg.required_trailers)
+    let rep = Report {
+        ok: findings.len() == 0u64, version: VERSION, root: p.root.clone(), elapsed_ms: 0.1,
+        files_scanned: 1, bytes_scanned: msg.len(), skipped_binary: 0, skipped_large: 0,
+        workers: 1, errors: findings.len(), warnings: 0, ratchet_breaches: 0, ratchets: [], findings
+    }
+    let out = if p.format == .Json { "${std.json.encode(rep)}\n" } else { format_text_report(rep) }
+    write_stdout(out)
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_run(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
+    let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
+    let qpath = if p.queue_path.is_empty() { std.path.join(p.root, ".bloodgate-queue.json") } else { p.queue_path.clone() }
+    let base = try { (load_baseline_if_exists(base_path)?) ?? Baseline {} } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Baseline {} }
+    let changed: Vec<str> = if p.changed_ref.is_empty() {
+        []
+    } else {
+        try { discover_changed_files(p.root, p.changed_ref, cfg)? } catch { std.sys.IoError { .. } => [] }
+    }
+    let all_files = discover_files(p.root, cfg, false, !p.serial)
+    let rep = run_affected_suites(p.root, changed, all_files, cfg, base, qpath, active_workers(p), p.dry_run)
+    if p.format == .Json {
+        write_stdout("${std.json.encode(rep)}\n")
+    } else {
+        let b = std.bytes.Bytes.with_capacity(512)
+        for r in rep.results {
+            let tag = if !r.passed { "FAIL" } else if r.cached { "CACHED" } else { "PASS" }
+            b.push_str("$tag  ${r.id}  tests=${r.tests_executed}  ${r.elapsed_ms}ms  (${r.detail})\n")
+        }
+        if rep.results.len() == 0u64 { b.push_str("bloodgate run: 0 affected suites\n") }
+        write_stdout(std.text.from_utf8_lossy(b.view_of()))
+    }
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn emit_wt_open(p: ParsedArgs, link_deps: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    match wt_open(p.root, p.wt_name, p.wt_base, p.wt_pool_dir, link_deps, p.dry_run) {
+        .Err(msg) => { emit_cli_error(p.format, msg, "Could not open worktree.", "Verify git repo and ref."); 2u8 }
+        .Ok(rep) => {
+            if p.format == .Json { write_stdout("${std.json.encode(rep)}\n") }
+            else { write_stdout("wt open [${rep.mode}/${rep.platform}] ${rep.path} (${rep.elapsed_ms} ms, deps linked=${rep.deps.linked} installed=${rep.deps.installed})\n") }
+            0u8
+        }
+    }
+}
+
+priv fn emit_wt_finish(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    match wt_finish(p.root, p.wt_pool_dir, p.recycle, p.force, p.dry_run) {
+        .Err(msg) => { emit_cli_error(p.format, msg, "Worktree finish blocked.", "Commit or clean changes, or pass --force."); 1u8 }
+        .Ok(rep) => {
+            if p.format == .Json { write_stdout("${std.json.encode(rep)}\n") }
+            else {
+                let how = if rep.recycled { "recycled to warm pool" } else { "removed" }
+                write_stdout("wt finish: $how ${rep.path} (${rep.elapsed_ms} ms)\n")
+            }
+            0u8
+        }
+    }
+}
+
+priv fn emit_wt_pool(p: ParsedArgs, cfg: Config, link_deps: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let size = p.wt_size_override ?? cfg.wt_pool_size
+    let max_age = p.wt_max_age_override ?? cfg.wt_max_age_min
+    match wt_pool_manage(p.root, p.wt_pool_dir, size, p.prune, max_age, link_deps, p.dry_run) {
+        .Err(msg) => { emit_cli_error(p.format, msg, "Could not manage worktree pool.", "Run inside a git repository."); 2u8 }
+        .Ok(rep) => {
+            if p.format == .Json { write_stdout("${std.json.encode(rep)}\n") }
+            else { write_stdout("wt pool [${rep.platform}]: warmed=${rep.warmed} pruned=${rep.pruned} warm=${rep.warm_slots} checked_out=${rep.checked_out_slots} (${rep.elapsed_ms} ms)\n") }
+            0u8
+        }
+    }
+}
+
+priv fn emit_wt_status(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    match wt_status(p.root, p.wt_pool_dir) {
+        .Err(msg) => { emit_cli_error(p.format, msg, "Could not read worktree pool status.", "Run inside a git repository."); 2u8 }
+        .Ok(rep) => {
+            if p.format == .Json { write_stdout("${std.json.encode(rep)}\n") }
+            else { write_stdout("wt status [${rep.platform}] ${rep.pool_dir}: warm=${rep.warm_slots} checked_out=${rep.checked_out_slots}\n") }
+            0u8
+        }
+    }
+}
+
+priv fn cmd_wt(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let cfg = resolve_config_or_emit(p) ?? default_config()
+    let link_deps = cfg.wt_deps_cache && !p.no_deps
+    match p.wt_action {
+        .Open => emit_wt_open(p, link_deps)
+        .Finish => emit_wt_finish(p)
+        .Pool => emit_wt_pool(p, cfg, link_deps)
+        .Status => emit_wt_status(p)
+    }
+}
+
 @derive(std.Json)
 priv struct QueueStatusReport {
     ok: bool
@@ -419,13 +398,8 @@ priv fn cmd_queue_enqueue(p: ParsedArgs, qpath: str, cfg: Config, mut store: Que
     let fork = if p.fork_sha.is_empty() { git_head_sha(p.root) } else { p.fork_sha.clone() }
     let tree_hash = compute_tree_hash(p.root, fork, files, active_workers(p))
     let item = QueueItem {
-        id: "q_${tree_hash[0..10]}"
-        branch
-        fork_sha: fork
-        tree_hash
-        gate_cmd: p.gate_cmd.clone()
-        state: queue_state_str(.Pending)
-        created_ns: std.sys.Clock.now()
+        id: "q_${tree_hash[0..10]}", branch, fork_sha: fork, tree_hash,
+        gate_cmd: p.gate_cmd.clone(), state: queue_state_str(.Pending), created_ns: std.sys.Clock.now()
     }
     if !p.dry_run {
         store.items.push(item.clone())
@@ -448,14 +422,9 @@ priv fn process_one_queue_item(p: ParsedArgs, cfg: Config, baseline_opt: Option<
     let t0 = std.sys.Clock.now()
     if find_cached_receipt(receipts, it.tree_hash, it.gate_cmd).is_some() {
         return QueueReceipt {
-            id: it.id.clone()
-            branch: it.branch.clone()
-            tree_hash: it.tree_hash.clone()
-            gate_cmd: it.gate_cmd.clone()
-            passed: true
-            cached: true
-            elapsed_ms: 0.1
-            detail: "reused verified fork-point receipt"
+            id: it.id.clone(), branch: it.branch.clone(), tree_hash: it.tree_hash.clone(),
+            gate_cmd: it.gate_cmd.clone(), passed: true, cached: true,
+            elapsed_ms: 0.1, detail: "reused verified fork-point receipt"
         }
     }
     let rep_ok = try {
@@ -473,14 +442,9 @@ priv fn process_one_queue_item(p: ParsedArgs, cfg: Config, baseline_opt: Option<
     }
     let t1 = std.sys.Clock.now()
     QueueReceipt {
-        id: it.id.clone()
-        branch: it.branch.clone()
-        tree_hash: it.tree_hash.clone()
-        gate_cmd: it.gate_cmd.clone()
-        passed: rep_ok && cmd_ok
-        cached: false
-        elapsed_ms: (t1 - t0).to_f64() / 1000000.0
-        detail: cmd_detail
+        id: it.id.clone(), branch: it.branch.clone(), tree_hash: it.tree_hash.clone(),
+        gate_cmd: it.gate_cmd.clone(), passed: rep_ok && cmd_ok, cached: false,
+        elapsed_ms: (t1 - t0).to_f64() / 1000000.0, detail: cmd_detail
     }
 }
 
@@ -517,9 +481,7 @@ priv fn cmd_queue_run(p: ParsedArgs, qpath: str, cfg: Config, mut store: QueueSt
     if any_failed { 1u8 } else { 0u8 }
 }
 
-priv fn cmd_queue(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    let qpath = if p.queue_path.is_empty() { std.path.join(p.root, ".bloodgate-queue.json") } else { p.queue_path.clone() }
-    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
+priv fn run_queue_unlocked(p: ParsedArgs, qpath: str, cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let store = try {
         load_queue_store(qpath)?
     } catch {
@@ -535,6 +497,18 @@ priv fn cmd_queue(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
     }
 }
 
+priv fn cmd_queue(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let qpath = if p.queue_path.is_empty() { std.path.join(p.root, ".bloodgate-queue.json") } else { p.queue_path.clone() }
+    let lock_path = "${qpath}.lock"
+    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
+    if p.queue_action == .Status || p.dry_run { return run_queue_unlocked(p, qpath, cfg) }
+    try {
+        std.sys.Fs.with_lock(lock_path, .Exclusive, { => run_queue_unlocked(p, qpath, cfg) })?
+    } catch {
+        std.sys.IoError { .. } => run_queue_unlocked(p, qpath, cfg)
+    }
+}
+
 pub fn main() {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let p = parse_args(std.os.args())
@@ -545,10 +519,15 @@ pub fn main() {
         let code = match p.cmd {
             .Help => { write_stdout(help_text()); 0u8 }
             .Version => { write_stdout("bloodgate ${VERSION}\n"); 0u8 }
+            .SetupAgent => { write_stdout(format_setup_agent(p.format)); 0u8 }
             .Doctor => cmd_doctor(p)
             .Init => cmd_init(p)
             .Ratchet => cmd_ratchet(p)
             .Queue => cmd_queue(p)
+            .Hooks => cmd_hooks(p)
+            .CommitMsg => cmd_commit_msg(p)
+            .Run => cmd_run(p)
+            .Wt => cmd_wt(p)
             .Check => cmd_check(p)
         }
         if code != 0u8 { std.sys.Process.exit(code) }

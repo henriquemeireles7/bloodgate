@@ -1,0 +1,228 @@
+namespace bloodgate
+
+pub struct ParsedArgs {
+    pub cmd: CommandKind = .Check
+    pub queue_action: QueueAction = .Status
+    pub hooks_action: HooksAction = .Status
+    pub wt_action: WtAction = .Status
+    pub root: str = "."
+    pub config_path: str = ""
+    pub baseline_path: str = ""
+    pub queue_path: str = ""
+    pub changed_ref: str = ""
+    pub files_list: str = ""
+    pub branch_name: str = ""
+    pub fork_sha: str = ""
+    pub gate_cmd: str = ""
+    pub wt_name: str = ""
+    pub wt_base: str = ""
+    pub wt_pool_dir: str = ""
+    pub format: OutputFormat = .Text
+    pub max_lines_override: Option<u64> = .None
+    pub max_files_override: Option<u64> = .None
+    pub max_diff_lines_override: Option<u64> = .None
+    pub dup_min_lines_override: Option<u64> = .None
+    pub wt_size_override: Option<u64> = .None
+    pub wt_max_age_override: Option<u64> = .None
+    pub workers_override: Option<u64> = .None
+    pub no_defaults: bool = false
+    pub no_deps: bool = false
+    pub strict: bool = false
+    pub serial: bool = false
+    pub deep: bool = false
+    pub duplication: bool = false
+    pub unused_exports: bool = false
+    pub allow_protected: bool = false
+    pub update: bool = false
+    pub force: bool = false
+    pub recycle: bool = false
+    pub prune: bool = false
+    pub dry_run: bool = false
+    pub error_msg: str = ""
+}
+
+priv fn parse_format(s: str) -> Option<OutputFormat> {
+    if s == "text" { return .Some(.Text) }
+    if s == "json" { return .Some(.Json) }
+    if s == "sarif" { return .Some(.Sarif) }
+    .None
+}
+
+priv fn parse_u64_opt(raw: str) -> Option<u64> {
+    try {
+        Option.Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None
+    }
+}
+
+priv fn parse_queue_sub(sub: str) -> Option<QueueAction> {
+    if sub == "enqueue" { return .Some(.Enqueue) }
+    if sub == "run" { return .Some(.Run) }
+    if sub == "status" { return .Some(.Status) }
+    .None
+}
+
+priv fn parse_hooks_sub(sub: str) -> Option<HooksAction> {
+    if sub == "install" { return .Some(.Install) }
+    if sub == "uninstall" { return .Some(.Uninstall) }
+    if sub == "status" { return .Some(.Status) }
+    .None
+}
+
+priv fn parse_wt_sub(sub: str) -> Option<WtAction> {
+    if sub == "open" { return .Some(.Open) }
+    if sub == "finish" { return .Some(.Finish) }
+    if sub == "pool" { return .Some(.Pool) }
+    if sub == "status" { return .Some(.Status) }
+    .None
+}
+
+priv fn parse_two_word_cmd(first: str, args: [str], mut out: ParsedArgs) -> u64 {
+    let has_sub = args.len() > 1u64
+    if first == "queue" {
+        out.cmd = .Queue
+        if has_sub && parse_queue_sub(args[1]) is .Some(a) { out.queue_action = a; return 2u64 }
+        return 1u64
+    }
+    if first == "hooks" {
+        out.cmd = .Hooks
+        if has_sub && parse_hooks_sub(args[1]) is .Some(a) { out.hooks_action = a; return 2u64 }
+        return 1u64
+    }
+    if first == "wt" {
+        out.cmd = .Wt
+        if has_sub && parse_wt_sub(args[1]) is .Some(a) { out.wt_action = a; return 2u64 }
+        return 1u64
+    }
+    0u64
+}
+
+priv fn parse_subcommand(args: [str], mut out: ParsedArgs) -> u64 {
+    if args.len() == 0u64 { return 0u64 }
+    let first = args[0]
+    if first == "check" { out.cmd = .Check; return 1u64 }
+    if first == "ratchet" { out.cmd = .Ratchet; return 1u64 }
+    if first == "commit-msg" { out.cmd = .CommitMsg; return 1u64 }
+    if first == "run" { out.cmd = .Run; return 1u64 }
+    if first == "setup-agent" { out.cmd = .SetupAgent; return 1u64 }
+    if first == "init" { out.cmd = .Init; return 1u64 }
+    if first == "doctor" { out.cmd = .Doctor; return 1u64 }
+    if first == "version" || first == "--version" || first == "-V" { out.cmd = .Version; return args.len() }
+    if first == "help" || first == "--help" || first == "-h" { out.cmd = .Help; return args.len() }
+    parse_two_word_cmd(first, args, mut out)
+}
+
+priv fn apply_string_flag(flag: str, val: str, mut out: ParsedArgs) -> bool {
+    if flag == "--config" { out.config_path = val.clone(); return true }
+    if flag == "--baseline" { out.baseline_path = val.clone(); return true }
+    if flag == "--queue" { out.queue_path = val.clone(); return true }
+    if flag == "--branch" { out.branch_name = val.clone(); return true }
+    if flag == "--fork" { out.fork_sha = val.clone(); return true }
+    if flag == "--cmd" { out.gate_cmd = val.clone(); return true }
+    if flag == "--changed" { out.changed_ref = val.clone(); return true }
+    if flag == "--files" { out.files_list = val.clone(); return true }
+    if flag == "--name" { out.wt_name = val.clone(); return true }
+    if flag == "--base" { out.wt_base = val.clone(); return true }
+    if flag == "--pool-dir" { out.wt_pool_dir = val.clone(); return true }
+    false
+}
+
+priv fn is_value_flag(flag: str) -> bool {
+    flag == "--config" || flag == "--baseline" || flag == "--queue"
+        || flag == "--branch" || flag == "--fork" || flag == "--cmd"
+        || flag == "--changed" || flag == "--files" || flag == "--format"
+        || flag == "--max-lines" || flag == "--max-files" || flag == "--max-diff-lines"
+        || flag == "--dup-lines" || flag == "--workers"
+        || flag == "--name" || flag == "--base" || flag == "--pool-dir"
+        || flag == "--size" || flag == "--max-age-min"
+}
+
+priv fn apply_numeric_flag(flag: str, val: str, mut out: ParsedArgs) {
+    let parsed = parse_u64_opt(val)
+    if flag == "--workers" {
+        match parsed {
+            .Some(v) if v >= 1u64 => { out.workers_override = .Some(v) }
+            _ => { out.error_msg = "invalid --workers '$val': expected integer >= 1" }
+        }
+        return
+    }
+    let .Some(v) = parsed else {
+        out.error_msg = "invalid $flag '$val': expected non-negative integer"
+        return
+    }
+    if flag == "--max-lines" { out.max_lines_override = .Some(v) }
+    else if flag == "--max-files" { out.max_files_override = .Some(v) }
+    else if flag == "--max-diff-lines" { out.max_diff_lines_override = .Some(v) }
+    else if flag == "--dup-lines" { out.dup_min_lines_override = .Some(v) }
+    else if flag == "--size" { out.wt_size_override = .Some(v) }
+    else if flag == "--max-age-min" { out.wt_max_age_override = .Some(v) }
+}
+
+priv fn apply_value_flag(flag: str, val: str, mut out: ParsedArgs) {
+    if apply_string_flag(flag, val, mut out) { return }
+    if flag == "--format" {
+        match parse_format(val) {
+            .Some(fmt) => { out.format = fmt }
+            .None => { out.error_msg = "invalid --format '$val': expected text, json, or sarif" }
+        }
+        return
+    }
+    apply_numeric_flag(flag, val, mut out)
+}
+
+priv fn apply_bool_flag(flag: str, mut out: ParsedArgs) -> bool {
+    if flag == "--json" { out.format = .Json; return true }
+    if flag == "--sarif" { out.format = .Sarif; return true }
+    if flag == "--no-defaults" { out.no_defaults = true; return true }
+    if flag == "--no-deps" { out.no_deps = true; return true }
+    if flag == "--strict" { out.strict = true; return true }
+    if flag == "--serial" { out.serial = true; return true }
+    if flag == "--deep" { out.deep = true; return true }
+    if flag == "--duplication" { out.duplication = true; return true }
+    if flag == "--unused-exports" { out.unused_exports = true; return true }
+    if flag == "--allow-protected" { out.allow_protected = true; return true }
+    if flag == "--update" { out.update = true; return true }
+    if flag == "--force" { out.force = true; return true }
+    if flag == "--recycle" { out.recycle = true; return true }
+    if flag == "--prune" { out.prune = true; return true }
+    if flag == "--dry-run" { out.dry_run = true; return true }
+    false
+}
+
+pub fn parse_args(args: [str]) -> ParsedArgs {
+    let out = ParsedArgs {}
+    let i = parse_subcommand(args, mut out)
+    let root_set = false
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" { out.cmd = .Help; return out }
+        if is_value_flag(a) {
+            if i + 1u64 >= args.len() || (a != "--cmd" && args[i + 1u64].starts_with("-")) {
+                out.error_msg = "missing value for '$a'"
+                return out
+            }
+            apply_value_flag(a, args[i + 1u64], mut out)
+            if !out.error_msg.is_empty() { return out }
+            i = i + 2u64
+            continue
+        }
+        if apply_bool_flag(a, mut out) {
+            i = i + 1u64
+            continue
+        }
+        if a.starts_with("-") {
+            out.error_msg = "unknown flag '$a'"
+            return out
+        }
+        if !root_set {
+            out.root = a.clone()
+            root_set = true
+            i = i + 1u64
+        } else {
+            out.error_msg = "unexpected extra argument '$a'"
+            return out
+        }
+    }
+    out
+}

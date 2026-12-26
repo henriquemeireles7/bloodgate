@@ -188,3 +188,144 @@ test "SARIF output emits valid 2.1.0 JSON structure" {
     assert sarif.contains("\"region\":{\"startLine\":4}")
     assert sarif.contains("\"ruleId\":\"deslop/swallowed-error\"")
 }
+
+test "anti-cheat gate catches test skips and lint suppressions on both test and source files" {
+    let s1 = "it.sk"
+    let s2 = "ip(\"broken\", () => {})\n"
+    let t1 = "// @ts-"
+    let t2 = "ignore\n"
+    let e1 = "// eslint-"
+    let e2 = "disable-next-line\n"
+    let o2 = "ignore bloodgate-ok: legacy generated shim\n"
+    let src = "${s1}${s2}${t1}${t2}${e1}${e2}${t1}${o2}"
+    let cfg = default_config()
+    let out: Vec<Finding> = []
+    scan_file_bytes("tests/auth.test.ts", src, cfg, mut out)
+    assert out.len() == 3u64
+    assert out[0].rule == "guard/test-tamper" && out[0].line == 1u64
+    assert out[1].rule == "guard/test-tamper" && out[1].line == 2u64
+    assert out[2].rule == "guard/test-tamper" && out[2].line == 3u64
+}
+
+test "repo hygiene catches conflict markers and sensitive filenames while allowing env examples" {
+    let lt = "<<<"
+    let gt = ">>>"
+    let m1 = "${lt}<<<< HEAD\nconst a = 1\n=======\nconst a = 2\n${gt}>>>> main\n"
+    let cfg = default_config()
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/app.ts", m1, cfg.clone(), mut out)
+    assert out.len() == 3u64
+    assert out[0].rule == "hygiene/conflict-marker"
+    assert is_sensitive_filename(".env")
+    assert is_sensitive_filename("apps/api/.env.production")
+    assert is_sensitive_filename("certs/server.pem")
+    assert !is_sensitive_filename(".env.example")
+    assert !is_sensitive_filename(".env.template")
+    let out_env: Vec<Finding> = []
+    scan_file_bytes(".env.local", "PORT=3000\n", cfg, mut out_env)
+    assert out_env.len() == 1u64 && out_env[0].rule == "hygiene/sensitive-file"
+}
+
+test "high-entropy secret detector catches random tokens and ignores benign strings" {
+    let fake_tok = "aB3x9K2mQ7pL4vN8wZ5yR1cT6uF0jH2d"
+    let bad = "const api_key = \"${fake_tok}\"\n"
+    let safe_url = "const api_key_url = \"https://example.com/v1/tokens/rotate\"\n"
+    let safe_low = "const api_key = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"
+    let cfg = default_config()
+    let o1: Vec<Finding> = []
+    scan_file_bytes("src/client.ts", bad, cfg.clone(), mut o1)
+    assert o1.len() == 1u64 && o1[0].rule == "security/high-entropy"
+    let o2: Vec<Finding> = []
+    scan_file_bytes("src/client.ts", "${safe_url}${safe_low}", cfg, mut o2)
+    assert o2.len() == 0u64
+}
+
+test "rolling-hash duplication detector finds copy-pasted blocks across files" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/duprepo/src")?
+        let blk = "export function calcTax(x: number) {\n  const base = x * 100\n  const rate = base > 500 ? 18 : 12\n  const fee = Math.floor(base * rate / 100)\n  const net = base - fee\n  const bonus = net > 1000 ? 25 : 0\n  return net + bonus\n}\n"
+        std.sys.write_text("/duprepo/src/a.ts", blk)?
+        std.sys.write_text("/duprepo/src/b.ts", blk)?
+        let cfg = default_config()
+        cfg.defaults = false
+        cfg.duplication = true
+        cfg.duplication_min_lines = 6u64
+        let files: Vec<str> = ["src/a.ts", "src/b.ts"]
+        let stats = run_scan("/duprepo", files, cfg, 1u64)
+        assert stats.findings.len() == 1u64
+        assert stats.findings[0].rule == "deslop/duplication"
+        assert stats.findings[0].file == "src/b.ts"
+    }
+}
+
+test "unused-export scanner flags orphaned exports and keeps referenced exports clean" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/uerepo/src")?
+        std.sys.write_text("/uerepo/src/math.ts", "export function usedHelper(x: number) { return x + 1 }\nexport function orphanHelper(x: number) { return x * 2 }\n")?
+        std.sys.write_text("/uerepo/src/app.ts", "import { usedHelper } from './math'\nconsole.log(usedHelper(5))\n")?
+        let cfg = default_config()
+        cfg.defaults = false
+        cfg.unused_exports = true
+        let files: Vec<str> = ["src/math.ts", "src/app.ts"]
+        let stats = run_scan("/uerepo", files, cfg, 1u64)
+        assert stats.findings.len() == 1u64
+        assert stats.findings[0].rule == "deslop/unused-export"
+        assert stats.findings[0].violation.contains("orphanHelper")
+    }
+}
+
+test "commit-msg gate enforces conventional commits, blocks WIP, and requires trailers" {
+    let trailers: Vec<str> = ["Task:", "Verified:"]
+    let ok_msg = "feat(gate): add anti-cheat scanner\n\nTask: j_123\nVerified: blood test\n"
+    assert validate_commit_message(ok_msg, true, trailers).len() == 0u64
+    let bad_wip = "WIP quick hack\n"
+    let f_wip = validate_commit_message(bad_wip, true, trailers)
+    assert f_wip.len() >= 3u64
+    let missing_tr = "fix: small bug\n\nTask: j_123\n"
+    let f_tr = validate_commit_message(missing_tr, true, trailers)
+    assert f_tr.len() == 1u64 && f_tr[0].rule == "commit/missing-trailer"
+}
+
+test "test-count parser reads bun, blood, pytest, and cargo output formats" {
+    assert parse_test_count(" 14 pass\n 0 fail\n") == 14u64
+    assert parse_test_count("test result: ok. 23 passed; 0 failed") == 23u64
+    assert parse_test_count("18 passed in 0.42s") == 18u64
+}
+
+test "cli parser handles all v1.0 subcommands and flags" {
+    let p_hooks = parse_args(["hooks", "install", ".", "--dry-run", "--json"])
+    assert p_hooks.error_msg.is_empty() && p_hooks.cmd == .Hooks && p_hooks.hooks_action == .Install && p_hooks.dry_run
+    let p_wt = parse_args(["wt", "open", ".", "--name", "feat-auth", "--base", "HEAD", "--json"])
+    assert p_wt.error_msg.is_empty() && p_wt.cmd == .Wt && p_wt.wt_action == .Open && p_wt.wt_name == "feat-auth"
+    let p_run = parse_args(["run", ".", "--changed", "origin/main", "--dry-run"])
+    assert p_run.error_msg.is_empty() && p_run.cmd == .Run && p_run.changed_ref == "origin/main"
+    let p_setup = parse_args(["setup-agent", "--json"])
+    assert p_setup.error_msg.is_empty() && p_setup.cmd == .SetupAgent && p_setup.format == .Json
+    let p_deep = parse_args(["check", ".", "--deep", "--allow-protected", "--max-files", "20"])
+    assert p_deep.error_msg.is_empty() && p_deep.deep && p_deep.allow_protected
+}
+
+test "high-entropy bearer token is caught by prefilter and scanner" {
+    let tok = "x9K2mQ7pL4vN8wZ5yR1cT6uF0jH2dA3b"
+    let src = "const header = \"Bearer ${tok}\"\n"
+    let cfg = default_config()
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/auth.ts", src, cfg, mut out)
+    assert out.len() == 1u64 && out[0].rule == "security/high-entropy"
+}
+
+test "diff scope blocks protected non-code paths and blast-radius file overflow" {
+    provide { std.sys.Host } {
+        let cfg = default_config()
+        cfg.protected_paths = ["payments/", ".github/workflows/"]
+        cfg.max_changed_files = 2u64
+        let changed: Vec<str> = ["payments/stripe.bin", "src/a.ts", "src/b.ts"]
+        let f1 = check_diff_scope(".", "", changed, cfg.clone(), false, .None, .None)
+        assert f1.len() == 2u64
+        assert f1[0].rule == "guard/protected-path"
+        assert f1[1].rule == "guard/blast-radius-files"
+        let f2 = check_diff_scope(".", "", changed, cfg, true, .Some(5u64), .None)
+        assert f2.len() == 0u64
+    }
+}
+

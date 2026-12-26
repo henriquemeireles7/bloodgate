@@ -115,31 +115,28 @@ pub fn format_sarif_report(rep: Report) -> str {
 }
 
 pub fn starter_config_json() -> str {
-    let cfg = Config {
-        version: 1
-        max_file_lines: 800
-        max_file_bytes: 4194304
-        defaults: true
-        skip_dirs: default_skip_dirs()
-        rules: [
-            CustomRule {
-                id: "arch/no-internal-import-in-public"
-                kind: "arch"
-                severity: "error"
-                any_of: ["../internal/", "packages/private/"]
-                unless: []
-                case_insensitive: false
-                escape: true
-                tests: "skip"
-                include_prefixes: ["src/", "apps/"]
-                exclude_prefixes: []
-                extensions: [".ts", ".tsx", ".js", ".jsx"]
-                violation: "public module imports private internal layer"
-                why: "Cross-layer imports couple public code to private internals."
-                fix: "Import from the public shared package entrypoint instead."
-            }
-        ]
-    }
+    let cfg = default_config()
+    cfg.protected_paths = [".github/workflows/", "payments/", "auth/"]
+    cfg.max_changed_files = 40
+    cfg.max_changed_lines = 1500
+    cfg.rules = [
+        CustomRule {
+            id: "arch/no-internal-import-in-public"
+            kind: "arch"
+            severity: "error"
+            any_of: ["../internal/", "packages/private/"]
+            unless: []
+            case_insensitive: false
+            escape: true
+            tests: "skip"
+            include_prefixes: ["src/", "apps/"]
+            exclude_prefixes: []
+            extensions: [".ts", ".tsx", ".js", ".jsx"]
+            violation: "public module imports private internal layer"
+            why: "Cross-layer imports couple public code to private internals."
+            fix: "Import from the public shared package entrypoint instead."
+        }
+    ]
     let raw = std.json.encode(cfg)
     try {
         "${std.json.format_pretty(raw)?}\n"
@@ -149,5 +146,5 @@ pub fn starter_config_json() -> str {
 }
 
 pub fn help_text() -> str {
-    "bloodgate ${VERSION} - The 100ms local gate, ratchet & merge-queue engine for AI-coded repos (written in Blood)\n\nUsage:\n  bloodgate check [DIR] [OPTIONS]     Scan repo for anti-slop, secrets, custom & arch rules, and ratchets\n  bloodgate ratchet [DIR] [OPTIONS]   Inspect or monotonically tighten .bloodgate-baseline.json\n  bloodgate queue <ACT> [DIR] [OPTS]  Local serialized merge queue & SHA-256 fork-point receipt cache\n                                      Actions: enqueue | run | status\n  bloodgate init [DIR] [--dry-run]    Write a starter bloodgate.json config\n  bloodgate doctor [DIR]              Read-only health check of environment, config, and baseline\n  bloodgate version                   Print version\n\nCheck, Ratchet & Queue Options:\n  --config PATH        Config file path (default: <DIR>/bloodgate.json)\n  --baseline PATH      Ratchet baseline path (default: <DIR>/.bloodgate-baseline.json)\n  --changed REF        Only scan files changed since git REF plus untracked files\n  --files PATH         Read newline-separated relative file paths from PATH\n  --format FMT         Output format: text (default), json, or sarif\n  --max-lines N        Override max lines per file (default: 800, 0 disables)\n  --no-defaults        Run only custom rules from bloodgate.json\n  --strict             Treat warnings as blocking errors (exit 1)\n  --serial             Force single-threaded execution\n  --workers N          Explicit worker count\n  --update             (ratchet) Write tightened baseline (monotonic: never raises without --force)\n  --force              (ratchet) Allow raising baseline ceilings intentionally\n  --queue PATH         (queue) Queue store path (default: <DIR>/.bloodgate-queue.json)\n  --branch NAME        (queue enqueue) Branch name (default: current git branch)\n  --fork SHA           (queue enqueue) Fork-point SHA (default: current HEAD)\n  --cmd SHELL          (queue enqueue) Optional shell test/build command to run after bloodgate check\n  --dry-run            Preview writes or queue runs without modifying files\n\nExit codes: 0 ok, 1 blocking findings or queue/ratchet failure, 2 usage or config error\n"
+    "bloodgate ${VERSION} - Sub-100ms local gate, anti-cheat linter, worktree pool & merge queue for AI-coded repos\n\nUsage:\n  bloodgate check [DIR] [OPTIONS]      Anti-slop, anti-cheat, secrets, hygiene, arch, scope & ratchets\n  bloodgate ratchet [DIR] [OPTIONS]    Inspect or monotonically tighten .bloodgate-baseline.json\n  bloodgate queue <ACT> [DIR] [OPTS]   Serialized merge queue & AVX2 SHA-256 receipts (enqueue|run|status)\n  bloodgate wt <ACT> [DIR|PATH] [OPTS] Fast multi-agent worktree pool & shared dep cache (open|finish|pool|status)\n  bloodgate hooks <ACT> [DIR] [OPTS]   One-command git hooks (install|uninstall|status)\n  bloodgate commit-msg <FILE>          Validate Conventional Commits and required agent trailers\n  bloodgate run [DIR] [OPTIONS]        Run affected test suites with receipt cache & test-count floor\n  bloodgate setup-agent [--json]       Print AGENT | TERMINAL onboarding prompt and AGENTS.md snippet\n  bloodgate init [DIR] [--dry-run]     Write a starter bloodgate.json config\n  bloodgate doctor [DIR]               Read-only health check of environment, config, and baseline\n  bloodgate version                    Print version\n\nKey Options:\n  --changed REF         Scan only files changed since git REF (+ untracked) and enforce diff scope\n  --files PATH          Read newline-separated relative paths from PATH\n  --format FMT          text (default), json, or sarif (--json / --sarif shortcuts)\n  --deep                Enable cross-file duplication and unused-export analysis\n  --duplication         Enable rolling-hash copy-paste detector (--dup-lines N)\n  --unused-exports      Enable 2-pass dead-export detector\n  --allow-protected     Allow edits to configured protected_paths\n  --max-files N         Override max changed files blast-radius limit\n  --max-diff-lines N    Override max changed lines blast-radius limit\n  --strict              Treat warnings as blocking errors\n  --workers N / --serial Control worker threads\n  --name SLUG / --base REF / --recycle / --prune / --size N / --no-deps (worktree options)\n  --dry-run             Preview changes without writing\n\nExit codes: 0 ok, 1 blocking findings or gate failure, 2 usage or config error\n"
 }

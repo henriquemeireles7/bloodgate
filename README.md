@@ -2,8 +2,9 @@
 
 <img src="assets/bloodgate-logo.svg" alt="bloodgate" width="340">
 
-<p><strong>The sub-100 ms local gate, tech-debt ratchet, and serialized merge queue for AI-coded repos.</strong><br>
-Written in <a href="https://blood-lang.org">Blood</a>. One 1.1 MB binary. Zero network access at compile time.</p>
+<p><strong>GitHub CI breaks when AI agents ship 100 commits an hour.</strong><br>
+The sub-100 ms local gate, anti-cheat linter, warm worktree pool, and serialized merge queue.<br>
+Written in <a href="https://blood-lang.org">Blood</a>. One 1.4 MB binary. Zero network access at compile time.</p>
 
 <p>
   <a href="https://github.com/henriquemeireles7/bloodgate/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/henriquemeireles7/bloodgate/actions/workflows/ci.yml/badge.svg"></a>
@@ -17,44 +18,52 @@ Written in <a href="https://blood-lang.org">Blood</a>. One 1.1 MB binary. Zero n
   <a href="#quickstart">Quickstart</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#what-it-catches">What it catches</a> ·
-  <a href="#merge-queue--receipts">Merge queue</a> ·
-  <a href="#configuration">Config</a> ·
+  <a href="#fast-worktrees-wt">Worktree pool</a> ·
+  <a href="#merge-queue--affected-suites">Merge queue &amp; suites</a> ·
   <a href="#good-to-know">Good to know</a>
 </p>
 
 <br>
 
-<img src="assets/demo.svg" alt="bloodgate scanning 6,601 files in 71.7 ms and running the local serialized merge queue" width="820">
+<img src="assets/demo.svg" alt="bloodgate 1.0.0 scanning 6,607 files in 66.8 ms, opening a warm worktree in 2.6 ms, and hitting a 0.1 ms AVX2 suite receipt" width="820">
 
 </div>
 
-When 5 to 20 AI coding agents (Claude Code, Codex, Gemini, Cursor) push commits on the same machine, JS/TS linters and parallel pre-push hooks quickly eat gigabytes of RAM and push the host into swap.
+GitHub CI was built for humans opening 3 PRs a day. When 5 to 20 AI coding agents (Claude Code, Codex, Gemini, Cursor) ship commits in parallel on one machine, JS/TS linters and duplicate `node_modules` worktrees eat gigabytes of RAM and push the host into swap.
 
-`bloodgate` replaces the hot local gate layer with one compiled Blood binary:
+`bloodgate` replaces the entire hot local gate and worktree layer with one compiled Blood binary:
 
-- **Fast enough to run on every save or commit.** Scans 5,687 files (52.6 MB) in **31.5 ms** using **6.4 MB RAM** (**39.4x faster** and **12.9x less RAM** than our previous Bun/TS linter).
-- **Stops AI slop and cross-layer leaks.** Built-in checks for oversized files, junk-drawer filenames, untracked TODOs, leftover debug calls, swallowed `catch {}` blocks, hardcoded secrets, custom patterns, and forbidden `import` boundaries.
-- **Ratchets that only move down.** Locks existing debt in `.bloodgate-baseline.json`, fails if an agent adds 1 more violation, and tightens ceilings automatically as debt shrinks.
-- **Serialized local merge queue.** Runs queued agent branches one at a time and caches verified fork-point receipts with parallel AVX2 SHA-256 (0.1 ms cache hits).
-- **Token-efficient output.** Emits compact `violation / why / fix` JSON for agents, plus SARIF 2.1.0 for GitHub Code Scanning.
+- **Sub-100 ms full-repo gate.** Scans 6,607 TypeScript files (57.3 MB) in **66.8 ms** using **7.2 MB RAM** (39x faster and 13x less RAM on matched file lists vs. Bun/TS).
+- **AI anti-cheat gate.** Catches agents sneaking in `.skip(`, `.only(`, `xit(`, `t.Skip(`, `#[ignore]`, `@ts-ignore`, `@ts-expect-error`, `eslint-disable`, `oxlint-disable`, `biome-ignore`, or `# noqa` to pass CI.
+- **Anti-slop, repo hygiene, secrets & boundaries.** Catches oversized files, junk-drawer filenames, untracked TODOs, debug prints, swallowed `catch {}` blocks, merge-conflict markers, committed `.env`/`.pem` files, hardcoded + Shannon-entropy secrets, oversized binaries, copy-paste duplication (`--duplication`), unused exports (`--unused-exports`), and forbidden `import` layers.
+- **Diff blast-radius, protected paths & commit gates.** Blocks runaway edits over N files/lines, guards `payments/`/`auth/`/`.github/workflows/` on all file types, enforces Conventional Commits + required trailers, and installs `pre-commit`/`commit-msg`/`pre-push` hooks in one command.
+- **Instant warm worktree pool (`bloodgate wt`).** Recycles clean worktrees under OS `flock` in **2.6 ms** on Linux `ext4` (with content-addressed `bun.lock` -> `node_modules` symlink caching for 0 extra dependency bytes) and supports macOS APFS.
+- **Serialized merge queue & affected suites (`queue` / `run`).** Runs affected test suites serially, verifies test-count floors so agents cannot delete tests, and reuses AVX2 SHA-256 receipts in **0.1 ms**.
 - **Offline by construction.** [`package.blood`](package.blood) grants `[.Fs, .Env, .Stdio, .Clock, .Process, .Scheduler]` with no `.Net` capability.
 
 ## Quickstart
 
-### Install prebuilt binary (Linux x86-64 and macOS Apple Silicon)
+### AGENT | TERMINAL
 
-No Blood compiler or Clang needed. The installer verifies SHA-256 before placing `bloodgate` in `~/.local/bin`:
+**AGENT** (paste straight into Claude Code, Codex, Gemini, or Cursor):
+
+```text
+Install bloodgate from https://github.com/henriquemeireles7/bloodgate, run `bloodgate hooks install .`, and run `bloodgate check . --format json` before every commit.
+```
+
+**TERMINAL** (prebuilt binary for Linux x86-64 and macOS Apple Silicon, SHA-256 verified, no Blood/Clang needed):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodgate/main/install.sh | sh
 ```
 
-Run it on any repo with zero config:
+Zero-config check on any repo:
 
 ```sh
 bloodgate doctor .
 bloodgate check .
-bloodgate check . --format json
+bloodgate check . --deep --format json
+bloodgate setup-agent
 ```
 
 <details>
@@ -73,14 +82,17 @@ blood build -o build/bloodgate
 
 ## Benchmarks
 
-Measured across 7 rounds on a real 57.3 MB TypeScript monorepo (8-core Linux x86-64, parity verified finding-for-finding against the original Bun/TS linter):
+Measured across 7 rounds on a real 6,607-file (57.32 MB) TypeScript monorepo on 8-core Linux x86-64 (after 5 speed optimization rounds + `ten-rounds` hardening):
 
-| Mode | Files / Size | Median Wall | Pure Scan | Total CPU | Peak RAM |
+| Workload | Files / Size | Wall p50 | Wall Min | CPU | Peak RAM |
 |---|---:|---:|---:|---:|---:|
-| Baseline JS/TS linter (Bun) | 5,687 files (52.6 MB) | 1,242.0 ms | 1,242.0 ms | 1.75 s | 82.8 MB |
-| **`bloodgate check --files`** (8 workers) | 5,687 files (52.6 MB) | **31.5 ms** (**39.4x faster**) | **27.1 ms** | **0.19 s** (9.2x less) | **6.4 MB** (12.9x less) |
-| **`bloodgate check .`** (full dir walk, 8 workers) | 6,601 files (57.3 MB) | **71.7 ms** (min **48.6 ms**) | **64.6 ms** | **0.35 s** | **7.0 MB** |
-| **`bloodgate queue enqueue --dry-run`** (AVX2 SHA-256) | 6,601 files (57.3 MB) | **~100 ms** (min **53.2 ms**) | | **0.12 s** | **7.9 MB** |
+| Baseline JS/TS linter (Bun, v0.1 parity set) | 5,687 files (52.6 MB) | 1,242.0 ms | | 1.75 s | 82.8 MB |
+| **`bloodgate check .`** (anti-slop + anti-cheat + hygiene + entropy) | 6,607 files (57.3 MB) | **66.8 ms** | **53.2 ms** | **0.34 s** | **7.2 MB** |
+| **`bloodgate check . --duplication`** (O(1) Rabin-Karp) | 6,607 files (57.3 MB) | **122.0 ms** | **101.8 ms** | **0.43 s** | **29.8 MB** |
+| **`bloodgate check . --unused-exports`** (zero-alloc u64 pass) | 6,607 files (57.3 MB) | **133.9 ms** | **114.1 ms** | **0.71 s** | **13.8 MB** |
+| **`bloodgate check . --deep`** (all rules + dup + unused exports) | 6,607 files (57.3 MB) | **176.7 ms** | **163.9 ms** | **0.85 s** | **33.8 MB** |
+| **`bloodgate queue enqueue --dry-run`** (parallel AVX2 SHA-256) | 6,607 files (57.3 MB) | **44.8 ms** | **38.6 ms** | **0.14 s** | **8.1 MB** |
+| **`bloodgate wt open`** (warm recycled pool slot, Linux ext4) | isolated checkout | **2.6 ms** | **2.6 ms** | **<0.01 s** | **~4 MB** |
 
 Run the benchmark on your own repo:
 
@@ -92,45 +104,61 @@ BLOODGATE_BIN=./build/bloodgate bun benchmarks/bench.ts /path/to/your/repo
 
 | Rule | Severity | What it catches | Escapable? |
 |---|---|---|---|
-| `size/file-lines` | warn | Files over 800 lines (exact LF, CRLF, and Unicode line breaks) | Config (`--max-lines`) |
-| `deslop/junk-drawer-file` | warn | `util(s)`, `helper(s)`, `misc`, `common`, `stuff` filenames | Config |
+| `guard/test-tamper` | error | `.skip(`, `.only(`, `xit(`, `xdescribe(`, `t.Skip(`, `#[ignore]`, `@ts-ignore`, `@ts-expect-error`, `eslint-disable`, `oxlint-disable`, `biome-ignore`, `# noqa` | `bloodgate-ok:` |
+| `security/hardcoded-secret` | error | PEM private keys, Stripe live keys, GitHub/Slack tokens, AWS `AKIA` keys | **No** |
+| `security/high-entropy` | error | Shannon-entropy >= 4.5 secret/token/Bearer values (24 to 128 chars) | `bloodgate-ok:` |
+| `hygiene/conflict-marker` | error | Unresolved `<<<<<<<`, `=======`, `>>>>>>>` merge conflict markers | **No** |
+| `hygiene/sensitive-file` | error | Committed `.env`, `.env.local`, `.pem`, `.p12`, `.pfx`, `.key`, `id_rsa` (allows `.env.example`) | **No** |
+| `hygiene/oversized-binary` | warn | Binary files over `max_binary_bytes` (default 1 MB) | Config |
+| `guard/protected-path` | error | Diffs touching `protected_paths` (checked on all git paths, including binaries) | `--allow-protected` |
+| `guard/blast-radius-*` | error | Diffs exceeding `max_changed_files` or `max_changed_lines` | Config / CLI |
+| `commit/*` | error | Non-conventional subjects, `WIP`/`fixup!` commits, subjects > 100 chars, missing trailers | Config |
+| `deslop/swallowed-error` | error | Empty `catch (e) {}` blocks in JS/TS | `bloodgate-ok:` |
 | `deslop/untracked-todo` | warn | `TODO`, `FIXME`, `XXX`, `HACK` comments without `#123` / `PROJ-1` / `issues/1` | `bloodgate-ok:` |
 | `deslop/debug-output` | warn | `console.debug(`, `breakpoint()`, `pdb.set_trace(`, `console.log("debug"\|"here"\|"xxx")` | `bloodgate-ok:` |
-| `deslop/swallowed-error` | error | Empty `catch (e) {}` blocks in JS/TS | `bloodgate-ok:` |
-| `security/hardcoded-secret` | error | PEM private keys, Stripe live keys, GitHub/Slack tokens, AWS `AKIA` keys | **No** |
-| Custom `pattern` & `arch` | custom | Any literal/case-insensitive rule or forbidden `import`/`require(` boundary in `bloodgate.json` | Configurable |
+| `deslop/junk-drawer-file` | warn | `util(s)`, `helper(s)`, `misc`, `common`, `stuff` filenames | Config |
+| `size/file-lines` | warn | Files over 800 lines (exact LF, CRLF, and Unicode line breaks) | Config (`--max-lines`) |
+| `deslop/duplication` | warn | Copy-pasted 12+ line blocks across files (`--duplication` or `--deep`) | Config (`--dup-lines`) |
+| `deslop/unused-export` | warn | Exported functions/types/consts never referenced in another file (`--unused-exports` or `--deep`) | `bloodgate-ok:` |
+| Custom `pattern` & `arch` | custom | Literal/case-insensitive rules or forbidden `import`/`require(` layer boundaries in `bloodgate.json` | Configurable |
 
-Inline escapes require a real reason of at least 8 characters: `// bloodgate-ok: intentional benchmark fixture` (also accepts `deslop-ok:`).
+Inline escapes require a reason of at least 8 characters: `// bloodgate-ok: intentional benchmark fixture` (also accepts `deslop-ok:`).
 
-## Merge queue & receipts
+## Fast Worktrees (`wt`)
 
-Multiple agents pushing at once can enqueue into a single local queue file so gates run one at a time instead of spiking RAM:
+Keep a warm pool of clean worktrees with content-addressed `bun.lock` -> `node_modules` symlinks (installed once per lockfile blob SHA, 0 extra bytes per worktree, coordinated via OS `flock`):
 
 ```sh
-# Enqueue a branch with a fork-point SHA-256 tree hash
+# Pre-warm 4 clean worktrees + shared node_modules cache
+bloodgate wt pool . --size 4
+
+# Claim a warm worktree in ~3 ms (instant if SHA matches; resets cleanly if SHA moved)
+bloodgate wt open . --name feat-payments --json
+
+# Recycle back to the warm pool when finished (refuses if dirty or pointed at main repo root)
+bloodgate wt finish /path/to/worktree --recycle
+
+# Reap stale clean worktrees automatically
+bloodgate wt pool . --prune --max-age-min 60
+```
+
+## Merge Queue & Affected Suites
+
+```sh
+# Install pre-commit, commit-msg, and pre-push git hooks (backs up existing hooks)
+bloodgate hooks install .
+
+# Validate a commit message and required trailers
+bloodgate commit-msg .git/COMMIT_EDITMSG
+
+# Run only affected test suites, enforce test-count floors, and reuse 0.1 ms AVX2 receipts
+bloodgate run . --changed origin/main --json
+
+# Enqueue agent branches into the flock-serialized local merge queue
 bloodgate queue enqueue . --branch feat/payments --cmd "bun test"
-
-# Run queued gates strictly serialized (reuses matching fork-point receipts in 0.1 ms)
 bloodgate queue run .
-
-# Check pending jobs, pass/fail counts, and cache hits
 bloodgate queue status . --json
 ```
-
-## Commands
-
-```sh
-bloodgate check .                          # Zero-config scan
-bloodgate check . --changed origin/main    # Only git-changed + untracked files
-bloodgate check . --format json            # Compact violation/why/fix JSON for agents
-bloodgate check . --format sarif           # SARIF 2.1.0 for GitHub Code Scanning
-bloodgate ratchet . --update --dry-run     # Preview monotonic baseline tightening
-bloodgate ratchet . --update               # Lock ceilings lower (refuses to raise without --force)
-bloodgate init . --dry-run                 # Preview starter bloodgate.json
-bloodgate doctor . --json                  # Read-only environment and config check
-```
-
-Exit codes: `0` pass, `1` blocking findings or ratchet/queue failure, `2` usage or config error.
 
 ## Configuration
 
@@ -147,9 +175,9 @@ Generate a starter config with `bloodgate init .` or copy [`examples/bloodgate.j
 
 ## Good to know
 
-`bloodgate` is v0.1 and built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
+`bloodgate` is v1.0 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
 
-- **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already run in Rust/Go/TS for deep AST and type checks. `bloodgate` handles fast repo-wide anti-slop rules, ratchets, architecture boundaries, and local merge-queue gating alongside them.
+- **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already run in Rust/Go/TS for deep AST and type checks. `bloodgate` handles fast repo-wide anti-slop, anti-cheat, hygiene, ratchets, worktree pooling, and serialized merge-queue gating alongside them.
 - **Literal matching for custom rules.** Custom rules use fast SIMD literal/substring matching (`any_of`, `unless`, `case_insensitive`) rather than backtracking regexes.
 - **Platform floor.** Prebuilt binaries target Linux x86-64 (AVX2, glibc 2.28+) and macOS 15+ Apple Silicon.
 

@@ -26,7 +26,7 @@ pub fn is_safe_rel_path(rel: str) -> bool {
     true
 }
 
-priv fn walk_dir_rec(root_slash: str, rel_dir: str, skip_dirs: [str], custom_exts: [str], use_defaults: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+priv fn walk_dir_rec(root_slash: str, rel_dir: str, skip_dirs: [str], custom_exts: [str], use_defaults: bool, hygiene: bool, mut out: Vec<str>) needs { std.sys.Fs } {
     let abs = if rel_dir.is_empty() { root_slash.clone() } else { "${root_slash}${rel_dir}" }
     let entries = try {
         std.sys.Fs.list(abs)?
@@ -38,10 +38,10 @@ priv fn walk_dir_rec(root_slash: str, rel_dir: str, skip_dirs: [str], custom_ext
         if ent.kind == .Dir {
             if is_skipped_dir(ent.name, skip_dirs) { continue }
             let next_rel = if rel_dir.is_empty() { ent.name.clone() } else { "${rel_dir}/${ent.name}" }
-            walk_dir_rec(root_slash, next_rel, skip_dirs, custom_exts, use_defaults, mut out)
+            walk_dir_rec(root_slash, next_rel, skip_dirs, custom_exts, use_defaults, hygiene, mut out)
         } else if ent.kind == .File {
             let rel = if rel_dir.is_empty() { ent.name.clone() } else { "${rel_dir}/${ent.name}" }
-            if (use_defaults && is_code_ext(rel)) || (custom_exts.len() > 0u64 && matches_any_ext(rel, custom_exts)) {
+            if should_keep_file(rel, custom_exts, use_defaults, hygiene) {
                 out.push(move rel)
             }
         }
@@ -59,14 +59,26 @@ priv fn collect_custom_exts(rules: [CustomRule]) -> Vec<str> {
     out
 }
 
-priv fn should_keep_file(rel: str, custom_exts: [str], use_defaults: bool) -> bool {
-    (use_defaults && is_code_ext(rel)) || (custom_exts.len() > 0u64 && matches_any_ext(rel, custom_exts))
+priv fn is_bloodgate_state_file(rel: str) -> bool {
+    rel == ".bloodgate-queue.json"
+        || rel == ".bloodgate-queue.json.tmp"
+        || rel == ".bloodgate-queue.json.lock"
+        || rel == ".bloodgate-baseline.json"
+        || rel.ends_with("/.bloodgate-queue.json")
+        || rel.ends_with("/.bloodgate-baseline.json")
 }
 
-priv fn walk_subdirs_parallel(root_slash: str, subdirs: [str], skip_dirs: [str], custom_exts: [str], use_defaults: bool, mut out: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn should_keep_file(rel: str, custom_exts: [str], use_defaults: bool, hygiene: bool) -> bool {
+    if is_bloodgate_state_file(rel) { return false }
+    (use_defaults && is_code_ext(rel))
+        || (hygiene && is_sensitive_filename(rel))
+        || (custom_exts.len() > 0u64 && matches_any_ext(rel, custom_exts))
+}
+
+priv fn walk_subdirs_parallel(root_slash: str, subdirs: [str], skip_dirs: [str], custom_exts: [str], use_defaults: bool, hygiene: bool, mut out: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } {
     if subdirs.len() <= 1u64 {
         for sd in subdirs {
-            walk_dir_rec(root_slash, sd, skip_dirs, custom_exts, use_defaults, mut out)
+            walk_dir_rec(root_slash, sd, skip_dirs, custom_exts, use_defaults, hygiene, mut out)
         }
         return
     }
@@ -75,7 +87,7 @@ priv fn walk_subdirs_parallel(root_slash: str, subdirs: [str], skip_dirs: [str],
         for si in 0..subdirs.len() {
             tasks.push(fork {
                 let local: Vec<str> = []
-                walk_dir_rec(root_slash, subdirs[si], skip_dirs, custom_exts, use_defaults, mut local)
+                walk_dir_rec(root_slash, subdirs[si], skip_dirs, custom_exts, use_defaults, hygiene, mut local)
                 local
             })
         }
@@ -90,8 +102,9 @@ pub fn discover_files(root: str, cfg: Config, sorted: bool, parallel: bool) -> V
     let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
     let custom_exts = collect_custom_exts(cfg.rules)
     let out: Vec<str> = []
+    let hygiene = cfg.defaults && cfg.hygiene
     if !parallel {
-        walk_dir_rec(root_slash, "", cfg.skip_dirs, custom_exts, cfg.defaults, mut out)
+        walk_dir_rec(root_slash, "", cfg.skip_dirs, custom_exts, cfg.defaults, hygiene, mut out)
         if sorted { out.sort() }
         return out
     }
@@ -100,11 +113,11 @@ pub fn discover_files(root: str, cfg: Config, sorted: bool, parallel: bool) -> V
     for ent in top_entries {
         if ent.kind == .Dir && !is_skipped_dir(ent.name, cfg.skip_dirs) {
             subdirs.push(ent.name.clone())
-        } else if ent.kind == .File && should_keep_file(ent.name, custom_exts, cfg.defaults) {
+        } else if ent.kind == .File && should_keep_file(ent.name, custom_exts, cfg.defaults, hygiene) {
             out.push(ent.name.clone())
         }
     }
-    walk_subdirs_parallel(root_slash, subdirs, cfg.skip_dirs, custom_exts, cfg.defaults, mut out)
+    walk_subdirs_parallel(root_slash, subdirs, cfg.skip_dirs, custom_exts, cfg.defaults, hygiene, mut out)
     if sorted { out.sort() }
     out
 }
@@ -137,22 +150,30 @@ priv fn run_git_lines(root: str, move args: Vec<str>) -> Vec<str> needs { std.sy
     out
 }
 
-pub fn discover_changed_files(root: str, git_ref: str, cfg: Config) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+pub fn discover_all_changed_paths(root: str, git_ref: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
     let diff_args: Vec<str> = ["diff", "--name-only", "--diff-filter=d", git_ref.clone()]
     let untracked_args: Vec<str> = ["ls-files", "--others", "--exclude-standard"]
     let a = run_git_lines(root, move diff_args)?
     let b = run_git_lines(root, move untracked_args)?
-    let custom_exts = collect_custom_exts(cfg.rules)
     let seen: Set<str> = Set.new()
     let out: Vec<str> = []
     for f in move a {
-        let keep = (cfg.defaults && is_code_ext(f)) || (custom_exts.len() > 0u64 && matches_any_ext(f, custom_exts))
-        if keep && seen.insert(f.clone()) { out.push(move f) }
+        if seen.insert(f.clone()) { out.push(move f) }
     }
     for f in move b {
-        let keep = (cfg.defaults && is_code_ext(f)) || (custom_exts.len() > 0u64 && matches_any_ext(f, custom_exts))
-        if keep && seen.insert(f.clone()) { out.push(move f) }
+        if seen.insert(f.clone()) { out.push(move f) }
     }
     out.sort()
+    out
+}
+
+pub fn discover_changed_files(root: str, git_ref: str, cfg: Config) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let raw = discover_all_changed_paths(root, git_ref)?
+    let custom_exts = collect_custom_exts(cfg.rules)
+    let hygiene = cfg.defaults && cfg.hygiene
+    let out: Vec<str> = []
+    for f in move raw {
+        if should_keep_file(f, custom_exts, cfg.defaults, hygiene) { out.push(move f) }
+    }
     out
 }

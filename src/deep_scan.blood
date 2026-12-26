@@ -1,0 +1,270 @@
+namespace bloodgate
+
+// Cross-file repo-wide analyzers: O(1) Rabin-Karp copy-paste bloat and zero-alloc unused exports.
+
+priv struct NormLine {
+    line_no: u32
+    hash: u64
+}
+
+priv fn trim_ascii_slice(line: [u8]) -> [u8] {
+    let n = line.len()
+    let s: u64 = 0
+    while s < n && is_ascii_ws(line[s]) { s = s + 1u64 }
+    let e = n
+    while e > s && is_ascii_ws(line[e - 1u64]) { e = e - 1u64 }
+    line[s..e]
+}
+
+priv fn is_trivial_dup_line(t: [u8]) -> bool {
+    let n = t.len()
+    if n < 4u64 { return true }
+    if starts_at(t, 0u64, b"//") || starts_at(t, 0u64, b"#") || starts_at(t, 0u64, b"/*") || starts_at(t, 0u64, b"*") {
+        return true
+    }
+    starts_at(t, 0u64, b"import ") || starts_at(t, 0u64, b"export type ") || starts_at(t, 0u64, b"from ")
+}
+
+pub fn pow_u64(base: u64, exp: u64) -> u64 {
+    let acc: u64 = 1u64
+    let b = base
+    let e = exp
+    while e > 0u64 {
+        if (e & 1u64) != 0u64 { acc = acc.wrapping_mul(b) }
+        b = b.wrapping_mul(b)
+        e = e >> 1u64
+    }
+    acc
+}
+
+// O(1) Rabin-Karp rolling hash over normalized non-trivial lines (zero string allocations per window).
+pub fn extract_dup_windows(file_idx: u32, data: [u8], min_lines: u64, pow_top: u64, mut out: Vec<DupWindow>) {
+    if min_lines < 4u64 { return }
+    let norms: Vec<NormLine> = []
+    let n = data.len()
+    let exotic = has_exotic_line_breaks(data)
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    while pos < n {
+        let (end, next) = next_line_fast(data, pos, exotic)
+        line_no = line_no + 1u64
+        let t = trim_ascii_slice(data[pos..end])
+        if !is_trivial_dup_line(t) {
+            norms.push(NormLine { line_no: line_no.to_u32(), hash: fnv1a_64(t) })
+        }
+        pos = next
+    }
+    if norms.len() < min_lines { return }
+    let base: u64 = 1000003u64
+    let h: u64 = 0u64
+    for k in 0..min_lines {
+        h = h.wrapping_mul(base).wrapping_add(norms[k].hash)
+    }
+    out.push(DupWindow { file_idx, line: norms[0].line_no, hash: h })
+    let limit = norms.len() - min_lines
+    for i in 0..limit {
+        let outgoing = norms[i].hash.wrapping_mul(pow_top)
+        h = h.wrapping_sub(outgoing).wrapping_mul(base).wrapping_add(norms[i + min_lines].hash)
+        out.push(DupWindow { file_idx, line: norms[i + 1u64].line_no, hash: h })
+    }
+}
+
+priv fn read_non_binary(full: str, max_bytes: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    buf.clear()
+    let ok = try { std.sys.Fs.read_into(full, mut buf)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return false }
+    let data = buf.view_of()
+    !(max_bytes > 0u64 && data.len() > max_bytes) && !looks_binary(data)
+}
+
+pub fn resolve_dup_windows(files: [str], all_windows: [DupWindow], min_lines: u64, mut findings: Vec<Finding>) {
+    if all_windows.len() == 0u64 || min_lines < 4u64 { return }
+    let seen: Map<u64, u64> = Map.new()
+    let last_reported: Vec<u32> = []
+    for _i in 0..files.len() { last_reported.push(0u32) }
+    for dw in all_windows {
+        let packed = (dw.file_idx.to_u64() << 32u64) | dw.line.to_u64()
+        match seen.lookup(dw.hash) {
+            .None => { seen.insert(dw.hash, packed) }
+            .Some(orig) => {
+                let orig_fidx = orig >> 32u64
+                let orig_line = orig & 0xFFFFFFFFu64
+                let cur_fidx = dw.file_idx.to_u64()
+                let cur_line = dw.line.to_u64()
+                if orig_fidx == cur_fidx && cur_line <= orig_line + min_lines { continue }
+                let prev = last_reported[cur_fidx].to_u64()
+                if prev > 0u64 && cur_line <= prev + min_lines { continue }
+                last_reported[cur_fidx] = dw.line
+                findings.push(Finding {
+                    rule: "deslop/duplication"
+                    file: files[cur_fidx].clone()
+                    line: cur_line
+                    severity: severity_str(.Warn)
+                    violation: "duplicated code block ($min_lines+ lines) also at ${files[orig_fidx]}:${orig_line}"
+                    why: "Copy-pasted logic drifts over time and doubles bug-fix surface."
+                    fix: "Extract the shared logic into one reusable helper and import it in both places."
+                })
+            }
+        }
+    }
+}
+
+// --- Dead-Export Scanner (zero-alloc u64 identifier pass) ---
+
+pub fn is_entrypoint_file(path: str) -> bool {
+    let b: [u8] = path
+    let name = b[basename_start(b)..b.len()]
+    starts_at(name, 0u64, b"index.")
+        || starts_at(name, 0u64, b"main.")
+        || starts_at(name, 0u64, b"cli.")
+        || starts_at(name, 0u64, b"mod.")
+        || path.ends_with(".d.ts")
+}
+
+priv fn extract_ident_after(line: [u8], pos: u64) -> Option<str> {
+    let n = line.len()
+    let p = pos
+    while p < n && is_ascii_ws(line[p]) { p = p + 1u64 }
+    if p >= n || !(is_lower_alpha(line[p]) || is_upper_alpha(line[p]) || line[p] == 95u8) {
+        return .None
+    }
+    let start = p
+    while p < n && is_word_byte(line[p]) { p = p + 1u64 }
+    if p - start < 3u64 { return .None }
+    .Some(std.text.from_utf8_lossy(line[start..p]))
+}
+
+priv fn export_name_on_line(line: [u8]) -> Option<str> {
+    let p: u64 = 0
+    while p < line.len() && is_ascii_ws(line[p]) { p = p + 1u64 }
+    if starts_at(line, p, b"export async function ") { return extract_ident_after(line, p + 22u64) }
+    if starts_at(line, p, b"export function ") { return extract_ident_after(line, p + 16u64) }
+    if starts_at(line, p, b"export const ") { return extract_ident_after(line, p + 13u64) }
+    if starts_at(line, p, b"export class ") { return extract_ident_after(line, p + 13u64) }
+    if starts_at(line, p, b"export interface ") { return extract_ident_after(line, p + 17u64) }
+    if starts_at(line, p, b"export type ") { return extract_ident_after(line, p + 12u64) }
+    if starts_at(line, p, b"export enum ") { return extract_ident_after(line, p + 12u64) }
+    if starts_at(line, p, b"pub fn ") { return extract_ident_after(line, p + 7u64) }
+    .None
+}
+
+priv fn scan_idents_into_counts(data: [u8], cand_map: Map<u64, u32>, stamp: u32, mut seen: Vec<u32>, mut counts: Vec<u32>) {
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        let c = data[i]
+        if is_lower_alpha(c) || is_upper_alpha(c) || c == 95u8 {
+            let start = i
+            let h: u64 = (14695981039346656037u64 ^ c.to_u64()).wrapping_mul(1099511628211u64)
+            i = i + 1u64
+            while i < n && is_word_byte(data[i]) {
+                h = (h ^ data[i].to_u64()).wrapping_mul(1099511628211u64)
+                i = i + 1u64
+            }
+            if i - start >= 3u64 {
+                if cand_map.lookup(h) is .Some(cid) {
+                    let ci = cid.to_u64()
+                    if seen[ci] != stamp {
+                        seen[ci] = stamp
+                        counts[ci] = counts[ci] + 1u32
+                    }
+                }
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+pub fn extract_exports_from_bytes(rel: str, data: [u8], mut out: Vec<ExportDecl>) {
+    let n = data.len()
+    let has_exp = std.bytes.find(data, 0u64, n, b"export ") < n || std.bytes.find(data, 0u64, n, b"pub fn ") < n
+    if !has_exp { return }
+    let exotic = has_exotic_line_breaks(data)
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    while pos < n {
+        let (e, next) = next_line_fast(data, pos, exotic)
+        line_no = line_no + 1u64
+        let line = data[pos..e]
+        if export_name_on_line(line) is .Some(name) {
+            if name != "main" && name != "default" && !has_escape(line) {
+                out.push(ExportDecl { name, file: rel.clone(), line: line_no })
+            }
+        }
+        pos = next
+    }
+}
+
+priv fn export_pass2_worker(root_slash: str, files: [str], cand_map: Map<u64, u32>, cand_len: u64, max_bytes: u64, next_idx: std.sync.Atomic<u64>) -> Vec<u32> needs { std.sys.Fs } {
+    let counts: Vec<u32> = []
+    let seen: Vec<u32> = []
+    for _i in 0..cand_len {
+        counts.push(0u32)
+        seen.push(0u32)
+    }
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let total = files.len()
+    loop {
+        let start = next_idx.fetch_add(32u64, std.sync.Ordering.Relaxed)
+        if start >= total { break }
+        let end = if start + 32u64 > total { total } else { start + 32u64 }
+        for idx in start..end {
+            let rel = files[idx]
+            if !read_non_binary("${root_slash}${rel}", max_bytes, mut buf) { continue }
+            scan_idents_into_counts(buf.view_of(), cand_map, (idx + 1u64).to_u32(), mut seen, mut counts)
+        }
+    }
+    counts
+}
+
+priv fn build_cand_map(decls: [ExportDecl]) -> (Map<u64, u32>, u64) {
+    let cmap: Map<u64, u32> = Map.new()
+    let next_id: u64 = 0
+    for d in decls {
+        let h = fnv1a_64(d.name)
+        if cmap.lookup(h).is_none() {
+            cmap.insert(h, next_id.to_u32())
+            next_id = next_id + 1u64
+        }
+    }
+    (cmap, next_id)
+}
+
+pub fn resolve_unused_exports(root: str, files: [str], decls: [ExportDecl], max_bytes: u64, workers: u64, mut findings: Vec<Finding>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if decls.len() == 0u64 || files.len() < 2u64 { return }
+    let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    let w = if workers <= 1u64 { 1u64 } else if workers > files.len() { files.len() } else { workers }
+    let (cand_map, cand_len) = build_cand_map(decls)
+    let total_counts: Vec<u32> = []
+    for _i in 0..cand_len { total_counts.push(0u32) }
+    let idx2 = std.sync.Atomic.new(0u64)
+    if w == 1u64 {
+        total_counts = export_pass2_worker(root_slash, files, cand_map, cand_len, max_bytes, idx2)
+    } else {
+        scope {
+            let tasks: Vec<std.tasks.Task<Vec<u32>, std.tasks.NoError>> = []
+            for _wi in 0..w { tasks.push(fork { export_pass2_worker(root_slash, files, cand_map, cand_len, max_bytes, idx2) }) }
+            for t in move tasks {
+                let part = std.tasks.Task.join_ok(move t)
+                for ci in 0..cand_len { total_counts[ci] = total_counts[ci] + part[ci] }
+            }
+        }
+    }
+    for d in decls {
+        let h = fnv1a_64(d.name)
+        let cid = (cand_map.lookup(h) ?? 0u32).to_u64()
+        let refs = total_counts[cid].to_u64()
+        if refs <= 1u64 {
+            findings.push(Finding {
+                rule: "deslop/unused-export"
+                file: d.file.clone()
+                line: d.line
+                severity: severity_str(.Warn)
+                violation: "exported symbol '${d.name}' is not referenced in any other file"
+                why: "Orphaned exports left after agent refactors bloat API surface and confuse future edits."
+                fix: "Make '${d.name}' private, delete it, or add `bloodgate-ok: <reason>` if called dynamically."
+            })
+        }
+    }
+}

@@ -13,11 +13,20 @@ if (!existsSync(BIN)) {
 	process.exit(2);
 }
 
-function runOnce(args: string[]): { wallMs: number; innerMs: number | null; files: number; bytes: number; maxRssKb: number | null; userS: number | null; sysS: number | null } {
+function runOnce(args: string[]): {
+	wallMs: number;
+	innerMs: number | null;
+	files: number;
+	bytes: number;
+	findings: number;
+	maxRssKb: number | null;
+	userS: number | null;
+	sysS: number | null;
+} {
 	const t0 = performance.now();
 	const res = spawnSync("/usr/bin/time", ["-f", "__T__ user=%U sys=%S rss=%M", BIN, ...args], {
 		encoding: "utf8",
-		maxBuffer: 64 << 20,
+		maxBuffer: 128 << 20,
 	});
 	const wallMs = +(performance.now() - t0).toFixed(2);
 	if (res.status !== 0 && res.status !== 1) {
@@ -27,17 +36,20 @@ function runOnce(args: string[]): { wallMs: number; innerMs: number | null; file
 	let innerMs: number | null = null;
 	let files = 0;
 	let bytes = 0;
+	let findings = 0;
 	try {
 		const j = JSON.parse(res.stdout);
 		innerMs = typeof j.elapsed_ms === "number" ? +j.elapsed_ms.toFixed(2) : null;
 		files = Number(j.files_scanned ?? 0);
 		bytes = Number(j.bytes_scanned ?? 0);
+		findings = Array.isArray(j.findings) ? j.findings.length : 0;
 	} catch {}
 	return {
 		wallMs,
 		innerMs,
 		files,
 		bytes,
+		findings,
 		userS: tm ? Number(tm[1]) : null,
 		sysS: tm ? Number(tm[2]) : null,
 		maxRssKb: tm ? Number(tm[3]) : null,
@@ -50,7 +62,6 @@ function median(xs: number[]): number {
 }
 
 function benchCase(name: string, args: string[]) {
-	// 1 warmup + ROUNDS timed
 	runOnce(args);
 	const runs = Array.from({ length: ROUNDS }, () => runOnce(args));
 	const walls = runs.map((r) => r.wallMs);
@@ -61,6 +72,7 @@ function benchCase(name: string, args: string[]) {
 		case: name,
 		files: runs[0]!.files,
 		mb: +(runs[0]!.bytes / 1048576).toFixed(2),
+		findings: runs[0]!.findings,
 		wall_p50_ms: +median(walls).toFixed(2),
 		wall_min_ms: +Math.min(...walls).toFixed(2),
 		inner_p50_ms: +median(inners).toFixed(2),
@@ -70,8 +82,10 @@ function benchCase(name: string, args: string[]) {
 }
 
 const out = [
-	benchCase("full_walk_parallel", ["check", TARGET, "--format", "json"]),
-	benchCase("full_walk_serial", ["check", TARGET, "--format", "json", "--serial"]),
+	benchCase("check_default_parallel", ["check", TARGET, "--format", "json"]),
+	benchCase("check_duplication_parallel", ["check", TARGET, "--duplication", "--format", "json"]),
+	benchCase("check_unused_exports_parallel", ["check", TARGET, "--unused-exports", "--format", "json"]),
+	benchCase("check_deep_parallel", ["check", TARGET, "--deep", "--format", "json"]),
 	benchCase("queue_hash_dry_run", ["queue", "enqueue", TARGET, "--dry-run", "--format", "json"]),
 ];
 if (FILES_LIST) {

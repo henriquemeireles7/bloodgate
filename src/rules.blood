@@ -163,6 +163,40 @@ pub fn has_swallowed_error(line: [u8]) -> bool {
     false
 }
 
+// AI Anti-Cheat Gate: catches test-skipping and lint/type-suppression tampering.
+priv fn has_test_skip_tamper(line: [u8]) -> bool {
+    let n = line.len()
+    if std.bytes.find(line, 0, n, b".skip(") < n { return true } // bloodgate-ok: anti-cheat rule literal
+    if std.bytes.find(line, 0, n, b".only(") < n { return true } // bloodgate-ok: anti-cheat rule literal
+    if std.bytes.find(line, 0, n, b"t.Skip(") < n { return true } // bloodgate-ok: anti-cheat rule literal
+    if std.bytes.find(line, 0, n, b"#[ignore]") < n { return true } // bloodgate-ok: anti-cheat rule literal
+    let p = skip_ws(line, 0u64)
+    starts_at(line, p, b"xit(") || starts_at(line, p, b"xdescribe(") // bloodgate-ok: anti-cheat rule literal
+}
+
+priv fn has_suppress_tamper(line: [u8]) -> bool {
+    let n = line.len()
+    std.bytes.find(line, 0, n, b"@ts-ignore") < n // bloodgate-ok: anti-cheat rule literal
+        || std.bytes.find(line, 0, n, b"@ts-expect-error") < n // bloodgate-ok: anti-cheat rule literal
+        || std.bytes.find(line, 0, n, b"eslint-disable") < n // bloodgate-ok: anti-cheat rule literal
+        || std.bytes.find(line, 0, n, b"oxlint-disable") < n // bloodgate-ok: anti-cheat rule literal
+        || std.bytes.find(line, 0, n, b"biome-ignore") < n // bloodgate-ok: anti-cheat rule literal
+        || std.bytes.find(line, 0, n, b"# noqa") < n // bloodgate-ok: anti-cheat rule literal
+}
+
+pub fn has_anti_cheat_tamper(line: [u8]) -> bool {
+    has_test_skip_tamper(line) || has_suppress_tamper(line)
+}
+
+// Merge conflict markers at column 0 (`<<<<<<< `, `>>>>>>> `, or bare `=======`).
+pub fn has_conflict_marker(line: [u8]) -> bool {
+    let n = line.len()
+    if n < 7u64 { return false }
+    if starts_at(line, 0u64, b"<<<<<<<") && (n == 7u64 || line[7] == 32u8) { return true }
+    if starts_at(line, 0u64, b">>>>>>>") && (n == 7u64 || line[7] == 32u8) { return true }
+    eq_bytes(line, b"=======")
+}
+
 priv fn count_token_chars(line: [u8], start: u64) -> u64 {
     let p = start
     while p < line.len() && (is_alnum(line[p]) || line[p] == 95u8 || line[p] == 45u8) {
@@ -217,12 +251,66 @@ pub fn has_hardcoded_secret(line: [u8]) -> bool {
     has_aws_key(line)
 }
 
+// High-entropy secret detector: checks quoted values on lines containing secret-like identifiers.
+priv fn line_has_secret_key(line: [u8]) -> bool {
+    contains_bytes(line, b"api_key", true)
+        || contains_bytes(line, b"apikey", true)
+        || contains_bytes(line, b"secret", true)
+        || contains_bytes(line, b"token", true)
+        || contains_bytes(line, b"password", true)
+        || contains_bytes(line, b"private_key", true)
+        || contains_bytes(line, b"bearer", true)
+}
+
+priv fn is_entropy_candidate(tok: [u8]) -> bool {
+    let n = tok.len()
+    if n < 24u64 || n > 128u64 { return false }
+    if starts_at_ci(tok, 0u64, b"http") || starts_at(tok, 0u64, b"sha256") { return false }
+    let has_upper = false
+    let has_lower = false
+    let has_digit = false
+    for i in 0..n {
+        let c = tok[i]
+        if is_ascii_ws(c) || c == 47u8 || c == 92u8 { return false }
+        if is_upper_alpha(c) { has_upper = true }
+        else if is_lower_alpha(c) { has_lower = true }
+        else if is_digit(c) { has_digit = true }
+    }
+    has_upper && has_lower && has_digit
+}
+
+priv fn line_has_quoted_entropy_token(line: [u8], quote: u8) -> bool {
+    let n = line.len()
+    let pos = std.bytes.find_byte(line, 0u64, n, quote)
+    while pos + 25u64 < n {
+        let close = std.bytes.find_byte(line, pos + 1u64, n, quote)
+        if close >= n { break }
+        let start = pos + 1u64
+        if close > start + 7u64 && starts_at_ci(line, start, b"bearer ") { start = start + 7u64 }
+        let tok = line[start..close]
+        if is_entropy_candidate(tok) && shannon_entropy(tok) >= 4.5 {
+            return true
+        }
+        pos = std.bytes.find_byte(line, close + 1u64, n, quote)
+    }
+    false
+}
+
+pub fn has_high_entropy_secret(line: [u8]) -> bool {
+    if line.len() < 30u64 { return false }
+    let has_tok = line_has_quoted_entropy_token(line, 34u8) || line_has_quoted_entropy_token(line, 39u8)
+    has_tok && line_has_secret_key(line)
+}
+
 pub struct DefaultPrefilter {
     pub lines: u64
     pub check_todo: bool
     pub check_debug: bool
     pub check_swallow: bool
     pub check_secret: bool
+    pub check_cheat: bool
+    pub check_conflict: bool
+    pub check_entropy: bool
 }
 
 // SIMD-accelerated whole-file prefilters (zero per-byte scalar branches!).
@@ -242,6 +330,43 @@ priv fn simd_prefilter_todo(data: [u8]) -> bool {
         || std.bytes.find(data, 0, n, b"FIXME") < n
         || std.bytes.find(data, 0, n, b"XXX") < n
         || std.bytes.find(data, 0, n, b"HACK") < n
+}
+
+priv fn simd_prefilter_cheat(data: [u8]) -> bool {
+    let n = data.len()
+    std.bytes.find(data, 0, n, b"ignore") < n
+        || std.bytes.find(data, 0, n, b"-disable") < n
+        || std.bytes.find(data, 0, n, b"kip(") < n
+        || std.bytes.find(data, 0, n, b".only(") < n // bloodgate-ok: prefilter literal
+        || std.bytes.find(data, 0, n, b"@ts-expect") < n
+        || std.bytes.find(data, 0, n, b"xit(") < n // bloodgate-ok: prefilter literal
+        || std.bytes.find(data, 0, n, b"xdescribe(") < n // bloodgate-ok: prefilter literal
+        || std.bytes.find(data, 0, n, b"# noqa") < n // bloodgate-ok: prefilter literal
+}
+
+priv fn simd_prefilter_conflict(data: [u8]) -> bool {
+    let n = data.len()
+    std.bytes.find(data, 0, n, b"<<<<<<<") < n
+        || std.bytes.find(data, 0, n, b">>>>>>>") < n
+        || std.bytes.find(data, 0, n, b"\n=======\n") < n
+}
+
+priv fn simd_prefilter_entropy(data: [u8]) -> bool {
+    let n = data.len()
+    let has_quote = std.bytes.find_byte(data, 0, n, 34u8) < n || std.bytes.find_byte(data, 0, n, 39u8) < n
+    if !has_quote { return false }
+    std.bytes.find(data, 0, n, b"ecret") < n
+        || std.bytes.find(data, 0, n, b"ECRET") < n
+        || std.bytes.find(data, 0, n, b"oken") < n
+        || std.bytes.find(data, 0, n, b"OKEN") < n
+        || std.bytes.find(data, 0, n, b"assword") < n
+        || std.bytes.find(data, 0, n, b"ASSWORD") < n
+        || std.bytes.find(data, 0, n, b"pi_key") < n
+        || std.bytes.find(data, 0, n, b"PI_KEY") < n
+        || std.bytes.find(data, 0, n, b"pikey") < n
+        || std.bytes.find(data, 0, n, b"PIKEY") < n
+        || std.bytes.find(data, 0, n, b"earer") < n
+        || std.bytes.find(data, 0, n, b"EARER") < n
 }
 
 // Fast SIMD pivot scan for case-insensitive debug calls: jumps directly to '.' or '(' via find_byte!
@@ -269,18 +394,23 @@ priv fn simd_prefilter_debug(data: [u8]) -> bool {
     false
 }
 
-pub fn fused_default_summary(data: [u8], max_lines: u64, want_swallow: bool, check_secrets: bool) -> DefaultPrefilter {
+pub fn fused_default_summary(data: [u8], cfg: Config, want_swallow: bool, is_test: bool) -> DefaultPrefilter {
     let n = data.len()
     if n == 0u64 {
-        return DefaultPrefilter { lines: 0, check_todo: false, check_debug: false, check_swallow: false, check_secret: false }
+        return DefaultPrefilter {
+            lines: 0, check_todo: false, check_debug: false, check_swallow: false,
+            check_secret: false, check_cheat: false, check_conflict: false, check_entropy: false
+        }
     }
-    // Sound skip: a file of <= max_lines bytes can never exceed max_lines lines.
-    let lines = if max_lines > 0u64 && n > max_lines { count_lines_only(data) } else { 0u64 }
-    let check_todo = simd_prefilter_todo(data)
-    let check_debug = simd_prefilter_debug(data)
-    let check_swallow = want_swallow && std.bytes.find(data, 0, n, b"catch") < n
-    let check_secret = check_secrets && simd_prefilter_secret(data)
-    DefaultPrefilter { lines, check_todo, check_debug, check_swallow, check_secret }
+    let lines = if cfg.max_file_lines > 0u64 && n > cfg.max_file_lines { count_lines_only(data) } else { 0u64 }
+    let check_todo = !is_test && simd_prefilter_todo(data)
+    let check_debug = !is_test && simd_prefilter_debug(data)
+    let check_swallow = !is_test && want_swallow && std.bytes.find(data, 0, n, b"catch") < n
+    let check_secret = !is_test && simd_prefilter_secret(data)
+    let check_cheat = cfg.anti_cheat && simd_prefilter_cheat(data)
+    let check_conflict = cfg.hygiene && simd_prefilter_conflict(data)
+    let check_entropy = !is_test && cfg.entropy_secrets && simd_prefilter_entropy(data)
+    DefaultPrefilter { lines, check_todo, check_debug, check_swallow, check_secret, check_cheat, check_conflict, check_entropy }
 }
 
 priv fn rule_applies(rule: CustomRule, path: str, is_test: bool) -> bool {
@@ -349,60 +479,107 @@ priv fn scan_custom_rule(rule: CustomRule, path: str, data: [u8], mut out: Vec<F
     }
 }
 
+priv fn check_non_escapable_line(path: str, line_no: u64, line: [u8], sum: DefaultPrefilter, mut out: Vec<Finding>) {
+    if sum.check_secret && has_hardcoded_secret(line) {
+        out.push(Finding {
+            rule: "security/hardcoded-secret"
+            file: path.clone()
+            line: line_no
+            severity: severity_str(.Error)
+            violation: "possible hardcoded secret or private key"
+            why: "Hardcoded credentials committed to git leak keys to every clone and log."
+            fix: "Move the secret to an environment variable or vault and rotate the exposed key."
+        })
+    }
+    if sum.check_conflict && has_conflict_marker(line) {
+        out.push(Finding {
+            rule: "hygiene/conflict-marker"
+            file: path.clone()
+            line: line_no
+            severity: severity_str(.Error)
+            violation: "unresolved git merge conflict marker"
+            why: "Conflict markers break builds and corrupt source files."
+            fix: "Resolve the git merge conflict completely and remove all marker lines."
+        })
+    }
+}
+
+priv fn check_escapable_line(path: str, line_no: u64, line: [u8], sum: DefaultPrefilter, mut out: Vec<Finding>) {
+    let hit_todo = sum.check_todo && has_todo_comment(line) && !has_ticket(line)
+    let hit_debug = sum.check_debug && has_debug_output(line)
+    let hit_swallow = sum.check_swallow && has_swallowed_error(line)
+    let hit_cheat = sum.check_cheat && has_anti_cheat_tamper(line)
+    let hit_entropy = sum.check_entropy && has_high_entropy_secret(line)
+    if !(hit_todo || hit_debug || hit_swallow || hit_cheat || hit_entropy) { return }
+    if has_escape(line) { return }
+    if hit_todo {
+        out.push(Finding {
+            rule: "deslop/untracked-todo"
+            file: path.clone()
+            line: line_no
+            severity: severity_str(.Warn)
+            violation: "TODO/FIXME without a ticket"
+            why: "Untracked TODOs accumulate as AI-generated unfinished work."
+            fix: "Fix now, link a ticket (#123 or PROJ-1), or add `bloodgate-ok: <reason>`."
+        })
+    }
+    if hit_debug {
+        out.push(Finding {
+            rule: "deslop/debug-output"
+            file: path.clone()
+            line: line_no
+            severity: severity_str(.Warn)
+            violation: "debug call or debug print"
+            why: "Leftover debug statements pollute logs and hide real signals."
+            fix: "Remove the debug call or replace with structured logging."
+        })
+    }
+    if hit_swallow {
+        out.push(Finding {
+            rule: "deslop/swallowed-error"
+            file: path.clone()
+            line: line_no
+            severity: severity_str(.Error)
+            violation: "caught error is ignored"
+            why: "Empty catch blocks hide failures silently."
+            fix: "Handle or rethrow the error, or add `bloodgate-ok: <reason>`."
+        })
+    }
+    if hit_cheat {
+        out.push(Finding {
+            rule: "guard/test-tamper"
+            file: path.clone()
+            line: line_no
+            severity: severity_str(.Error)
+            violation: "test skip or lint/type suppression detected"
+            why: "Skipping tests or disabling linters masks real defects instead of fixing them."
+            fix: "Fix the underlying issue, or justify explicitly with `bloodgate-ok: <reason>`."
+        })
+    }
+    if hit_entropy {
+        out.push(Finding {
+            rule: "security/high-entropy"
+            file: path.clone()
+            line: line_no
+            severity: severity_str(.Error)
+            violation: "high-entropy secret-like token in source"
+            why: "High-entropy strings assigned to secret/token keys often leak live credentials."
+            fix: "Move to an environment variable, or mark test fixtures with `bloodgate-ok: <reason>`."
+        })
+    }
+}
+
 priv fn scan_default_lines(path: str, data: [u8], sum: DefaultPrefilter, mut out: Vec<Finding>) {
     let n = data.len()
+    let exotic = has_exotic_line_breaks(data)
     let pos: u64 = 0
     let line_no: u64 = 0
     while pos < n {
-        let (end, next) = next_line_span(data, pos)
+        let (end, next) = next_line_fast(data, pos, exotic)
         line_no = line_no + 1u64
         let line = data[pos..end]
-        if sum.check_secret && has_hardcoded_secret(line) {
-            out.push(Finding {
-                rule: "security/hardcoded-secret"
-                file: path.clone()
-                line: line_no
-                severity: severity_str(.Error)
-                violation: "possible hardcoded secret or private key"
-                why: "Hardcoded credentials committed to git leak keys to every clone and log."
-                fix: "Move the secret to an environment variable or vault and rotate the exposed key."
-            })
-        }
-        if !has_escape(line) {
-            if sum.check_todo && has_todo_comment(line) && !has_ticket(line) {
-                out.push(Finding {
-                    rule: "deslop/untracked-todo"
-                    file: path.clone()
-                    line: line_no
-                    severity: severity_str(.Warn)
-                    violation: "TODO/FIXME without a ticket"
-                    why: "Untracked TODOs accumulate as AI-generated unfinished work."
-                    fix: "Fix now, link a ticket (#123 or PROJ-1), or add `bloodgate-ok: <reason>`."
-                })
-            }
-            if sum.check_debug && has_debug_output(line) {
-                out.push(Finding {
-                    rule: "deslop/debug-output"
-                    file: path.clone()
-                    line: line_no
-                    severity: severity_str(.Warn)
-                    violation: "debug call or debug print"
-                    why: "Leftover debug statements pollute logs and hide real signals."
-                    fix: "Remove the debug call or replace with structured logging."
-                })
-            }
-            if sum.check_swallow && has_swallowed_error(line) {
-                out.push(Finding {
-                    rule: "deslop/swallowed-error"
-                    file: path.clone()
-                    line: line_no
-                    severity: severity_str(.Error)
-                    violation: "caught error is ignored"
-                    why: "Empty catch blocks hide failures silently."
-                    fix: "Handle or rethrow the error, or add `bloodgate-ok: <reason>`."
-                })
-            }
-        }
+        check_non_escapable_line(path, line_no, line, sum, mut out)
+        check_escapable_line(path, line_no, line, sum, mut out)
         pos = next
     }
 }
@@ -420,14 +597,18 @@ priv fn push_file_lines_finding(path: str, lines: u64, limit: u64, mut out: Vec<
 }
 
 priv fn scan_default_file(path: str, data: [u8], cfg: Config, is_test: bool, mut out: Vec<Finding>) {
-    if is_test {
-        if cfg.max_file_lines > 0u64 && data.len() > cfg.max_file_lines {
-            let lines = count_lines_only(data)
-            if lines > cfg.max_file_lines { push_file_lines_finding(path, lines, cfg.max_file_lines, mut out) }
-        }
-        return
+    if cfg.hygiene && is_sensitive_filename(path) {
+        out.push(Finding {
+            rule: "hygiene/sensitive-file"
+            file: path.clone()
+            line: 1
+            severity: severity_str(.Error)
+            violation: "sensitive environment or key file in repo"
+            why: "Committed .env or private key files expose credentials to every clone."
+            fix: "Remove the file from git, add it to .gitignore, and rotate any exposed keys."
+        })
     }
-    if is_junk_drawer(path) {
+    if !is_test && is_junk_drawer(path) {
         out.push(Finding {
             rule: "deslop/junk-drawer-file"
             file: path.clone()
@@ -438,11 +619,13 @@ priv fn scan_default_file(path: str, data: [u8], cfg: Config, is_test: bool, mut
             fix: "Rename after the domain concept this file owns."
         })
     }
-    let sum = fused_default_summary(data, cfg.max_file_lines, has_js_ext(path), true)
+    let sum = fused_default_summary(data, cfg, has_js_ext(path), is_test)
     if cfg.max_file_lines > 0u64 && sum.lines > cfg.max_file_lines {
         push_file_lines_finding(path, sum.lines, cfg.max_file_lines, mut out)
     }
-    if sum.check_todo || sum.check_debug || sum.check_swallow || sum.check_secret {
+    let need_lines = sum.check_todo || sum.check_debug || sum.check_swallow
+        || sum.check_secret || sum.check_cheat || sum.check_conflict || sum.check_entropy
+    if need_lines {
         scan_default_lines(path, data, sum, mut out)
     }
 }

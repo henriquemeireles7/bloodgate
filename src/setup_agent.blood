@@ -1,0 +1,32 @@
+namespace bloodgate
+
+@derive(std.Json, Eq, Show)
+pub struct SetupAgentPayload {
+    pub ok: bool
+    pub version: str
+    pub install_cmd: str
+    pub prompt: str
+    pub agents_md_snippet: str
+}
+
+pub fn agent_setup_prompt() -> str {
+    "Install bloodgate from https://github.com/henriquemeireles7/bloodgate, run `bloodgate hooks install .`, and run `bloodgate check . --format json` before every commit."
+}
+
+pub fn agent_md_snippet() -> str {
+    "## Local Gate (bloodgate)\n- Open an isolated worktree from the warm pool: `bloodgate wt open . --name <slug> --json`\n- Before every commit, run: `bloodgate check . --changed origin/main --format json`\n- Never bypass `guard/test-tamper` or `security/hardcoded-secret`; fix the root cause.\n- Run affected test suites with receipt caching: `bloodgate run . --changed origin/main --json`\n- Recycle the worktree when done: `bloodgate wt finish <path> --recycle`\n"
+}
+
+pub fn format_setup_agent(fmt: OutputFormat) -> str {
+    let payload = SetupAgentPayload {
+        ok: true
+        version: VERSION
+        install_cmd: "curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodgate/main/install.sh | sh"
+        prompt: agent_setup_prompt()
+        agents_md_snippet: agent_md_snippet()
+    }
+    if fmt == .Json {
+        return "${std.json.encode(payload)}\n"
+    }
+    "=== AGENT PROMPT (paste into Claude Code / Codex / Gemini / Cursor) ===\n${payload.prompt}\n\n=== TERMINAL INSTALL ===\n${payload.install_cmd}\n\n=== AGENTS.md / CLAUDE.md SNIPPET ===\n${payload.agents_md_snippet}"
+}

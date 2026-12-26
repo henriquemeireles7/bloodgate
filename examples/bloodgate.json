@@ -2,7 +2,26 @@
   "version": 1,
   "max_file_lines": 800,
   "max_file_bytes": 4194304,
+  "max_binary_bytes": 1048576,
   "defaults": true,
+  "anti_cheat": true,
+  "hygiene": true,
+  "entropy_secrets": true,
+  "duplication": false,
+  "duplication_min_lines": 12,
+  "unused_exports": false,
+  "protected_paths": [
+    ".github/workflows/",
+    "payments/",
+    "auth/"
+  ],
+  "max_changed_files": 40,
+  "max_changed_lines": 1500,
+  "commit_conventional": true,
+  "required_trailers": [],
+  "wt_pool_size": 4,
+  "wt_max_age_min": 60,
+  "wt_deps_cache": true,
   "skip_dirs": [
     ".git",
     "node_modules",
@@ -13,7 +32,9 @@
     "target",
     "vendor",
     "__pycache__",
-    "DerivedData"
+    "DerivedData",
+    ".blood",
+    ".cache"
   ],
   "rules": [
     {
@@ -31,22 +52,14 @@
       "violation": "public module imports private internal layer",
       "why": "Cross-layer imports couple public code to private internals.",
       "fix": "Import from the public shared package entrypoint instead."
-    },
+    }
+  ],
+  "suites": [
     {
-      "id": "policy/no-legacy-board-writes",
-      "kind": "pattern",
-      "severity": "error",
-      "any_of": ["tools/legacy-board.ts"],
-      "unless": ["legacy-migration-ok"],
-      "case_insensitive": false,
-      "escape": true,
-      "tests": "skip",
-      "include_prefixes": ["src/", "tools/"],
-      "exclude_prefixes": [],
-      "extensions": [".ts", ".tsx", ".md"],
-      "violation": "references retired legacy board script",
-      "why": "All tasks must use the unified work board.",
-      "fix": "Replace with the unified work CLI."
+      "id": "unit",
+      "prefixes": ["src/"],
+      "cmd": "bun test",
+      "min_tests": 1
     }
   ]
 }

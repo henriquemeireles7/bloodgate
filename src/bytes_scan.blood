@@ -129,6 +129,29 @@ pub fn is_code_ext(path: str) -> bool {
     false
 }
 
+pub fn is_sensitive_filename(path: str) -> bool {
+    let b: [u8] = path
+    let name = b[basename_start(b)..b.len()]
+    if name.len() == 0u64 { return false }
+    if eq_bytes(name, b".env") || eq_bytes(name, b"id_rsa") || eq_bytes(name, b"id_ed25519") {
+        return true
+    }
+    if starts_at(name, 0, b".env.") {
+        if starts_at_ci(name, 5u64, b"example")
+            || starts_at_ci(name, 5u64, b"sample")
+            || starts_at_ci(name, 5u64, b"template")
+            || starts_at_ci(name, 5u64, b"schema")
+        {
+            return false
+        }
+        return true
+    }
+    let dot = last_dot(name)
+    if dot >= name.len() { return false }
+    let ext = name[dot..name.len()]
+    eq_bytes(ext, b".pem") || eq_bytes(ext, b".p12") || eq_bytes(ext, b".pfx") || eq_bytes(ext, b".key")
+}
+
 priv fn is_test_dir_seg(seg: [u8]) -> bool {
     eq_bytes(seg, b"test")
         || eq_bytes(seg, b"tests")
@@ -236,6 +259,59 @@ pub fn matches_any_ext(path: str, exts: [str]) -> bool {
     false
 }
 
+// Fast 64-bit FNV-1a hash for rolling-window duplication checks.
+pub fn fnv1a_64(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..data.len() {
+        h = (h ^ data[i].to_u64()).wrapping_mul(1099511628211u64)
+    }
+    h
+}
+
+// Pure-Blood log2 approximation on (0, 1] via range reduction + atanh series (accurate to ~1e-6).
+priv fn approx_log2(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let v = x
+    let exp: f64 = 0.0
+    while v < 0.5 {
+        v = v * 2.0
+        exp = exp - 1.0
+    }
+    while v > 1.0 {
+        v = v * 0.5
+        exp = exp + 1.0
+    }
+    // ln(v) = 2 * (y + y^3/3 + y^5/5 + y^7/7) where y = (v - 1) / (v + 1)
+    let y = (v - 1.0) / (v + 1.0)
+    let y2 = y * y
+    let ln_v = 2.0 * y * (1.0 + y2 * (0.3333333333 + y2 * (0.2 + y2 * 0.1428571429)))
+    exp + ln_v * 1.4426950408889634
+}
+
+// Shannon entropy (bits per byte) for ASCII candidate tokens.
+pub fn shannon_entropy(token: [u8]) -> f64 {
+    let n = token.len()
+    if n < 2u64 { return 0.0 }
+    let counts: Vec<u64> = []
+    for _i in 0..128 { counts.push(0u64) }
+    for i in 0..n {
+        let b = token[i]
+        if b < 128u8 {
+            let idx = b.to_u64()
+            counts[idx] = counts[idx] + 1u64
+        }
+    }
+    let nf = n.to_f64()
+    let h: f64 = 0.0
+    for c in counts {
+        if c > 0u64 {
+            let p = c.to_f64() / nf
+            h = h - p * approx_log2(p)
+        }
+    }
+    h
+}
+
 // Returns byte width of an exotic line break at `data[i]`, or 0 if not a break.
 pub fn line_break_width(data: [u8], i: u64) -> u64 {
     let n = data.len()
@@ -253,6 +329,15 @@ pub fn line_break_width(data: [u8], i: u64) -> u64 {
     0u64
 }
 
+pub fn has_exotic_line_breaks(data: [u8]) -> bool {
+    let n = data.len()
+    std.bytes.find_byte(data, 0, n, 13u8) < n
+        || std.bytes.find_byte(data, 0, n, 11u8) < n
+        || std.bytes.find_byte(data, 0, n, 12u8) < n
+        || std.bytes.find_byte(data, 0, n, 0xC2u8) < n
+        || std.bytes.find_byte(data, 0, n, 0xE2u8) < n
+}
+
 pub fn next_line_span(data: [u8], at: u64) -> (u64, u64) {
     let n = data.len()
     let i = at
@@ -268,17 +353,19 @@ pub fn next_line_span(data: [u8], at: u64) -> (u64, u64) {
     (n, n)
 }
 
+pub fn next_line_fast(data: [u8], at: u64, exotic: bool) -> (u64, u64) {
+    if exotic { return next_line_span(data, at) }
+    let n = data.len()
+    let nl = std.bytes.find_byte(data, at, n, 10u8)
+    if nl < n { (nl, nl + 1u64) } else { (n, n) }
+}
+
 // Fast exact line counter: uses AVX2 SIMD find_byte(10) on ordinary LF-only files,
 // falling back to full exotic-break scanning only when \r or non-ASCII/control breaks appear.
 pub fn count_lines_only(data: [u8]) -> u64 {
     let n = data.len()
     if n == 0u64 { return 0u64 }
-    let has_cr = std.bytes.find_byte(data, 0, n, 13u8) < n
-    let has_vt = std.bytes.find_byte(data, 0, n, 11u8) < n
-    let has_ff = std.bytes.find_byte(data, 0, n, 12u8) < n
-    let has_c2 = std.bytes.find_byte(data, 0, n, 0xC2u8) < n
-    let has_e2 = std.bytes.find_byte(data, 0, n, 0xE2u8) < n
-    if !has_cr && !has_vt && !has_ff && !has_c2 && !has_e2 {
+    if !has_exotic_line_breaks(data) {
         let lines: u64 = 0
         let pos: u64 = 0
         while pos < n {

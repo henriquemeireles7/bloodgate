@@ -1,6 +1,6 @@
 namespace bloodgate
 
-priv fn scan_one_file(root_slash: str, rel: str, cfg: Config, mut buf: std.bytes.Bytes, mut stats: ScanStats) needs { std.sys.Fs } {
+priv fn scan_one_file(root_slash: str, idx: u64, rel: str, cfg: Config, pow_top: u64, mut buf: std.bytes.Bytes, mut stats: ScanStats) needs { std.sys.Fs } {
     let full = "${root_slash}${rel}"
     buf.clear()
     let ok = try {
@@ -17,23 +17,40 @@ priv fn scan_one_file(root_slash: str, rel: str, cfg: Config, mut buf: std.bytes
     }
     if looks_binary(data) {
         stats.skipped_binary = stats.skipped_binary + 1u64
+        if cfg.defaults && cfg.hygiene && cfg.max_binary_bytes > 0u64 && data.len() > cfg.max_binary_bytes {
+            stats.findings.push(Finding {
+                rule: "hygiene/oversized-binary"
+                file: rel.clone()
+                line: 1
+                severity: severity_str(.Warn)
+                violation: "oversized binary file (${data.len() / 1024u64} KiB > limit ${cfg.max_binary_bytes / 1024u64} KiB)"
+                why: "Large binaries bloat git history permanently for every agent clone."
+                fix: "Move large assets to object storage or Git LFS and add the path to .gitignore."
+            })
+        }
         return
     }
     stats.files_scanned = stats.files_scanned + 1u64
     stats.bytes_scanned = stats.bytes_scanned + data.len()
     scan_file_bytes(rel, data, cfg, mut stats.findings)
+    if cfg.duplication && !is_test_path(rel) && !rel.ends_with(".json") && !rel.ends_with(".lock") {
+        extract_dup_windows(idx.to_u32(), data, cfg.duplication_min_lines, pow_top, mut stats.dup_windows)
+    }
+    if cfg.unused_exports && !is_test_path(rel) && !is_entrypoint_file(rel) && (has_js_ext(rel) || rel.ends_with(".blood")) {
+        extract_exports_from_bytes(rel, data, mut stats.export_decls)
+    }
 }
 
-priv fn scan_serial(root_slash: str, files: [str], cfg: Config) -> ScanStats needs { std.sys.Fs } {
+priv fn scan_serial(root_slash: str, files: [str], cfg: Config, pow_top: u64) -> ScanStats needs { std.sys.Fs } {
     let stats = ScanStats {}
     let buf = std.bytes.Bytes.with_capacity(131072)
     for idx in 0..files.len() {
-        scan_one_file(root_slash, files[idx], cfg, mut buf, mut stats)
+        scan_one_file(root_slash, idx, files[idx], cfg, pow_top, mut buf, mut stats)
     }
     stats
 }
 
-priv fn scan_worker(root_slash: str, files: [str], cfg: Config, next_idx: std.sync.Atomic<u64>) -> ScanStats needs { std.sys.Fs } {
+priv fn scan_worker(root_slash: str, files: [str], cfg: Config, pow_top: u64, next_idx: std.sync.Atomic<u64>) -> ScanStats needs { std.sys.Fs } {
     let stats = ScanStats {}
     let buf = std.bytes.Bytes.with_capacity(131072)
     let total = files.len()
@@ -43,7 +60,7 @@ priv fn scan_worker(root_slash: str, files: [str], cfg: Config, next_idx: std.sy
         if start >= total { break }
         let end = if start + batch > total { total } else { start + batch }
         for idx in start..end {
-            scan_one_file(root_slash, files[idx], cfg, mut buf, mut stats)
+            scan_one_file(root_slash, idx, files[idx], cfg, pow_top, mut buf, mut stats)
         }
     }
     stats
@@ -57,33 +74,45 @@ priv fn cmp_finding(a: Finding, b: Finding) -> std.Ordering {
     std.bytes.cmp(a.rule, b.rule)
 }
 
+priv fn merge_scan_part(mut out: ScanStats, move part: ScanStats) {
+    out.files_scanned = out.files_scanned + part.files_scanned
+    out.bytes_scanned = out.bytes_scanned + part.bytes_scanned
+    out.skipped_binary = out.skipped_binary + part.skipped_binary
+    out.skipped_large = out.skipped_large + part.skipped_large
+    for f in move part.findings { out.findings.push(move f) }
+    for dw in move part.dup_windows { out.dup_windows.push(move dw) }
+    for d in move part.export_decls { out.export_decls.push(move d) }
+}
+
 pub fn run_scan(root: str, files: [str], cfg: Config, workers: u64) -> ScanStats needs { std.sys.Fs, std.tasks.Tasks } {
     let total = files.len()
     if total == 0u64 { return ScanStats {} }
     let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    let pow_top = if cfg.duplication && cfg.duplication_min_lines >= 4u64 {
+        pow_u64(1000003u64, cfg.duplication_min_lines - 1u64)
+    } else { 1u64 }
     let w = if workers <= 1u64 { 1u64 } else if workers > total { total } else { workers }
     let merged = if w == 1u64 {
-        scan_serial(root_slash, files, cfg)
+        scan_serial(root_slash, files, cfg, pow_top)
     } else {
         let next_idx = std.sync.Atomic.new(0u64)
         let out = ScanStats {}
         scope {
             let tasks: Vec<std.tasks.Task<ScanStats, std.tasks.NoError>> = []
             for _wi in 0..w {
-                tasks.push(fork { scan_worker(root_slash, files, cfg, next_idx) })
+                tasks.push(fork { scan_worker(root_slash, files, cfg, pow_top, next_idx) })
             }
             for t in move tasks {
-                let part = std.tasks.Task.join_ok(move t)
-                out.files_scanned = out.files_scanned + part.files_scanned
-                out.bytes_scanned = out.bytes_scanned + part.bytes_scanned
-                out.skipped_binary = out.skipped_binary + part.skipped_binary
-                out.skipped_large = out.skipped_large + part.skipped_large
-                for f in move part.findings {
-                    out.findings.push(move f)
-                }
+                merge_scan_part(mut out, move std.tasks.Task.join_ok(move t))
             }
         }
         out
+    }
+    if cfg.duplication {
+        resolve_dup_windows(files, merged.dup_windows, cfg.duplication_min_lines, mut merged.findings)
+    }
+    if cfg.unused_exports {
+        resolve_unused_exports(root, files, merged.export_decls, cfg.max_file_bytes, w, mut merged.findings)
     }
     if merged.findings.len() > 1u64 {
         merged.findings.sort_by { (a: Finding, b: Finding) -> std.Ordering => cmp_finding(a, b) }

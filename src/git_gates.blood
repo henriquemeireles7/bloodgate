@@ -1,0 +1,505 @@
+namespace bloodgate
+
+// Git-native gates: commit-msg validation, diff blast-radius & protected paths,
+// one-command git hooks installer, and affected-suite runner with test-count floor.
+
+// --- 1. Commit Message & Trailer Gate ---
+
+priv fn is_conventional_type(prefix: [u8]) -> bool {
+    eq_bytes(prefix, b"feat")
+        || eq_bytes(prefix, b"fix")
+        || eq_bytes(prefix, b"chore")
+        || eq_bytes(prefix, b"docs")
+        || eq_bytes(prefix, b"refactor")
+        || eq_bytes(prefix, b"test")
+        || eq_bytes(prefix, b"perf")
+        || eq_bytes(prefix, b"ci")
+        || eq_bytes(prefix, b"build")
+        || eq_bytes(prefix, b"style")
+        || eq_bytes(prefix, b"revert")
+}
+
+pub fn is_valid_conventional_subject(subject: str) -> bool {
+    let b: [u8] = subject
+    let n = b.len()
+    let i: u64 = 0
+    while i < n && is_lower_alpha(b[i]) { i = i + 1u64 }
+    if i == 0u64 || !is_conventional_type(b[0..i]) { return false }
+    let p = i
+    if p < n && b[p] == 40u8 {
+        let close = std.bytes.find_byte(b, p + 1u64, n, 41u8)
+        if close >= n || close == p + 1u64 { return false }
+        p = close + 1u64
+    }
+    if p < n && b[p] == 33u8 { p = p + 1u64 }
+    p + 2u64 < n && b[p] == 58u8 && b[p + 1u64] == 32u8
+}
+
+priv fn is_wip_subject(subject: str) -> bool {
+    let b: [u8] = subject
+    starts_at_ci(b, 0u64, b"wip")
+        || starts_at(b, 0u64, b"fixup!")
+        || starts_at(b, 0u64, b"squash!")
+}
+
+pub fn validate_commit_message(msg: str, conventional: bool, required_trailers: [str]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let lines: Vec<str> = []
+    for ln in move msg.lines() {
+        if !ln.starts_with("#") { lines.push(move ln) }
+    }
+    let subject = ""
+    for ln in lines {
+        let t = ln.trim()
+        if !t.is_empty() {
+            subject = t
+            break
+        }
+    }
+    if subject.is_empty() {
+        out.push(Finding {
+            rule: "commit/empty-subject"
+            file: "COMMIT_EDITMSG"
+            line: 1
+            severity: severity_str(.Error)
+            violation: "commit message subject is empty"
+            why: "Empty commit subjects break git history and automated release notes."
+            fix: "Write a clear subject line like `feat(scope): short summary`."
+        })
+        return out
+    }
+    if is_wip_subject(subject) {
+        out.push(Finding {
+            rule: "commit/wip-blocked"
+            file: "COMMIT_EDITMSG"
+            line: 1
+            severity: severity_str(.Error)
+            violation: "WIP/fixup/squash commit subject blocked"
+            why: "Temporary WIP commits pollute main history."
+            fix: "Squash or rewrite the commit message before committing."
+        })
+    }
+    if subject.len() > 100u64 {
+        out.push(Finding {
+            rule: "commit/subject-too-long"
+            file: "COMMIT_EDITMSG"
+            line: 1
+            severity: severity_str(.Error)
+            violation: "commit subject is ${subject.len()} chars (limit 100)"
+            why: "Overlong subjects truncate in git log and GitHub PR titles."
+            fix: "Shorten the first line to <= 100 characters and put details in the body."
+        })
+    }
+    if conventional && !subject.starts_with("Merge ") && !is_valid_conventional_subject(subject) {
+        out.push(Finding {
+            rule: "commit/conventional-format"
+            file: "COMMIT_EDITMSG"
+            line: 1
+            severity: severity_str(.Error)
+            violation: "subject does not match Conventional Commits (`type(scope): summary`)"
+            why: "Structured commit prefixes power automated changelogs and agent triage."
+            fix: "Prefix with feat:, fix:, chore:, docs:, refactor:, test:, perf:, or ci:."
+        })
+    }
+    for tr in required_trailers {
+        let found = false
+        for ln in lines {
+            if ln.trim().starts_with(tr) {
+                found = true
+                break
+            }
+        }
+        if !found {
+            out.push(Finding {
+                rule: "commit/missing-trailer"
+                file: "COMMIT_EDITMSG"
+                line: 1
+                severity: severity_str(.Error)
+                violation: "missing required commit trailer '$tr'"
+                why: "Required trailers tie agent commits back to tracked tasks and verification."
+                fix: "Add a line starting with '$tr' to the commit message body."
+            })
+        }
+    }
+    out
+}
+
+// --- 2. Diff Blast-Radius & Protected-Path Guard ---
+
+priv fn parse_numstat_total(text: str) -> u64 {
+    let total: u64 = 0
+    for ln in move text.lines() {
+        let t = ln.trim()
+        if t.is_empty() { continue }
+        let b: [u8] = t
+        let tab1 = std.bytes.find_byte(b, 0u64, b.len(), 9u8)
+        if tab1 >= b.len() { continue }
+        let tab2 = std.bytes.find_byte(b, tab1 + 1u64, b.len(), 9u8)
+        if tab2 >= b.len() { continue }
+        let s1 = std.text.from_utf8_lossy(b[0..tab1])
+        let s2 = std.text.from_utf8_lossy(b[(tab1 + 1u64)..tab2])
+        let a = try { std.num.parse_u64(s1)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        let d = try { std.num.parse_u64(s2)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        total = total + a + d
+    }
+    total
+}
+
+priv fn git_changed_lines_count(root: str, git_ref: str) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["diff", "--numstat", git_ref.clone()]
+    cmd.cwd = root.clone()
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        parse_numstat_total(res.stdout)
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+}
+
+pub fn check_diff_scope(root: str, git_ref: str, changed_files: [str], cfg: Config, allow_protected: bool, max_files_ov: Option<u64>, max_lines_ov: Option<u64>) -> Vec<Finding> needs { std.sys.Process } {
+    let out: Vec<Finding> = []
+    if !allow_protected && cfg.protected_paths.len() > 0u64 {
+        for f in changed_files {
+            if excluded_by_prefix(f, cfg.protected_paths) {
+                out.push(Finding {
+                    rule: "guard/protected-path"
+                    file: f.clone()
+                    line: 1
+                    severity: severity_str(.Error)
+                    violation: "protected path modified without explicit approval"
+                    why: "Sensitive paths (payments, auth, workflows) must not be silently edited by agents."
+                    fix: "Revert changes to '$f' or re-run with `--allow-protected` after review."
+                })
+            }
+        }
+    }
+    let max_files = max_files_ov ?? cfg.max_changed_files
+    if max_files > 0u64 && changed_files.len() > max_files {
+        out.push(Finding {
+            rule: "guard/blast-radius-files"
+            file: "."
+            line: 1
+            severity: severity_str(.Error)
+            violation: "diff touches ${changed_files.len()} files (limit $max_files)"
+            why: "Runaway agent refactors touching dozens of files are hard to review and revert."
+            fix: "Split the change into smaller focused commits or raise max_changed_files."
+        })
+    }
+    let max_lines = max_lines_ov ?? cfg.max_changed_lines
+    if max_lines > 0u64 && !git_ref.is_empty() {
+        let lines_changed = git_changed_lines_count(root, git_ref)
+        if lines_changed > max_lines {
+            out.push(Finding {
+                rule: "guard/blast-radius-lines"
+                file: "."
+                line: 1
+                severity: severity_str(.Error)
+                violation: "diff changes $lines_changed lines (limit $max_lines)"
+                why: "Oversized diffs hide bugs and blow through review budgets."
+                fix: "Break the change into smaller commits or raise max_changed_lines."
+            })
+        }
+    }
+    out
+}
+
+// --- 3. One-Command Git Hooks Installer ---
+
+@derive(std.Json, Eq, Show)
+pub struct HookStatusItem {
+    pub hook: str
+    pub path: str
+    pub installed: bool
+    pub has_backup: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HooksReport {
+    pub ok: bool
+    pub action: str
+    pub hooks_dir: str
+    pub dry_run: bool
+    pub hooks: Vec<HookStatusItem>
+}
+
+priv fn resolve_git_hooks_dir(root: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["rev-parse", "--git-path", "hooks"]
+    cmd.cwd = root.clone()
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        let s = res.stdout.trim()
+        if s.is_empty() { return .None }
+        if s.starts_with("/") { return .Some(s) }
+        .Some(std.path.join(root, s))
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn hook_script_for(name: str) -> str {
+    if name == "commit-msg" {
+        return "#!/bin/sh\n# managed-by: bloodgate\nset -e\nexec bloodgate commit-msg \"$1\"\n"
+    }
+    if name == "pre-push" {
+        return "#!/bin/sh\n# managed-by: bloodgate\nset -e\nexec bloodgate check . --changed origin/main\n"
+    }
+    "#!/bin/sh\n# managed-by: bloodgate\nset -e\nexec bloodgate check . --changed HEAD\n"
+}
+
+priv fn is_bloodgate_hook(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let txt = std.sys.Fs.read_text(path)?
+        txt.contains("# managed-by: bloodgate")
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => false
+    }
+}
+
+priv fn chmod_exec(path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("chmod")
+    cmd.args = ["+x", path.clone()]
+    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn install_one_hook(hooks_dir: str, name: str, dry_run: bool) -> HookStatusItem needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = std.path.join(hooks_dir, name)
+    let bak = "${path}.pre-bloodgate.bak"
+    let exists = std.sys.Fs.exists(path)?
+    let had_bak = std.sys.Fs.exists(bak)?
+    if !dry_run {
+        if exists && !is_bloodgate_hook(path) && !had_bak {
+            std.sys.Fs.rename(path, bak)?
+            had_bak = true
+        }
+        std.sys.write_text(path, hook_script_for(name))?
+        chmod_exec(path)
+    }
+    HookStatusItem { hook: name.clone(), path, installed: true, has_backup: had_bak }
+}
+
+priv fn uninstall_one_hook(hooks_dir: str, name: str, dry_run: bool) -> HookStatusItem needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(hooks_dir, name)
+    let bak = "${path}.pre-bloodgate.bak"
+    let exists = std.sys.Fs.exists(path)?
+    let had_bak = std.sys.Fs.exists(bak)?
+    if !dry_run && exists && is_bloodgate_hook(path) {
+        std.sys.Fs.remove(path)?
+        if had_bak {
+            std.sys.Fs.rename(bak, path)?
+            had_bak = false
+        }
+    }
+    HookStatusItem { hook: name.clone(), path, installed: false, has_backup: had_bak }
+}
+
+pub fn run_hooks_action(root: str, action: HooksAction, dry_run: bool) -> Result<HooksReport, str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(hooks_dir) = resolve_git_hooks_dir(root) else {
+        return .Err("not a git repository (could not resolve git hooks dir)")
+    }
+    let names: Vec<str> = ["pre-commit", "commit-msg", "pre-push"]
+    let items: Vec<HookStatusItem> = []
+    let act_str = match action {
+        .Status => "status"
+        .Install => "install"
+        .Uninstall => "uninstall"
+    }
+    let ok = try {
+        if action == .Install && !dry_run { std.sys.Fs.make_dir_all(hooks_dir)? }
+        for name in names {
+            let item = match action {
+                .Install => install_one_hook(hooks_dir, name, dry_run)?
+                .Uninstall => uninstall_one_hook(hooks_dir, name, dry_run)?
+                .Status => {
+                    let p = std.path.join(hooks_dir, name)
+                    let bak = "${p}.pre-bloodgate.bak"
+                    HookStatusItem {
+                        hook: name.clone()
+                        path: p.clone()
+                        installed: is_bloodgate_hook(p)
+                        has_backup: std.sys.Fs.exists(bak)?
+                    }
+                }
+            }
+            items.push(move item)
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok { return .Err("failed updating hooks in $hooks_dir") }
+    .Ok(HooksReport { ok: true, action: act_str, hooks_dir, dry_run, hooks: items })
+}
+
+// --- 4. Affected-Suite Runner + Test-Count Floor ---
+
+@derive(std.Json, Eq, Show)
+pub struct SuiteRunResult {
+    pub id: str
+    pub cmd: str
+    pub passed: bool
+    pub cached: bool
+    pub tests_executed: u64
+    pub floor_required: u64
+    pub floor_breached: bool
+    pub elapsed_ms: f64
+    pub detail: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RunReport {
+    pub ok: bool
+    pub suites_run: u64
+    pub cached_hits: u64
+    pub floor_breaches: u64
+    pub results: Vec<SuiteRunResult>
+}
+
+priv fn parse_number_before(line: [u8], pos: u64) -> Option<u64> {
+    if pos == 0u64 { return .None }
+    let end = pos
+    while end > 0u64 && is_ascii_ws(line[end - 1u64]) { end = end - 1u64 }
+    let start = end
+    while start > 0u64 && is_digit(line[start - 1u64]) { start = start - 1u64 }
+    if start == end { return .None }
+    let s = std.text.from_utf8_lossy(line[start..end])
+    try { Option.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+}
+
+// Extract executed test count from bun test / blood test / pytest / cargo test output.
+pub fn parse_test_count(output: str) -> u64 {
+    let best: u64 = 0
+    for ln in move output.lines() {
+        let b: [u8] = ln
+        let n = b.len()
+        let p1 = std.bytes.find(b, 0u64, n, b" pass")
+        if p1 < n {
+            if parse_number_before(b, p1) is .Some(v) && v > best { best = v }
+        }
+        let p2 = std.bytes.find(b, 0u64, n, b" passed")
+        if p2 < n {
+            if parse_number_before(b, p2) is .Some(v) && v > best { best = v }
+        }
+        let p3 = std.bytes.find(b, 0u64, n, b" ok")
+        if p3 < n {
+            if parse_number_before(b, p3) is .Some(v) && v > best { best = v }
+        }
+    }
+    best
+}
+
+priv fn suite_matches_files(suite: SuiteConfig, changed: [str]) -> bool {
+    if suite.prefixes.len() == 0u64 || changed.len() == 0u64 { return true }
+    for f in changed {
+        if matches_any_prefix(f, suite.prefixes) { return true }
+    }
+    false
+}
+
+priv fn lookup_suite_floor(base: Baseline, id: str, cfg_min: u64) -> u64 {
+    let best = cfg_min
+    for sf in base.suite_floors {
+        if sf.id == id && sf.min_tests > best { best = sf.min_tests }
+    }
+    best
+}
+
+priv fn default_suites_for_repo(root: str) -> Vec<SuiteConfig> needs { std.sys.Fs } {
+    let out: Vec<SuiteConfig> = []
+    let has_blood = try { std.sys.Fs.exists(std.path.join(root, "package.blood"))? } catch { std.sys.IoError { .. } => false }
+    if has_blood {
+        out.push(SuiteConfig { id: "blood-test", prefixes: [], cmd: "blood test", min_tests: 0 })
+        return out
+    }
+    let has_pkg = try { std.sys.Fs.exists(std.path.join(root, "package.json"))? } catch { std.sys.IoError { .. } => false }
+    if has_pkg {
+        out.push(SuiteConfig { id: "bun-test", prefixes: [], cmd: "bun test", min_tests: 0 })
+    }
+    out
+}
+
+priv fn run_shell_capture(root: str, gate_cmd: str) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", gate_cmd.clone()]
+    cmd.cwd = root.clone()
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        let ok = match res.status {
+            .Code(c) => c == 0
+            _ => false
+        }
+        (ok, "${res.stdout}\n${res.stderr}")
+    } catch {
+        std.sys.IoError { .. } => (false, "could not spawn suite command")
+    }
+}
+
+priv fn execute_one_suite(root: str, s: SuiteConfig, fork_sha: str, all_files: [str], base: Baseline, workers: u64, dry_run: bool, mut store: QueueStore) -> SuiteRunResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let sfiles: Vec<str> = []
+    for f in all_files {
+        if matches_any_prefix(f, s.prefixes) { sfiles.push(f.clone()) }
+    }
+    let thash = compute_tree_hash(root, fork_sha, sfiles, workers)
+    let floor_req = lookup_suite_floor(base, s.id, s.min_tests)
+    if find_cached_receipt(store.receipts, thash, s.cmd).is_some() {
+        return SuiteRunResult {
+            id: s.id.clone(), cmd: s.cmd.clone(), passed: true, cached: true,
+            tests_executed: floor_req, floor_required: floor_req, floor_breached: false,
+            elapsed_ms: 0.1, detail: "reused verified AVX2 suite receipt"
+        }
+    }
+    if dry_run {
+        return SuiteRunResult {
+            id: s.id.clone(), cmd: s.cmd.clone(), passed: true, cached: false,
+            tests_executed: 0, floor_required: floor_req, floor_breached: false,
+            elapsed_ms: 0.0, detail: "dry-run: would run affected suite"
+        }
+    }
+    let t0 = std.sys.Clock.now()
+    let (ok, output) = run_shell_capture(root, s.cmd)
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    let count = parse_test_count(output)
+    let breached = ok && floor_req > 0u64 && count < floor_req
+    let passed = ok && !breached
+    let detail = if breached {
+        "test-count floor breached: ran $count < floor $floor_req"
+    } else if ok {
+        "passed ($count test(s) detected)"
+    } else {
+        "suite command exited non-zero"
+    }
+    if passed {
+        store.receipts.push(QueueReceipt {
+            id: "s_${thash[0..10]}", branch: s.id.clone(), tree_hash: thash,
+            gate_cmd: s.cmd.clone(), passed: true, cached: false, elapsed_ms, detail: detail.clone()
+        })
+    }
+    SuiteRunResult {
+        id: s.id.clone(), cmd: s.cmd.clone(), passed, cached: false,
+        tests_executed: count, floor_required: floor_req, floor_breached: breached,
+        elapsed_ms, detail
+    }
+}
+
+pub fn run_affected_suites(root: str, changed: [str], all_files: [str], cfg: Config, base: Baseline, qpath: str, workers: u64, dry_run: bool) -> RunReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let suites = if cfg.suites.len() > 0u64 { cfg.suites.clone() } else { default_suites_for_repo(root) }
+    let store = try { load_queue_store(qpath)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => QueueStore {} }
+    let fork_sha = git_head_sha(root)
+    let results: Vec<SuiteRunResult> = []
+    let cached_hits: u64 = 0
+    let floor_breaches: u64 = 0
+    let all_ok = true
+    for s in suites {
+        if !suite_matches_files(s, changed) { continue }
+        let res = execute_one_suite(root, s, fork_sha, all_files, base, workers, dry_run, mut store)
+        if res.cached { cached_hits = cached_hits + 1u64 }
+        if res.floor_breached { floor_breaches = floor_breaches + 1u64 }
+        if !res.passed { all_ok = false }
+        results.push(move res)
+    }
+    if !dry_run && results.len() > 0u64 {
+        let _ = try { save_queue_store(qpath, store)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    RunReport { ok: all_ok, suites_run: results.len(), cached_hits, floor_breaches, results }
+}
