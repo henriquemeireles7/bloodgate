@@ -179,7 +179,7 @@ bloodgate ci latest-green .          # newest green first-parent commit: what to
 
 `land` runs the gate *before* taking the slot, so many agents pre-flight in parallel. Inside the slot it refetches; when main moved it rebases and re-gates, and unaffected steps come back from receipts. A lost push race goes round again (`--tries N`, then exit 4). Every attempt is one line in `<git-common-dir>/bloodgate/lands.jsonl`; CI verdicts go to `ci.jsonl` next to it.
 
-On bloodgate itself, a cold `bloodgate gate .` (check, 27 tests, bandage, both builds, self-check) takes about 30 s of wall time on 8 cores; the same tree again takes about 30 ms.
+On bloodgate itself, a cold `bloodgate gate .` (check, 30 tests, bandage, both builds, self-check) takes about 30 s of wall time on 8 cores; the same tree again takes about 30 ms.
 
 ## Merge Queue & Affected Suites
 
@@ -217,7 +217,7 @@ bloodgate's own [workflow](.github/workflows/ci.yml) is just a build and `bloodg
 
 ## Good to know
 
-`bloodgate` is v0.2 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
+`bloodgate` is v0.3 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
 
 - **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already run in Rust/Go/TS for deep AST and type checks. `bloodgate` handles fast repo-wide anti-slop, anti-cheat, hygiene, ratchets, worktree pooling, and serialized merge-queue gating alongside them.
 - **Literal matching for custom rules.** Custom rules use fast SIMD literal/substring matching (`any_of`, `unless`, `case_insensitive`) rather than backtracking regexes.
