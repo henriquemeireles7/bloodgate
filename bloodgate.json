@@ -1,0 +1,16 @@
+{
+  "steps": [
+    { "id": "blood-check", "cmd": "blood check", "inputs": ["src/", "package.blood"], "timeout_s": 300 },
+    { "id": "blood-test", "cmd": "blood test", "inputs": ["src/", "package.blood"], "timeout_s": 900, "min_tests": 20 },
+    { "id": "bandage", "cmd": "bandage . && bandage complexity .", "timeout_s": 300 },
+    { "id": "build", "cmd": "blood build -o build/bloodgate-next", "inputs": ["src/", "package.blood"], "outputs": ["build/bloodgate-next"], "timeout_s": 900 },
+    {
+      "id": "self-check",
+      "cmd": "./build/bloodgate-next check . --strict && ./build/bloodgate-next doctor . && ./build/bloodgate-next setup-agent --json >/dev/null",
+      "after": ["build"],
+      "timeout_s": 120
+    }
+  ],
+  "land_remote": "origin",
+  "land_branch": "main"
+}
