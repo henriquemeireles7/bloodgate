@@ -164,7 +164,7 @@ Declare the steps that must pass before code reaches main once, in `bloodgate.js
 ```
 
 - **`inputs`** are git paths. A step that passed on the same git object ids of its inputs (`git ls-tree HEAD -- inputs`, or the whole tree when empty) is not run again. The receipt lives in the git common dir, so every worktree of a clone shares it. A dirty tree never reads or writes receipts.
-- **`after`** orders steps; independent steps run in parallel (`--workers N`, default 4). A failed step blocks the steps after it.
+- **`after`** orders steps; independent steps run in parallel (`--workers N`, default 4). A failed step blocks the steps after it. Chain steps that share one tool's cache or lock (bloodgate chains `blood check`, `blood test` and `blood build`, which share Blood's build cache).
 - **`min_tests`** refuses a pass when the suite shrank below the floor; **`outputs`** must exist after a pass.
 
 ```sh
