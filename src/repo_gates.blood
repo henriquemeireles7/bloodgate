@@ -134,18 +134,57 @@ priv fn scan_line_missing_paths(file: str, line_no: u64, line: [u8], prefixes: [
     }
 }
 
+// Only lines holding `<prefix>/` can name a repo path, so only those are scanned.
 pub fn scan_bytes_missing_paths(file: str, data: [u8], prefixes: [str], known: Set<str>, mut out: Vec<Finding>) {
     let n = data.len()
     if n == 0u64 || looks_binary(data) { return }
-    let exotic = has_exotic_line_breaks(data)
+    let needles: Vec<str> = ["$p/" for p in prefixes]
+    let starts: Set<u64> = Set.new()
+    if !lines_with_any(data, needles, mut starts) { return }
+    if has_exotic_line_breaks(data) { scan_all_lines_missing_paths(file, data, prefixes, known, mut out); return }
+    let sorted: Vec<u64> = [x for x in starts.items_view()]
+    sorted.sort()
+    let line_no = 1u64
+    let at = 0u64
+    for ls in sorted {
+        line_no = line_no + std.bytes.count_byte(data[at..ls], 10u8)
+        at = ls
+        scan_line_missing_paths(file, line_no, data[ls..std.bytes.find_byte(data, ls, n, 10u8)], prefixes, known, mut out)
+    }
+}
+
+priv fn scan_all_lines_missing_paths(file: str, data: [u8], prefixes: [str], known: Set<str>, mut out: Vec<Finding>) {
+    let n = data.len()
     let pos: u64 = 0
     let line_no: u64 = 0
     while pos < n {
-        let (end, next_pos) = next_line_fast(data, pos, exotic)
+        let (end, next_pos) = next_line_fast(data, pos, true)
         line_no = line_no + 1u64
         scan_line_missing_paths(file, line_no, data[pos..end], prefixes, known, mut out)
         pos = next_pos
     }
+}
+
+// Records the start of every line holding one of `kws` in `starts`; true when any was found.
+// Scanners use it to visit only the lines that can match instead of every line.
+pub fn lines_with_any(hay: [u8], kws: [str], mut starts: Set<u64>) -> bool {
+    let n = hay.len()
+    let hit = false
+    for k in kws {
+        let kb: [u8] = k
+        let p = std.bytes.find(hay, 0u64, n, kb)
+        while p < n {
+            hit = true
+            let ls = match std.bytes.rfind_byte(hay[0..p], 10u8) {
+                .Some(nl) => nl + 1u64
+                .None => 0u64
+            }
+            starts.insert(ls)
+            let e = std.bytes.find_byte(hay, p, n, 10u8)
+            p = if e >= n { n } else { std.bytes.find(hay, e + 1u64, n, kb) }
+        }
+    }
+    hit
 }
 
 priv struct PathsChunk {
