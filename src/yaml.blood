@@ -1,0 +1,429 @@
+namespace bloodgate.yml
+
+// A small YAML reader for config files bloodgate imports: GitHub workflows, .pre-commit-config.yaml,
+// lefthook.yml, pnpm-workspace.yaml, and (because JSON is YAML flow syntax) package.json/tsconfig.
+// Supported: block maps and sequences, `- key: v` items, plain/quoted scalars, `|`/`>` block
+// scalars with `-`/`+` chomping, flow `[..]`/`{..}` spanning lines, and `#` comments.
+// Not supported: anchors/aliases (kept as plain text), tags, complex keys, multi-document streams.
+
+@derive(Eq, Show)
+pub enum Node {
+    Null
+    Str(str)
+    Seq(Vec<Node>)
+    Map(Vec<Entry>)
+}
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub key: str
+    pub val: Node
+}
+
+pub struct Line {
+    pub indent: u64
+    pub text: str
+    pub raw: str
+}
+
+pub struct Parser {
+    pub lines: Vec<Line>
+    pub i: u64 = 0
+}
+
+priv fn quote_can_open(b: [u8], i: u64) -> bool {
+    if i == 0u64 { return true }
+    let p = b[i - 1u64]
+    p == 32u8 || p == 9u8 || p == 91u8 || p == 123u8 || p == 44u8 || p == 58u8
+}
+
+priv fn is_comment_start(b: [u8], i: u64) -> bool {
+    b[i] == 35u8 && (i == 0u64 || b[i - 1u64] == 32u8 || b[i - 1u64] == 9u8)
+}
+
+pub fn strip_comment(s: str) -> str {
+    let b: [u8] = s
+    let q = 0u8
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if q == 0u8 {
+            if is_comment_start(b, i) { return std.text.trim_end(std.text.from_utf8_lossy(b[0..i])) }
+            if (c == 34u8 || c == 39u8) && quote_can_open(b, i) { q = c }
+        } else if q == 34u8 && c == 92u8 {
+            i = i + 1u64
+        } else if c == q {
+            if q == 39u8 && i + 1u64 < b.len() && b[i + 1u64] == 39u8 { i = i + 1u64 } else { q = 0u8 }
+        }
+        i = i + 1u64
+    }
+    std.text.trim_end(s)
+}
+
+priv fn leading_spaces(b: [u8]) -> u64 {
+    let n = 0u64
+    while n < b.len() && b[n] == 32u8 { n = n + 1u64 }
+    n
+}
+
+priv fn is_doc_marker(raw: str) -> bool {
+    raw == "---" || raw == "..." || raw.starts_with("%YAML") || raw.starts_with("--- ")
+}
+
+pub fn split_lines(src: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for line in std.text.split(src, "\n") {
+        let raw = if line.ends_with("\r") { std.text.trim_end(line) } else { line.clone() }
+        if is_doc_marker(raw) { continue }
+        let b: [u8] = raw
+        let ind = leading_spaces(b)
+        let text = strip_comment(std.text.from_utf8_lossy(b[ind..b.len()]))
+        out.push(Line { indent: ind, text, raw })
+    }
+    out
+}
+
+priv fn skip_blank(mut p: Parser) {
+    while p.i < p.lines.len() && p.lines[p.i].text.is_empty() { p.i = p.i + 1u64 }
+}
+
+priv fn at_indent(p: Parser, ind: u64) -> bool {
+    p.i < p.lines.len() && p.lines[p.i].indent == ind
+}
+
+pub fn is_seq_item(t: str) -> bool {
+    t == "-" || t.starts_with("- ")
+}
+
+priv fn skip_quoted(b: [u8], start: u64) -> u64 {
+    let q = b[start]
+    let i = start + 1u64
+    while i < b.len() {
+        if q == 34u8 && b[i] == 92u8 { i = i + 2u64; continue }
+        if b[i] == q { return i + 1u64 }
+        i = i + 1u64
+    }
+    b.len()
+}
+
+// Byte offset of the `:` that ends a block-map key, if `t` is a `key: value` line.
+pub fn map_colon(t: str) -> Option<u64> {
+    let b: [u8] = t
+    if b.len() == 0u64 || b[0] == 91u8 || b[0] == 123u8 { return .None }
+    let i = if b[0] == 34u8 || b[0] == 39u8 { skip_quoted(b, 0u64) } else { 0u64 }
+    while i < b.len() {
+        if b[i] == 58u8 && (i + 1u64 == b.len() || b[i + 1u64] == 32u8 || b[i + 1u64] == 9u8) { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn unescape_double(body: [u8]) -> str {
+    let out = std.text.Builder.new()
+    let i = 0u64
+    while i < body.len() {
+        let c = body[i]
+        if c != 92u8 || i + 1u64 >= body.len() {
+            out.push_utf8_lossy(body[i..(i + 1u64)])
+            i = i + 1u64
+            continue
+        }
+        let e = body[i + 1u64]
+        if e == 110u8 { out.push_str("\n") } else if e == 116u8 { out.push_str("\t") } else if e == 114u8 { out.push_str("\r") } else { out.push_utf8_lossy(body[(i + 1u64)..(i + 2u64)]) }
+        i = i + 2u64
+    }
+    out.finish()
+}
+
+pub fn scalar(text: str) -> Node {
+    let t = std.text.trim(text)
+    if t.is_empty() || t == "~" || t == "null" || t == "Null" || t == "NULL" { return .Null }
+    let b: [u8] = t
+    if b.len() >= 2u64 && b[0] == 34u8 && b[b.len() - 1u64] == 34u8 { return .Str(unescape_double(b[1..(b.len() - 1u64)])) }
+    if b.len() >= 2u64 && b[0] == 39u8 && b[b.len() - 1u64] == 39u8 {
+        return .Str(std.text.replace(std.text.from_utf8_lossy(b[1..(b.len() - 1u64)]), "''", "'"))
+    }
+    .Str(t)
+}
+
+priv fn skip_ws(b: [u8], mut pos: u64) {
+    while pos < b.len() && (b[pos] == 32u8 || b[pos] == 9u8 || b[pos] == 10u8 || b[pos] == 13u8) { pos = pos + 1u64 }
+}
+
+priv fn is_flow_stop(c: u8, is_key: bool) -> bool {
+    c == 44u8 || c == 93u8 || c == 125u8 || (is_key && c == 58u8)
+}
+
+priv fn flow_scalar(b: [u8], mut pos: u64, is_key: bool) -> Node {
+    let start = pos
+    if pos < b.len() && (b[pos] == 34u8 || b[pos] == 39u8) {
+        pos = skip_quoted(b, pos)
+    } else {
+        while pos < b.len() && !is_flow_stop(b[pos], is_key) { pos = pos + 1u64 }
+    }
+    scalar(std.text.from_utf8_lossy(b[start..pos]))
+}
+
+priv fn flow_seq(b: [u8], mut pos: u64) -> Node {
+    let items: Vec<Node> = []
+    pos = pos + 1u64
+    while pos < b.len() {
+        skip_ws(b, mut pos)
+        if pos >= b.len() { break }
+        if b[pos] == 93u8 { pos = pos + 1u64; break }
+        let before = pos
+        items.push(flow_value(b, mut pos))
+        skip_ws(b, mut pos)
+        if pos < b.len() && b[pos] == 44u8 { pos = pos + 1u64 } else if pos == before { pos = pos + 1u64 }
+    }
+    .Seq(items)
+}
+
+priv fn flow_map(b: [u8], mut pos: u64) -> Node {
+    let entries: Vec<Entry> = []
+    pos = pos + 1u64
+    while pos < b.len() {
+        skip_ws(b, mut pos)
+        if pos >= b.len() { break }
+        if b[pos] == 125u8 { pos = pos + 1u64; break }
+        let before = pos
+        let key = flow_scalar(b, mut pos, true).str_val()
+        skip_ws(b, mut pos)
+        let val = if pos < b.len() && b[pos] == 58u8 {
+            pos = pos + 1u64
+            skip_ws(b, mut pos)
+            flow_value(b, mut pos)
+        } else { Node.Null }
+        entries.push(Entry { key, val })
+        skip_ws(b, mut pos)
+        if pos < b.len() && b[pos] == 44u8 { pos = pos + 1u64 } else if pos == before { pos = pos + 1u64 }
+    }
+    .Map(entries)
+}
+
+priv fn flow_value(b: [u8], mut pos: u64) -> Node {
+    skip_ws(b, mut pos)
+    if pos >= b.len() { return .Null }
+    if b[pos] == 91u8 { return flow_seq(b, mut pos) }
+    if b[pos] == 123u8 { return flow_map(b, mut pos) }
+    flow_scalar(b, mut pos, false)
+}
+
+pub fn flow(text: str) -> Node {
+    let b: [u8] = text
+    let pos = 0u64
+    flow_value(b, mut pos)
+}
+
+priv fn bracket_depth(t: str) -> i64 {
+    let b: [u8] = t
+    let d = 0i64
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 || c == 39u8 { i = skip_quoted(b, i); continue }
+        if c == 91u8 || c == 123u8 { d = d + 1i64 }
+        if c == 93u8 || c == 125u8 { d = d - 1i64 }
+        i = i + 1u64
+    }
+    d
+}
+
+priv fn parse_flow_lines(mut p: Parser, first: str) -> Node {
+    let acc = first.clone()
+    let depth = bracket_depth(first)
+    p.i = p.i + 1u64
+    while depth > 0i64 && p.i < p.lines.len() {
+        let t = p.lines[p.i].text.clone()
+        depth = depth + bracket_depth(t)
+        acc = "$acc $t"
+        p.i = p.i + 1u64
+    }
+    flow(acc)
+}
+
+pub fn is_block_header(t: str) -> bool {
+    let b: [u8] = t
+    if b.len() == 0u64 || (b[0] != 124u8 && b[0] != 62u8) { return false }
+    for k in 1u64..b.len() {
+        let c = b[k]
+        if c != 45u8 && c != 43u8 && !std.text.is_ascii_digit(c) { return false }
+    }
+    true
+}
+
+priv fn fold_lines(body: [str]) -> str {
+    let out = std.text.Builder.new()
+    let prev_text = false
+    for l in body {
+        if l.is_empty() { out.push_str("\n"); prev_text = false; continue }
+        if prev_text { out.push_str(" ") }
+        out.push_str(l)
+        prev_text = true
+    }
+    out.finish()
+}
+
+priv fn collect_block_body(mut p: Parser, ind: u64) -> Vec<str> {
+    let raws: Vec<str> = []
+    while p.i < p.lines.len() {
+        let l = p.lines[p.i]
+        let blank = std.text.trim(l.raw).is_empty()
+        if !blank && l.indent <= ind { break }
+        raws.push(l.raw.clone())
+        p.i = p.i + 1u64
+    }
+    let block_ind = 0u64
+    for r in raws {
+        if !std.text.trim(r).is_empty() { block_ind = leading_spaces(r); break }
+    }
+    let body: Vec<str> = []
+    for r in raws {
+        let b: [u8] = r
+        body.push(if b.len() >= block_ind { std.text.from_utf8_lossy(b[block_ind..b.len()]) } else { "" })
+    }
+    while body.len() > 0u64 && std.text.trim(body[body.len() - 1u64]).is_empty() { let _ = body.pop() ?? "" }
+    body
+}
+
+priv fn parse_block_scalar(mut p: Parser, header: str, ind: u64) -> Node {
+    p.i = p.i + 1u64
+    let body = collect_block_body(mut p, ind)
+    let text = if header.starts_with(">") { fold_lines(body) } else { std.text.join(body, "\n") }
+    if header.contains("-") || text.is_empty() { return .Str(text) }
+    .Str("$text\n")
+}
+
+priv fn parse_value_text(mut p: Parser, rest: str, ind: u64) -> Node {
+    if is_block_header(rest) { return parse_block_scalar(mut p, rest, ind) }
+    if rest.starts_with("[") || rest.starts_with("{") { return parse_flow_lines(mut p, rest) }
+    p.i = p.i + 1u64
+    scalar(rest)
+}
+
+priv fn parse_child(mut p: Parser, ind: u64, allow_same_seq: bool) -> Node {
+    skip_blank(mut p)
+    if p.i >= p.lines.len() { return .Null }
+    let l = p.lines[p.i]
+    if l.indent > ind { return parse_block(mut p, l.indent) }
+    if allow_same_seq && l.indent == ind && is_seq_item(l.text) { return parse_seq(mut p, ind) }
+    .Null
+}
+
+priv fn parse_seq_item(mut p: Parser, ind: u64) -> Node {
+    let t = p.lines[p.i].text.clone()
+    let b: [u8] = t
+    let rest = std.text.trim(std.text.from_utf8_lossy(b[1..b.len()]))
+    if rest.is_empty() {
+        p.i = p.i + 1u64
+        return parse_child(mut p, ind, false)
+    }
+    let off = ind + t.len() - rest.len()
+    if is_seq_item(rest) || map_colon(rest).is_some() {
+        p.lines[p.i].indent = off
+        p.lines[p.i].text = rest.clone()
+        return parse_block(mut p, off)
+    }
+    parse_value_text(mut p, rest, ind)
+}
+
+priv fn parse_seq(mut p: Parser, ind: u64) -> Node {
+    let items: Vec<Node> = []
+    loop {
+        skip_blank(mut p)
+        if !at_indent(p, ind) || !is_seq_item(p.lines[p.i].text) { break }
+        items.push(parse_seq_item(mut p, ind))
+    }
+    .Seq(items)
+}
+
+priv fn parse_map(mut p: Parser, ind: u64) -> Node {
+    let entries: Vec<Entry> = []
+    loop {
+        skip_blank(mut p)
+        if !at_indent(p, ind) { break }
+        let t = p.lines[p.i].text.clone()
+        let .Some(c) = map_colon(t) else { break }
+        let b: [u8] = t
+        let key = scalar(std.text.from_utf8_lossy(b[0..c])).str_val()
+        let rest = std.text.trim(std.text.from_utf8_lossy(b[(c + 1u64)..b.len()]))
+        let val = if rest.is_empty() {
+            p.i = p.i + 1u64
+            parse_child(mut p, ind, true)
+        } else { parse_value_text(mut p, rest, ind) }
+        entries.push(Entry { key, val })
+    }
+    .Map(entries)
+}
+
+priv fn parse_block(mut p: Parser, ind: u64) -> Node {
+    skip_blank(mut p)
+    if p.i >= p.lines.len() { return .Null }
+    let t = p.lines[p.i].text.clone()
+    if is_seq_item(t) { return parse_seq(mut p, ind) }
+    if map_colon(t).is_some() { return parse_map(mut p, ind) }
+    parse_value_text(mut p, t, ind)
+}
+
+pub fn parse(src: str) -> Node {
+    let p = Parser { lines: split_lines(src) }
+    skip_blank(mut p)
+    if p.i >= p.lines.len() { return .Null }
+    let ind = p.lines[p.i].indent
+    parse_block(mut p, ind)
+}
+
+pub fn Node.get(n: Node, key: str) -> Node {
+    if n is .Map(es) {
+        for e in es {
+            if e.key == key { return e.val.clone() }
+        }
+    }
+    .Null
+}
+
+pub fn Node.has(n: Node, key: str) -> bool {
+    if n is .Map(es) {
+        for e in es {
+            if e.key == key { return true }
+        }
+    }
+    false
+}
+
+pub fn Node.str_val(n: Node) -> str {
+    if n is .Str(s) { s.clone() } else { "" }
+}
+
+pub fn Node.str_or(n: Node, fallback: str) -> str {
+    if n is .Str(s) { s.clone() } else { fallback.clone() }
+}
+
+pub fn Node.is_null(n: Node) -> bool {
+    n == Node.Null
+}
+
+pub fn Node.items(n: Node) -> Vec<Node> {
+    match n {
+        .Seq(xs) => xs.clone()
+        .Null => []
+        _ => [n.clone()]
+    }
+}
+
+pub fn Node.entries(n: Node) -> Vec<Entry> {
+    if n is .Map(es) { es.clone() } else { [] }
+}
+
+pub fn Node.str_list(n: Node) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in n.items() {
+        if it is .Str(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+pub fn Node.is_true(n: Node) -> bool {
+    let s = n.str_val()
+    s == "true" || s == "True" || s == "yes" || s == "on"
+}

@@ -1,0 +1,142 @@
+namespace bloodgate
+
+// Process helpers shared by hooks, tasks, lint, act and train: run a shell script or argv with an
+// optional full environment, a timeout and a log file, and run many jobs on a bounded worker pool.
+
+pub struct PxJob {
+    pub id: str = ""
+    pub cwd: str = "."
+    pub script: str = ""
+    pub env: Option<Vec<str>> = .None
+    pub timeout_ms: u64 = 0
+    pub log_path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PxResult {
+    pub id: str = ""
+    pub ok: bool = false
+    pub code: u64 = 0
+    pub out: str = ""
+    pub err: str = ""
+    pub ms: u64 = 0
+    pub timed_out: bool = false
+    pub spawned: bool = true
+}
+
+// The current environment with `K=V` overrides applied (later entries win).
+pub fn px_env_with(extra: [str]) -> Vec<str> needs { std.sys.Env } {
+    let keys: Set<str> = Set.new()
+    for e in extra { keys.insert(px_env_key(e)) }
+    let out: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        if !keys.contains(kv.0) { out.push("${kv.0}=${kv.1}") }
+    }
+    for e in extra { out.push(e.clone()) }
+    out
+}
+
+pub fn px_env_key(entry: str) -> str {
+    let b: [u8] = entry
+    let eq = std.bytes.find_byte(b, 0u64, b.len(), 61u8)
+    std.text.from_utf8_lossy(b[0..eq])
+}
+
+priv fn px_exit_code(st: std.sys.Exit) -> u64 {
+    match st {
+        .Code(c) => c.to_u64()
+        .Signal(n) => 128u64 + n.to_u64()
+        _ => 255u64
+    }
+}
+
+priv fn px_exec(cmd: std.sys.Command, id: str, timeout_ms: u64) -> PxResult needs { std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        let code = px_exit_code(res.status)
+        PxResult { id: id.clone(), ok: code == 0u64 && !res.timed_out, code, out: res.stdout.clone(), err: res.stderr.clone(), ms: res.elapsed_ms, timed_out: res.timed_out }
+    } catch {
+        std.sys.IoError { .. } => {
+            let ms = (std.sys.Clock.now() - t0) / 1000000u64
+            let late = timeout_ms > 0u64 && ms + 5u64 >= timeout_ms
+            let msg = if late { "timed out after ${timeout_ms} ms" } else { "could not start the command" }
+            PxResult { id: id.clone(), ok: false, code: 124u64, err: msg, ms, timed_out: late, spawned: late }
+        }
+    }
+}
+
+pub fn px_run(job: PxJob) -> PxResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", job.script.clone()]
+    cmd.cwd = job.cwd.clone()
+    cmd.env = job.env.clone()
+    if job.timeout_ms > 0u64 { std.sys.timeout(mut cmd, job.timeout_ms * 1000000u64) }
+    let r = px_exec(cmd, job.id, job.timeout_ms)
+    if !job.log_path.is_empty() {
+        try { std.sys.write_text(job.log_path, "${r.out}${r.err}")? } catch { std.sys.IoError { .. } => () }
+    }
+    r
+}
+
+pub fn px_argv(cwd: str, program: str, move args: Vec<str>) -> PxResult needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.cwd = cwd.clone()
+    px_exec(cmd, program, 0u64)
+}
+
+pub fn px_git(cwd: str, move args: Vec<str>) -> PxResult needs { std.sys.Process, std.sys.Clock } {
+    px_argv(cwd, "git", move args)
+}
+
+pub fn px_git_out(cwd: str, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } {
+    let r = px_git(cwd, move args)
+    if r.ok { std.text.trim(r.out) } else { "" }
+}
+
+pub fn px_nonempty_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.lines(text) {
+        let t = std.text.trim(l)
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn px_worker(jobs: [PxJob], next_idx: std.sync.Atomic<u64>) -> Vec<(u64, PxResult)> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let out: Vec<(u64, PxResult)> = []
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= jobs.len() { break }
+        out.push((i, px_run(jobs[i])))
+    }
+    out
+}
+
+// Runs every job with at most `width` at once; results keep the input order.
+pub fn px_run_all(jobs: [PxJob], width: u64) -> Vec<PxResult> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let results: Vec<PxResult> = [PxResult {} for _j in jobs]
+    if width <= 1u64 || jobs.len() <= 1u64 {
+        for i in 0u64..jobs.len() { results[i] = px_run(jobs[i]) }
+        return results
+    }
+    let w = if width > jobs.len() { jobs.len() } else { width }
+    let next_idx = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<(u64, PxResult)>, std.tasks.NoError>> = []
+        for _wi in 0u64..w { tasks.push(fork { px_worker(jobs, next_idx) }) }
+        for t in move tasks {
+            for pair in move std.tasks.Task.join_ok(move t) { results[pair.0] = pair.1.clone() }
+        }
+    }
+    results
+}
+
+pub fn px_tail(text: str, max_lines: u64) -> str {
+    let ls = std.text.lines(text)
+    if ls.len() <= max_lines { return text.clone() }
+    let keep: Vec<str> = []
+    for i in (ls.len() - max_lines)..ls.len() { keep.push(ls[i].clone()) }
+    std.text.join(keep, "\n")
+}

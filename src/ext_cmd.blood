@@ -1,0 +1,81 @@
+namespace bloodgate
+
+// Entry point for the parity commands. They parse their own flags (ext_args.blood), so the core
+// CLI only needs one route: `CommandKind.Ext`.
+
+pub fn is_ext_command(args: [str]) -> bool {
+    if args.len() == 0u64 { return false }
+    let a = args[0]
+    let b = if args.len() > 1u64 { args[1].clone() } else { "" }
+    if a == "hooks" { return b == "run" || b == "list" }
+    if a == "queue" { return b == "approve" || b == "train" }
+    if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" }
+    a == "graph" || a == "affected" || a == "task" || a == "secrets" || a == "lint" || a == "act" || a == "train"
+}
+
+priv fn ext_bool_flags() -> Vec<str> {
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict"]
+}
+
+priv fn ext_sub_start(first: str) -> u64 {
+    if first == "hooks" || first == "queue" || first == "wt" || first == "task" { 2u64 } else { 1u64 }
+}
+
+pub fn ext_root(a: ExtArgs) -> str needs { std.sys.Process, std.sys.Clock } {
+    let given = a.get("root")
+    let start = if given.is_empty() { "." } else { given }
+    let top = px_git_out(start, ["rev-parse", "--show-toplevel"])
+    if top.is_empty() { start } else { top }
+}
+
+pub fn ext_emit(a: ExtArgs, json: str, text: str) needs { std.sys.Stdio } {
+    write_stdout(if a.is_json() { "$json\n" } else { text.clone() })
+}
+
+priv fn cmd_hooks_run(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let files = a.all("file")
+    for w in a.words {
+        if w != a.words[0] { files.push(w.clone()) }
+    }
+    let opts = HkOpts {
+        hook: a.word(0u64, "pre-commit"), all_files: a.has("all-files"), files,
+        no_fix: a.has("no-fix"), no_stash: a.has("no-stash"), width: a.num("jobs", std.tasks.Tasks.width())
+    }
+    let rep = hk_run(root, opts, ext)
+    ext_emit(a, std.json.encode(rep), hk_format_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_hooks_list(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let plan = hk_load_plan(root, a.word(0u64, "pre-commit"), ext)
+    let out = std.text.Builder.new()
+    for j in plan.jobs {
+        let what = if !j.builtin.is_empty() { "built-in ${j.builtin}" } else { j.run.clone() }
+        let skip = if j.skip.is_empty() { "" } else { "  [skip: ${j.skip}]" }
+        out.push_line("${j.source}: ${j.id} -> $what$skip")
+    }
+    ext_emit(a, std.json.encode(plan.jobs), out.finish())
+    0u8
+}
+
+pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let first = args[0]
+    let sub = if args.len() > 1u64 { args[1].clone() } else { "" }
+    let a = parse_ext_args(args, ext_sub_start(first), ext_bool_flags())
+    if !a.error.is_empty() {
+        emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `bloodgate --help` to see valid commands and flags.")
+        return 2u8
+    }
+    let root = ext_root(a)
+    let ext = match load_ext_config(root) {
+        .Ok(c) => c
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), "invalid_config", msg, "Fix bloodgate.json (see README: parity sections).")
+            return 2u8
+        }
+    }
+    if first == "hooks" && sub == "run" { return cmd_hooks_run(a, root, ext) }
+    if first == "hooks" { return cmd_hooks_list(a, root, ext) }
+    emit_cli_error(ext_format(a), "unknown command '$first $sub'", "This command is not available.", "Run `bloodgate --help`.")
+    2u8
+}

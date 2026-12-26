@@ -1,0 +1,112 @@
+namespace bloodgate
+
+// Config for the parity commands. It lives in the same bloodgate.json as `Config`; JSON decoding
+// ignores keys a struct does not declare, so each side reads only its own sections.
+
+@derive(std.Json, Eq, Show)
+pub struct HookJobCfg {
+    pub id: str = ""
+    pub hook: str = "pre-commit"
+    pub run: str = ""
+    pub glob: Vec<str> = []
+    pub exclude: Vec<str> = []
+    pub pass_files: bool = false
+    pub fix: bool = false
+    pub timeout_ms: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskCfg {
+    pub id: str = ""
+    pub cmd: str = ""
+    pub dir: str = "."
+    pub inputs: Vec<str> = []
+    pub outputs: Vec<str> = []
+    pub depends_on: Vec<str> = []
+    pub env: Vec<str> = []
+    pub cache: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StructuralRuleCfg {
+    pub id: str = ""
+    pub severity: str = "error"
+    pub languages: Vec<str> = []
+    pub pattern: str = ""
+    pub patterns_any: Vec<str> = []
+    pub pattern_not: Vec<str> = []
+    pub pattern_regex: str = ""
+    pub paths: Vec<str> = []
+    pub message: str = ""
+    pub fix: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LintToolCfg {
+    pub id: str = ""
+    pub cmd: str = ""
+    pub fix_cmd: str = ""
+    pub glob: Vec<str> = []
+    pub parser: str = "gnu"
+    pub dir: str = "."
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BranchPolicyCfg {
+    pub branch: str = "*"
+    pub required: Vec<str> = []
+    pub min_tests: u64 = 0
+    pub test_cmd: str = ""
+    pub require_review_paths: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtConfig {
+    pub hook_jobs: Vec<HookJobCfg> = []
+    pub hooks_parallel: bool = true
+    pub hooks_restage: bool = true
+    pub hooks_gate: bool = true
+    pub tasks: Vec<TaskCfg> = []
+    pub structural_rules: Vec<StructuralRuleCfg> = []
+    pub semgrep_rule_files: Vec<str> = []
+    pub lint_tools: Vec<LintToolCfg> = []
+    pub lint_presets: bool = true
+    pub secrets_ignore_file: str = ".gitleaksignore"
+    pub queue_policies: Vec<BranchPolicyCfg> = []
+    pub wt_port_base: u64 = 20000
+    pub wt_port_span: u64 = 100
+    pub wt_copy_env: Vec<str> = [".env", ".env.local", ".env.development.local"]
+    pub wt_cow_paths: Vec<str> = []
+}
+
+pub fn ext_config_path(root: str) -> str {
+    std.path.join(root, "bloodgate.json")
+}
+
+// Missing file -> defaults. Malformed JSON -> Err with a one-line reason.
+pub fn load_ext_config(root: str) -> Result<ExtConfig, str> needs { std.sys.Fs } {
+    let path = ext_config_path(root)
+    if !(std.sys.Fs.exists(path) ?? false) { return .Ok(ExtConfig {}) }
+    try {
+        let raw = std.sys.Fs.read_text(path)?
+        Result.Ok(std.json.decode<ExtConfig>(raw)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Result.Err("could not read $path")
+        std.json.Bad { .. } => Result.Err("bloodgate.json is not valid for the parity sections (hook_jobs, tasks, structural_rules, lint_tools, queue_policies, wt_*)")
+    }
+}
+
+// POSIX single-quote quoting for paths spliced into `sh -c` scripts.
+pub fn sh_quote(s: str) -> str {
+    "'${std.text.replace(s, "'", "'\\''")}'"
+}
+
+pub fn sh_join(xs: [str]) -> str {
+    let parts: Vec<str> = [sh_quote(x) for x in xs]
+    std.text.join(parts, " ")
+}
+
+pub fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+

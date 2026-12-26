@@ -1,0 +1,167 @@
+namespace bloodgate.glob
+
+// Path globs: `*` (no `/`), `**` (any depth, `**/` may match zero dirs), `?`, `[abc]`, `[!a-z]`,
+// `{a,b}` alternation and `\` escapes. A pattern with no `/` matches the file's basename, so
+// `*.ts` means "any .ts file", like .gitignore and lefthook.
+
+priv fn find_close_brace(b: [u8], open: u64) -> u64 {
+    let depth = 0u64
+    for i in open..b.len() {
+        if b[i] == 123u8 { depth = depth + 1u64 }
+        if b[i] == 125u8 {
+            depth = depth - 1u64
+            if depth == 0u64 { return i }
+        }
+    }
+    b.len()
+}
+
+priv fn split_top_commas(b: [u8], from: u64, to: u64) -> Vec<str> {
+    let parts: Vec<str> = []
+    let depth = 0u64
+    let start = from
+    for i in from..to {
+        if b[i] == 123u8 { depth = depth + 1u64 }
+        if b[i] == 125u8 && depth > 0u64 { depth = depth - 1u64 }
+        if b[i] == 44u8 && depth == 0u64 {
+            parts.push(std.text.from_utf8_lossy(b[start..i]))
+            start = i + 1u64
+        }
+    }
+    parts.push(std.text.from_utf8_lossy(b[start..to]))
+    parts
+}
+
+// `src/{a,b}/*.{ts,tsx}` -> four plain patterns.
+pub fn expand_braces(pat: str) -> Vec<str> {
+    let b: [u8] = pat
+    let open = std.bytes.find_byte(b, 0u64, b.len(), 123u8)
+    if open >= b.len() { return [pat.clone()] }
+    let close = find_close_brace(b, open)
+    if close >= b.len() { return [pat.clone()] }
+    let head = std.text.from_utf8_lossy(b[0..open])
+    let tail = std.text.from_utf8_lossy(b[(close + 1u64)..b.len()])
+    let out: Vec<str> = []
+    for alt in split_top_commas(b, open + 1u64, close) {
+        for e in expand_braces("$head$alt$tail") { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn class_end(p: [u8], pi: u64) -> u64 {
+    let j = pi + 1u64
+    if j < p.len() && (p[j] == 33u8 || p[j] == 94u8) { j = j + 1u64 }
+    if j < p.len() && p[j] == 93u8 { j = j + 1u64 }
+    while j < p.len() && p[j] != 93u8 { j = j + 1u64 }
+    j
+}
+
+priv fn class_hit(p: [u8], pi: u64, end: u64, c: u8) -> bool {
+    let j = pi + 1u64
+    let neg = j < end && (p[j] == 33u8 || p[j] == 94u8)
+    if neg { j = j + 1u64 }
+    let hit = false
+    while j < end {
+        if j + 2u64 < end && p[j + 1u64] == 45u8 {
+            if c >= p[j] && c <= p[j + 2u64] { hit = true }
+            j = j + 3u64
+        } else {
+            if c == p[j] { hit = true }
+            j = j + 1u64
+        }
+    }
+    hit != neg
+}
+
+priv fn match_double_star(p: [u8], pi: u64, s: [u8], si: u64) -> bool {
+    let next = pi + 2u64
+    if next < p.len() && p[next] == 47u8 {
+        if match_from(p, next + 1u64, s, si) { return true }
+        for k in si..s.len() {
+            if s[k] == 47u8 && match_from(p, next + 1u64, s, k + 1u64) { return true }
+        }
+        return false
+    }
+    for k in si..(s.len() + 1u64) {
+        if match_from(p, next, s, k) { return true }
+    }
+    false
+}
+
+priv fn match_star(p: [u8], pi: u64, s: [u8], si: u64) -> bool {
+    for k in si..(s.len() + 1u64) {
+        if match_from(p, pi + 1u64, s, k) { return true }
+        if k < s.len() && s[k] == 47u8 { return false }
+    }
+    false
+}
+
+priv fn match_from(p: [u8], pi0: u64, s: [u8], si0: u64) -> bool {
+    let pi = pi0
+    let si = si0
+    while pi < p.len() {
+        let c = p[pi]
+        if c == 42u8 {
+            if pi + 1u64 < p.len() && p[pi + 1u64] == 42u8 { return match_double_star(p, pi, s, si) }
+            return match_star(p, pi, s, si)
+        }
+        if si >= s.len() { return false }
+        if c == 63u8 {
+            if s[si] == 47u8 { return false }
+        } else if c == 91u8 && class_end(p, pi) < p.len() {
+            let end = class_end(p, pi)
+            if !class_hit(p, pi, end, s[si]) { return false }
+            pi = end
+        } else {
+            let lit = if c == 92u8 && pi + 1u64 < p.len() { pi = pi + 1u64; p[pi] } else { c }
+            if lit != s[si] { return false }
+        }
+        pi = pi + 1u64
+        si = si + 1u64
+    }
+    si == s.len()
+}
+
+pub fn drop_bytes(s: str, k: u64) -> str {
+    let b: [u8] = s
+    if k >= b.len() { return "" }
+    std.text.from_utf8_lossy(b[k..b.len()])
+}
+
+priv fn basename_of(path: str) -> str {
+    let b: [u8] = path
+    match std.bytes.rfind_byte(b, 47u8) {
+        .Some(i) => std.text.from_utf8_lossy(b[(i + 1u64)..b.len()])
+        .None => path.clone()
+    }
+}
+
+priv fn match_plain(pat: str, path: str) -> bool {
+    let p = if pat.starts_with("./") { drop_bytes(pat, 2u64) } else { pat.clone() }
+    let target = if p.contains("/") { path.clone() } else { basename_of(path) }
+    let tb: [u8] = target
+    match_from(p, 0u64, tb, 0u64)
+}
+
+pub fn matches(pat: str, path: str) -> bool {
+    for e in expand_braces(pat) {
+        if match_plain(e, path) { return true }
+    }
+    false
+}
+
+// True when any pattern matches; an empty list matches everything. A leading `!` excludes.
+pub fn matches_list(pats: [str], path: str) -> bool {
+    let any_positive = false
+    let hit = false
+    for raw in pats {
+        if raw.starts_with("!") {
+            let neg = drop_bytes(raw, 1u64)
+            if matches(neg, path) { return false }
+            continue
+        }
+        any_positive = true
+        if !hit && matches(raw, path) { hit = true }
+    }
+    hit || !any_positive
+}

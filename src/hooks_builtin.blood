@@ -1,0 +1,111 @@
+namespace bloodgate
+
+// In-process stand-ins for the most used pre-commit-hooks ids, plus the bloodgate gate itself.
+
+priv fn hk_is_binary(b: [u8]) -> bool {
+    let n = if b.len() > 8000u64 { 8000u64 } else { b.len() }
+    std.bytes.find_byte(b, 0u64, n, 0u8) < n
+}
+
+pub fn hk_strip_trailing_ws(text: str) -> str {
+    let out = std.text.Builder.with_capacity(text.len())
+    let b: [u8] = text
+    let start = 0u64
+    while start < b.len() {
+        let nl = std.bytes.find_byte(b, start, b.len(), 10u8)
+        let end = nl
+        let cr = end > start && b[end - 1u64] == 13u8
+        if cr { end = end - 1u64 }
+        while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8) { end = end - 1u64 }
+        out.push_utf8_lossy(b[start..end])
+        if cr { out.push_str("\r") }
+        if nl < b.len() { out.push_str("\n") }
+        start = nl + 1u64
+    }
+    out.finish()
+}
+
+pub fn hk_fix_eof(text: str) -> str {
+    if text.is_empty() { return text.clone() }
+    let b: [u8] = text
+    let end = b.len()
+    while end > 0u64 && (b[end - 1u64] == 10u8 || b[end - 1u64] == 13u8) { end = end - 1u64 }
+    if end == 0u64 { return "" }
+    "${std.text.from_utf8_lossy(b[0..end])}\n"
+}
+
+priv fn hk_conflict_line(l: str) -> bool {
+    l.starts_with("<<<<<<< ") || l == "=======" || l.starts_with(">>>>>>> ")
+}
+
+priv fn hk_private_key_line(l: str) -> bool {
+    (l.contains("-----BEGIN ") && l.contains("PRIVATE KEY")) || l.starts_with("PuTTY-User-Key-File")
+}
+
+priv fn hk_check_lines(rel: str, text: str, id: str, mut msgs: Vec<str>) {
+    let n = 0u64
+    for l in std.text.lines(text) {
+        n = n + 1u64
+        if id == "check-merge-conflict" && hk_conflict_line(l) { msgs.push("$rel:$n: merge conflict marker") }
+        if id == "detect-private-key" && hk_private_key_line(l) { msgs.push("$rel:$n: private key") }
+    }
+}
+
+priv fn hk_max_kb(args: [str]) -> u64 {
+    for a in args {
+        if a.starts_with("--maxkb=") {
+            return try { std.num.parse_u64(glob.drop_bytes(a, 8u64))? } catch { std.Malformed { .. } | std.Overflow { .. } => 500u64 }
+        }
+    }
+    500u64
+}
+
+priv fn hk_fix_one(id: str, text: str) -> str {
+    if id == "trailing-whitespace" { hk_strip_trailing_ws(text) } else { hk_fix_eof(text) }
+}
+
+priv fn hk_builtin_file(root: str, id: str, args: [str], rel: str, mut msgs: Vec<str>) needs { std.sys.Fs } {
+    let full = std.path.join(root, rel)
+    let data = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => return }
+    if id == "check-added-large-files" {
+        let kb = hk_max_kb(args)
+        if data.len() > kb * 1024u64 { msgs.push("$rel: ${data.len() / 1024u64} KB exceeds $kb KB") }
+        return
+    }
+    if hk_is_binary(data) { return }
+    if id == "check-json" {
+        let bad = try { let _ = std.json.decode_value_bytes(data, 256u64)?; false } catch { std.json.Bad { .. } => true }
+        if bad { msgs.push("$rel: invalid JSON") }
+        return
+    }
+    let text = std.text.from_utf8_lossy(data)
+    if !hk_builtin_is_fixer(id) { hk_check_lines(rel, text, id, mut msgs); return }
+    let fixed = hk_fix_one(id, text)
+    if fixed != text {
+        try { std.sys.write_text(full, fixed)? } catch { std.sys.IoError { .. } => msgs.push("$rel: could not write fix") }
+    }
+}
+
+pub fn hk_run_builtin(root: str, j: HkJob, files: [str]) -> PxResult needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let msgs: Vec<str> = []
+    for f in files { hk_builtin_file(root, j.builtin, j.args, f, mut msgs) }
+    let ms = (std.sys.Clock.now() - t0) / 1000000u64
+    PxResult { id: j.id.clone(), ok: msgs.len() == 0u64, code: if msgs.len() == 0u64 { 0u64 } else { 1u64 }, out: std.text.join(msgs, "\n"), ms }
+}
+
+// Runs `bloodgate check` in-process on the staged snapshot (or the whole tree for --all-files).
+pub fn hk_run_gate(root: str, all_files: bool, files: [str]) -> PxResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let p = ParsedArgs { cmd: .Check, root: root.clone(), staged: !all_files && files.len() == 0u64 }
+    let fail = PxResult { id: "bloodgate-check", ok: false, code: 2u64 }
+    let .Some(cfg) = resolve_config_or_emit(p) else { fail.out = "bloodgate.json could not be read"; return fail }
+    let base_path = std.path.join(root, ".bloodgate-baseline.json")
+    let .Ok(baseline) = load_baseline_or_emit(p, base_path) else { fail.out = "baseline could not be read"; return fail }
+    let rep = try { run_check_report(p, cfg, baseline)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { fail.out = "could not read staged files"; return fail }
+    }
+    let ms = (std.sys.Clock.now() - t0) / 1000000u64
+    let out = if rep.ok && rep.findings.len() == 0u64 { "" } else { format_text_report(rep) }
+    PxResult { id: "bloodgate-check", ok: rep.ok, code: if rep.ok { 0u64 } else { 1u64 }, out, ms }
+}

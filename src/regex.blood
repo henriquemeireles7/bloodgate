@@ -1,0 +1,444 @@
+namespace bloodgate.rx
+
+// A small, linear-time regular-expression engine for the patterns found in imported configs
+// (pre-commit `files:`/`exclude:`, structural-rule `pattern-regex`, lint filters). It compiles to a
+// tiny VM and runs a memoised backtracking search, so worst-case time is O(pattern * input).
+// Supported: literals, `.`, `[...]`/`[^...]` with ranges, `\d \w \s \D \W \S \b \B`, `^ $`, `|`,
+// groups `(...)`, `(?:...)`, `(?P<name>...)`, quantifiers `* + ? {n} {n,} {n,m}` (lazy forms accepted),
+// and inline flags `(?i)` and `(?x)`. Not supported: backreferences and lookaround (refused).
+
+@derive(Copy, Eq, Show)
+pub struct Inst {
+    pub op: u8
+    pub a: u64
+    pub b: u64
+}
+
+@derive(Eq, Show)
+pub enum Ast {
+    Empty
+    Byte(u8)
+    Any
+    Class(u64)
+    Bol
+    Eol
+    WordB
+    NotWordB
+    Cat(Vec<Ast>)
+    Alt(Vec<Ast>)
+    Rep(Vec<Ast>, u64, u64)
+}
+
+pub struct Regex {
+    pub insts: Vec<Inst> = []
+    pub classes: Vec<u64> = []
+    pub icase: bool = false
+    pub ok: bool = true
+    pub error: str = ""
+}
+
+pub struct RxParser {
+    pub src: str
+    pub pos: u64 = 0
+    pub classes: Vec<u64> = []
+    pub verbose: bool = false
+    pub icase: bool = false
+    pub error: str = ""
+}
+
+const OP_BYTE: u8 = 0u8
+const OP_ANY: u8 = 1u8
+const OP_CLASS: u8 = 2u8
+const OP_SPLIT: u8 = 3u8
+const OP_JMP: u8 = 4u8
+const OP_MATCH: u8 = 5u8
+const OP_BOL: u8 = 6u8
+const OP_EOL: u8 = 7u8
+const OP_WORDB: u8 = 8u8
+const OP_NOTWORDB: u8 = 9u8
+const UNBOUNDED: u64 = 18446744073709551615u64
+
+priv fn peek(p: RxParser) -> u8 {
+    let b: [u8] = p.src
+    if p.pos < b.len() { b[p.pos] } else { 0u8 }
+}
+
+priv fn peek_at(p: RxParser, k: u64) -> u8 {
+    let b: [u8] = p.src
+    if p.pos + k < b.len() { b[p.pos + k] } else { 0u8 }
+}
+
+priv fn at_end(p: RxParser) -> bool {
+    p.pos >= p.src.len()
+}
+
+priv fn skip_verbose(mut p: RxParser) {
+    if !p.verbose { return }
+    while !at_end(p) {
+        let c = peek(p)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { p.pos = p.pos + 1u64; continue }
+        if c != 35u8 { return }
+        while !at_end(p) && peek(p) != 10u8 { p.pos = p.pos + 1u64 }
+    }
+}
+
+priv fn new_class(mut p: RxParser) -> u64 {
+    let idx = p.classes.len() / 4u64
+    for _k in 0u64..4u64 { p.classes.push(0u64) }
+    idx
+}
+
+priv fn set_bit(mut p: RxParser, idx: u64, c: u8) {
+    let w = idx * 4u64 + c.to_u64() / 64u64
+    let bit = 1u64 << (c.to_u64() % 64u64)
+    p.classes[w] = p.classes[w] | bit
+}
+
+priv fn add_range(mut p: RxParser, idx: u64, lo: u8, hi: u8) {
+    if lo > hi { return }
+    let c = lo
+    loop {
+        set_bit(mut p, idx, c)
+        if c == hi { break }
+        c = c + 1u8
+    }
+}
+
+priv fn add_named(mut p: RxParser, idx: u64, name: u8) {
+    if name == 100u8 { add_range(mut p, idx, 48u8, 57u8); return }
+    if name == 115u8 {
+        set_bit(mut p, idx, 32u8)
+        add_range(mut p, idx, 9u8, 13u8)
+        return
+    }
+    add_range(mut p, idx, 48u8, 57u8)
+    add_range(mut p, idx, 65u8, 90u8)
+    add_range(mut p, idx, 97u8, 122u8)
+    set_bit(mut p, idx, 95u8)
+}
+
+priv fn negate_class(mut p: RxParser, idx: u64) {
+    for k in 0u64..4u64 { p.classes[idx * 4u64 + k] = p.classes[idx * 4u64 + k] ^ UNBOUNDED }
+}
+
+priv fn escape_byte(c: u8) -> u8 {
+    if c == 110u8 { return 10u8 }
+    if c == 116u8 { return 9u8 }
+    if c == 114u8 { return 13u8 }
+    c
+}
+
+priv fn is_named_class(c: u8) -> bool {
+    c == 100u8 || c == 119u8 || c == 115u8
+}
+
+priv fn named_class_ast(mut p: RxParser, c: u8) -> Ast {
+    let idx = new_class(mut p)
+    add_named(mut p, idx, std.text.ascii_lower(c))
+    if std.text.is_ascii_upper(c) { negate_class(mut p, idx) }
+    .Class(idx)
+}
+
+priv fn parse_escape(mut p: RxParser) -> Ast {
+    p.pos = p.pos + 1u64
+    let c = peek(p)
+    p.pos = p.pos + 1u64
+    if is_named_class(std.text.ascii_lower(c)) { return named_class_ast(mut p, c) }
+    if c == 98u8 { return .WordB }
+    if c == 66u8 { return .NotWordB }
+    if std.text.is_ascii_digit(c) && c != 48u8 { p.error = "backreferences are not supported"; return .Empty }
+    .Byte(escape_byte(c))
+}
+
+priv fn class_item(mut p: RxParser, idx: u64) {
+    let c = peek(p)
+    if c == 92u8 {
+        let e = peek_at(p, 1u64)
+        p.pos = p.pos + 2u64
+        if is_named_class(e) { add_named(mut p, idx, e); return }
+        set_bit(mut p, idx, escape_byte(e))
+        return
+    }
+    if peek_at(p, 1u64) == 45u8 && peek_at(p, 2u64) != 93u8 && peek_at(p, 2u64) != 0u8 {
+        add_range(mut p, idx, c, peek_at(p, 2u64))
+        p.pos = p.pos + 3u64
+        return
+    }
+    set_bit(mut p, idx, c)
+    p.pos = p.pos + 1u64
+}
+
+priv fn parse_class(mut p: RxParser) -> Ast {
+    p.pos = p.pos + 1u64
+    let neg = peek(p) == 94u8
+    if neg { p.pos = p.pos + 1u64 }
+    let idx = new_class(mut p)
+    if peek(p) == 93u8 { set_bit(mut p, idx, 93u8); p.pos = p.pos + 1u64 }
+    while !at_end(p) && peek(p) != 93u8 { class_item(mut p, idx) }
+    if at_end(p) { p.error = "unterminated character class" } else { p.pos = p.pos + 1u64 }
+    if neg { negate_class(mut p, idx) }
+    .Class(idx)
+}
+
+priv fn parse_group_flags(mut p: RxParser) -> bool {
+    let j = 2u64
+    while std.text.is_ascii_alpha(peek_at(p, j)) { j = j + 1u64 }
+    if j == 2u64 || peek_at(p, j) != 41u8 { return false }
+    for k in 2u64..j {
+        let f = peek_at(p, k)
+        if f == 105u8 { p.icase = true }
+        if f == 120u8 { p.verbose = true }
+    }
+    p.pos = p.pos + j + 1u64
+    true
+}
+
+priv fn parse_group(mut p: RxParser) -> Ast {
+    if peek_at(p, 1u64) == 63u8 {
+        if parse_group_flags(mut p) { return .Empty }
+        let k = peek_at(p, 2u64)
+        if k == 58u8 { p.pos = p.pos + 3u64 } else if k == 80u8 && peek_at(p, 3u64) == 60u8 {
+            while !at_end(p) && peek(p) != 62u8 { p.pos = p.pos + 1u64 }
+            p.pos = p.pos + 1u64
+        } else {
+            p.error = "lookaround and other (?...) groups are not supported"
+            return .Empty
+        }
+    } else {
+        p.pos = p.pos + 1u64
+    }
+    let inner = parse_alt(mut p)
+    if peek(p) != 41u8 { p.error = "missing )"; return inner }
+    p.pos = p.pos + 1u64
+    inner
+}
+
+priv fn parse_atom(mut p: RxParser) -> Ast {
+    let c = peek(p)
+    if c == 40u8 { return parse_group(mut p) }
+    if c == 91u8 { return parse_class(mut p) }
+    if c == 92u8 { return parse_escape(mut p) }
+    p.pos = p.pos + 1u64
+    if c == 46u8 { return .Any }
+    if c == 94u8 { return .Bol }
+    if c == 36u8 { return .Eol }
+    .Byte(c)
+}
+
+priv fn read_number(mut p: RxParser) -> Option<u64> {
+    let start = p.pos
+    let n = 0u64
+    while std.text.is_ascii_digit(peek(p)) {
+        n = n * 10u64 + (peek(p) - 48u8).to_u64()
+        p.pos = p.pos + 1u64
+    }
+    if p.pos == start { .None } else { .Some(n) }
+}
+
+priv fn parse_braces(mut p: RxParser) -> Option<(u64, u64)> {
+    let save = p.pos
+    p.pos = p.pos + 1u64
+    let .Some(lo) = read_number(mut p) else { p.pos = save; return .None }
+    let hi = lo
+    if peek(p) == 44u8 {
+        p.pos = p.pos + 1u64
+        hi = read_number(mut p) ?? UNBOUNDED
+    }
+    if peek(p) != 125u8 { p.pos = save; return .None }
+    p.pos = p.pos + 1u64
+    .Some((lo, hi))
+}
+
+priv fn parse_quant(mut p: RxParser, move atom: Ast) -> Ast {
+    skip_verbose(mut p)
+    let c = peek(p)
+    let range: Option<(u64, u64)> = if c == 42u8 { p.pos = p.pos + 1u64; .Some((0u64, UNBOUNDED)) }
+        else if c == 43u8 { p.pos = p.pos + 1u64; .Some((1u64, UNBOUNDED)) }
+        else if c == 63u8 { p.pos = p.pos + 1u64; .Some((0u64, 1u64)) }
+        else if c == 123u8 { parse_braces(mut p) }
+        else { .None }
+    let .Some((lo, hi)) = range else { return atom }
+    if peek(p) == 63u8 || peek(p) == 43u8 { p.pos = p.pos + 1u64 }
+    .Rep([atom], lo, hi)
+}
+
+priv fn parse_cat(mut p: RxParser) -> Ast {
+    let items: Vec<Ast> = []
+    loop {
+        skip_verbose(mut p)
+        if at_end(p) || peek(p) == 124u8 || peek(p) == 41u8 || !p.error.is_empty() { break }
+        let atom = parse_atom(mut p)
+        items.push(parse_quant(mut p, move atom))
+    }
+    if items.len() == 1u64 { return items[0].clone() }
+    .Cat(items)
+}
+
+priv fn parse_alt(mut p: RxParser) -> Ast {
+    let branches: Vec<Ast> = [parse_cat(mut p)]
+    while peek(p) == 124u8 && p.error.is_empty() {
+        p.pos = p.pos + 1u64
+        branches.push(parse_cat(mut p))
+    }
+    if branches.len() == 1u64 { return branches[0].clone() }
+    .Alt(branches)
+}
+
+priv fn emit_op(mut prog: Vec<Inst>, op: u8, a: u64) {
+    prog.push(Inst { op, a, b: 0u64 })
+}
+
+priv fn emit_alt(mut prog: Vec<Inst>, xs: [Ast]) {
+    let jumps: Vec<u64> = []
+    for k in 0u64..xs.len() {
+        if k + 1u64 == xs.len() { emit(mut prog, xs[k]); break }
+        let split_at = prog.len()
+        emit_op(mut prog, OP_SPLIT, split_at + 1u64)
+        emit(mut prog, xs[k])
+        jumps.push(prog.len())
+        emit_op(mut prog, OP_JMP, 0u64)
+        prog[split_at] = Inst { op: OP_SPLIT, a: split_at + 1u64, b: prog.len() }
+    }
+    let end = prog.len()
+    for j in jumps { prog[j] = Inst { op: OP_JMP, a: end, b: 0u64 } }
+}
+
+priv fn emit_rep(mut prog: Vec<Inst>, x: Ast, lo: u64, hi: u64) {
+    let lo_c = if lo > 256u64 { 256u64 } else { lo }
+    for _k in 0u64..lo_c { emit(mut prog, x) }
+    if hi == UNBOUNDED {
+        let loop_at = prog.len()
+        emit_op(mut prog, OP_SPLIT, loop_at + 1u64)
+        emit(mut prog, x)
+        emit_op(mut prog, OP_JMP, loop_at)
+        prog[loop_at] = Inst { op: OP_SPLIT, a: loop_at + 1u64, b: prog.len() }
+        return
+    }
+    let hi_c = if hi > 256u64 { 256u64 } else { hi }
+    let splits: Vec<u64> = []
+    for _k in lo_c..hi_c {
+        splits.push(prog.len())
+        emit_op(mut prog, OP_SPLIT, prog.len() + 1u64)
+        emit(mut prog, x)
+    }
+    let end = prog.len()
+    for s in splits { prog[s] = Inst { op: OP_SPLIT, a: s + 1u64, b: end } }
+}
+
+priv fn emit(mut prog: Vec<Inst>, a: Ast) {
+    match a {
+        .Empty => ()
+        .Byte(c) => emit_op(mut prog, OP_BYTE, c.to_u64())
+        .Any => emit_op(mut prog, OP_ANY, 0u64)
+        .Class(i) => emit_op(mut prog, OP_CLASS, i)
+        .Bol => emit_op(mut prog, OP_BOL, 0u64)
+        .Eol => emit_op(mut prog, OP_EOL, 0u64)
+        .WordB => emit_op(mut prog, OP_WORDB, 0u64)
+        .NotWordB => emit_op(mut prog, OP_NOTWORDB, 0u64)
+        .Cat(xs) => { for x in xs { emit(mut prog, x) } }
+        .Alt(xs) => emit_alt(mut prog, xs)
+        .Rep(xs, lo, hi) => emit_rep(mut prog, xs[0], lo, hi)
+    }
+}
+
+priv fn fold_case_classes(mut classes: Vec<u64>) {
+    let n = classes.len() / 4u64
+    for idx in 0u64..n {
+        for c in 65u64..91u64 {
+            let up = (classes[idx * 4u64 + 1u64] >> (c - 64u64)) & 1u64
+            let lo = (classes[idx * 4u64 + 1u64] >> (c + 32u64 - 64u64)) & 1u64
+            if up == 1u64 || lo == 1u64 {
+                classes[idx * 4u64 + 1u64] = classes[idx * 4u64 + 1u64] | (1u64 << (c - 64u64)) | (1u64 << (c + 32u64 - 64u64))
+            }
+        }
+    }
+}
+
+pub fn compile(pattern: str) -> Regex {
+    let p = RxParser { src: pattern.clone() }
+    let ast = parse_alt(mut p)
+    if p.error.is_empty() && !at_end(p) { p.error = "unbalanced )" }
+    let prog: Vec<Inst> = []
+    emit(mut prog, ast)
+    emit_op(mut prog, OP_MATCH, 0u64)
+    let classes = p.classes.clone()
+    if p.icase { fold_case_classes(mut classes) }
+    Regex { insts: prog, classes, icase: p.icase, ok: p.error.is_empty(), error: p.error.clone() }
+}
+
+priv fn is_word(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == 95u8
+}
+
+priv fn at_word_boundary(s: [u8], sp: u64) -> bool {
+    let before = sp > 0u64 && is_word(s[sp - 1u64])
+    let after = sp < s.len() && is_word(s[sp])
+    before != after
+}
+
+priv fn class_has(r: Regex, idx: u64, c: u8) -> bool {
+    ((r.classes[idx * 4u64 + c.to_u64() / 64u64] >> (c.to_u64() % 64u64)) & 1u64) == 1u64
+}
+
+priv fn byte_eq(r: Regex, want: u64, c: u8) -> bool {
+    if r.icase { return std.text.ascii_lower(want.to_u8()) == std.text.ascii_lower(c) }
+    want == c.to_u64()
+}
+
+// Returns the next pc for a byte-consuming op, or UNBOUNDED when it fails.
+priv fn step_consume(r: Regex, ins: Inst, pc: u64, s: [u8], sp: u64) -> u64 {
+    if sp >= s.len() { return UNBOUNDED }
+    let c = s[sp]
+    let ok = if ins.op == OP_BYTE { byte_eq(r, ins.a, c) } else if ins.op == OP_ANY { c != 10u8 } else { class_has(r, ins.a, c) }
+    if ok { pc + 1u64 } else { UNBOUNDED }
+}
+
+priv fn assert_ok(op: u8, s: [u8], sp: u64) -> bool {
+    if op == OP_BOL { return sp == 0u64 }
+    if op == OP_EOL { return sp == s.len() || (sp + 1u64 == s.len() && s[sp] == 10u8) }
+    if op == OP_WORDB { return at_word_boundary(s, sp) }
+    !at_word_boundary(s, sp)
+}
+
+priv fn run_from(r: Regex, s: [u8], start: u64, mut seen: Vec<u8>) -> bool {
+    let width = s.len() + 1u64
+    let pcs: Vec<u64> = [0u64]
+    let sps: Vec<u64> = [start]
+    while pcs.len() > 0u64 {
+        let pc = pcs.pop() ?? 0u64
+        let sp = sps.pop() ?? 0u64
+        let key = pc * width + sp
+        if seen[key] == 1u8 { continue }
+        seen[key] = 1u8
+        let ins = r.insts[pc]
+        if ins.op == OP_MATCH { return true }
+        if ins.op == OP_SPLIT {
+            pcs.push(ins.b)
+            sps.push(sp)
+            pcs.push(ins.a)
+            sps.push(sp)
+        } else if ins.op == OP_JMP {
+            pcs.push(ins.a)
+            sps.push(sp)
+        } else if ins.op >= OP_BOL {
+            if assert_ok(ins.op, s, sp) { pcs.push(pc + 1u64); sps.push(sp) }
+        } else {
+            let next = step_consume(r, ins, pc, s, sp)
+            if next != UNBOUNDED { pcs.push(next); sps.push(sp + 1u64) }
+        }
+    }
+    false
+}
+
+// Python `re.search` semantics: true when the pattern matches anywhere in `text`.
+pub fn Regex.search(r: Regex, text: str) -> bool {
+    if !r.ok { return false }
+    let s: [u8] = text
+    let seen = std.Vec.zeroed_u8(r.insts.len() * (s.len() + 1u64))
+    let anchored = r.insts.len() > 0u64 && r.insts[0].op == OP_BOL
+    let last = if anchored { 0u64 } else { s.len() }
+    for start in 0u64..(last + 1u64) {
+        if run_from(r, s, start, mut seen) { return true }
+    }
+    false
+}

@@ -1,0 +1,24 @@
+namespace bloodgate.glob
+
+test "glob: stars, double stars, classes and braces" {
+    assert matches("*.ts", "src/deep/a.ts")
+    assert !matches("*.ts", "src/a.tsx")
+    assert matches("src/*.ts", "src/a.ts")
+    assert !matches("src/*.ts", "src/x/a.ts")
+    assert matches("src/**/*.ts", "src/a.ts")
+    assert matches("src/**/*.ts", "src/x/y/a.ts")
+    assert matches("**/test/**", "pkg/test/a/b.js")
+    assert matches("*.{js,ts}", "a/b.js")
+    assert matches("file[0-9].txt", "file7.txt")
+    assert !matches("file[!0-9].txt", "file7.txt")
+    assert matches("a?c", "abc")
+    assert matches("./docs/*.md", "docs/x.md")
+    assert expand_braces("{a,b}/{c,d}").len() == 4u64
+}
+
+test "glob: lists with negation" {
+    assert matches_list(["*.ts", "!*.d.ts"], "a/b.ts")
+    assert !matches_list(["*.ts", "!*.d.ts"], "a/b.d.ts")
+    assert matches_list([], "anything")
+    assert !matches_list(["*.md"], "a.ts")
+}

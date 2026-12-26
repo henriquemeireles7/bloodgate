@@ -1,0 +1,218 @@
+namespace bloodgate
+
+// Hook jobs from three sources, read as they are: bloodgate.json `hook_jobs`, `.pre-commit-config.yaml`
+// (local hooks run; remote repos only through bloodgate's built-in stand-ins, else "needs network"),
+// and `lefthook.yml` / `.lefthook.yml` (`commands` with run/glob/exclude/root/stage_fixed/skip).
+
+@derive(std.Json, Eq, Show)
+pub struct HkJob {
+    pub id: str = ""
+    pub source: str = ""
+    pub run: str = ""
+    pub builtin: str = ""
+    pub args: Vec<str> = []
+    pub globs: Vec<str> = []
+    pub excludes: Vec<str> = []
+    pub files_re: str = ""
+    pub exclude_re: str = ""
+    pub exts: Vec<str> = []
+    pub pass_files: bool = false
+    pub subst: bool = false
+    pub fix: bool = false
+    pub always_run: bool = false
+    pub root: str = ""
+    pub skip: str = ""
+    pub timeout_ms: u64 = 0
+}
+
+pub fn hk_builtin_ids() -> Vec<str> {
+    ["trailing-whitespace", "end-of-file-fixer", "check-merge-conflict", "detect-private-key", "check-added-large-files", "check-json", "bloodgate-check"]
+}
+
+pub fn hk_builtin_is_fixer(id: str) -> bool {
+    id == "trailing-whitespace" || id == "end-of-file-fixer"
+}
+
+priv fn hk_type_exts(t: str) -> Vec<str> {
+    if t == "python" { return [".py", ".pyi"] }
+    if t == "javascript" { return [".js", ".mjs", ".cjs", ".jsx"] }
+    if t == "ts" { return [".ts", ".mts", ".cts"] }
+    if t == "yaml" { return [".yaml", ".yml"] }
+    if t == "markdown" { return [".md", ".markdown"] }
+    if t == "shell" || t == "bash" { return [".sh", ".bash"] }
+    if t == "rust" { return [".rs"] }
+    if t == "text" || t == "file" { return [] }
+    [".$t"]
+}
+
+priv fn hk_types_to_exts(types: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in types {
+        for e in hk_type_exts(t) { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn hk_stage_matches(stages: [str], hook: str) -> bool {
+    if stages.len() == 0u64 { return hook == "pre-commit" || hook == "commit" }
+    for s in stages {
+        if s == hook || (s == "commit" && hook == "pre-commit") || (s == "push" && hook == "pre-push") { return true }
+    }
+    false
+}
+
+priv fn hk_precommit_job(h: yml.Node, repo: str, hook: str) -> HkJob {
+    let id = h.get("id").str_val()
+    let types = h.get("types").str_list()
+    for t in h.get("types_or").str_list() { types.push(t.clone()) }
+    let job = HkJob {
+        id: id.clone(), source: "pre-commit", args: h.get("args").str_list(),
+        files_re: h.get("files").str_val(), exclude_re: h.get("exclude").str_val(),
+        exts: hk_types_to_exts(types), pass_files: h.get("pass_filenames").str_or("true") != "false",
+        always_run: h.get("always_run").is_true()
+    }
+    if !hk_stage_matches(h.get("stages").str_list(), hook) { job.skip = "not a $hook hook" }
+    if repo == "local" {
+        job.run = h.get("entry").str_val()
+        if job.run.is_empty() { job.skip = "local hook has no entry" }
+        return job
+    }
+    if repo == "meta" { job.skip = "pre-commit meta hook"; return job }
+    if list_has(hk_builtin_ids(), id) {
+        job.builtin = id.clone()
+        job.fix = hk_builtin_is_fixer(id)
+        return job
+    }
+    job.skip = "needs network: remote repo $repo"
+    job
+}
+
+pub fn hk_parse_precommit(src: str, hook: str) -> Vec<HkJob> {
+    let out: Vec<HkJob> = []
+    let doc = yml.parse(src)
+    for r in doc.get("repos").items() {
+        let repo = r.get("repo").str_val()
+        for h in r.get("hooks").items() { out.push(hk_precommit_job(h, repo, hook)) }
+    }
+    out
+}
+
+priv fn hk_lefthook_job(name: str, c: yml.Node) -> HkJob {
+    let run = c.get("run").str_val()
+    let job = HkJob {
+        id: name.clone(), source: "lefthook", run: run.clone(), globs: c.get("glob").str_list(),
+        excludes: c.get("exclude").str_list(), root: c.get("root").str_val(),
+        fix: c.get("stage_fixed").is_true(), subst: run.contains("{")
+    }
+    let ex = c.get("exclude")
+    if ex is .Str(re) { job.excludes = []; job.exclude_re = re.clone() }
+    if c.get("skip").is_true() { job.skip = "skip: true in lefthook.yml" }
+    if run.is_empty() { job.skip = "lefthook command has no run" }
+    job
+}
+
+pub fn hk_parse_lefthook(src: str, hook: str) -> (Vec<HkJob>, bool) {
+    let out: Vec<HkJob> = []
+    let sec = yml.parse(src).get(hook)
+    for e in sec.get("commands").entries() { out.push(hk_lefthook_job(e.key, e.val)) }
+    for e in sec.get("jobs").items() {
+        let name = e.get("name").str_or(e.get("run").str_val())
+        out.push(hk_lefthook_job(name, e))
+    }
+    (out, sec.get("parallel").is_true())
+}
+
+priv fn hk_cfg_job(j: HookJobCfg) -> HkJob {
+    let builtin = if list_has(hk_builtin_ids(), j.run) { j.run.clone() } else { "" }
+    HkJob {
+        id: if j.id.is_empty() { j.run.clone() } else { j.id.clone() }, source: "bloodgate.json",
+        run: if builtin.is_empty() { j.run.clone() } else { "" }, builtin: builtin.clone(),
+        globs: j.glob.clone(), excludes: j.exclude.clone(), pass_files: j.pass_files,
+        subst: j.run.contains("{staged_files}") || j.run.contains("{files}"),
+        fix: j.fix || hk_builtin_is_fixer(builtin), timeout_ms: j.timeout_ms
+    }
+}
+
+pub struct HkPlan {
+    pub jobs: Vec<HkJob> = []
+    pub parallel: bool = true
+    pub sources: Vec<str> = []
+}
+
+priv fn hk_first_existing(root: str, names: [str]) -> str needs { std.sys.Fs } {
+    for n in names {
+        let p = std.path.join(root, n)
+        if std.sys.Fs.exists(p) ?? false { return p }
+    }
+    ""
+}
+
+pub fn hk_load_plan(root: str, hook: str, ext: ExtConfig) -> HkPlan needs { std.sys.Fs } {
+    let plan = HkPlan { parallel: ext.hooks_parallel }
+    if ext.hooks_gate && (hook == "pre-commit" || hook == "pre-push") {
+        plan.jobs.push(HkJob { id: "bloodgate-check", source: "builtin", builtin: "bloodgate-check", always_run: true })
+    }
+    for j in ext.hook_jobs {
+        if j.hook == hook { plan.jobs.push(hk_cfg_job(j)) }
+    }
+    let pc = hk_first_existing(root, [".pre-commit-config.yaml", ".pre-commit-config.yml"])
+    if !pc.is_empty() {
+        plan.sources.push(pc.clone())
+        for j in hk_parse_precommit(read_text_or_empty(pc), hook) { plan.jobs.push(j.clone()) }
+    }
+    let lh = hk_first_existing(root, ["lefthook.yml", ".lefthook.yml", "lefthook.yaml"])
+    if !lh.is_empty() {
+        plan.sources.push(lh.clone())
+        let (jobs, _par) = hk_parse_lefthook(read_text_or_empty(lh), hook)
+        for j in jobs { plan.jobs.push(j.clone()) }
+    }
+    plan
+}
+
+priv fn hk_has_ext(path: str, exts: [str]) -> bool {
+    if exts.len() == 0u64 { return true }
+    for e in exts {
+        if path.ends_with(e) { return true }
+    }
+    false
+}
+
+priv fn hk_under_root(path: str, root: str) -> bool {
+    root.is_empty() || path.starts_with(if root.ends_with("/") { root.clone() } else { "$root/" })
+}
+
+pub fn hk_job_files(j: HkJob, files: [str]) -> Vec<str> {
+    let inc = rx.compile(j.files_re)
+    let exc = rx.compile(j.exclude_re)
+    let out: Vec<str> = []
+    for f in files {
+        if !hk_under_root(f, j.root) || !hk_has_ext(f, j.exts) { continue }
+        if j.globs.len() > 0u64 && !glob.matches_list(j.globs, f) { continue }
+        if j.excludes.len() > 0u64 && glob.matches_list(j.excludes, f) { continue }
+        if !j.files_re.is_empty() && !inc.search(f) { continue }
+        if !j.exclude_re.is_empty() && exc.search(f) { continue }
+        out.push(f.clone())
+    }
+    out
+}
+
+priv fn hk_rel_to_root(files: [str], root: str) -> Vec<str> {
+    if root.is_empty() { return [f.clone() for f in files] }
+    let n = if root.ends_with("/") { root.len() } else { root.len() + 1u64 }
+    [glob.drop_bytes(f, n) for f in files]
+}
+
+// The shell script for one job, with lefthook placeholders or appended file names.
+pub fn hk_job_script(j: HkJob, files: [str]) -> str {
+    let rel = hk_rel_to_root(files, j.root)
+    let quoted = sh_join(rel)
+    let base = if j.args.len() > 0u64 { "${j.run} ${sh_join(j.args)}" } else { j.run.clone() }
+    if j.subst {
+        let s = std.text.replace(base, "{staged_files}", quoted)
+        s = std.text.replace(s, "{files}", quoted)
+        s = std.text.replace(s, "{all_files}", quoted)
+        return std.text.replace(s, "{push_files}", quoted)
+    }
+    if j.pass_files && files.len() > 0u64 { return "$base $quoted" }
+    base
+}

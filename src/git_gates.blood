@@ -266,7 +266,7 @@ priv fn hook_script_for(name: str) -> str {
     if name == "pre-push" {
         return "#!/bin/sh\n# managed-by: bloodgate\nset -e\nbloodgate check . --changed origin/main\nif [ -f bloodgate.json ] && grep -q '\"steps\"' bloodgate.json; then exec bloodgate gate .; fi\n"
     }
-    "#!/bin/sh\n# managed-by: bloodgate\nset -e\nexec bloodgate check . --changed HEAD\n"
+    "#!/bin/sh\n# managed-by: bloodgate\nset -e\nexec bloodgate hooks run pre-commit\n"
 }
 
 priv fn is_bloodgate_hook(path: str) -> bool needs { std.sys.Fs } {

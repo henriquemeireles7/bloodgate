@@ -1,0 +1,30 @@
+namespace bloodgate.rx
+
+test "regex: pre-commit style file filters" {
+    assert compile("\\.py$$").search("pkg/a.py")
+    assert !compile("\\.py$$").search("pkg/a.pyc")
+    assert compile("^docs/").search("docs/x.md")
+    assert !compile("^docs/").search("src/docs/x.md")
+    assert compile("\\.(ts|tsx|js)$$").search("a/b.tsx")
+    assert compile("(?x)^(\n  vendor/.*|\n  dist/.*  # built\n)$$").search("dist/a.js")
+    assert !compile("(?x)^(\n  vendor/.*|\n  dist/.*\n)$$").search("src/a.js")
+}
+
+test "regex: classes, counts, case folding and boundaries" {
+    assert compile("^[A-Z0-9]{20}$$").search("AKIAABCDEFGHIJKLMNOP")
+    assert !compile("^[A-Z0-9]{20}$$").search("AKIA")
+    assert compile("ghp_[a-zA-Z0-9]{36}").search("x=ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert compile("(?i)secret").search("MY_SECRET")
+    assert compile("\\bfoo\\b").search("a foo b")
+    assert !compile("\\bfoo\\b").search("afoob")
+    assert compile("a.+?c").search("abbbc")
+    assert compile("\\d+\\s*ms").search("took 12 ms")
+    assert !compile("(a)\\1").ok
+    assert !compile("(?=x)").ok
+}
+
+test "regex: pathological patterns stay linear" {
+    let input = std.text.repeat("a", 2000u64)
+    assert !compile("(a*)*b").search(input)
+    assert compile("(a|aa)*$$").search(input)
+}

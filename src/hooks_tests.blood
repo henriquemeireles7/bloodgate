@@ -1,0 +1,39 @@
+namespace bloodgate
+
+test "hooks: pre-commit config maps local, builtin and remote hooks" {
+    let src = "repos:\n  - repo: https://github.com/pre-commit/pre-commit-hooks\n    rev: v4\n    hooks:\n      - id: trailing-whitespace\n      - id: check-yaml\n  - repo: local\n    hooks:\n      - id: lint\n        entry: eslint\n        language: system\n        files: \\.ts$$\n        stages: [pre-push]\n  - repo: meta\n    hooks:\n      - id: identity\n"
+    let jobs = hk_parse_precommit(src, "pre-commit")
+    assert jobs.len() >= 2u64
+    assert jobs[0].builtin == "trailing-whitespace"
+    assert jobs[0].fix
+    assert !jobs[1].skip.is_empty()
+    let push = hk_parse_precommit(src, "pre-push")
+    let found = false
+    for j in push {
+        if j.id == "lint" && j.run == "eslint" && j.pass_files { found = true }
+    }
+    assert found
+}
+
+test "hooks: lefthook commands, globs and file substitution" {
+    let src = "pre-commit:\n  parallel: true\n  commands:\n    fmt:\n      glob: \"*.{ts,js}\"\n      run: prettier --write {staged_files}\n      stage_fixed: true\n    skipme:\n      run: echo hi\n      skip: true\n"
+    let pair = hk_parse_lefthook(src, "pre-commit")
+    assert pair.1
+    assert pair.0.len() == 2u64
+    let fmt = pair.0[0]
+    assert fmt.id == "fmt"
+    let files = hk_job_files(fmt, ["a.ts", "b.md", "src/c.js"])
+    assert files.len() == 2u64
+    assert hk_job_script(fmt, files) == "prettier --write 'a.ts' 'src/c.js'"
+    assert !pair.0[1].skip.is_empty()
+}
+
+test "hooks: builtin fixers strip whitespace and fix end of file" {
+    assert hk_strip_trailing_ws("a  \nb\t\nc") == "a\nb\nc"
+    assert hk_strip_trailing_ws("a\r\n") == "a\r\n"
+    assert hk_fix_eof("a\n\n\n") == "a\n"
+    assert hk_fix_eof("a") == "a\n"
+    assert hk_fix_eof("") == ""
+    assert hk_builtin_is_fixer("end-of-file-fixer")
+    assert !hk_builtin_is_fixer("check-json")
+}

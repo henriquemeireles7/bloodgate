@@ -1,0 +1,47 @@
+namespace bloodgate.yml
+
+test "yaml: workflow shape with block scalars, flow lists and seq maps" {
+    let src = "name: CI # trailing\non:\n  push:\n    branches: [ main, 'rel/*' ]\n  pull_request:\njobs:\n  test:\n    runs-on: ubuntu-latest\n    needs: [lint]\n    steps:\n      - uses: actions/checkout@v4\n      - name: Run \"tests\"\n        run: |\n          echo one # not a comment\n\n          echo two\n      - run: >-\n          folded\n          line\n"
+    let doc = parse(src)
+    assert doc.get("name").str_val() == "CI"
+    assert doc.get("on").get("push").get("branches").str_list() == ["main", "rel/*"]
+    assert doc.get("on").has("pull_request")
+    assert doc.get("on").get("pull_request").is_null()
+    let job = doc.get("jobs").get("test")
+    assert job.get("needs").str_list() == ["lint"]
+    let steps = job.get("steps").items()
+    assert steps.len() == 3u64
+    assert steps[0].get("uses").str_val() == "actions/checkout@v4"
+    assert steps[1].get("name").str_val() == "Run \"tests\""
+    assert steps[1].get("run").str_val() == "echo one # not a comment\n\necho two\n"
+    assert steps[2].get("run").str_val() == "folded line"
+}
+
+test "yaml: pre-commit config with nested sequences" {
+    let src = "repos:\n- repo: local\n  hooks:\n  - id: fmt\n    entry: bun x prettier --write\n    files: '\\.(ts|js)$$'\n    types: [ts]\n- repo: https://github.com/x/y\n  rev: v1\n  hooks:\n    - id: remote\n"
+    let doc = parse(src)
+    let repos = doc.get("repos").items()
+    assert repos.len() == 2u64
+    let hooks = repos[0].get("hooks").items()
+    assert hooks[0].get("id").str_val() == "fmt"
+    assert hooks[0].get("files").str_val() == "\\.(ts|js)$$"
+    assert repos[1].get("hooks").items()[0].get("id").str_val() == "remote"
+}
+
+test "yaml: JSON documents parse through flow syntax" {
+    let src = "{\n  \"name\": \"@acme/web\",\n  \"workspaces\": [\"packages/*\", \"apps/*\"],\n  \"dependencies\": { \"@acme/ui\": \"workspace:*\", \"x\": \"1.0\" },\n  \"n\": 3, \"desc\": \"a #1\"\n}\n"
+    let doc = parse(src)
+    assert doc.get("name").str_val() == "@acme/web"
+    assert doc.get("workspaces").str_list() == ["packages/*", "apps/*"]
+    assert doc.get("dependencies").entries().len() == 2u64
+    assert doc.get("n").str_val() == "3"
+    assert doc.get("desc").str_val() == "a #1"
+}
+
+test "yaml: matrix include lists of flow maps" {
+    let src = "matrix:\n  node: [18, 20]\n  include:\n    - { node: 22, os: mac }\n  exclude: []\n"
+    let m = parse(src).get("matrix")
+    assert m.get("node").str_list() == ["18", "20"]
+    assert m.get("include").items()[0].get("os").str_val() == "mac"
+    assert m.get("exclude").items().len() == 0u64
+}
