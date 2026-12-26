@@ -21,11 +21,24 @@ priv fn ext_sub_start(first: str) -> u64 {
     if first == "hooks" || first == "queue" || first == "wt" { 2u64 } else { 1u64 }
 }
 
-pub fn ext_root(a: ExtArgs) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+// The repository to work on: --root, else the first word naming a directory (`secrets ../app`),
+// else the current one. That word becomes its path inside the repository, so it still filters.
+pub fn ext_root(mut a: ExtArgs) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let given = a.get("root")
-    let start = if given.is_empty() { "." } else { given }
-    let top = px_git_out(start, ["rev-parse", "--show-toplevel"])
-    if top.is_empty() { start } else { top }
+    let at = if given.is_empty() { ext_dir_word(a.words) } else { a.words.len() }
+    let start = if !given.is_empty() { given } else if at < a.words.len() { a.words[at].clone() } else { "." }
+    let out = px_nonempty_lines(px_git_out(start, ["rev-parse", "--show-toplevel", "--show-prefix"]))
+    if out.len() == 0u64 { return start }
+    if at < a.words.len() { a.words[at] = if out.len() > 1u64 { out[1].clone() } else { "." } }
+    out[0].clone()
+}
+
+priv fn ext_dir_word(words: [str]) -> u64 needs { std.sys.Fs } {
+    for i in 0u64..words.len() {
+        let dir = try { std.sys.Fs.stat(words[i])?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+        if dir { return i }
+    }
+    words.len()
 }
 
 pub fn ext_emit(a: ExtArgs, json: str, text: str) needs { std.sys.Stdio } {
@@ -210,7 +223,7 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
         emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `bloodgate --help` to see valid commands and flags.")
         return 2u8
     }
-    let root = ext_root(a)
+    let root = ext_root(mut a)
     let ext = match load_ext_config(root) {
         .Ok(c) => c
         .Err(msg) => {
