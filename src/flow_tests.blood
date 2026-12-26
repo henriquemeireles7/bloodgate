@@ -198,3 +198,15 @@ test "cli parser handles gate, land and ci" {
     let s = parse_args(["ci", "latest-green", "--sha", "HEAD"])
     assert s.error_msg.is_empty() && s.ci_action == .LatestGreen && s.sha == "HEAD"
 }
+
+test "a failed dependency blocks a step whatever order its dependencies finish in" {
+    let all: Vec<DepState> = [.Ready, .Waiting, .Blocked]
+    for a in all {
+        for b in all {
+            assert dep_state_join(a, b) == dep_state_join(b, a)
+            if a == .Blocked || b == .Blocked { assert dep_state_join(a, b) == .Blocked }
+            else if a == .Waiting || b == .Waiting { assert dep_state_join(a, b) == .Waiting }
+            else { assert dep_state_join(a, b) == .Ready }
+        }
+    }
+}

@@ -92,18 +92,18 @@ pub fn compute_affected(g: WsGraph, changed: [str]) -> AffectedReport {
     rep
 }
 
-// 0 ready, 1 waiting, 2 blocked: only dependencies inside the affected set count.
-priv fn aff_state(g: WsGraph, rep: AffectedReport, k: u64) -> u8 {
+// Only dependencies inside the affected set count.
+priv fn aff_state(g: WsGraph, rep: AffectedReport, k: u64) -> DepState {
     let pi = ws_find(g.packages, rep.packages[k].name) ?? 0u64
-    let waiting = false
+    let st = DepState.Ready
     for d in g.packages[pi].deps {
         for q in rep.packages {
             if q.name != d { continue }
-            if q.status == "failed" || q.status == "blocked" { return 2u8 }
-            if q.status.is_empty() { waiting = true }
+            let one = if q.status == "failed" || q.status == "blocked" { DepState.Blocked } else if q.status.is_empty() { DepState.Waiting } else { DepState.Ready }
+            st = dep_state_join(st, one)
         }
     }
-    if waiting { 1u8 } else { 0u8 }
+    st
 }
 
 pub fn run_affected(root: str, g: WsGraph, mut rep: AffectedReport, cmd: str, width: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
@@ -114,9 +114,9 @@ pub fn run_affected(root: str, g: WsGraph, mut rep: AffectedReport, cmd: str, wi
         for k in 0u64..rep.packages.len() {
             if !rep.packages[k].status.is_empty() { continue }
             let st = aff_state(g, rep, k)
-            if st == 2u8 {
+            if st == .Blocked {
                 rep.packages[k].status = "blocked"
-            } else if st == 0u8 {
+            } else if st == .Ready {
                 let p = rep.packages[k]
                 jobs.push(PxJob { id: p.name.clone(), cwd: std.path.join(root, p.dir), script: cmd.clone(), env: .Some(px_env_with(["BLOODGATE_PACKAGE=${p.name}", "BLOODGATE_PACKAGE_DIR=${p.dir}"])) })
                 idx.push(k)

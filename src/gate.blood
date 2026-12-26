@@ -280,17 +280,36 @@ priv fn step_affected(step: StepConfig, opts: GateOptions) -> bool {
     false
 }
 
-// 0 ready, 1 waiting, 2 blocked. A dependency outside the selection counts as met.
-priv fn deps_state(step: StepConfig, done: Map<str, str>, selected_ids: Set<str>) -> u8 {
-    let waiting = false
+// Where a step or package stands on its dependencies: run it now, wait, or never run it.
+@derive(Copy, Eq, Show)
+pub enum DepState {
+    Ready
+    Waiting
+    Blocked
+}
+
+// Blocked beats Waiting beats Ready, whatever order the dependencies come in.
+pub fn dep_state_join(a: DepState, b: DepState) -> DepState {
+    match (a, b) {
+        (.Blocked, _) => .Blocked
+        (_, .Blocked) => .Blocked
+        (.Waiting, _) => .Waiting
+        (_, other) => other
+    }
+}
+
+// A dependency outside the selection counts as met.
+priv fn deps_state(step: StepConfig, done: Map<str, str>, selected_ids: Set<str>) -> DepState {
+    let st = DepState.Ready
     for dep in step.after {
         if !selected_ids.contains(dep) { continue }
-        match done.lookup(dep) {
-            .Some(st) => { if st == "fail" || st == "blocked" { return 2u8 } }
-            .None => { waiting = true }
+        let one = match done.lookup(dep) {
+            .Some(s) => if s == "fail" || s == "blocked" { DepState.Blocked } else { DepState.Ready }
+            .None => DepState.Waiting
         }
+        st = dep_state_join(st, one)
     }
-    if waiting { 1u8 } else { 0u8 }
+    st
 }
 
 priv fn order_results(steps: [StepConfig], results: [StepResult]) -> Vec<StepResult> {
@@ -317,11 +336,11 @@ priv fn schedule_waves(root: str, state_dir: str, selected: [StepConfig], use_re
         for s in selected {
             if done.contains(s.id) { continue }
             let st = deps_state(s, done, ids)
-            if st == 2u8 {
+            if st == .Blocked {
                 done.insert(s.id.clone(), "blocked")
                 results.push(step_result(s.id, "blocked", "a step it runs after failed"))
                 blocked_any = true
-            } else if st == 0u8 {
+            } else if st == .Ready {
                 ready.push(s.clone())
             }
         }
