@@ -39,6 +39,9 @@ pub enum CommandKind {
     CommitMsg
     Run
     Wt
+    Gate
+    Land
+    Ci
     SetupAgent
     Init
     Doctor
@@ -66,6 +69,14 @@ pub enum WtAction {
     Open
     Finish
     Pool
+}
+
+@derive(Copy, Eq, Show)
+pub enum CiAction {
+    Status
+    Run
+    LatestGreen
+    Watch
 }
 
 @derive(Copy, Eq, Show)
@@ -134,6 +145,18 @@ pub struct SuiteConfig {
     pub min_tests: u64 = 0
 }
 
+// One gate step: a shell command whose pass is cached by the git content of its inputs.
+@derive(std.Json, Eq, Show)
+pub struct StepConfig {
+    pub id: str
+    pub cmd: str
+    pub inputs: Vec<str> = []
+    pub outputs: Vec<str> = []
+    pub after: Vec<str> = []
+    pub timeout_s: u64 = 0
+    pub min_tests: u64 = 0
+}
+
 @derive(std.Json, Eq, Show)
 pub struct Config {
     pub version: u64 = 1
@@ -158,6 +181,10 @@ pub struct Config {
     pub wt_pool_size: u64 = 4
     pub wt_max_age_min: u64 = 60
     pub wt_deps_cache: bool = true
+    pub steps: Vec<StepConfig> = []
+    pub receipt_ttl_h: u64 = 24
+    pub land_remote: str = "origin"
+    pub land_branch: str = "main"
 }
 
 @derive(std.Json, Eq, Show)
@@ -278,6 +305,10 @@ pub fn default_config() -> Config {
         wt_pool_size: 4
         wt_max_age_min: 60
         wt_deps_cache: true
+        steps: []
+        receipt_ttl_h: 24
+        land_remote: "origin"
+        land_branch: "main"
     }
 }
 

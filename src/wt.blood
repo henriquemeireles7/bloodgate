@@ -83,7 +83,7 @@ pub fn wt_platform_tag() -> str {
     if std.os.macos() { "macos-apfs" } else if std.os.linux() { "linux-ext4" } else { "posix" }
 }
 
-priv fn now_epoch_s() -> u64 needs { std.sys.Clock } {
+pub fn now_epoch_s() -> u64 needs { std.sys.Clock } {
     let ns = std.sys.Clock.wall().ns
     if ns > 0i64 { (ns / 1000000000i64).to_u64() } else { 0u64 }
 }
@@ -113,7 +113,7 @@ priv fn canonical_or_self(path: str) -> str needs { std.sys.Fs } {
     try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
 }
 
-priv fn run_git_ok(cwd: str, move args: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+pub fn run_git_ok(cwd: str, move args: Vec<str>) -> (bool, str) needs { std.sys.Process } {
     let cmd = std.sys.command("git")
     cmd.args = move args
     cmd.cwd = cwd.clone()

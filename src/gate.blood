@@ -1,0 +1,368 @@
+namespace bloodgate
+
+// `bloodgate gate`: the steps declared in bloodgate.json, run in dependency waves with a parallel cap.
+// A step that passed on the same git content of its inputs (tree and blob ids from `git ls-tree`, so git
+// does the hashing) is not run again: its receipt lives in the git common dir and is shared by every
+// worktree of the clone. A dirty tree never reads or writes receipts. The same command runs on a laptop,
+// in `bloodgate land` and in `bloodgate ci`, so the gate an agent passes is the gate main is held to.
+
+@derive(std.Json, Eq, Show)
+pub struct StepResult {
+    pub id: str
+    pub status: str
+    pub elapsed_ms: f64
+    pub tests: u64
+    pub detail: str
+    pub tail: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GateReport {
+    pub ok: bool
+    pub version: str
+    pub root: str
+    pub head: str
+    pub clean: bool
+    pub receipts: bool
+    pub elapsed_ms: f64
+    pub ran: u64
+    pub cached: u64
+    pub failed: u64
+    pub steps: Vec<StepResult>
+}
+
+@derive(Eq, Show)
+pub struct GateOptions {
+    pub use_receipts: bool = true
+    pub jobs: u64 = 4
+    pub only: Vec<str> = []
+    pub changed: Vec<str> = []
+    pub filter_changed: bool = false
+    pub dry_run: bool = false
+    pub ttl_s: u64 = 86400
+}
+
+priv struct StepRun {
+    ok: bool
+    output: str
+    ms: f64
+}
+
+pub fn resolve_state_dir(root: str) -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var_non_empty("BLOODGATE_STATE_DIR") is .Some(v) { return v }
+    let (ok, out) = run_git_ok(root, ["rev-parse", "--git-common-dir"])
+    let common = if !ok || out.is_empty() {
+        std.path.join(root, ".git")
+    } else if out.starts_with("/") {
+        out
+    } else {
+        std.path.join(root, out)
+    }
+    std.path.join(common, "bloodgate")
+}
+
+pub fn git_tree_clean(root: str) -> bool needs { std.sys.Process } {
+    let (ok, out) = run_git_ok(root, ["status", "--porcelain", "--untracked-files=normal"])
+    ok && out.is_empty()
+}
+
+pub fn git_rev(root: str, rev: str) -> str needs { std.sys.Process } {
+    let (ok, out) = run_git_ok(root, ["rev-parse", "--verify", "--quiet", rev.clone()])
+    if ok { out } else { "" }
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    if p.len() > 1u64 && p.ends_with("/") { p[0..(p.len() - 1u64)].clone() } else { p.clone() }
+}
+
+// The git object ids of a step's inputs at HEAD: the whole tree when it names none.
+pub fn step_input_fingerprint(root: str, inputs: [str]) -> Option<str> needs { std.sys.Process } {
+    if inputs.len() == 0u64 {
+        let tree = git_rev(root, "HEAD^{tree}")
+        return if tree.is_empty() { .None } else { .Some(tree) }
+    }
+    let args: Vec<str> = ["ls-tree", "HEAD", "--"]
+    for p in inputs { args.push(trim_trailing_slash(p)) }
+    let (ok, listing) = run_git_ok(root, move args)
+    if ok { .Some("${std.text.join(inputs.to_vec(), ",")}\n${listing}") } else { .None }
+}
+
+pub fn step_receipt_key(step: StepConfig, fingerprint: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(fingerprint.len() + 256u64)
+    b.push_str("bloodgate-step-v1\n")
+    b.push_str(step.id)
+    b.push_byte(0u8)
+    b.push_str(step.cmd)
+    b.push_byte(0u8)
+    for o in step.outputs {
+        b.push_str(o)
+        b.push_byte(0u8)
+    }
+    b.push_u64(step.min_tests)
+    b.push_byte(0u8)
+    b.push_str(fingerprint)
+    sha256_hex(b.view_of())
+}
+
+priv fn receipt_path(state_dir: str, key: str) -> str {
+    std.path.join(std.path.join(state_dir, "receipts"), key)
+}
+
+pub fn receipt_fresh(state_dir: str, key: str, now_s: u64, ttl_s: u64) -> bool needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(receipt_path(state_dir, key))?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return false }
+    }
+    let at = try { std.num.parse_u64(text.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    at > 0u64 && (ttl_s == 0u64 || now_s < at + ttl_s)
+}
+
+priv fn write_receipt(state_dir: str, key: str, now_s: u64) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(std.path.join(state_dir, "receipts"))?
+        std.sys.write_text(receipt_path(state_dir, key), "$now_s\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn append_line(path: str, line: str) needs { std.sys.Fs } {
+    let _ = try {
+        let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+        std.sys.Fs.make_dir_all(parent)?
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "${line}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn outputs_present(root: str, outputs: [str]) -> bool needs { std.sys.Fs } {
+    for o in outputs {
+        let ok = try { std.sys.Fs.exists(std.path.join(root, o))? } catch { std.sys.IoError { .. } => false }
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn tail_lines(text: str, n: u64) -> str {
+    let trimmed = text.trim()
+    let lines = trimmed.lines()
+    let start = if lines.len() > n { lines.len() - n } else { 0u64 }
+    let out: Vec<str> = []
+    for i in start..lines.len() { out.push(lines[i].clone()) }
+    std.text.join(out, "\n")
+}
+
+priv fn exec_step(root: str, step: StepConfig) -> StepRun needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", step.cmd.clone()]
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = step.timeout_s * 1000000000u64
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        let ok = match res.status {
+            .Code(c) => c == 0
+            _ => false
+        }
+        StepRun { ok, output: "${res.stdout}\n${res.stderr}", ms: res.elapsed_ms.to_f64() }
+    } catch {
+        std.sys.IoError { .. } => StepRun { ok: false, output: "could not start `${step.cmd}` or it ran past timeout_s", ms: 0.0 }
+    }
+}
+
+priv fn exec_parallel(root: str, steps: [StepConfig], jobs: u64) -> Vec<StepRun> needs { std.sys.Process, std.tasks.Tasks } {
+    let out: Vec<StepRun> = []
+    let width = if jobs == 0u64 { 1u64 } else { jobs }
+    let i: u64 = 0
+    while i < steps.len() {
+        let end = if i + width > steps.len() { steps.len() } else { i + width }
+        scope {
+            let tasks: Vec<std.tasks.Task<StepRun, std.tasks.NoError>> = []
+            for j in i..end { tasks.push(fork { exec_step(root, steps[j]) }) }
+            for t in move tasks { out.push(std.tasks.Task.join_ok(move t)) }
+        }
+        i = end
+    }
+    out
+}
+
+priv fn step_result(id: str, status: str, detail: str) -> StepResult {
+    StepResult { id: id.clone(), status: status.clone(), elapsed_ms: 0.0, tests: 0, detail: detail.clone(), tail: "" }
+}
+
+priv fn finish_step(root: str, state_dir: str, step: StepConfig, run: StepRun, key: str, now_s: u64) -> StepResult needs { std.sys.Fs } {
+    let tests = if step.min_tests > 0u64 { parse_test_count(run.output) } else { 0u64 }
+    let floor_breached = run.ok && step.min_tests > 0u64 && tests < step.min_tests
+    let missing_outputs = run.ok && !outputs_present(root, step.outputs)
+    let passed = run.ok && !floor_breached && !missing_outputs
+    let detail = if floor_breached {
+        "test-count floor breached: ran $tests < floor ${step.min_tests}"
+    } else if missing_outputs {
+        "exited 0 but a declared output is missing"
+    } else if passed {
+        "passed"
+    } else {
+        "exited non-zero"
+    }
+    let log_dir = std.path.join(state_dir, "logs")
+    let _ = try { std.sys.Fs.make_dir_all(log_dir)?; std.sys.write_text(std.path.join(log_dir, "${step.id}.log"), run.output)?; true } catch { std.sys.IoError { .. } => false }
+    if passed && !key.is_empty() { write_receipt(state_dir, key, now_s) }
+    StepResult {
+        id: step.id.clone(), status: if passed { "pass" } else { "fail" }, elapsed_ms: run.ms, tests, detail,
+        tail: if passed { "" } else { tail_lines(run.output, 25u64) }
+    }
+}
+
+priv fn receipt_key_for(root: str, step: StepConfig, use_receipts: bool) -> str needs { std.sys.Process } {
+    if !use_receipts { return "" }
+    match step_input_fingerprint(root, step.inputs) {
+        .Some(fp) => step_receipt_key(step, fp)
+        .None => ""
+    }
+}
+
+priv fn run_ready(root: str, state_dir: str, ready: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let out: Vec<StepResult> = []
+    let to_run: Vec<StepConfig> = []
+    let keys: Vec<str> = []
+    for s in ready {
+        let key = receipt_key_for(root, s, use_receipts)
+        if !key.is_empty() && receipt_fresh(state_dir, key, now_s, opts.ttl_s) && outputs_present(root, s.outputs) {
+            out.push(step_result(s.id, "cached", "receipt for the same input content"))
+            continue
+        }
+        if opts.dry_run {
+            out.push(step_result(s.id, "would-run", "inputs changed or no receipt"))
+            continue
+        }
+        to_run.push(s.clone())
+        keys.push(move key)
+    }
+    let runs = exec_parallel(root, to_run, opts.jobs)
+    for i in 0..to_run.len() {
+        out.push(finish_step(root, state_dir, to_run[i], runs[i], keys[i], now_s))
+    }
+    out
+}
+
+priv fn step_selected(step: StepConfig, opts: GateOptions) -> bool {
+    if opts.only.len() > 0u64 && !opts.only.contains(step.id) { return false }
+    true
+}
+
+priv fn step_affected(step: StepConfig, opts: GateOptions) -> bool {
+    if !opts.filter_changed || step.inputs.len() == 0u64 { return true }
+    for f in opts.changed {
+        if matches_any_prefix(f, step.inputs) { return true }
+    }
+    false
+}
+
+// 0 ready, 1 waiting, 2 blocked. A dependency outside the selection counts as met.
+priv fn deps_state(step: StepConfig, done: Map<str, str>, selected_ids: Set<str>) -> u8 {
+    let waiting = false
+    for dep in step.after {
+        if !selected_ids.contains(dep) { continue }
+        match done.lookup(dep) {
+            .Some(st) => { if st == "fail" || st == "blocked" { return 2u8 } }
+            .None => { waiting = true }
+        }
+    }
+    if waiting { 1u8 } else { 0u8 }
+}
+
+priv fn order_results(steps: [StepConfig], results: [StepResult]) -> Vec<StepResult> {
+    let out: Vec<StepResult> = []
+    for s in steps {
+        for r in results {
+            if r.id == s.id {
+                out.push(r.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn schedule_waves(root: str, state_dir: str, selected: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let ids: Set<str> = Set.new()
+    for s in selected { let _ = ids.insert(s.id.clone()) }
+    let done: Map<str, str> = Map.new()
+    let results: Vec<StepResult> = []
+    loop {
+        let ready: Vec<StepConfig> = []
+        let blocked_any = false
+        for s in selected {
+            if done.contains(s.id) { continue }
+            let st = deps_state(s, done, ids)
+            if st == 2u8 {
+                done.insert(s.id.clone(), "blocked")
+                results.push(step_result(s.id, "blocked", "a step it runs after failed"))
+                blocked_any = true
+            } else if st == 0u8 {
+                ready.push(s.clone())
+            }
+        }
+        if ready.len() == 0u64 {
+            if blocked_any { continue }
+            break
+        }
+        for r in move run_ready(root, state_dir, ready, use_receipts, opts, now_s) {
+            done.insert(r.id.clone(), r.status.clone())
+            results.push(move r)
+        }
+    }
+    for s in selected {
+        if !done.contains(s.id) { results.push(step_result(s.id, "blocked", "dependency cycle or unknown step in `after`")) }
+    }
+    results
+}
+
+pub fn run_gate(root: str, steps: [StepConfig], opts: GateOptions) -> GateReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let clean = git_tree_clean(root)
+    let use_receipts = opts.use_receipts && clean
+    let state_dir = resolve_state_dir(root)
+    let selected: Vec<StepConfig> = []
+    let results: Vec<StepResult> = []
+    for s in steps {
+        if !step_selected(s, opts) { continue }
+        if step_affected(s, opts) { selected.push(s.clone()) } else { results.push(step_result(s.id, "skipped", "no changed file under its inputs")) }
+    }
+    for r in move schedule_waves(root, state_dir, selected, use_receipts, opts, now_epoch_s()) { results.push(move r) }
+    let ordered = order_results(steps, results)
+    let ran: u64 = 0
+    let cached: u64 = 0
+    let failed: u64 = 0
+    for r in ordered {
+        if r.status == "pass" || r.status == "fail" { ran = ran + 1u64 }
+        if r.status == "cached" { cached = cached + 1u64 }
+        if r.status == "fail" || r.status == "blocked" { failed = failed + 1u64 }
+    }
+    let rep = GateReport {
+        ok: failed == 0u64, version: VERSION, root: root.clone(), head: git_rev(root, "HEAD"), clean,
+        receipts: use_receipts, elapsed_ms: (std.sys.Clock.now() - t0).to_f64() / 1000000.0,
+        ran, cached, failed, steps: ordered
+    }
+    if !opts.dry_run {
+        append_line(std.path.join(state_dir, "gate.jsonl"), "{\"at_s\":${now_epoch_s()},\"head\":\"${rep.head}\",\"ok\":${rep.ok},\"ms\":${rep.elapsed_ms},\"ran\":$ran,\"cached\":$cached,\"failed\":$failed}")
+    }
+    rep
+}
+
+pub fn format_gate_text(rep: GateReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(512)
+    for r in rep.steps {
+        b.push_str("${r.status.upper()}  ${r.id}  ${r.elapsed_ms.round().to_u64()} ms  (${r.detail})\n")
+        if !r.tail.is_empty() { b.push_str("${r.tail}\n") }
+    }
+    let verdict = if rep.ok { "PASS" } else { "FAIL" }
+    let note = if rep.receipts { "" } else if rep.clean { " receipts=off" } else { " receipts=off(dirty tree)" }
+    b.push_str("bloodgate gate: $verdict | ran=${rep.ran} cached=${rep.cached} failed=${rep.failed} in ${rep.elapsed_ms.round().to_u64()} ms$note\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
