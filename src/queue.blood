@@ -44,9 +44,10 @@ pub fn sha256_hex(data: [u8]) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv struct HashedEntry {
-    rel: str
-    digest: str
+@derive(std.Json, Eq, Show)
+pub struct HashedEntry {
+    pub file: str
+    pub sha256: str
 }
 
 priv fn hash_worker(root_slash: str, files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<HashedEntry> needs { std.sys.Fs } {
@@ -69,15 +70,14 @@ priv fn hash_worker(root_slash: str, files: [str], next_idx: std.sync.Atomic<u64
                 std.sys.IoError { .. } => false
             }
             if ok {
-                out.push(HashedEntry { rel: rel.clone(), digest: sha256_hex(buf.view_of()) })
+                out.push(HashedEntry { file: rel.clone(), sha256: sha256_hex(buf.view_of()) })
             }
         }
     }
     out
 }
 
-// Compute a deterministic content hash over relative paths + file contents (keyed to fork point) in parallel.
-pub fn compute_tree_hash(root: str, fork_sha: str, files: [str], workers: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn hash_files_parallel(root: str, files: [str], workers: u64) -> Vec<HashedEntry> needs { std.sys.Fs, std.tasks.Tasks } {
     let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
     let w = if workers <= 1u64 || files.len() < 64u64 { 1u64 } else { workers }
     let entries: Vec<HashedEntry> = if w == 1u64 {
@@ -87,7 +87,7 @@ pub fn compute_tree_hash(root: str, fork_sha: str, files: [str], workers: u64) -
             let full = "${root_slash}${rel}"
             buf.clear()
             let ok = try { std.sys.Fs.read_into(full, mut buf)?; true } catch { std.sys.IoError { .. } => false }
-            if ok { one.push(HashedEntry { rel: rel.clone(), digest: sha256_hex(buf.view_of()) }) }
+            if ok { one.push(HashedEntry { file: rel.clone(), sha256: sha256_hex(buf.view_of()) }) }
         }
         one
     } else {
@@ -105,18 +105,28 @@ pub fn compute_tree_hash(root: str, fork_sha: str, files: [str], workers: u64) -
         }
         merged
     }
-    entries.sort_by { (a: HashedEntry, b: HashedEntry) -> std.Ordering => std.bytes.cmp(a.rel, b.rel) }
+    entries.sort_by { (a: HashedEntry, b: HashedEntry) -> std.Ordering => std.bytes.cmp(a.file, b.file) }
+    entries
+}
+
+pub fn digest_hashed_entries(fork_sha: str, entries: [HashedEntry]) -> str {
     let acc = std.bytes.Bytes.with_capacity(entries.len() * 80u64 + 64u64)
     acc.push_str("v1\0fork:")
     acc.push_str(fork_sha)
     acc.push_byte(0u8)
     for e in entries {
-        acc.push_str(e.rel)
+        acc.push_str(e.file)
         acc.push_byte(58u8)
-        acc.push_str(e.digest)
+        acc.push_str(e.sha256)
         acc.push_byte(10u8)
     }
     sha256_hex(acc.view_of())
+}
+
+// Compute a deterministic content hash over relative paths + file contents (keyed to fork point) in parallel.
+pub fn compute_tree_hash(root: str, fork_sha: str, files: [str], workers: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let entries = hash_files_parallel(root, files, workers)
+    digest_hashed_entries(fork_sha, entries)
 }
 
 pub fn find_cached_receipt(receipts: [QueueReceipt], tree_hash: str, gate_cmd: str) -> Option<QueueReceipt> {

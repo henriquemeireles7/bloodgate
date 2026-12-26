@@ -50,6 +50,7 @@ priv fn load_baseline_or_emit(p: ParsedArgs, base_path: str) -> Result<Option<Ba
 
 priv fn collect_target_files(p: ParsedArgs, cfg: Config, need_sorted: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     if !p.files_list.is_empty() { return load_files_from_list(p.files_list)? }
+    if p.staged { return discover_staged_files(p.root, cfg)? }
     if !p.changed_ref.is_empty() { return discover_changed_files(p.root, p.changed_ref, cfg)? }
     discover_files(p.root, cfg, need_sorted, !p.serial)
 }
@@ -63,6 +64,12 @@ priv fn active_workers(p: ParsedArgs) -> u64 needs { std.tasks.Tasks } {
 }
 
 priv fn append_extra_findings(p: ParsedArgs, cfg: Config, mut stats: ScanStats) needs { std.sys.Process } {
+    if p.staged {
+        let staged_all = try { discover_staged_paths(p.root)? } catch { std.sys.IoError { .. } => [] }
+        let scope_f = check_diff_scope(p.root, "", staged_all, cfg, p.allow_protected, p.max_files_override, p.max_diff_lines_override)
+        for f in move scope_f { stats.findings.push(move f) }
+        return
+    }
     if !p.changed_ref.is_empty() {
         let all_changed = try { discover_all_changed_paths(p.root, p.changed_ref)? } catch { std.sys.IoError { .. } => [] }
         let scope_f = check_diff_scope(p.root, p.changed_ref, all_changed, cfg, p.allow_protected, p.max_files_override, p.max_diff_lines_override)
@@ -233,6 +240,26 @@ priv fn cmd_hooks(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
     }
 }
 
+priv fn build_required_trailers(cfg: Config, p: ParsedArgs) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    if p.extra_trailers.len() > 0u64 {
+        for tr in p.extra_trailers {
+            if seen.insert(tr.clone()) { out.push(tr.clone()) }
+        }
+    } else {
+        for tr in cfg.required_trailers {
+            if seen.insert(tr.clone()) { out.push(tr.clone()) }
+        }
+    }
+    if p.strict_body {
+        for tr in ["Why:", "Verified:", "Unchecked:"] {
+            if seen.insert(tr.clone()) { out.push(tr.clone()) }
+        }
+    }
+    out
+}
+
 priv fn cmd_commit_msg(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if p.root == "." {
         emit_cli_error(p.format, "missing_commit_msg_file", "Provide the commit message file path.", "Usage: `bloodgate commit-msg .git/COMMIT_EDITMSG`")
@@ -255,7 +282,10 @@ priv fn cmd_commit_msg(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
             return 2u8
         }
     }
-    let findings = validate_commit_message(msg, cfg.commit_conventional, cfg.required_trailers)
+    let conventional = cfg.commit_conventional && !p.no_conventional
+    let trailers = build_required_trailers(cfg, p)
+    let max_chars = p.max_chars_override ?? 0u64
+    let findings = validate_commit_message_opts(msg, conventional, trailers, max_chars)
     let rep = Report {
         ok: findings.len() == 0u64, version: VERSION, root: p.root.clone(), elapsed_ms: 0.1,
         files_scanned: 1, bytes_scanned: msg.len(), skipped_binary: 0, skipped_large: 0,
@@ -264,6 +294,84 @@ priv fn cmd_commit_msg(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
     let out = if p.format == .Json { "${std.json.encode(rep)}\n" } else { format_text_report(rep) }
     write_stdout(out)
     if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_paths(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
+    let listing = try {
+        if !p.listing_path.is_empty() { load_files_from_list(p.listing_path)? } else { list_tracked_files(p.root)? }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            emit_cli_error(p.format, "listing_failed", "Could not read tracked file listing.", "Pass --listing PATH or run inside a git repository.")
+            return 2u8
+        }
+    }
+    let files = try {
+        collect_target_files(p, cfg, false)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            emit_cli_error(p.format, "scan_failed", "Could not enumerate files for paths scan.", "Verify target path or --files list.")
+            return 2u8
+        }
+    }
+    let prefixes = if p.prefixes_csv.is_empty() { default_path_prefixes() } else { parse_csv_list(p.prefixes_csv) }
+    let rep = run_paths_scan(p.root, files, listing, prefixes, active_workers(p))
+    let out = match p.format {
+        .Json => "${std.json.encode(rep)}\n"
+        .Sarif => format_sarif_report(rep)
+        .Text => format_text_report(rep)
+    }
+    write_stdout(out)
+    if rep.ok || !p.strict { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_loc(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
+    let files = try {
+        collect_target_files(p, cfg, false)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            emit_cli_error(p.format, "scan_failed", "Could not enumerate files for loc count.", "Verify target path or --files list.")
+            return 2u8
+        }
+    }
+    let rep = run_loc_count(p.root, files, active_workers(p))
+    let out = if p.format == .Json {
+        "${std.json.encode(rep)}\n"
+    } else {
+        "bloodgate loc: ${rep.total_lines} lines across ${rep.files_counted} files (${rep.elapsed_ms} ms, ${rep.workers} workers)\n"
+    }
+    write_stdout(out)
+    0u8
+}
+
+priv fn cmd_hash(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
+    let t0 = std.sys.Clock.now()
+    let files = try {
+        collect_target_files(p, cfg, false)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            emit_cli_error(p.format, "scan_failed", "Could not enumerate files for hashing.", "Verify target path or --files list.")
+            return 2u8
+        }
+    }
+    let w = active_workers(p)
+    let fork_sha = if p.fork_sha.is_empty() { git_head_sha(p.root) } else { p.fork_sha.clone() }
+    let entries = hash_files_parallel(p.root, files, w)
+    let tree_hash = digest_hashed_entries(fork_sha, entries)
+    let t1 = std.sys.Clock.now()
+    let rep = HashReport {
+        ok: true, version: VERSION, root: p.root.clone(), fork_sha, tree_hash,
+        files_hashed: entries.len(), elapsed_ms: (t1 - t0).to_f64() / 1000000.0, workers: w, entries
+    }
+    let out = if p.format == .Json {
+        "${std.json.encode(rep)}\n"
+    } else {
+        "bloodgate hash: ${rep.tree_hash} (${rep.files_hashed} files in ${rep.elapsed_ms} ms, ${rep.workers} workers)\n"
+    }
+    write_stdout(out)
+    0u8
 }
 
 priv fn cmd_run(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
@@ -528,6 +636,9 @@ pub fn main() {
             .CommitMsg => cmd_commit_msg(p)
             .Run => cmd_run(p)
             .Wt => cmd_wt(p)
+            .Paths => cmd_paths(p)
+            .Loc => cmd_loc(p)
+            .Hash => cmd_hash(p)
             .Check => cmd_check(p)
         }
         if code != 0u8 { std.sys.Process.exit(code) }

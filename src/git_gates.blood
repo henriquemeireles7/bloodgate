@@ -42,7 +42,35 @@ priv fn is_wip_subject(subject: str) -> bool {
         || starts_at(b, 0u64, b"squash!")
 }
 
-pub fn validate_commit_message(msg: str, conventional: bool, required_trailers: [str]) -> Vec<Finding> {
+priv fn is_merge_or_revert(subject: str) -> bool {
+    let b: [u8] = subject
+    starts_at_ci(b, 0u64, b"merge ") || starts_at_ci(b, 0u64, b"revert ")
+}
+
+priv fn check_commit_trailers(lines: [str], required_trailers: [str], mut out: Vec<Finding>) {
+    for tr in required_trailers {
+        let found = false
+        for ln in lines {
+            if ln.trim().starts_with(tr) {
+                found = true
+                break
+            }
+        }
+        if !found {
+            out.push(Finding {
+                rule: "commit/missing-trailer"
+                file: "COMMIT_EDITMSG"
+                line: 1
+                severity: severity_str(.Error)
+                violation: "missing required commit trailer '$tr'"
+                why: "Required trailers tie agent commits back to tracked tasks and verification."
+                fix: "Add a line starting with '$tr' to the commit message body."
+            })
+        }
+    }
+}
+
+pub fn validate_commit_message_opts(msg: str, conventional: bool, required_trailers: [str], max_chars: u64) -> Vec<Finding> {
     let out: Vec<Finding> = []
     let lines: Vec<str> = []
     for ln in move msg.lines() {
@@ -68,6 +96,7 @@ pub fn validate_commit_message(msg: str, conventional: bool, required_trailers: 
         })
         return out
     }
+    if is_merge_or_revert(subject) { return out }
     if is_wip_subject(subject) {
         out.push(Finding {
             rule: "commit/wip-blocked"
@@ -79,7 +108,7 @@ pub fn validate_commit_message(msg: str, conventional: bool, required_trailers: 
             fix: "Squash or rewrite the commit message before committing."
         })
     }
-    if subject.len() > 100u64 {
+    if conventional && subject.len() > 100u64 {
         out.push(Finding {
             rule: "commit/subject-too-long"
             file: "COMMIT_EDITMSG"
@@ -90,7 +119,18 @@ pub fn validate_commit_message(msg: str, conventional: bool, required_trailers: 
             fix: "Shorten the first line to <= 100 characters and put details in the body."
         })
     }
-    if conventional && !subject.starts_with("Merge ") && !is_valid_conventional_subject(subject) {
+    if max_chars > 0u64 && msg.trim().len() > max_chars {
+        out.push(Finding {
+            rule: "commit/message-too-long"
+            file: "COMMIT_EDITMSG"
+            line: 1
+            severity: severity_str(.Error)
+            violation: "commit message length ${msg.trim().len()} exceeds $max_chars char cap"
+            why: "Oversized commit messages bloat git logs and agent context."
+            fix: "Shorten the commit message to <= $max_chars characters."
+        })
+    }
+    if conventional && !is_valid_conventional_subject(subject) {
         out.push(Finding {
             rule: "commit/conventional-format"
             file: "COMMIT_EDITMSG"
@@ -101,26 +141,7 @@ pub fn validate_commit_message(msg: str, conventional: bool, required_trailers: 
             fix: "Prefix with feat:, fix:, chore:, docs:, refactor:, test:, perf:, or ci:."
         })
     }
-    for tr in required_trailers {
-        let found = false
-        for ln in lines {
-            if ln.trim().starts_with(tr) {
-                found = true
-                break
-            }
-        }
-        if !found {
-            out.push(Finding {
-                rule: "commit/missing-trailer"
-                file: "COMMIT_EDITMSG"
-                line: 1
-                severity: severity_str(.Error)
-                violation: "missing required commit trailer '$tr'"
-                why: "Required trailers tie agent commits back to tracked tasks and verification."
-                fix: "Add a line starting with '$tr' to the commit message body."
-            })
-        }
-    }
+    check_commit_trailers(lines, required_trailers, mut out)
     out
 }
 

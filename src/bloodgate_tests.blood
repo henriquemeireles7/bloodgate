@@ -277,12 +277,12 @@ test "unused-export scanner flags orphaned exports and keeps referenced exports 
 test "commit-msg gate enforces conventional commits, blocks WIP, and requires trailers" {
     let trailers: Vec<str> = ["Task:", "Verified:"]
     let ok_msg = "feat(gate): add anti-cheat scanner\n\nTask: j_123\nVerified: blood test\n"
-    assert validate_commit_message(ok_msg, true, trailers).len() == 0u64
+    assert validate_commit_message_opts(ok_msg, true, trailers, 0u64).len() == 0u64
     let bad_wip = "WIP quick hack\n"
-    let f_wip = validate_commit_message(bad_wip, true, trailers)
+    let f_wip = validate_commit_message_opts(bad_wip, true, trailers, 0u64)
     assert f_wip.len() >= 3u64
     let missing_tr = "fix: small bug\n\nTask: j_123\n"
-    let f_tr = validate_commit_message(missing_tr, true, trailers)
+    let f_tr = validate_commit_message_opts(missing_tr, true, trailers, 0u64)
     assert f_tr.len() == 1u64 && f_tr[0].rule == "commit/missing-trailer"
 }
 
@@ -328,4 +328,40 @@ test "diff scope blocks protected non-code paths and blast-radius file overflow"
         assert f2.len() == 0u64
     }
 }
+
+test "paths scanner detects missing quoted repo paths and honors tail index and deslop-ok" {
+    let listing: Vec<str> = ["tools/lint.ts", "apps/demo/tests/foo.test.ts"]
+    let known = build_path_index(listing)
+    let src = "const a = \"tools/lint.ts\"\nconst b = \"tests/foo.test.ts\"\nconst c = \"tools/missing.ts\"\nconst d = \"tools/example.ts\" // deslop-ok: example path\n"
+    let out: Vec<Finding> = []
+    scan_bytes_missing_paths("tools/ref.ts", src, default_path_prefixes(), known, mut out)
+    assert out.len() == 1u64
+    assert out[0].rule == "drift/missing-path"
+    assert out[0].line == 3u64
+    assert out[0].violation == "`tools/missing.ts` names no tracked file"
+}
+
+test "commit-msg opts enforce max-chars, strict trailers, and exempt Merge and Revert" {
+    let trailers: Vec<str> = ["Task:", "Why:", "Verified:", "Unchecked:"]
+    let good = "Add fast gate\n\nTask: j_1234567890\nWhy: Faster local checks.\nVerified: Unit tests pass.\nUnchecked: None.\n"
+    assert validate_commit_message_opts(good, false, trailers, 1500u64).len() == 0u64
+    assert validate_commit_message_opts("Revert \"old commit\"", false, trailers, 1500u64).len() == 0u64
+    assert validate_commit_message_opts("Merge branch 'main'", false, trailers, 1500u64).len() == 0u64
+    let too_long = validate_commit_message_opts(good, false, trailers, 40u64)
+    assert too_long.len() == 1u64 && too_long[0].rule == "commit/message-too-long"
+}
+
+test "cli parser handles v0.2 subcommands and flags" {
+    let p_paths = parse_args(["paths", ".", "--listing", "/tmp/list.txt", "--prefixes", "apps,tools", "--json"])
+    assert p_paths.error_msg.is_empty() && p_paths.cmd == .Paths && p_paths.listing_path == "/tmp/list.txt"
+    let p_loc = parse_args(["loc", ".", "--files", "/tmp/f.txt", "--json"])
+    assert p_loc.error_msg.is_empty() && p_loc.cmd == .Loc && p_loc.files_list == "/tmp/f.txt"
+    let p_hash = parse_args(["hash", ".", "--fork", "abc123", "--json"])
+    assert p_hash.error_msg.is_empty() && p_hash.cmd == .Hash && p_hash.fork_sha == "abc123"
+    let p_cm = parse_args(["commit-msg", ".git/COMMIT_EDITMSG", "--no-conventional", "--strict-body", "--max-chars", "1500", "--require-trailer", "Task:"])
+    assert p_cm.error_msg.is_empty() && p_cm.cmd == .CommitMsg && p_cm.no_conventional && p_cm.strict_body && p_cm.extra_trailers.len() == 1u64
+    let p_st = parse_args(["check", ".", "--staged", "--json"])
+    assert p_st.error_msg.is_empty() && p_st.cmd == .Check && p_st.staged
+}
+
 

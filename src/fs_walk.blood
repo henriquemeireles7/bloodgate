@@ -167,13 +167,32 @@ pub fn discover_all_changed_paths(root: str, git_ref: str) -> Vec<str> needs { s
     out
 }
 
-pub fn discover_changed_files(root: str, git_ref: str, cfg: Config) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
-    let raw = discover_all_changed_paths(root, git_ref)?
+priv fn filter_discovered_files(move raw: Vec<str>, cfg: Config) -> Vec<str> {
     let custom_exts = collect_custom_exts(cfg.rules)
     let hygiene = cfg.defaults && cfg.hygiene
     let out: Vec<str> = []
     for f in move raw {
         if should_keep_file(f, custom_exts, cfg.defaults, hygiene) { out.push(move f) }
     }
+    out
+}
+
+pub fn discover_changed_files(root: str, git_ref: str, cfg: Config) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    filter_discovered_files(discover_all_changed_paths(root, git_ref)?, cfg)
+}
+
+pub fn discover_staged_paths(root: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["diff", "--cached", "--name-only", "--diff-filter=ACMR"]
+    run_git_lines(root, move args)?
+}
+
+pub fn discover_staged_files(root: str, cfg: Config) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    filter_discovered_files(discover_staged_paths(root)?, cfg)
+}
+
+pub fn list_tracked_files(root: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["ls-files", "--cached", "--others", "--exclude-standard"]
+    let out = run_git_lines(root, move args)?
+    out.sort()
     out
 }

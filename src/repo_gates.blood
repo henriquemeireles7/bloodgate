@@ -1,0 +1,287 @@
+namespace bloodgate
+
+// High-speed parallel repository gates:
+//   - `paths`: broken quoted repo-path reference detector
+//   - `loc`: exact splitlines-compatible line counter for line budgets
+//   - `hash`: parallel AVX2 SHA-256 file & tree digest emitter
+
+@derive(std.Json, Eq, Show)
+pub struct LocReport {
+    pub ok: bool
+    pub version: str
+    pub root: str
+    pub elapsed_ms: f64
+    pub files_counted: u64
+    pub total_lines: u64
+    pub total_bytes: u64
+    pub workers: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HashReport {
+    pub ok: bool
+    pub version: str
+    pub root: str
+    pub fork_sha: str
+    pub tree_hash: str
+    pub files_hashed: u64
+    pub elapsed_ms: f64
+    pub workers: u64
+    pub entries: Vec<HashedEntry>
+}
+
+pub fn default_path_prefixes() -> Vec<str> {
+    ["apps", "packages", "tools", "rules", "tests", "bin", "config", "docs", "deploy"]
+}
+
+pub fn parse_csv_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = raw
+    let n = b.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || b[i] == 44u8 {
+            let item = std.text.from_utf8_lossy(b[start..i]).trim()
+            if !item.is_empty() { out.push(move item) }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// Index every tracked file by its full path and every tail after a `/`.
+pub fn build_path_index(listing: [str]) -> Set<str> {
+    let known: Set<str> = Set.new()
+    for file in listing {
+        let _ = known.insert(file.clone())
+        let b: [u8] = file
+        let n = b.len()
+        let pos = std.bytes.find_byte(b, 0u64, n, 47u8)
+        while pos < n {
+            if pos + 1u64 < n {
+                let tail = std.text.from_utf8_lossy(b[(pos + 1u64)..n])
+                let _ = known.insert(move tail)
+            }
+            pos = std.bytes.find_byte(b, pos + 1u64, n, 47u8)
+        }
+    }
+    known
+}
+
+priv fn is_quote_byte(c: u8) -> bool {
+    c == 34u8 || c == 39u8 || c == 96u8
+}
+
+priv fn is_path_body_byte(c: u8) -> bool {
+    is_alnum(c) || c == 95u8 || c == 46u8 || c == 47u8 || c == 45u8
+}
+
+priv fn match_prefix_slash(line: [u8], pos: u64, prefixes: [str]) -> u64 {
+    let n = line.len()
+    for p in prefixes {
+        let pb: [u8] = p
+        let plen = pb.len()
+        if pos + plen + 1u64 < n && line[pos + plen] == 47u8 && starts_at(line, pos, pb) {
+            return plen + 1u64
+        }
+    }
+    0u64
+}
+
+priv fn has_valid_ext_tail(seg: [u8]) -> bool {
+    let n = seg.len()
+    let dot = last_dot(seg)
+    if dot >= n || dot + 1u64 >= n { return false }
+    let ext_len = n - dot - 1u64
+    if ext_len < 1u64 || ext_len > 8u64 { return false }
+    for k in (dot + 1u64)..n {
+        if !is_alnum(seg[k]) { return false }
+    }
+    true
+}
+
+priv fn scan_line_missing_paths(file: str, line_no: u64, line: [u8], prefixes: [str], known: Set<str>, mut out: Vec<Finding>) {
+    let n = line.len()
+    if n < 6u64 || std.bytes.find_byte(line, 0u64, n, 47u8) >= n { return }
+    if has_escape(line) { return }
+    let i: u64 = 0
+    while i < n {
+        if !is_quote_byte(line[i]) { i = i + 1u64; continue }
+        let pfx = match_prefix_slash(line, i + 1u64, prefixes)
+        if pfx == 0u64 { i = i + 1u64; continue }
+        let start = i + 1u64
+        let j = start + pfx
+        while j < n && is_path_body_byte(line[j]) { j = j + 1u64 }
+        if j < n && is_quote_byte(line[j]) && has_valid_ext_tail(line[start..j]) {
+            let candidate = std.text.from_utf8_lossy(line[start..j])
+            if !known.contains(candidate) {
+                out.push(Finding {
+                    rule: "drift/missing-path"
+                    file: file.clone()
+                    line: line_no
+                    severity: severity_str(.Warn)
+                    violation: "`$candidate` names no tracked file"
+                    why: "A quoted repo path that names no tracked file is a broken reference."
+                    fix: "Point the string at the current path, remove it, or add `deslop-ok: <reason>`."
+                })
+            }
+            i = j + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+pub fn scan_bytes_missing_paths(file: str, data: [u8], prefixes: [str], known: Set<str>, mut out: Vec<Finding>) {
+    let n = data.len()
+    if n == 0u64 || looks_binary(data) { return }
+    let exotic = has_exotic_line_breaks(data)
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    while pos < n {
+        let (end, next_pos) = next_line_fast(data, pos, exotic)
+        line_no = line_no + 1u64
+        scan_line_missing_paths(file, line_no, data[pos..end], prefixes, known, mut out)
+        pos = next_pos
+    }
+}
+
+priv struct PathsChunk {
+    findings: Vec<Finding>
+    files_scanned: u64
+    bytes_scanned: u64
+}
+
+priv fn paths_worker(root_slash: str, files: [str], prefixes: [str], known: Set<str>, next_idx: std.sync.Atomic<u64>) -> PathsChunk needs { std.sys.Fs } {
+    let out: Vec<Finding> = []
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let total = files.len()
+    let scanned: u64 = 0
+    let bytes: u64 = 0
+    let batch: u64 = 64
+    loop {
+        let start = next_idx.fetch_add(batch, std.sync.Ordering.Relaxed)
+        if start >= total { break }
+        let end = if start + batch > total { total } else { start + batch }
+        for idx in start..end {
+            let rel = files[idx]
+            let full = "${root_slash}${rel}"
+            buf.clear()
+            let ok = try { std.sys.Fs.read_into(full, mut buf)?; true } catch { std.sys.IoError { .. } => false }
+            if ok {
+                let data = buf.view_of()
+                scanned = scanned + 1u64
+                bytes = bytes + data.len()
+                scan_bytes_missing_paths(rel, data, prefixes, known, mut out)
+            }
+        }
+    }
+    PathsChunk { findings: out, files_scanned: scanned, bytes_scanned: bytes }
+}
+
+pub fn run_paths_scan(root: str, files: [str], listing: [str], prefixes: [str], workers: u64) -> Report needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let known = build_path_index(listing)
+    let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    let w = if workers <= 1u64 || files.len() < 64u64 { 1u64 } else { workers }
+    let all_findings: Vec<Finding> = []
+    let scanned: u64 = 0
+    let bytes: u64 = 0
+    let next_idx = std.sync.Atomic.new(0u64)
+    if w == 1u64 {
+        let part = paths_worker(root_slash, files, prefixes, known, next_idx)
+        scanned = part.files_scanned
+        bytes = part.bytes_scanned
+        all_findings = part.findings
+    } else {
+        scope {
+            let tasks: Vec<std.tasks.Task<PathsChunk, std.tasks.NoError>> = []
+            for _wi in 0..w {
+                tasks.push(fork { paths_worker(root_slash, files, prefixes, known, next_idx) })
+            }
+            for t in move tasks {
+                let part = std.tasks.Task.join_ok(move t)
+                scanned = scanned + part.files_scanned
+                bytes = bytes + part.bytes_scanned
+                for f in move part.findings { all_findings.push(move f) }
+            }
+        }
+    }
+    let t1 = std.sys.Clock.now()
+    let elapsed_ms = (t1 - t0).to_f64() / 1000000.0
+    let warnings = all_findings.len()
+    Report {
+        ok: warnings == 0u64, version: VERSION, root: root.clone(), elapsed_ms,
+        files_scanned: scanned, bytes_scanned: bytes, skipped_binary: 0, skipped_large: 0,
+        workers: w, errors: 0, warnings, ratchet_breaches: 0, ratchets: [], findings: all_findings
+    }
+}
+
+priv struct LocChunk {
+    files: u64
+    lines: u64
+    bytes: u64
+}
+
+priv fn loc_worker(root_slash: str, files: [str], next_idx: std.sync.Atomic<u64>) -> LocChunk needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let total = files.len()
+    let counted: u64 = 0
+    let lines: u64 = 0
+    let bytes: u64 = 0
+    let batch: u64 = 64
+    loop {
+        let start = next_idx.fetch_add(batch, std.sync.Ordering.Relaxed)
+        if start >= total { break }
+        let end = if start + batch > total { total } else { start + batch }
+        for idx in start..end {
+            let full = "${root_slash}${files[idx]}"
+            buf.clear()
+            let ok = try { std.sys.Fs.read_into(full, mut buf)?; true } catch { std.sys.IoError { .. } => false }
+            if ok {
+                let data = buf.view_of()
+                counted = counted + 1u64
+                bytes = bytes + data.len()
+                lines = lines + count_lines_only(data)
+            }
+        }
+    }
+    LocChunk { files: counted, lines, bytes }
+}
+
+pub fn run_loc_count(root: str, files: [str], workers: u64) -> LocReport needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    let w = if workers <= 1u64 || files.len() < 64u64 { 1u64 } else { workers }
+    let next_idx = std.sync.Atomic.new(0u64)
+    let counted: u64 = 0
+    let total_lines: u64 = 0
+    let total_bytes: u64 = 0
+    if w == 1u64 {
+        let part = loc_worker(root_slash, files, next_idx)
+        counted = part.files
+        total_lines = part.lines
+        total_bytes = part.bytes
+    } else {
+        scope {
+            let tasks: Vec<std.tasks.Task<LocChunk, std.tasks.NoError>> = []
+            for _wi in 0..w {
+                tasks.push(fork { loc_worker(root_slash, files, next_idx) })
+            }
+            for t in move tasks {
+                let part = std.tasks.Task.join_ok(move t)
+                counted = counted + part.files
+                total_lines = total_lines + part.lines
+                total_bytes = total_bytes + part.bytes
+            }
+        }
+    }
+    let t1 = std.sys.Clock.now()
+    LocReport {
+        ok: true, version: VERSION, root: root.clone(),
+        elapsed_ms: (t1 - t0).to_f64() / 1000000.0,
+        files_counted: counted, total_lines, total_bytes, workers: w
+    }
+}
