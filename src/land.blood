@@ -1,0 +1,190 @@
+namespace bloodgate
+
+// `bloodgate land`: put the current commit on the remote main without a hosted merge queue.
+// 1. fetch main, refuse when CI recorded the tip red (unless --allow-red, for the fix-forward),
+// 2. rebase onto it and run the gate outside the slot, so many agents pre-flight in parallel,
+// 3. take one OS flock slot per clone, refetch, and when main moved, rebase and re-gate in the slot
+//    (receipts make an unaffected step free), then push fast-forward only.
+// A rejected push means another clone won the race: go round again. Every attempt is one ledger line.
+
+@derive(std.Json, Eq, Show)
+pub struct LandReport {
+    pub ok: bool
+    pub status: str
+    pub remote: str
+    pub branch: str
+    pub base: str
+    pub sha: str
+    pub tries: u64
+    pub seconds: f64
+    pub queue_wait_s: f64
+    pub gate_s: f64
+    pub detail: str
+    pub failed_steps: Vec<str> = []
+    pub at_s: u64
+}
+
+@derive(Eq, Show)
+pub struct LandOptions {
+    pub remote: str = "origin"
+    pub branch: str = "main"
+    pub tries: u64 = 5
+    pub allow_red: bool = false
+    pub gate: GateOptions = GateOptions {}
+}
+
+priv struct Attempt {
+    // "landed", "noop", "raced", or a refusal: "fetch_fail", "red_main", "rebase_conflict", "gate_fail", "push_fail".
+    status: str
+    base: str
+    sha: str
+    detail: str
+    failed_steps: Vec<str>
+    gate_s: f64
+    wait_s: f64
+}
+
+priv fn attempt(status: str, base: str, detail: str) -> Attempt {
+    Attempt { status: status.clone(), base: base.clone(), sha: "", detail: detail.clone(), failed_steps: [], gate_s: 0.0, wait_s: 0.0 }
+}
+
+priv fn secs_since(t0: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - t0).to_f64() / 1000000000.0
+}
+
+priv fn fetch_base(root: str, opts: LandOptions) -> Result<str, str> needs { std.sys.Process } {
+    let refspec = "+refs/heads/${opts.branch}:refs/remotes/${opts.remote}/${opts.branch}"
+    let (ok, msg) = run_git_ok(root, ["fetch", "--quiet", "--no-tags", opts.remote.clone(), move refspec])
+    if !ok { return .Err(msg) }
+    let base = git_rev(root, "refs/remotes/${opts.remote}/${opts.branch}")
+    if base.is_empty() { .Err("no ${opts.remote}/${opts.branch} after fetch") } else { .Ok(base) }
+}
+
+// Rebase onto `base`; on conflict abort and name the conflicting files.
+priv fn rebase_onto(root: str, base: str) -> Result<(), str> needs { std.sys.Process } {
+    let (ok, msg) = run_git_ok(root, ["rebase", "--quiet", base.clone()])
+    if ok { return .Ok(()) }
+    let (_, files) = run_git_ok(root, ["diff", "--name-only", "--diff-filter=U"])
+    let _ = run_git_ok(root, ["rebase", "--abort"])
+    let named = if files.is_empty() { tail_lines(msg, 5u64) } else { std.text.join(files.lines(), ", ") }
+    .Err(named)
+}
+
+priv fn gate_or_refuse(root: str, steps: [StepConfig], opts: LandOptions, base: str, mut a: Attempt) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let g0 = std.sys.Clock.now()
+    let rep = run_gate(root, steps, opts.gate)
+    a.gate_s = a.gate_s + secs_since(g0)
+    if rep.ok { return true }
+    a.status = "gate_fail"
+    a.base = base.clone()
+    a.detail = "gate failed on the rebased commit"
+    for s in rep.steps {
+        if s.status == "fail" || s.status == "blocked" { a.failed_steps.push(s.id.clone()) }
+    }
+    false
+}
+
+priv fn push_fast_forward(root: str, opts: LandOptions, base: str, mut a: Attempt) needs { std.sys.Process } {
+    let (ok, msg) = run_git_ok(root, ["push", "--porcelain", "--quiet", opts.remote.clone(), "HEAD:refs/heads/${opts.branch}"])
+    a.base = base.clone()
+    a.sha = git_rev(root, "HEAD")
+    if ok {
+        a.status = "landed"
+        a.detail = "fast-forwarded ${opts.remote}/${opts.branch}"
+        return
+    }
+    let raced = msg.contains("rejected") || msg.contains("fetch first") || msg.contains("non-fast-forward")
+    a.status = if raced { "raced" } else { "push_fail" }
+    a.detail = tail_lines(msg, 5u64)
+}
+
+// Inside the slot: nobody else in this clone pushes. Catch up with main if it moved since pre-flight.
+priv fn land_in_slot(root: str, steps: [StepConfig], opts: LandOptions, preflight_base: str, gate_s: f64, t_wait: u64) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let a = attempt("raced", preflight_base, "")
+    a.gate_s = gate_s
+    a.wait_s = secs_since(t_wait)
+    let base = match fetch_base(root, opts) {
+        .Ok(b) => b
+        .Err(m) => { return attempt("fetch_fail", preflight_base, m) }
+    }
+    if base != preflight_base {
+        if rebase_onto(root, base) is .Err(files) {
+            a.status = "rebase_conflict"
+            a.base = base.clone()
+            a.detail = files
+            return a
+        }
+        if !gate_or_refuse(root, steps, opts, base, mut a) { return a }
+    }
+    push_fast_forward(root, opts, base, mut a)
+    a
+}
+
+priv fn land_once(root: str, state_dir: str, steps: [StepConfig], opts: LandOptions) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let base = match fetch_base(root, opts) {
+        .Ok(b) => b
+        .Err(m) => { return attempt("fetch_fail", "", m) }
+    }
+    if !opts.allow_red && ci_status_of(state_dir, base) == "fail" {
+        return attempt("red_main", base, "CI recorded ${opts.remote}/${opts.branch} ${base} red; fix forward with --allow-red")
+    }
+    if rebase_onto(root, base) is .Err(files) { return attempt("rebase_conflict", base, files) }
+    if git_rev(root, "HEAD") == base { return attempt("noop", base, "nothing to land: HEAD is already ${opts.remote}/${opts.branch}") }
+    let a = attempt("raced", base, "")
+    if !gate_or_refuse(root, steps, opts, base, mut a) { return a }
+    let t_wait = std.sys.Clock.now()
+    let gate_s = a.gate_s
+    try {
+        std.sys.Fs.with_lock(std.path.join(state_dir, "land.lock"), .Exclusive, { => land_in_slot(root, steps, opts, base, gate_s, t_wait) })?
+    } catch {
+        std.sys.IoError { .. } => attempt("push_fail", base, "could not take the land slot lock")
+    }
+}
+
+pub fn land_exit_code(status: str) -> u8 {
+    if status == "landed" || status == "noop" { return 0u8 }
+    if status == "gave_up" { return 4u8 }
+    1u8
+}
+
+pub fn run_land(root: str, steps: [StepConfig], opts: LandOptions) -> LandReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let state_dir = resolve_state_dir(root)
+    let _ = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let rep = LandReport {
+        ok: false, status: "refused", remote: opts.remote.clone(), branch: opts.branch.clone(), base: "", sha: "",
+        tries: 0, seconds: 0.0, queue_wait_s: 0.0, gate_s: 0.0, detail: "", at_s: now_epoch_s()
+    }
+    if !git_tree_clean(root) {
+        rep.status = "dirty_tree"
+        rep.detail = "commit or stash your changes first: land ships commits, not a working tree"
+    } else {
+        let max = if opts.tries == 0u64 { 1u64 } else { opts.tries }
+        let last = attempt("gave_up", "", "")
+        while rep.tries < max {
+            rep.tries = rep.tries + 1u64
+            last = land_once(root, state_dir, steps, opts)
+            rep.gate_s = rep.gate_s + last.gate_s
+            rep.queue_wait_s = rep.queue_wait_s + last.wait_s
+            if last.status != "raced" { break }
+        }
+        rep.status = if last.status == "raced" { "gave_up" } else { last.status.clone() }
+        rep.base = last.base.clone()
+        rep.sha = last.sha.clone()
+        rep.detail = if last.status == "raced" { "main kept moving: lost the push race ${rep.tries} times" } else { last.detail.clone() }
+        rep.failed_steps = last.failed_steps.clone()
+    }
+    rep.ok = land_exit_code(rep.status) == 0u8
+    rep.seconds = secs_since(t0)
+    append_line(std.path.join(state_dir, "lands.jsonl"), std.json.encode(rep))
+    rep
+}
+
+priv fn tenths(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+pub fn format_land_text(rep: LandReport) -> str {
+    let head = if rep.ok { "LANDED" } else { rep.status.upper() }
+    let steps = if rep.failed_steps.len() == 0u64 { "" } else { " failed=${std.text.join(rep.failed_steps, ",")}" }
+    let sha = if rep.sha.is_empty() { "" } else { " ${rep.sha}" }
+    "bloodgate land: $head${sha} -> ${rep.remote}/${rep.branch} | tries=${rep.tries} gate=${tenths(rep.gate_s)}s wait=${tenths(rep.queue_wait_s)}s total=${tenths(rep.seconds)}s$steps\n  ${rep.detail}\n"
+}
