@@ -388,24 +388,40 @@ priv fn parse_number_before(line: [u8], pos: u64) -> Option<u64> {
     try { Option.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
 }
 
+priv fn parse_number_after(line: [u8], pos: u64) -> Option<u64> {
+    let end = pos
+    while end < line.len() && is_digit(line[end]) { end = end + 1u64 }
+    if end == pos { return .None }
+    let s = std.text.from_utf8_lossy(line[pos..end])
+    try { Option.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+}
+
 // Extract executed test count from bun test / blood test / pytest / cargo test output.
+// `blood test` prints `executed=5 passed=20 ... cached=15`: the suite size is `passed=`, not the number before it.
+priv fn count_before_word(b: [u8], word: [u8]) -> u64 {
+    let p = std.bytes.find(b, 0u64, b.len(), word)
+    if p >= b.len() { return 0u64 }
+    parse_number_before(b, p) ?? 0u64
+}
+
+priv fn line_test_count(b: [u8]) -> u64 {
+    let kv = std.bytes.find(b, 0u64, b.len(), b"passed=")
+    if kv < b.len() {
+        if parse_number_after(b, kv + 7u64) is .Some(v) { return v }
+    }
+    let best = count_before_word(b, b" pass")
+    let p2 = count_before_word(b, b" passed")
+    if p2 > best { best = p2 }
+    let p3 = count_before_word(b, b" ok")
+    if p3 > best { best = p3 }
+    best
+}
+
 pub fn parse_test_count(output: str) -> u64 {
     let best: u64 = 0
     for ln in move output.lines() {
-        let b: [u8] = ln
-        let n = b.len()
-        let p1 = std.bytes.find(b, 0u64, n, b" pass")
-        if p1 < n {
-            if parse_number_before(b, p1) is .Some(v) && v > best { best = v }
-        }
-        let p2 = std.bytes.find(b, 0u64, n, b" passed")
-        if p2 < n {
-            if parse_number_before(b, p2) is .Some(v) && v > best { best = v }
-        }
-        let p3 = std.bytes.find(b, 0u64, n, b" ok")
-        if p3 < n {
-            if parse_number_before(b, p3) is .Some(v) && v > best { best = v }
-        }
+        let v = line_test_count(ln)
+        if v > best { best = v }
     }
     best
 }
