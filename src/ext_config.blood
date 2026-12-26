@@ -16,18 +16,6 @@ pub struct HookJobCfg {
 }
 
 @derive(std.Json, Eq, Show)
-pub struct TaskCfg {
-    pub id: str = ""
-    pub cmd: str = ""
-    pub dir: str = "."
-    pub inputs: Vec<str> = []
-    pub outputs: Vec<str> = []
-    pub depends_on: Vec<str> = []
-    pub env: Vec<str> = []
-    pub cache: bool = true
-}
-
-@derive(std.Json, Eq, Show)
 pub struct StructuralRuleCfg {
     pub id: str = ""
     pub severity: str = "error"
@@ -53,11 +41,16 @@ pub struct LintToolCfg {
 
 @derive(std.Json, Eq, Show)
 pub struct BranchPolicyCfg {
+    // Glob on the target branch name ("main", "release/*").
     pub branch: str = "*"
+    // Gate step ids that must exist and pass on the tested tip.
     pub required: Vec<str> = []
+    // Floor on the sum of tests counted across gate steps.
     pub min_tests: u64 = 0
-    pub test_cmd: str = ""
+    // Changed paths matching these globs hold the branch until `bloodgate queue approve`.
     pub require_review_paths: Vec<str> = []
+    // Also hold when a changed path has an owner in CODEOWNERS.
+    pub require_codeowners: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -66,7 +59,6 @@ pub struct ExtConfig {
     pub hooks_parallel: bool = true
     pub hooks_restage: bool = true
     pub hooks_gate: bool = true
-    pub tasks: Vec<TaskCfg> = []
     pub structural_rules: Vec<StructuralRuleCfg> = []
     pub semgrep_rule_files: Vec<str> = []
     pub lint_tools: Vec<LintToolCfg> = []
@@ -92,7 +84,7 @@ pub fn load_ext_config(root: str) -> Result<ExtConfig, str> needs { std.sys.Fs }
         Result.Ok(std.json.decode<ExtConfig>(raw)?)
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => Result.Err("could not read $path")
-        std.json.Bad { .. } => Result.Err("bloodgate.json is not valid for the parity sections (hook_jobs, tasks, structural_rules, lint_tools, queue_policies, wt_*)")
+        std.json.Bad { .. } => Result.Err("bloodgate.json is not valid for the parity sections (hook_jobs, structural_rules, lint_tools, queue_policies, wt_*)")
     }
 }
 

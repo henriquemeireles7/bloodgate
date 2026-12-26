@@ -1,0 +1,322 @@
+namespace bloodgate
+
+// Workspace graph for monorepos, read from the manifests the repo already has: package.json
+// `workspaces` (npm, yarn, bun), pnpm-workspace.yaml, tsconfig.json `references`, and Blood's
+// workspace.blood `members`. Edges are workspace-internal dependencies only.
+
+@derive(std.Json, Eq, Show)
+pub struct WsPackage {
+    pub name: str
+    pub dir: str
+    pub manifest: str
+    pub deps: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WsGraph {
+    pub root: str
+    pub sources: Vec<str> = []
+    pub packages: Vec<WsPackage> = []
+    pub cycles: Vec<str> = []
+}
+
+// JSON with comments (tsconfig): drop // and /* */ outside strings, and commas before } or ].
+pub fn strip_jsonc(src: str) -> str {
+    let b: [u8] = src
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    let in_str = false
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            out.push_byte(c)
+            if c == 92u8 && i + 1u64 < b.len() { out.push_byte(b[i + 1u64]); i = i + 2u64; continue }
+            if c == 34u8 { in_str = false }
+            i = i + 1u64
+            continue
+        }
+        if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 47u8 {
+            i = std.bytes.find_byte(b, i, b.len(), 10u8)
+            continue
+        }
+        if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 42u8 {
+            i = jsonc_block_end(b, i + 2u64)
+            continue
+        }
+        if c == 44u8 && jsonc_next_closes(b, i + 1u64) { i = i + 1u64; continue }
+        if c == 34u8 { in_str = true }
+        out.push_byte(c)
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn jsonc_block_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 1u64 < b.len() {
+        if b[i] == 42u8 && b[i + 1u64] == 47u8 { return i + 2u64 }
+        i = i + 1u64
+    }
+    b.len()
+}
+
+priv fn jsonc_next_closes(b: [u8], from: u64) -> bool {
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if c == 125u8 || c == 93u8 { return true }
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { return false }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn ws_read_doc(root: str, rel: str) -> yml.Node needs { std.sys.Fs } {
+    let text = read_text_or_empty(std.path.join(root, rel))
+    if text.is_empty() { return yml.Node.Null }
+    yml.parse(strip_jsonc(text))
+}
+
+priv fn ws_dir_of(rel: str) -> str {
+    match std.bytes.rfind_byte(rel, 47u8) {
+        .Some(i) => rel[0u64..i].clone()
+        .None => "."
+    }
+}
+
+// Workspace globs from every manifest the root declares, with the file each came from.
+pub fn ws_patterns(root: str, mut sources: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let pats: Vec<str> = []
+    let pkg = ws_read_doc(root, "package.json")
+    let ws = pkg.get("workspaces")
+    let list = if ws.has("packages") { ws.get("packages").str_list() } else { ws.str_list() }
+    if list.len() > 0u64 { sources.push("package.json") }
+    for p in list { pats.push(p.clone()) }
+    let pnpm = ws_read_doc(root, "pnpm-workspace.yaml").get("packages").str_list()
+    if pnpm.len() > 0u64 { sources.push("pnpm-workspace.yaml") }
+    for p in pnpm { pats.push(p.clone()) }
+    let refs = ws_read_doc(root, "tsconfig.json").get("references").items()
+    if refs.len() > 0u64 { sources.push("tsconfig.json") }
+    for r in refs { pats.push(ws_strip_dot(r.get("path").str_val())) }
+    for m in ws_blood_members(read_text_or_empty(std.path.join(root, "workspace.blood"))) {
+        if m != "." { pats.push(m.clone()) }
+        if sources.len() == 0u64 || sources[sources.len() - 1u64] != "workspace.blood" { sources.push("workspace.blood") }
+    }
+    pats
+}
+
+priv fn ws_strip_dot(p: str) -> str {
+    let s = if p.starts_with("./") { glob.drop_bytes(p, 2u64) } else { p.clone() }
+    if s.ends_with("/") { s[0u64..(s.len() - 1u64)].clone() } else { s }
+}
+
+// `members: ["core", "scan", "."]` from a Blood workspace file.
+pub fn ws_blood_members(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = text_find(src, "members")
+    if at is .None { return out }
+    let b: [u8] = src
+    let start = match at { .Some(i) => i, .None => 0u64 }
+    let open = std.bytes.find_byte(b, start, b.len(), 91u8)
+    let close = std.bytes.find_byte(b, open, b.len(), 93u8)
+    if close >= b.len() { return out }
+    let inner = src[(open + 1u64)..close].clone()
+    for part in std.text.split(inner, ",") {
+        let t = std.text.trim(std.text.replace(part, "\"", ""))
+        if !t.is_empty() { out.push(ws_strip_dot(t)) }
+    }
+    out
+}
+
+priv fn ws_dir_selected(dir: str, pats: [str]) -> bool {
+    let pos: Vec<str> = []
+    for p in pats {
+        let q = ws_strip_dot(p)
+        pos.push(if q.starts_with("!") { "!${ws_strip_dot(glob.drop_bytes(q, 1u64))}" } else { q })
+    }
+    let any_pos = false
+    for p in pos {
+        if !p.starts_with("!") && (p == dir || glob.matches(p, dir)) { any_pos = true }
+    }
+    if !any_pos { return false }
+    for p in pos {
+        if p.starts_with("!") && glob.matches(glob.drop_bytes(p, 1u64), dir) { return false }
+    }
+    true
+}
+
+priv fn ws_manifest_name(root: str, manifest: str, dir: str) -> str needs { std.sys.Fs } {
+    if manifest.ends_with("package.json") {
+        let n = ws_read_doc(root, manifest).get("name").str_val()
+        if !n.is_empty() { return n }
+    }
+    if manifest.ends_with("package.blood") {
+        let text = read_text_or_empty(std.path.join(root, manifest))
+        let at = text_find(text, "name:")
+        if at is .Some(i) {
+            let line = std.text.lines(glob.drop_bytes(text, i + 5u64))[0]
+            let n = std.text.trim(std.text.replace(line, "\"", ""))
+            if !n.is_empty() { return n }
+        }
+    }
+    dir.clone()
+}
+
+priv fn ws_is_manifest(rel: str) -> bool {
+    rel.ends_with("package.json") || rel.ends_with("package.blood") || rel.ends_with("tsconfig.json")
+}
+
+// One package per selected directory; package.json wins over package.blood over tsconfig.json.
+priv fn ws_collect(root: str, pats: [str], tracked: [str]) -> Vec<WsPackage> needs { std.sys.Fs } {
+    let by_dir: Map<str, str> = Map.new()
+    let order: Vec<str> = []
+    for f in tracked {
+        if !ws_is_manifest(f) { continue }
+        let base = glob.drop_bytes(f, ws_dir_of(f).len() + 1u64)
+        if base != "package.json" && base != "package.blood" && base != "tsconfig.json" { continue }
+        let dir = ws_dir_of(f)
+        if dir == "." || !ws_dir_selected(dir, pats) { continue }
+        match by_dir.lookup(dir) {
+            .Some(prev) => { if ws_rank(f) < ws_rank(prev) { by_dir.insert(dir.clone(), f.clone()) } }
+            .None => { by_dir.insert(dir.clone(), f.clone()); order.push(dir.clone()) }
+        }
+    }
+    order.sort()
+    let out: Vec<WsPackage> = []
+    for d in order {
+        let m = by_dir.get_cloned(d) ?? ""
+        out.push(WsPackage { name: ws_manifest_name(root, m, d), dir: d.clone(), manifest: m })
+    }
+    out
+}
+
+priv fn ws_rank(f: str) -> u64 {
+    if f.ends_with("package.json") { 0u64 } else if f.ends_with("package.blood") { 1u64 } else { 2u64 }
+}
+
+priv fn ws_push_unique(mut xs: Vec<str>, s: str) {
+    if !xs.contains(s) { xs.push(s.clone()) }
+}
+
+// Edges: package.json dependency keys naming a workspace package, tsconfig references to a
+// workspace dir, and package.blood `Dep { name: ... }` entries.
+priv fn ws_link(root: str, mut pkgs: Vec<WsPackage>) needs { std.sys.Fs } {
+    let names: Map<str, str> = Map.new()
+    let dirs: Map<str, str> = Map.new()
+    for p in pkgs {
+        names.insert(p.name.clone(), p.name.clone())
+        dirs.insert(p.dir.clone(), p.name.clone())
+    }
+    for i in 0u64..pkgs.len() {
+        let deps: Vec<str> = []
+        let doc = ws_read_doc(root, std.path.join(pkgs[i].dir, "package.json"))
+        for sec in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+            for e in doc.get(sec).entries() {
+                if names.contains(e.key) && e.key != pkgs[i].name { ws_push_unique(mut deps, e.key) }
+            }
+        }
+        for r in ws_read_doc(root, std.path.join(pkgs[i].dir, "tsconfig.json")).get("references").items() {
+            let target = std.path.normalize(std.path.join(pkgs[i].dir, ws_strip_dot(r.get("path").str_val())))
+            if dirs.get_cloned(target) is .Some(n) { ws_push_unique(mut deps, n) }
+        }
+        ws_link_blood(root, pkgs[i], names, mut deps)
+        deps.sort()
+        pkgs[i].deps = deps
+    }
+}
+
+priv fn ws_link_blood(root: str, p: WsPackage, names: Map<str, str>, mut deps: Vec<str>) needs { std.sys.Fs } {
+    let text = read_text_or_empty(std.path.join(std.path.join(root, p.dir), "package.blood"))
+    for part in std.text.split(text, "Dep {") {
+        let at = text_find(part, "name:")
+        if at is .Some(i) {
+            let rest = glob.drop_bytes(part, i + 5u64)
+            let q1 = std.bytes.find_byte(rest, 0u64, rest.len(), 34u8)
+            let q2 = std.bytes.find_byte(rest, q1 + 1u64, rest.len(), 34u8)
+            if q2 < rest.len() {
+                let n = rest[(q1 + 1u64)..q2].clone()
+                if names.contains(n) && n != p.name { ws_push_unique(mut deps, n) }
+            }
+        }
+    }
+}
+
+pub fn ws_find(pkgs: [WsPackage], name: str) -> Option<u64> {
+    for i in 0u64..pkgs.len() {
+        if pkgs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+// Kahn's order: dependencies before dependents. Packages left over sit on a cycle.
+pub fn ws_topo(pkgs: [WsPackage]) -> (Vec<u64>, Vec<str>) {
+    let indeg: Vec<u64> = [0u64 for _ in pkgs]
+    for p in pkgs {
+        for d in p.deps {
+            if ws_find(pkgs, d) is .Some(_) { indeg[ws_find(pkgs, p.name) ?? 0u64] = indeg[ws_find(pkgs, p.name) ?? 0u64] + 1u64 }
+        }
+    }
+    let order: Vec<u64> = []
+    let done: Vec<bool> = [false for _ in pkgs]
+    let progressed = true
+    while progressed {
+        progressed = false
+        for i in 0u64..pkgs.len() {
+            if done[i] || indeg[i] != 0u64 { continue }
+            done[i] = true
+            order.push(i)
+            progressed = true
+            for j in 0u64..pkgs.len() {
+                if pkgs[j].deps.contains(pkgs[i].name) { indeg[j] = indeg[j] - 1u64 }
+            }
+        }
+    }
+    let cyc: Vec<str> = []
+    for i in 0u64..pkgs.len() {
+        if !done[i] { cyc.push(pkgs[i].name.clone()) }
+    }
+    (order, cyc)
+}
+
+pub fn ws_load_graph(root: str) -> WsGraph needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let g = WsGraph { root: root.clone() }
+    let pats = ws_patterns(root, mut g.sources)
+    if pats.len() == 0u64 { return g }
+    let tracked = px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard", "--", "*package.json", "*package.blood", "*tsconfig.json"]))
+    let pkgs = ws_collect(root, pats, tracked)
+    ws_link(root, mut pkgs)
+    let (order, cyc) = ws_topo(pkgs)
+    g.cycles = cyc
+    for i in order { g.packages.push(pkgs[i].clone()) }
+    for c in g.cycles {
+        if ws_find(pkgs, c) is .Some(i) { g.packages.push(pkgs[i].clone()) }
+    }
+    g
+}
+
+pub fn format_graph_text(g: WsGraph) -> str {
+    let out = std.text.Builder.new()
+    let src = if g.sources.len() == 0u64 { "no workspace manifest found" } else { std.text.join(g.sources, ", ") }
+    out.push_line("bloodgate graph: ${g.packages.len()} package(s) from $src")
+    for p in g.packages {
+        let deps = if p.deps.len() == 0u64 { "" } else { " -> ${std.text.join(p.deps, ", ")}" }
+        out.push_line("  ${p.name} (${p.dir})$deps")
+    }
+    if g.cycles.len() > 0u64 { out.push_line("cycle: ${std.text.join(g.cycles, ", ")}") }
+    out.finish()
+}
+
+pub fn format_graph_dot(g: WsGraph) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("digraph workspace {")
+    for p in g.packages {
+        out.push_line("  \"${p.name}\";")
+        for d in p.deps { out.push_line("  \"${p.name}\" -> \"$d\";") }
+    }
+    out.push_line("}")
+    out.finish()
+}
+
+pub fn text_find(s: str, needle: str) -> Option<u64> {
+    std.text.find_sub_in(s, 0u64, s.len(), needle)
+}

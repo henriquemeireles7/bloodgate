@@ -114,14 +114,23 @@ pub fn receipt_fresh(state_dir: str, key: str, now_s: u64, ttl_s: u64) -> bool n
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => { return false }
     }
-    let at = try { std.num.parse_u64(text.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    let nl = std.bytes.find_byte(text, 0u64, text.len(), 10u8)
+    let first = std.text.trim(text[0u64..nl])
+    let at = try { std.num.parse_u64(first)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
     at > 0u64 && (ttl_s == 0u64 || now_s < at + ttl_s)
 }
 
-priv fn write_receipt(state_dir: str, key: str, now_s: u64) needs { std.sys.Fs } {
+// Second line: tests counted in that run, so a cached step still counts toward a test floor.
+pub fn receipt_tests(state_dir: str, key: str) -> u64 needs { std.sys.Fs } {
+    let lines = read_text_or_empty(receipt_path(state_dir, key)).lines()
+    if lines.len() < 2u64 { return 0u64 }
+    try { std.num.parse_u64(std.text.trim(lines[1]))? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+priv fn write_receipt(state_dir: str, key: str, now_s: u64, tests: u64) needs { std.sys.Fs } {
     let _ = try {
         std.sys.Fs.make_dir_all(std.path.join(state_dir, "receipts"))?
-        std.sys.write_text(receipt_path(state_dir, key), "$now_s\n")?
+        std.sys.write_text(receipt_path(state_dir, key), "$now_s\n$tests\n")?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -195,8 +204,8 @@ priv fn step_result(id: str, status: str, detail: str) -> StepResult {
     StepResult { id: id.clone(), status: status.clone(), elapsed_ms: 0.0, tests: 0, detail: detail.clone(), tail: "" }
 }
 
-priv fn finish_step(root: str, state_dir: str, step: StepConfig, run: StepRun, key: str, now_s: u64) -> StepResult needs { std.sys.Fs } {
-    let tests = if step.min_tests > 0u64 { parse_test_count(run.output) } else { 0u64 }
+priv fn finish_step(root: str, state_dir: str, step: StepConfig, run: StepRun, key: str, now_s: u64) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tests = parse_test_count(run.output)
     let floor_breached = run.ok && step.min_tests > 0u64 && tests < step.min_tests
     let missing_outputs = run.ok && !outputs_present(root, step.outputs)
     let passed = run.ok && !floor_breached && !missing_outputs
@@ -211,7 +220,10 @@ priv fn finish_step(root: str, state_dir: str, step: StepConfig, run: StepRun, k
     }
     let log_dir = std.path.join(state_dir, "logs")
     let _ = try { std.sys.Fs.make_dir_all(log_dir)?; std.sys.write_text(std.path.join(log_dir, "${step.id}.log"), run.output)?; true } catch { std.sys.IoError { .. } => false }
-    if passed && !key.is_empty() { write_receipt(state_dir, key, now_s) }
+    if passed && !key.is_empty() {
+        write_receipt(state_dir, key, now_s, tests)
+        sc_save(root, state_dir, key, step.outputs, run.output)
+    }
     StepResult {
         id: step.id.clone(), status: if passed { "pass" } else { "fail" }, elapsed_ms: run.ms, tests, detail,
         tail: if passed { "" } else { tail_lines(run.output, 25u64) }
@@ -226,15 +238,20 @@ priv fn receipt_key_for(root: str, step: StepConfig, use_receipts: bool) -> str 
     }
 }
 
-priv fn run_ready(root: str, state_dir: str, ready: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn run_ready(root: str, state_dir: str, ready: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let out: Vec<StepResult> = []
     let to_run: Vec<StepConfig> = []
     let keys: Vec<str> = []
     for s in ready {
         let key = receipt_key_for(root, s, use_receipts)
-        if !key.is_empty() && receipt_fresh(state_dir, key, now_s, opts.ttl_s) && outputs_present(root, s.outputs) {
-            out.push(step_result(s.id, "cached", "receipt for the same input content"))
-            continue
+        if !key.is_empty() && receipt_fresh(state_dir, key, now_s, opts.ttl_s) {
+            let present = outputs_present(root, s.outputs)
+            if present || sc_restore(root, state_dir, key, s.outputs) {
+                let r = step_result(s.id, "cached", if present { "receipt for the same input content" } else { "receipt for the same input content; outputs restored from cache" })
+                r.tests = receipt_tests(state_dir, key)
+                out.push(move r)
+                continue
+            }
         }
         if opts.dry_run {
             out.push(step_result(s.id, "would-run", "inputs changed or no receipt"))
@@ -289,7 +306,7 @@ priv fn order_results(steps: [StepConfig], results: [StepResult]) -> Vec<StepRes
     out
 }
 
-priv fn schedule_waves(root: str, state_dir: str, selected: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn schedule_waves(root: str, state_dir: str, selected: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let ids: Set<str> = Set.new()
     for s in selected { let _ = ids.insert(s.id.clone()) }
     let done: Map<str, str> = Map.new()

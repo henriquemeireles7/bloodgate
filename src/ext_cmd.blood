@@ -58,6 +58,89 @@ priv fn cmd_hooks_list(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.
     0u8
 }
 
+priv fn cmd_train(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    if a.words.len() == 0u64 {
+        emit_cli_error(ext_format(a), "train needs at least one branch", "Nothing to land.", "Run `bloodgate train feat/a feat/b [--batch N] [--dry-run]`.")
+        return 2u8
+    }
+    let cfg = match resolve_config_or_emit(ParsedArgs { root: root.clone(), format: ext_format(a) }) {
+        .Some(c) => c
+        .None => { return 2u8 }
+    }
+    let target = a.get("branch")
+    let remote = a.get("remote")
+    let opts = TrainOptions {
+        remote: if remote.is_empty() { cfg.land_remote.clone() } else { remote },
+        target: if target.is_empty() { cfg.land_branch.clone() } else { target },
+        batch: a.num("batch", 0u64), dry_run: a.has("dry-run"),
+        gate: GateOptions { jobs: a.num("jobs", 4u64), use_receipts: !a.has("no-cache"), ttl_s: cfg.receipt_ttl_h * 3600u64 }
+    }
+    let rep = run_train(root, a.words, opts)
+    ext_emit(a, std.json.encode(rep), format_train_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_queue_approve(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let branch = a.word(0u64, "")
+    if branch.is_empty() {
+        emit_cli_error(ext_format(a), "queue approve needs a branch", "Nothing to approve.", "Run `bloodgate queue approve feat/a [--by name]`.")
+        return 2u8
+    }
+    match record_approval(root, branch, a.get("by")) {
+        .Ok(ap) => {
+            ext_emit(a, std.json.encode(ap), "approved ${ap.branch} at ${ap.sha} by ${ap.by}\n")
+            0u8
+        }
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Could not record the approval.", "Check the branch name.")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_graph(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let g = ws_load_graph(root)
+    let text = if a.has("dot") { format_graph_dot(g) } else { format_graph_text(g) }
+    ext_emit(a, std.json.encode(g), text)
+    if g.cycles.len() == 0u64 { 0u8 } else { 1u8 }
+}
+
+// Changed files for --staged, --changed REF (default: merge-base with origin/main, else HEAD).
+pub fn ext_changed_files(a: ExtArgs, root: str) -> (str, Vec<str>) needs { std.sys.Process, std.sys.Clock } {
+    if a.has("staged") { return ("index", px_nonempty_lines(px_git_out(root, ["diff", "--cached", "--name-only"]))) }
+    let given = a.get("changed")
+    let base = if !given.is_empty() { given } else { ext_default_base(root) }
+    let files = px_nonempty_lines(px_git_out(root, ["diff", "--name-only", base.clone()]))
+    for u in px_nonempty_lines(px_git_out(root, ["ls-files", "--others", "--exclude-standard"])) {
+        if !files.contains(u) { files.push(u.clone()) }
+    }
+    (base, files)
+}
+
+priv fn ext_default_base(root: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    for r in ["origin/main", "origin/master", "main", "master"] {
+        let mb = px_git_out(root, ["merge-base", "HEAD", r.clone()])
+        if !mb.is_empty() && mb != px_git_out(root, ["rev-parse", "HEAD"]) { return mb }
+    }
+    "HEAD"
+}
+
+priv fn cmd_affected(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let g = ws_load_graph(root)
+    let (base, files) = ext_changed_files(a, root)
+    let rep = compute_affected(g, files)
+    rep.base = base
+    let cmd = a.get("run")
+    if !cmd.is_empty() { run_affected(root, g, mut rep, cmd, a.num("jobs", std.tasks.Tasks.width())) }
+    if a.has("list") && !a.is_json() {
+        let names: Vec<str> = [p.name.clone() for p in rep.packages]
+        write_stdout(if names.len() == 0u64 { "" } else { "${std.text.join(names, "\n")}\n" })
+    } else {
+        ext_emit(a, std.json.encode(rep), format_affected_text(rep))
+    }
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
 pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let first = args[0]
     let sub = if args.len() > 1u64 { args[1].clone() } else { "" }
@@ -76,6 +159,10 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     }
     if first == "hooks" && sub == "run" { return cmd_hooks_run(a, root, ext) }
     if first == "hooks" { return cmd_hooks_list(a, root, ext) }
+    if first == "train" || (first == "queue" && sub == "train") { return cmd_train(a, root) }
+    if first == "queue" && sub == "approve" { return cmd_queue_approve(a, root) }
+    if first == "graph" { return cmd_graph(a, root) }
+    if first == "affected" { return cmd_affected(a, root) }
     emit_cli_error(ext_format(a), "unknown command '$first $sub'", "This command is not available.", "Run `bloodgate --help`.")
     2u8
 }

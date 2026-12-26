@@ -1,0 +1,151 @@
+namespace bloodgate
+
+// `bloodgate affected`: the workspace packages a change touches, plus everything that depends on
+// them, in dependency order. `--run CMD` runs CMD inside each affected package, packages whose
+// affected dependencies are done run in parallel, and a failure blocks only its dependents.
+
+@derive(std.Json, Eq, Show)
+pub struct AffectedPkg {
+    pub name: str
+    pub dir: str
+    // "changed" (a file under it changed), "dependent" (depends on one) or "global" (root manifest).
+    pub why: str
+    pub status: str = ""
+    pub ms: u64 = 0
+    pub output: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AffectedReport {
+    pub ok: bool = true
+    pub base: str = ""
+    pub changed_files: u64 = 0
+    pub total_packages: u64 = 0
+    pub ran: bool = false
+    pub packages: Vec<AffectedPkg> = []
+}
+
+// Root files that change every package's build: lockfiles and shared manifests.
+pub fn is_global_input(path: str) -> bool {
+    let globals: Vec<str> = ["package.json", "bun.lock", "bun.lockb", "pnpm-lock.yaml", "pnpm-workspace.yaml", "package-lock.json", "yarn.lock", "tsconfig.json", "tsconfig.base.json", "workspace.blood"]
+    globals.contains(path)
+}
+
+// Index of the package whose dir is the longest prefix of `path`.
+pub fn owner_of(pkgs: [WsPackage], path: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0u64..pkgs.len() {
+        let d = pkgs[i].dir
+        if (path.starts_with("$d/") || path == d) && d.len() >= best_len {
+            best = .Some(i)
+            best_len = d.len()
+        }
+    }
+    best
+}
+
+// Marks per package: 0 none, 1 changed, 2 dependent, 3 global. Graph order is deps-first.
+pub fn affected_marks(pkgs: [WsPackage], changed: [str]) -> Vec<u8> {
+    let marks: Vec<u8> = [0u8 for _ in pkgs]
+    let global = false
+    for f in changed {
+        if is_global_input(f) { global = true }
+        if owner_of(pkgs, f) is .Some(i) { marks[i] = 1u8 }
+    }
+    if global {
+        for i in 0u64..pkgs.len() {
+            if marks[i] == 0u8 { marks[i] = 3u8 }
+        }
+        return marks
+    }
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0u64..pkgs.len() {
+            if marks[i] != 0u8 { continue }
+            for d in pkgs[i].deps {
+                let j = ws_find(pkgs, d) ?? pkgs.len()
+                if j < pkgs.len() && marks[j] != 0u8 {
+                    marks[i] = 2u8
+                    grew = true
+                    break
+                }
+            }
+        }
+    }
+    marks
+}
+
+priv fn why_str(m: u8) -> str {
+    if m == 1u8 { "changed" } else if m == 2u8 { "dependent" } else { "global" }
+}
+
+pub fn compute_affected(g: WsGraph, changed: [str]) -> AffectedReport {
+    let rep = AffectedReport { changed_files: changed.len(), total_packages: g.packages.len() }
+    let marks = affected_marks(g.packages, changed)
+    for i in 0u64..g.packages.len() {
+        if marks[i] == 0u8 { continue }
+        let p = g.packages[i]
+        rep.packages.push(AffectedPkg { name: p.name.clone(), dir: p.dir.clone(), why: why_str(marks[i]) })
+    }
+    rep
+}
+
+// 0 ready, 1 waiting, 2 blocked: only dependencies inside the affected set count.
+priv fn aff_state(g: WsGraph, rep: AffectedReport, k: u64) -> u8 {
+    let pi = ws_find(g.packages, rep.packages[k].name) ?? 0u64
+    let waiting = false
+    for d in g.packages[pi].deps {
+        for q in rep.packages {
+            if q.name != d { continue }
+            if q.status == "failed" || q.status == "blocked" { return 2u8 }
+            if q.status.is_empty() { waiting = true }
+        }
+    }
+    if waiting { 1u8 } else { 0u8 }
+}
+
+pub fn run_affected(root: str, g: WsGraph, mut rep: AffectedReport, cmd: str, width: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    rep.ran = true
+    loop {
+        let jobs: Vec<PxJob> = []
+        let idx: Vec<u64> = []
+        for k in 0u64..rep.packages.len() {
+            if !rep.packages[k].status.is_empty() { continue }
+            let st = aff_state(g, rep, k)
+            if st == 2u8 {
+                rep.packages[k].status = "blocked"
+            } else if st == 0u8 {
+                let p = rep.packages[k]
+                jobs.push(PxJob { id: p.name.clone(), cwd: std.path.join(root, p.dir), script: cmd.clone(), env: .Some(px_env_with(["BLOODGATE_PACKAGE=${p.name}", "BLOODGATE_PACKAGE_DIR=${p.dir}"])) })
+                idx.push(k)
+            }
+        }
+        if jobs.len() == 0u64 { break }
+        let results = px_run_all(jobs, width)
+        for i in 0u64..idx.len() {
+            let r = results[i]
+            rep.packages[idx[i]].status = if r.ok { "passed" } else { "failed" }
+            rep.packages[idx[i]].ms = r.ms
+            if !r.ok { rep.packages[idx[i]].output = px_tail(std.text.trim("${r.out}\n${r.err}"), 20u64) }
+        }
+    }
+    for p in rep.packages {
+        if p.status != "passed" { rep.ok = false }
+    }
+}
+
+pub fn format_affected_text(rep: AffectedReport) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("bloodgate affected: ${rep.packages.len()} of ${rep.total_packages} package(s) from ${rep.changed_files} changed file(s) since ${rep.base}")
+    for p in rep.packages {
+        let st = if p.status.is_empty() { "" } else { "  ${p.status} ${p.ms} ms" }
+        out.push_line("  ${p.name} (${p.dir}) [${p.why}]$st")
+        if p.status == "failed" {
+            for l in std.text.lines(p.output) { out.push_line("       $l") }
+        }
+    }
+    if rep.ran { out.push_line(if rep.ok { "ok" } else { "FAILED" }) }
+    out.finish()
+}

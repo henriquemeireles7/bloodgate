@@ -74,7 +74,14 @@ priv fn gate_or_refuse(root: str, steps: [StepConfig], opts: LandOptions, base: 
     let g0 = std.sys.Clock.now()
     let rep = run_gate(root, steps, opts.gate)
     a.gate_s = a.gate_s + secs_since(g0)
-    if rep.ok { return true }
+    let breach = if rep.ok { tr_policy_breach(tr_policy_at(root, base, opts.branch), rep) } else { "" }
+    if rep.ok && breach.is_empty() { return true }
+    if rep.ok {
+        a.status = "policy_fail"
+        a.base = base.clone()
+        a.detail = breach
+        return false
+    }
     a.status = "gate_fail"
     a.base = base.clone()
     a.detail = "gate failed on the rebased commit"
@@ -141,6 +148,14 @@ priv fn land_once(root: str, state_dir: str, steps: [StepConfig], opts: LandOpti
     }
 }
 
+// Review holds from the target branch's queue_policies, checked on the commit as the agent made it.
+priv fn land_hold_reason(root: str, state_dir: str, opts: LandOptions) -> str needs { std.sys.Fs, std.sys.Process } {
+    let base = git_rev(root, "refs/remotes/${opts.remote}/${opts.branch}")
+    if base.is_empty() { return "" }
+    let car = TrainCar { branch: git_branch_name(root), head: git_rev(root, "HEAD") }
+    tr_hold_reason(root, state_dir, tr_policy_at(root, base, opts.branch), base, car)
+}
+
 pub fn land_exit_code(status: str) -> u8 {
     if status == "landed" || status == "noop" { return 0u8 }
     if status == "gave_up" { return 4u8 }
@@ -155,9 +170,13 @@ pub fn run_land(root: str, steps: [StepConfig], opts: LandOptions) -> LandReport
         ok: false, status: "refused", remote: opts.remote.clone(), branch: opts.branch.clone(), base: "", sha: "",
         tries: 0, seconds: 0.0, queue_wait_s: 0.0, gate_s: 0.0, detail: "", at_s: now_epoch_s()
     }
+    let hold = land_hold_reason(root, state_dir, opts)
     if !git_tree_clean(root) {
         rep.status = "dirty_tree"
         rep.detail = "commit or stash your changes first: land ships commits, not a working tree"
+    } else if !hold.is_empty() {
+        rep.status = "held"
+        rep.detail = hold
     } else {
         let max = if opts.tries == 0u64 { 1u64 } else { opts.tries }
         let last = attempt("gave_up", "", "")

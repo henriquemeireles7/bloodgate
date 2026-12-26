@@ -541,6 +541,7 @@ priv fn cmd_queue(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
 
 pub fn main() {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        if is_ext_command(std.os.args()) { let ec = cmd_ext(std.os.args()); if ec != 0u8 { std.sys.Process.exit(ec) }; return }
         let p = parse_args(std.os.args())
         if !p.error_msg.is_empty() {
             emit_cli_error(p.format, p.error_msg, "Invalid command-line usage.", "Run `bloodgate --help` to see valid commands and flags.")
@@ -565,7 +566,6 @@ pub fn main() {
             .Land => cmd_land(p)
             .Ci => cmd_ci(p)
             .Check => cmd_check(p)
-            .Ext => cmd_ext(std.os.args())
         }
         if code != 0u8 { std.sys.Process.exit(code) }
     }
