@@ -69,6 +69,9 @@ grep -q 'warning: this release is not signed' "$tmp/prefix.log" || fail "an unsi
 "$tmp/prefix/bin/clot-scan" --version >/dev/null
 [ -x "$tmp/prefix/bin/clot-issue" ] || fail "clot-issue was not installed"
 (cd "$tmp" && env -u CLOT_ISSUE_BIN CLOT_DB="$tmp/issues.db" PATH=/usr/bin:/bin "$tmp/prefix/bin/clot" ready --json >"$tmp/issue.out" 2>&1) || { cat "$tmp/issue.out"; fail "clot ready did not run clot-issue from next to clot"; }
+# verify-release runs in clot-issue too: the test vectors are signed with test keys, so the release keys reject them.
+rc=0; (cd "$tmp" && env -u CLOT_ISSUE_BIN PATH=/usr/bin:/bin "$tmp/prefix/bin/clot" verify-release "$root/test/vectors/release" >"$tmp/vr.out" 2>&1) || rc=$?
+[ "$rc" = 1 ] && grep -q '^SLH-DSA-SHAKE-128s: INVALID' "$tmp/vr.out" || { cat "$tmp/vr.out"; fail "clot verify-release did not run its verifier in clot-issue (exit $rc)"; }
 "$tmp/prefix/bin/bloodgate" version | grep -q "^clot " || fail "the bloodgate alias does not run clot"
 "$tmp/prefix/bin/bloodgate-scan" --version >/dev/null || fail "the bloodgate-scan alias does not run"
 printf 'x' >> "$tmp/mirror/$asset"

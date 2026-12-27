@@ -94,3 +94,10 @@ pub fn format_release_check(rep: ReleaseCheck) -> str {
     b.push_str("clot verify-release: ${if rep.ok { "PASS" } else { "FAIL" }} | ${rep.files_checked} file(s) matched SHA256SUMS\n")
     std.text.from_utf8_lossy(b.view_of())
 }
+
+// `clot verify-release DIR`, run by clot-issue so the verifiers stay out of the `clot` binary.
+pub fn cmd_verify_release(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let rep = verify_release_dir(a.word(0u64, "."), RELEASE_SLH_PK, RELEASE_ED25519_PK)
+    ext_emit(a, std.json.encode(rep), format_release_check(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}

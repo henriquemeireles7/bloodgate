@@ -328,25 +328,19 @@ priv fn cmd_workflow(first: str, a: ExtArgs, root: str) -> u8 needs { std.sys.Fs
     cmd_prepare_commit_msg(a, root)
 }
 
-priv fn cmd_verify_release(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let rep = verify_release_dir(a.word(0u64, "."), RELEASE_SLH_PK, RELEASE_ED25519_PK)
-    ext_emit(a, std.json.encode(rep), format_release_check(rep))
-    if rep.ok { 0u8 } else { 1u8 }
-}
-
 // Task and branch names are not paths, even when a directory has the same name.
 priv fn takes_plain_words(first: str) -> bool { first == "test" || first == "issue" || first == "ready" || is_ws_command(first) || first == "branch-check" || first == "stack" || is_workflow_cmd(first) }
 
 pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let first = args[0]
-    if first == "issue" || first == "ready" { return cmd_issue_exec(args) }
+    // The issue tracker and the release check (its post-quantum verifier) run in clot-issue.
+    if first == "issue" || first == "ready" || first == "verify-release" { return cmd_issue_exec(args) }
     let sub = if args.len() > 1u64 { args[1].clone() } else { "" }
     let a = parse_ext_args(args, ext_sub_start(first), ext_bool_flags())
     if !a.error.is_empty() {
         emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `clot --help` to see valid commands and flags.")
         return 2u8
     }
-    if first == "verify-release" { return cmd_verify_release(a) }
     let root = if takes_plain_words(first) { ext_root_plain(a) } else { ext_root(mut a) }
     let cfg_override = a.get("config")
     let ext = match if cfg_override.is_empty() { load_ext_config(root) } else { load_ext_config_path(cfg_override) } {
