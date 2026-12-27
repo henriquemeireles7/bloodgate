@@ -1,0 +1,111 @@
+namespace bloodgate
+
+// Task graph, cache keys and explanations; the last test runs real tasks in a temp workspace.
+
+priv fn tt_world() -> TaskWorld {
+    TaskWorld {
+        pkgs: [WsPackage { name: "core", dir: "packages/core", manifest: "" }, WsPackage { name: "ui", dir: "packages/ui", manifest: "", deps: ["core"] }, WsPackage { name: "web", dir: "apps/web", manifest: "", deps: ["ui"] }],
+        scripts: [["build=tsc", "test=bun test"], ["build=tsc"], ["build=vite build", "test=bun test"]],
+        cfgs: [TaskCfg { name: "build", depends_on: ["^build"], outputs: ["dist/"] }, TaskCfg { name: "test", depends_on: ["build"] }],
+        runner: "bun run"
+    }
+}
+
+priv fn tt_ids(p: TaskPlan) -> Vec<str> { [n.id.clone() for n in p.nodes] }
+
+test "task plan: ^build runs dependencies first, missing scripts drop out" {
+    let w = tt_world()
+    let p = task_plan(w, [2u64], ["test"])
+    assert tt_ids(p) == ["core#build", "ui#build", "web#build", "web#test"]
+    assert p.nodes[2].deps == [1u64]
+    assert p.nodes[3].deps == [2u64]
+    assert p.nodes[2].cmd == "bun run build"
+    assert p.nodes[2].outputs == ["apps/web/dist/"]
+    let all = task_plan(w, [0u64, 1u64, 2u64], ["test"])
+    assert tt_ids(all) == ["core#build", "core#test", "ui#build", "web#build", "web#test"]
+    let cyc = TaskWorld { pkgs: w.pkgs.clone(), scripts: w.scripts.clone(), cfgs: [TaskCfg { name: "a", cmd: "x", depends_on: ["b"] }, TaskCfg { name: "b", cmd: "y", depends_on: ["a"] }] }
+    let c = task_plan(cyc, [0u64], ["a"])
+    assert c.errors.len() == 1u64 && std.text.contains(c.errors[0], "core#a -> core#b -> core#a")
+}
+
+test "task inputs, keys and miss reasons" {
+    let n = TaskNode { id: "web#build", dir: "apps/web", cmd: "vite build", outputs: ["apps/web/dist/"], inputs: ["src/**"] }
+    assert task_input(n, "apps/web/src/a.ts")
+    assert !task_input(n, "apps/web/README.md")
+    assert !task_input(n, "apps/web/dist/a.js")
+    let all = TaskNode { id: "r#t", dir: ".", outputs: ["out/"] }
+    assert task_input(all, "x.ts") && !task_input(all, "out/x")
+    let f1: Vec<HashedEntry> = [HashedEntry { file: "a", sha256: "1" }]
+    let f2: Vec<HashedEntry> = [HashedEntry { file: "a", sha256: "2" }, HashedEntry { file: "b", sha256: "3" }]
+    assert task_key(n, f1, [], [], "g") != task_key(n, f2, [], [], "g")
+    assert task_key(n, f1, ["core#build=k1"], [], "g") != task_key(n, f1, ["core#build=k2"], [], "g")
+    assert task_key(n, f1, [], [], "g") == task_key(n, f1, [], [], "g")
+    let cur = TaskManifest { id: "x", key: "k2", cmd: "c", files: f2.clone(), deps: ["d=2"] }
+    assert task_miss_reason(.None, cur).starts_with("first run")
+    assert task_miss_reason(.Some(TaskManifest { key: "k2", cmd: "c", status: "failed" }), cur) == "failed last time on the same inputs"
+    assert task_miss_reason(.Some(TaskManifest { key: "k1", cmd: "old" }), cur) == "command changed"
+    assert task_miss_reason(.Some(TaskManifest { key: "k1", cmd: "c", files: [HashedEntry { file: "a", sha256: "1" }, HashedEntry { file: "z", sha256: "9" }] }), cur) == "changed a, added b, removed z"
+    assert task_miss_reason(.Some(TaskManifest { key: "k1", cmd: "c", files: f2, deps: ["d=1"] }), cur) == "dependency d changed"
+}
+
+test "affected --explain: changed files, dependency chain and root files" {
+    let pkgs = tt_world().pkgs
+    let changed = ["packages/core/src/a.ts", "README.md"]
+    let marks = affected_marks(pkgs, changed)
+    assert affected_because(pkgs, changed, marks, 0u64) == ["packages/core/src/a.ts"]
+    assert affected_because(pkgs, changed, marks, 2u64) == ["depends on web -> ui -> core (changed)"]
+    let g = ["bun.lock"]
+    assert affected_because(pkgs, g, affected_marks(pkgs, g), 1u64) == ["root file bun.lock"]
+}
+
+priv fn tt_sh(cwd: str, script: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("sh", cwd)
+    cmd.args = ["-c", script.clone()]
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        match res.status {
+            .Code(c) => c == 0
+            _ => false
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn tt_status(rep: TaskReport) -> str {
+    std.text.join([n.status.clone() for n in rep.nodes], ",")
+}
+
+test "task cache: hit, output restore, explain and failure blocking" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-task-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        assert tt_sh(dir, "mkdir -p a/src b && git init -q -b main . && git config user.name t && git config user.email t@example.invalid && printf '{\"name\":\"r\",\"workspaces\":[\"a\",\"b\"]}' > package.json && printf '{\"name\":\"a\"}' > a/package.json && printf '{\"name\":\"b\",\"dependencies\":{\"a\":\"*\"}}' > b/package.json && echo 1 > a/src/x && echo dist/ > .gitignore && git add -A && git commit -qm init")
+        let ext = ExtConfig { tasks: [TaskCfg { name: "build", cmd: "mkdir -p dist && cat ../a/src/x > dist/out && echo built $$BLOODGATE_PACKAGE | tee -a ../runs", depends_on: ["^build"], outputs: ["dist/"] }] }
+        let opts = TaskOpts { tasks: ["build"], width: 2u64 }
+        let r1 = run_tasks(dir, ext, opts)
+        assert r1.ok && tt_status(r1) == "passed,passed"
+        assert r1.nodes[0].reason.starts_with("first run")
+        let r2 = run_tasks(dir, ext, opts)
+        assert tt_status(r2) == "cached,cached"
+        assert r2.nodes[0].output == "built a"
+        assert tt_sh(dir, "rm -rf a/dist b/dist")
+        let r3 = run_tasks(dir, ext, opts)
+        assert tt_status(r3) == "cached,cached"
+        assert tt_sh(dir, "test \"$$(cat b/dist/out)\" = 1 && test $$(wc -l < runs) -eq 2")
+        assert tt_sh(dir, "echo 2 > a/src/x")
+        let dry = run_tasks(dir, ext, TaskOpts { tasks: ["build"], dry_run: true })
+        assert tt_status(dry) == "would-run,would-run"
+        assert dry.nodes[0].reason == "changed a/src/x"
+        let r4 = run_tasks(dir, ext, opts)
+        assert tt_status(r4) == "passed,passed"
+        assert r4.nodes[1].reason == "dependency a#build changed"
+        let bad = ExtConfig { tasks: [TaskCfg { name: "build", cmd: "test $$BLOODGATE_PACKAGE = b", depends_on: ["^build"] }] }
+        let r5 = run_tasks(dir, bad, opts)
+        assert !r5.ok && tt_status(r5) == "failed,blocked"
+        let none = run_tasks(dir, ExtConfig {}, TaskOpts { tasks: ["lint"] })
+        assert !none.ok && none.errors.len() == 1u64
+    }
+}

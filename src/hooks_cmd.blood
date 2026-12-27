@@ -48,3 +48,10 @@ pub fn cmd_branch_check(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std
     ext_emit(a, std.json.encode(msgs), text)
     if msgs.len() == 0u64 { 0u8 } else { 1u8 }
 }
+
+pub fn cmd_hooks_any(a: ExtArgs, sub: str, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
+    if sub == "run" { return cmd_hooks_run(a, root, ext) }
+    if sub == "migrate" { return cmd_hooks_migrate(a, root) }
+    if sub == "stats" { return cmd_hooks_stats(a, root) }
+    cmd_hooks_list(a, root, ext)
+}

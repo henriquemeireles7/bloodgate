@@ -1,0 +1,308 @@
+namespace bloodgate
+
+// Loading, hashing, explaining and running the task graph built in tasks.blood.
+
+@derive(std.Json, Eq, Show)
+pub struct TaskManifest {
+    pub id: str = ""
+    pub key: str = ""
+    pub cmd: str = ""
+    pub status: str = ""
+    pub files: Vec<HashedEntry> = []
+    pub deps: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskReport {
+    pub ok: bool = true
+    pub tasks: Vec<str> = []
+    pub dry_run: bool = false
+    pub nodes: Vec<TaskNode> = []
+    pub errors: Vec<str> = []
+    pub ms: u64 = 0
+}
+
+pub struct TaskOpts {
+    pub tasks: Vec<str> = []
+    pub filter: Vec<str> = []
+    pub affected: bool = false
+    pub changed: Vec<str> = []
+    pub dry_run: bool = false
+    pub no_cache: bool = false
+    pub width: u64 = 4
+}
+
+pub fn task_world(root: str, cfgs: [TaskCfg]) -> TaskWorld needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let g = ws_load_graph(root)
+    let w = TaskWorld { pkgs: g.packages.clone(), cfgs: cfgs.to_vec(), runner: task_runner(root) }
+    if w.pkgs.len() == 0u64 {
+        let n = ws_read_doc(root, "package.json").get("name").str_val()
+        w.pkgs.push(WsPackage { name: if n.is_empty() { "root" } else { n }, dir: ".", manifest: "package.json" })
+    }
+    for p in w.pkgs {
+        let kvs: Vec<str> = []
+        for e in ws_read_doc(root, task_rel(p.dir, "package.json")).get("scripts").entries() { kvs.push("${e.key}=${e.val.str_val()}") }
+        w.scripts.push(kvs)
+    }
+    w
+}
+
+pub fn task_select(w: TaskWorld, opts: TaskOpts) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let marks = if opts.affected { affected_marks(w.pkgs, opts.changed) } else { [1u8 for _ in w.pkgs] }
+    for i in 0u64..w.pkgs.len() {
+        let p = w.pkgs[i]
+        let picked = if opts.filter.len() > 0u64 { list_has(opts.filter, p.name) || list_has(opts.filter, p.dir) } else { marks[i] != 0u8 }
+        if picked { out.push(i) }
+    }
+    out
+}
+
+// Files per package index; the last group holds files no package owns (the root package's).
+pub fn task_file_groups(pkgs: [WsPackage], files: [str]) -> Vec<Vec<str>> {
+    let groups: Vec<Vec<str>> = []
+    for _ in 0u64..(pkgs.len() + 1u64) { groups.push([]) }
+    for f in files {
+        let at = owner_of(pkgs, f) ?? pkgs.len()
+        groups[at].push(f.clone())
+    }
+    groups
+}
+
+priv fn task_group_of(pkgs: [WsPackage], n: TaskNode) -> u64 {
+    if n.dir == "." { return pkgs.len() }
+    ws_find(pkgs, n.pkg) ?? pkgs.len()
+}
+
+priv fn task_node_files(groups: [Vec<str>], gi: u64, n: TaskNode) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in groups[gi] {
+        if task_input(n, f) { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn task_entries(files: [str], hashes: Map<str, str>) -> Vec<HashedEntry> {
+    let out: Vec<HashedEntry> = []
+    for f in files {
+        if hashes.get_cloned(f) is .Some(h) { out.push(HashedEntry { file: f.clone(), sha256: h }) }
+    }
+    out
+}
+
+priv fn task_global_digest(root: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let present: Vec<str> = []
+    for f in ["package.json", "bun.lock", "bun.lockb", "pnpm-lock.yaml", "pnpm-workspace.yaml", "package-lock.json", "yarn.lock", "tsconfig.base.json", "workspace.blood"] {
+        if std.sys.Fs.exists(std.path.join(root, f)) ?? false { present.push(f.clone()) }
+    }
+    digest_hashed_entries("global", hash_files_parallel(root, present, 1u64))
+}
+
+// Fills every node's key and returns the manifests that explain them.
+pub fn task_keys(root: str, w: TaskWorld, mut plan: TaskPlan, width: u64) -> Vec<TaskManifest> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let groups = task_file_groups(w.pkgs, px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard"])))
+    let per: Vec<Vec<str>> = []
+    let union: Vec<str> = []
+    for n in plan.nodes {
+        let fs = task_node_files(groups, task_group_of(w.pkgs, n), n)
+        for f in fs { union.push(f.clone()) }
+        per.push(fs)
+    }
+    union.sort()
+    union.dedup()
+    let hashes: Map<str, str> = Map.new()
+    for e in hash_files_parallel(root, union, width) { hashes.insert(e.file.clone(), e.sha256.clone()) }
+    let global = task_global_digest(root)
+    let out: Vec<TaskManifest> = []
+    for k in 0u64..plan.nodes.len() {
+        let n = plan.nodes[k].clone()
+        let entries = task_entries(per[k], hashes)
+        let deps: Vec<str> = ["${plan.nodes[d].id}=${plan.nodes[d].key}" for d in n.deps]
+        let envs: Vec<str> = ["$v=${std.sys.Env.var_non_empty(v) ?? ""}" for v in n.env]
+        plan.nodes[k].key = task_key(n, entries, deps, envs, global)
+        out.push(TaskManifest { id: n.id.clone(), key: plan.nodes[k].key.clone(), cmd: n.cmd.clone(), files: entries, deps })
+    }
+    out
+}
+
+pub fn task_manifest_path(state_dir: str, id: str) -> str {
+    std.path.join(std.path.join(state_dir, "tasks"), "${sha256_hex(id)}.json")
+}
+
+priv fn task_manifest_load(state_dir: str, id: str) -> Option<TaskManifest> needs { std.sys.Fs } {
+    let raw = read_text_or_empty(task_manifest_path(state_dir, id))
+    if raw.is_empty() { return .None }
+    try { .Some(std.json.decode<TaskManifest>(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn task_file_diff(prev: [HashedEntry], cur: [HashedEntry]) -> Vec<str> {
+    let old: Map<str, str> = Map.new()
+    for e in prev { old.insert(e.file.clone(), e.sha256.clone()) }
+    let out: Vec<str> = []
+    let seen: Map<str, str> = Map.new()
+    for e in cur {
+        seen.insert(e.file.clone(), "")
+        match old.get_cloned(e.file) {
+            .Some(h) => { if h != e.sha256 { out.push("changed ${e.file}") } }
+            .None => out.push("added ${e.file}")
+        }
+    }
+    for e in prev {
+        if !seen.contains(e.file) { out.push("removed ${e.file}") }
+    }
+    out
+}
+
+// Why a task missed the cache, from the manifest of its last run.
+pub fn task_miss_reason(prev: Option<TaskManifest>, cur: TaskManifest) -> str {
+    let .Some(p) = prev else { return "first run: nothing cached for this task yet" }
+    if p.key == cur.key { return if p.status == "failed" { "failed last time on the same inputs" } else { "same inputs, but the cache entry is gone" } }
+    if p.cmd != cur.cmd { return "command changed" }
+    let diff = task_file_diff(p.files, cur.files)
+    if diff.len() > 0u64 {
+        let shown: Vec<str> = [diff[i].clone() for i in 0u64..(if diff.len() > 5u64 { 5u64 } else { diff.len() })]
+        let more = if diff.len() > 5u64 { " and ${diff.len() - 5u64} more" } else { "" }
+        return "${std.text.join(shown, ", ")}$more"
+    }
+    for d in cur.deps {
+        if !list_has(p.deps, d) { return "dependency ${kv_key(d)} changed" }
+    }
+    "env, outputs or root lockfiles changed"
+}
+
+priv fn task_dep_state(nodes: [TaskNode], k: u64) -> DepState {
+    let st = DepState.Ready
+    for d in nodes[k].deps {
+        let s = nodes[d].status
+        let one = if s == "failed" || s == "blocked" { DepState.Blocked } else if s.is_empty() { DepState.Waiting } else { DepState.Ready }
+        st = dep_state_join(st, one)
+    }
+    st
+}
+
+priv fn task_cache_ready(state_dir: str, n: TaskNode) -> bool needs { std.sys.Fs } {
+    let dir = sc_dir(state_dir, n.key)
+    if !(std.sys.Fs.exists(std.path.join(dir, "log")) ?? false) { return false }
+    for o in n.outputs {
+        if !(std.sys.Fs.exists(std.path.join(std.path.join(dir, "out"), o)) ?? false) { return false }
+    }
+    true
+}
+
+priv fn task_try_hit(root: str, state_dir: str, mut n: TaskNode, opts: TaskOpts) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if opts.no_cache || !n.cache || !task_cache_ready(state_dir, n) { return false }
+    if !opts.dry_run && n.outputs.len() > 0u64 && !sc_restore(root, state_dir, n.key, n.outputs) { return false }
+    n.status = "cached"
+    n.reason = if n.outputs.len() > 0u64 { "same inputs; outputs restored, log replayed" } else { "same inputs; log replayed" }
+    n.output = sc_log(state_dir, n.key)
+    true
+}
+
+priv fn task_job(root: str, n: TaskNode) -> PxJob needs { std.sys.Env } {
+    PxJob { id: n.id.clone(), cwd: std.path.join(root, n.dir), script: n.cmd.clone(), env: .Some(px_env_with(["BLOODGATE_PACKAGE=${n.pkg}", "BLOODGATE_PACKAGE_DIR=${n.dir}", "BLOODGATE_TASK=${n.task}"])) }
+}
+
+priv fn task_finish(root: str, state_dir: str, mut n: TaskNode, r: PxResult) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let log = std.text.trim("${r.out}\n${r.err}")
+    n.status = if r.ok { "passed" } else { "failed" }
+    n.ms = r.ms
+    n.output = log.clone()
+    if r.ok && n.cache { sc_save(root, state_dir, n.key, n.outputs, log) }
+}
+
+// One wave: settles cached and blocked nodes, runs the ready rest in parallel. False when stuck.
+priv fn task_wave(root: str, state_dir: str, mut nodes: Vec<TaskNode>, opts: TaskOpts) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let jobs: Vec<PxJob> = []
+    let idx: Vec<u64> = []
+    let moved = false
+    for k in 0u64..nodes.len() {
+        if !nodes[k].status.is_empty() { continue }
+        let st = task_dep_state(nodes, k)
+        if st == .Waiting { continue }
+        moved = true
+        if st == .Blocked { nodes[k].status = "blocked"; nodes[k].reason = "a task it depends on failed"; continue }
+        if task_try_hit(root, state_dir, mut nodes[k], opts) { continue }
+        if opts.dry_run { nodes[k].status = "would-run"; continue }
+        jobs.push(task_job(root, nodes[k]))
+        idx.push(k)
+    }
+    let results = px_run_all(jobs, opts.width)
+    for i in 0u64..idx.len() { task_finish(root, state_dir, mut nodes[idx[i]], results[i]) }
+    moved
+}
+
+pub fn run_tasks(root: str, ext: ExtConfig, opts: TaskOpts) -> TaskReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let w = task_world(root, ext.tasks)
+    let plan = task_plan(w, task_select(w, opts), opts.tasks)
+    let rep = TaskReport { tasks: opts.tasks.clone(), dry_run: opts.dry_run, errors: plan.errors.clone() }
+    for t in opts.tasks {
+        if !task_cfg(ext.tasks, t).cmd.is_empty() { continue }
+        let any = false
+        for i in 0u64..w.pkgs.len() { if task_cmd(w, i, t) != "" { any = true } }
+        if !any { rep.errors.push("no package has a '$t' script and bloodgate.json tasks gives it no cmd") }
+    }
+    if plan.nodes.len() == 0u64 {
+        rep.ok = false
+        return rep
+    }
+    let state = resolve_state_dir(root)
+    let mans = task_keys(root, w, mut plan, opts.width)
+    for k in 0u64..plan.nodes.len() { plan.nodes[k].reason = task_miss_reason(task_manifest_load(state, plan.nodes[k].id), mans[k]) }
+    while task_wave(root, state, mut plan.nodes, opts) {}
+    if !opts.dry_run { task_save_manifests(state, plan.nodes, mans) }
+    rep.nodes = plan.nodes
+    for n in rep.nodes {
+        if n.status == "failed" || n.status == "blocked" { rep.ok = false }
+    }
+    if rep.errors.len() > 0u64 { rep.ok = false }
+    rep.ms = (std.sys.Clock.now() - t0) / 1000000u64
+    rep
+}
+
+priv fn task_save_manifests(state_dir: str, nodes: [TaskNode], mans: [TaskManifest]) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(std.path.join(state_dir, "tasks"))?; true } catch { std.sys.IoError { .. } => false }
+    for k in 0u64..nodes.len() {
+        let m = mans[k].clone()
+        m.status = nodes[k].status.clone()
+        let _ = try { std.sys.write_text(task_manifest_path(state_dir, m.id), std.json.encode(m))?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn task_count(rep: TaskReport, status: str) -> u64 {
+    let n = 0u64
+    for x in rep.nodes {
+        if x.status == status { n = n + 1u64 }
+    }
+    n
+}
+
+pub fn format_task_text(rep: TaskReport, explain: bool, logs: bool) -> str {
+    let out = std.text.Builder.new()
+    let ran = if rep.dry_run { "${task_count(rep, "would-run")} would run" } else { "${task_count(rep, "passed") + task_count(rep, "failed")} ran" }
+    out.push_line("bloodgate task ${std.text.join(rep.tasks.clone(), " ")}: ${rep.nodes.len()} task(s), ${task_count(rep, "cached")} cached, $ran, ${task_count(rep, "failed")} failed, ${task_count(rep, "blocked")} blocked in ${rep.ms} ms")
+    for e in rep.errors { out.push_line("  error: $e") }
+    for n in rep.nodes {
+        let why = if explain || n.status == "would-run" { "  (${n.reason})" } else { "" }
+        out.push_line("  ${pad_right(n.status, 9u64)} ${n.id}  ${n.ms} ms$why")
+        let body = if logs { n.output.clone() } else if n.status == "failed" { px_tail(n.output, 20u64) } else { "" }
+        for l in std.text.lines(body) { out.push_line("       $l") }
+    }
+    out.push_line(if rep.ok { "ok" } else { "FAILED" })
+    out.finish()
+}
+
+pub fn cmd_task(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    if a.words.len() == 0u64 {
+        emit_cli_error(ext_format(a), "task needs a task name", "Nothing to run.", "Run `bloodgate task build [test ...] [--affected] [--filter PKG]`.")
+        return 2u8
+    }
+    let opts = TaskOpts {
+        tasks: a.words.clone(), filter: a.all("filter"), affected: a.has("affected"), dry_run: a.has("dry-run"),
+        no_cache: a.has("no-cache"), width: a.num("jobs", std.tasks.Tasks.width())
+    }
+    if opts.affected { opts.changed = ext_changed_files(a, root).1 }
+    let rep = run_tasks(root, ext, opts)
+    ext_emit(a, std.json.encode(rep), format_task_text(rep, a.has("explain"), a.has("logs")))
+    if rep.ok { 0u8 } else { 1u8 }
+}

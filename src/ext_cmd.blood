@@ -10,11 +10,11 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" }
     if a == "queue" { return b == "approve" || b == "train" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" }
-    a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check"
+    a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task"
 }
 
 priv fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs"]
 }
 
 priv fn ext_sub_start(first: str) -> u64 {
@@ -33,6 +33,13 @@ pub fn ext_root(mut a: ExtArgs) -> str needs { std.sys.Fs, std.sys.Process, std.
     out[0].clone()
 }
 
+priv fn ext_root_plain(a: ExtArgs) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let given = a.get("root")
+    let start = if given.is_empty() { "." } else { given }
+    let top = px_git_out(start, ["rev-parse", "--show-toplevel"])
+    if top.is_empty() { start } else { top }
+}
+
 priv fn ext_dir_word(words: [str]) -> u64 needs { std.sys.Fs } {
     for i in 0u64..words.len() {
         let dir = try { std.sys.Fs.stat(words[i])?.kind is .Dir } catch { std.sys.IoError { .. } => false }
@@ -45,7 +52,7 @@ pub fn ext_emit(a: ExtArgs, json: str, text: str) needs { std.sys.Stdio } {
     write_stdout(if a.is_json() { "$json\n" } else { text.clone() })
 }
 
-priv fn cmd_hooks_run(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
+pub fn cmd_hooks_run(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let files = a.all("file")
     for w in a.words {
         if w != a.words[0] { files.push(w.clone()) }
@@ -60,7 +67,7 @@ priv fn cmd_hooks_run(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.s
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_hooks_list(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn cmd_hooks_list(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let plan = hk_load_plan(root, a.word(0u64, "pre-commit"), ext)
     let out = std.text.Builder.new()
     for j in plan.jobs {
@@ -150,7 +157,7 @@ priv fn cmd_affected(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Pr
         let names: Vec<str> = [p.name.clone() for p in rep.packages]
         write_stdout(if names.len() == 0u64 { "" } else { "${std.text.join(names, "\n")}\n" })
     } else {
-        ext_emit(a, std.json.encode(rep), format_affected_text(rep))
+        ext_emit(a, std.json.encode(rep), format_affected_text(rep, a.has("explain")))
     }
     if rep.ok { 0u8 } else { 1u8 }
 }
@@ -242,7 +249,8 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
         emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `bloodgate --help` to see valid commands and flags.")
         return 2u8
     }
-    let root = ext_root(mut a)
+    // Task and branch names are not paths, even when a directory has the same name.
+    let root = if first == "task" || first == "branch-check" { ext_root_plain(a) } else { ext_root(mut a) }
     let ext = match load_ext_config(root) {
         .Ok(c) => c
         .Err(msg) => {
@@ -250,11 +258,9 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
             return 2u8
         }
     }
-    if first == "hooks" && sub == "run" { return cmd_hooks_run(a, root, ext) }
-    if first == "hooks" && sub == "migrate" { return cmd_hooks_migrate(a, root) }
-    if first == "hooks" && sub == "stats" { return cmd_hooks_stats(a, root) }
-    if first == "hooks" { return cmd_hooks_list(a, root, ext) }
+    if first == "hooks" { return cmd_hooks_any(a, sub, root, ext) }
     if first == "branch-check" { return cmd_branch_check(a, root, ext) }
+    if first == "task" { return cmd_task(a, root, ext) }
     if first == "train" || (first == "queue" && sub == "train") { return cmd_train(a, root) }
     if first == "queue" && sub == "approve" { return cmd_queue_approve(a, root) }
     if first == "graph" { return cmd_graph(a, root) }

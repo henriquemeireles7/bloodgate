@@ -1,0 +1,168 @@
+namespace bloodgate
+
+// `bloodgate task build test [--affected] [--filter PKG] [--dry-run] [--explain] [--logs]`: runs
+// named tasks across workspace packages in dependency order, with a content-addressed cache that
+// every worktree of the repository shares (it lives under the git common dir).
+//
+//   "tasks": [
+//     { "name": "build", "depends_on": ["^build"], "outputs": ["dist/"] },
+//     { "name": "test", "depends_on": ["build"], "inputs": ["src/**", "test/**"] }
+//   ]
+//
+// `^build` means "build in every workspace package this one depends on first"; `build` means this
+// package's own build. A task without `cmd` runs the package.json script of the same name (with
+// the repo's package manager) and is left out where no such script exists; a task with `cmd`
+// runs that command in every package. The cache key hashes the command, the package's input files
+// (all tracked and untracked-but-not-ignored files under it, or only `inputs` globs), listed `env`
+// values, root lockfiles and the keys of the tasks it depends on. A hit restores `outputs`
+// (copy-on-write where the file system allows it) and replays the saved log.
+
+@derive(std.Json, Eq, Show)
+pub struct TaskCfg {
+    pub name: str = ""
+    pub cmd: str = ""
+    pub depends_on: Vec<str> = []
+    pub inputs: Vec<str> = []
+    pub outputs: Vec<str> = []
+    pub env: Vec<str> = []
+    pub cache: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskNode {
+    pub id: str = ""
+    pub pkg: str = ""
+    pub dir: str = "."
+    pub task: str = ""
+    pub cmd: str = ""
+    pub deps: Vec<u64> = []
+    pub inputs: Vec<str> = []
+    pub outputs: Vec<str> = []
+    pub env: Vec<str> = []
+    pub cache: bool = true
+    pub key: str = ""
+    pub status: str = ""
+    pub reason: str = ""
+    pub ms: u64 = 0
+    pub output: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskPlan {
+    pub nodes: Vec<TaskNode> = []
+    pub errors: Vec<str> = []
+}
+
+// What a package can run: `name=cmd` for each package.json script.
+pub struct TaskWorld {
+    pub pkgs: Vec<WsPackage> = []
+    pub scripts: Vec<Vec<str>> = []
+    pub cfgs: Vec<TaskCfg> = []
+    pub runner: str = "npm run"
+}
+
+pub fn task_cfg(cfgs: [TaskCfg], name: str) -> TaskCfg {
+    for c in cfgs {
+        if c.name == name { return c.clone() }
+    }
+    TaskCfg { name: name.clone() }
+}
+
+pub fn task_cmd(w: TaskWorld, pi: u64, task: str) -> str {
+    let c = task_cfg(w.cfgs, task)
+    if !c.cmd.is_empty() { return c.cmd }
+    for kv in w.scripts[pi] {
+        if kv_key(kv) == task { return "${w.runner} $task" }
+    }
+    ""
+}
+
+priv fn task_find(plan: TaskPlan, id: str) -> Option<u64> {
+    for k in 0u64..plan.nodes.len() {
+        if plan.nodes[k].id == id { return .Some(k) }
+    }
+    .None
+}
+
+priv fn task_rel(dir: str, p: str) -> str {
+    if dir == "." || dir.is_empty() { p.clone() } else { std.path.join(dir, p) }
+}
+
+priv fn task_dep_nodes(mut plan: TaskPlan, w: TaskWorld, pi: u64, spec: str, path: [str]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !spec.starts_with("^") {
+        if task_add(mut plan, w, pi, spec, path) is .Some(k) { out.push(k) }
+        return out
+    }
+    let t = glob.drop_bytes(spec, 1u64)
+    for d in w.pkgs[pi].deps {
+        let j = ws_find(w.pkgs, d) ?? w.pkgs.len()
+        if j == w.pkgs.len() { continue }
+        if task_add(mut plan, w, j, t, path) is .Some(k) { out.push(k) }
+    }
+    out
+}
+
+// Adds `pkg#task` after everything it depends on, so node order is a valid run order.
+pub fn task_add(mut plan: TaskPlan, w: TaskWorld, pi: u64, task: str, path: [str]) -> Option<u64> {
+    let id = "${w.pkgs[pi].name}#$task"
+    if task_find(plan, id) is .Some(k) { return .Some(k) }
+    if list_has(path, id) {
+        plan.errors.push("task cycle: ${std.text.join(path.to_vec(), " -> ")} -> $id")
+        return .None
+    }
+    let cmd = task_cmd(w, pi, task)
+    if cmd.is_empty() { return .None }
+    let next = path.to_vec()
+    next.push(id.clone())
+    let c = task_cfg(w.cfgs, task)
+    let deps: Vec<u64> = []
+    for spec in c.depends_on {
+        for k in task_dep_nodes(mut plan, w, pi, spec, next) {
+            if !deps.contains(k) { deps.push(k) }
+        }
+    }
+    let dir = w.pkgs[pi].dir
+    plan.nodes.push(TaskNode {
+        id, pkg: w.pkgs[pi].name.clone(), dir: dir.clone(), task: task.clone(), cmd, deps,
+        inputs: c.inputs.clone(), outputs: [task_rel(dir, o) for o in c.outputs], env: c.env.clone(), cache: c.cache
+    })
+    .Some(plan.nodes.len() - 1u64)
+}
+
+pub fn task_plan(w: TaskWorld, selected: [u64], tasks: [str]) -> TaskPlan {
+    let plan = TaskPlan {}
+    for pi in selected {
+        for t in tasks { let _ = task_add(mut plan, w, pi, t, []) }
+    }
+    plan
+}
+
+// True when `f`, a file of the node's package (repo-relative), is one of its inputs.
+pub fn task_input(n: TaskNode, f: str) -> bool {
+    for o in n.outputs {
+        let base = if o.ends_with("/") { o.clone() } else { "$o/" }
+        if f.starts_with(base) || f == o { return false }
+    }
+    if n.inputs.len() == 0u64 { return true }
+    let rel = if n.dir == "." { f.clone() } else { glob.drop_bytes(f, n.dir.len() + 1u64) }
+    glob.matches_list(n.inputs, rel)
+}
+
+pub fn task_key(n: TaskNode, files: [HashedEntry], dep_keys: [str], env_vals: [str], global: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(files.len() * 96u64 + 256u64)
+    b.push_str("bloodgate-task-v1\n${n.id}\n${n.cmd}\n")
+    for o in n.outputs { b.push_str("out:$o\n") }
+    for e in env_vals { b.push_str("env:$e\n") }
+    for d in dep_keys { b.push_str("dep:$d\n") }
+    b.push_str("global:$global\n")
+    for e in files { b.push_str("${e.file}:${e.sha256}\n") }
+    sha256_hex(b.view_of())
+}
+
+pub fn task_runner(root: str) -> str needs { std.sys.Fs } {
+    if !hk_first_existing(root, ["bun.lock", "bun.lockb"]).is_empty() { return "bun run" }
+    if !hk_first_existing(root, ["pnpm-lock.yaml"]).is_empty() { return "pnpm run" }
+    if !hk_first_existing(root, ["yarn.lock"]).is_empty() { return "yarn run" }
+    "npm run"
+}

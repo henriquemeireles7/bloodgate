@@ -10,6 +10,8 @@ pub struct AffectedPkg {
     pub dir: str
     // "changed" (a file under it changed), "dependent" (depends on one) or "global" (root manifest).
     pub why: str
+    // The evidence: changed files under it, the dependency chain to a changed package, or the root file.
+    pub because: Vec<str> = []
     pub status: str = ""
     pub ms: u64 = 0
     pub output: str = ""
@@ -87,9 +89,43 @@ pub fn compute_affected(g: WsGraph, changed: [str]) -> AffectedReport {
     for i in 0u64..g.packages.len() {
         if marks[i] == 0u8 { continue }
         let p = g.packages[i]
-        rep.packages.push(AffectedPkg { name: p.name.clone(), dir: p.dir.clone(), why: why_str(marks[i]) })
+        rep.packages.push(AffectedPkg { name: p.name.clone(), dir: p.dir.clone(), why: why_str(marks[i]), because: affected_because(g.packages, changed, marks, i) })
     }
     rep
+}
+
+pub fn affected_because(pkgs: [WsPackage], changed: [str], marks: [u8], i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if marks[i] == 3u8 {
+        for f in changed { if is_global_input(f) { out.push("root file ${f}") } }
+        return out
+    }
+    if marks[i] == 1u8 {
+        for f in changed {
+            if owner_of(pkgs, f) == .Some(i) { out.push(f.clone()) }
+        }
+        return out
+    }
+    out.push(affected_chain(pkgs, marks, i))
+    out
+}
+
+// `web -> ui -> core (changed)`: the first affected dependency at each step, until a changed one.
+priv fn affected_chain(pkgs: [WsPackage], marks: [u8], start: u64) -> str {
+    let parts: Vec<str> = [pkgs[start].name.clone()]
+    let at = start
+    for _ in 0u64..pkgs.len() {
+        if marks[at] == 1u8 { break }
+        let next = pkgs.len()
+        for d in pkgs[at].deps {
+            let j = ws_find(pkgs, d) ?? pkgs.len()
+            if j < pkgs.len() && marks[j] != 0u8 && next == pkgs.len() { next = j }
+        }
+        if next == pkgs.len() { break }
+        at = next
+        parts.push(pkgs[at].name.clone())
+    }
+    "depends on ${std.text.join(parts, " -> ")} (changed)"
 }
 
 // Only dependencies inside the affected set count.
@@ -136,16 +172,23 @@ pub fn run_affected(root: str, g: WsGraph, mut rep: AffectedReport, cmd: str, wi
     }
 }
 
-pub fn format_affected_text(rep: AffectedReport) -> str {
+pub fn format_affected_text(rep: AffectedReport, explain: bool) -> str {
     let out = std.text.Builder.new()
     out.push_line("bloodgate affected: ${rep.packages.len()} of ${rep.total_packages} package(s) from ${rep.changed_files} changed file(s) since ${rep.base}")
     for p in rep.packages {
         let st = if p.status.is_empty() { "" } else { "  ${p.status} ${p.ms} ms" }
         out.push_line("  ${p.name} (${p.dir}) [${p.why}]$st")
+        if explain { affected_explain_lines(mut out, p.because) }
         if p.status == "failed" {
             for l in std.text.lines(p.output) { out.push_line("       $l") }
         }
     }
     if rep.ran { out.push_line(if rep.ok { "ok" } else { "FAILED" }) }
     out.finish()
+}
+
+priv fn affected_explain_lines(mut out: std.text.Builder, because: [str]) {
+    let shown = if because.len() > 8u64 { 8u64 } else { because.len() }
+    for i in 0u64..shown { out.push_line("       ${because[i]}") }
+    if because.len() > shown { out.push_line("       and ${because.len() - shown} more") }
 }
