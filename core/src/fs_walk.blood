@@ -128,6 +128,26 @@ pub fn discover_files(root: str, cfg: Config, sorted: bool, parallel: bool) -> V
     out
 }
 
+// The walk's own filter, for walkers outside this package (the cached walk of `check .`).
+pub struct WalkFilter {
+    pub skip_dirs: Vec<str> = []
+    pub exts: Vec<str> = []
+    pub defaults: bool = true
+    pub hygiene: bool = true
+}
+
+pub fn walk_filter(cfg: Config) -> WalkFilter {
+    WalkFilter { skip_dirs: cfg.skip_dirs.clone(), exts: collect_custom_exts(cfg.rules), defaults: cfg.defaults, hygiene: cfg.defaults && cfg.hygiene }
+}
+
+pub fn walk_keeps(wf: WalkFilter, rel: str) -> bool {
+    should_keep_file(rel, wf.exts, wf.defaults, wf.hygiene)
+}
+
+pub fn walk_skips(wf: WalkFilter, name: str) -> bool {
+    is_skipped_dir(name, wf.skip_dirs)
+}
+
 // The files a walk from the root would keep, taken from git's own listing instead of reading
 // every directory: no part of the path may be a skipped directory.
 pub fn filter_listed_walk(listing: [str], cfg: Config) -> Vec<str> {

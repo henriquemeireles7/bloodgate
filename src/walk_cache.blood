@@ -1,0 +1,115 @@
+namespace clot
+
+// A signed cache of the directories a whole-tree walk read. Adding, removing or renaming an entry moves its
+// directory's mtime and ctime, so a directory whose stat signature (size, mtime, ctime, inode, device) matches
+// its entry has the same listing: one stat replaces an open, two reads and a close. A file's own content is
+// still checked by the scan cache. It shares that cache's tag (config and binary), HMAC and 2 s racy rule, and
+// CLOT_NO_SCAN_CACHE=1 turns both off. The directory is stat'ed before it is read, so a change during the
+// read leaves an entry that misses next time.
+
+// One walk: the files it keeps, the cache keys that hit and the fresh `key\tsig\tpayload` lines.
+priv struct WkRun {
+    root_slash: str
+    wf: WalkFilter
+    limit: i64
+    hits: Vec<str> = []
+    fresh: Vec<str> = []
+}
+
+priv fn wk_join(rel_dir: str, name: str) -> str {
+    if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
+}
+
+// "" when the listing may still change within the racy window, or the path is not a directory.
+priv fn wk_sig(st: std.sys.Stat, limit: i64) -> str {
+    if st.kind == .Dir && st.changed.ns > 0 && st.changed.ns < limit && st.modified.ns < limit { hc_sig(st) } else { "" }
+}
+
+// A key is "/" + the directory's path, so it never collides with a file path.
+priv fn wk_dir(cache: Map<str, str>, rel_dir: str, mut run: WkRun, mut out: Vec<str>) needs { std.sys.Fs } {
+    let abs = if rel_dir.is_empty() { run.root_slash.clone() } else { "${run.root_slash}${rel_dir}" }
+    let st = try { std.sys.Fs.stat(abs)? } catch { std.sys.IoError { .. } => { return } }
+    let sig = wk_sig(st, run.limit)
+    let key = "/${rel_dir}"
+    if !sig.is_empty() {
+        let hit: Option<str> = kc_hit(cache, key, sig)
+        if hit is .Some(payload) {
+            if payload.starts_with("=") {
+                run.hits.push(key)
+                wk_replay(cache, rel_dir, payload, mut run, mut out)
+                return
+            }
+        }
+    }
+    wk_read(cache, rel_dir, abs, key, sig, mut run, mut out)
+}
+
+// A payload is "=" and then "/f<name>" for each kept file and "/d<name>" for each directory walked into.
+priv fn wk_replay(cache: Map<str, str>, rel_dir: str, payload: str, mut run: WkRun, mut out: Vec<str>) needs { std.sys.Fs } {
+    let n = payload.len()
+    let at: u64 = 1
+    while at + 2u64 < n {
+        let end = std.text.find_byte_in(payload, at + 1u64, n, 47u8)
+        let rel = wk_join(rel_dir, payload[(at + 2u64)..end].clone())
+        if payload.byte(at + 1u64) == 102u8 { out.push(move rel) } else { wk_dir(cache, rel, mut run, mut out) }
+        at = end
+    }
+}
+
+// The plain walk of one directory (same filter as discover_files), recording its listing when it is stable.
+priv fn wk_read(cache: Map<str, str>, rel_dir: str, abs: str, key: str, sig: str, mut run: WkRun, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => { return } }
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_byte(61u8)
+    let ok = !sig.is_empty()
+    for ent in entries {
+        if ent.kind == .Symlink || ent.kind == .Other { continue }
+        if ent.name.contains("\t") || ent.name.contains("\n") || ent.name.is_empty() { ok = false }
+        if ent.kind == .Dir {
+            if walk_skips(run.wf, ent.name) { continue }
+            b.push_str("/d${ent.name}")
+            wk_dir(cache, wk_join(rel_dir, ent.name), mut run, mut out)
+        } else if ent.kind == .File {
+            let rel = wk_join(rel_dir, ent.name)
+            if walk_keeps(run.wf, rel) {
+                b.push_str("/f${ent.name}")
+                out.push(move rel)
+            }
+        }
+    }
+    if ok { run.fresh.push("${key}\t${sig}\t${std.text.from_utf8_lossy(b.view_of())}") }
+}
+
+// Written only when a directory was read fresh or one in the cache was not reached (removed or skipped).
+priv fn wk_save(tk: [u8], path: str, key_root: str, cache: Map<str, str>, run: WkRun) needs { std.sys.Fs } {
+    if run.fresh.is_empty() && run.hits.len() == cache.len() { return }
+    let lines: Vec<str> = []
+    for l in run.fresh { lines.push(l.clone()) }
+    for k in run.hits {
+        if cache.get_view_str(k) is .Some(v) { lines.push("${k}\t${v}") }
+    }
+    save_hash_cache(tk, path, key_root, move lines)
+}
+
+// The same files as discover_files(root, cfg, sorted, _), reading only the directories that changed.
+pub fn discover_files_cached(root: str, cfg: Config, sorted: bool, parallel: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if kc_off(cfg) { return discover_files(root, cfg, sorted, parallel) }
+    let path = hash_cache_path(root, "walk-${sha256_hex(std.bytes.of_str(root))[0u64..12u64]}")
+    let tag = if path.is_empty() { "" } else { kc_tag(cfg) }
+    let tk = if tag.is_empty() { [] } else { trust_key() }
+    if tk.len() != 32u64 { return discover_files(root, cfg, sorted, parallel) }
+    let out = discover_files_cached_before(root, cfg, tk, path, tag, std.sys.Clock.wall().ns - HC_RACY_NS)
+    if sorted { out.sort() }
+    out
+}
+
+// Only directories whose mtime and ctime are both older than `limit` (ns since the epoch) are cached.
+pub fn discover_files_cached_before(root: str, cfg: Config, tk: [u8], path: str, tag: str, limit: i64) -> Vec<str> needs { std.sys.Fs } {
+    let key_root = "${root} walk=${tag}"
+    let cache = load_hash_cache(tk, path, key_root)
+    let run = WkRun { root_slash: if root.ends_with("/") { root.clone() } else { "${root}/" }, wf: walk_filter(cfg), limit }
+    let out: Vec<str> = []
+    wk_dir(cache, "", mut run, mut out)
+    wk_save(tk, path, key_root, cache, run)
+    out
+}

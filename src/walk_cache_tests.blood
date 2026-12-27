@@ -1,0 +1,68 @@
+namespace clot
+
+// The cached walk must list exactly what the plain walk lists: new, removed and renamed entries are seen even
+// when the directory's mtime is put back, and a cache from another key, tag or format is not trusted.
+
+priv fn wk_tree(dir: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    sh_ok(dir, "mkdir -p a/b node_modules/m && printf 'x\\n' > a/x.ts && printf 'y\\n' > a/b/y.ts && printf 'z\\n' > node_modules/m/z.ts && printf 'p\\n' > a/p.png && printf 'r\\n' > r.ts && ln -s a/x.ts a/link.ts")
+}
+
+priv fn wk_plain(dir: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    discover_files(dir, default_config(), true, false)
+}
+
+priv fn wk_cached(dir: str, tk: [u8], cp: str, tag: str, limit: i64) -> Vec<str> needs { std.sys.Fs } {
+    let out = discover_files_cached_before(dir, default_config(), tk, cp, tag, limit)
+    out.sort()
+    out
+}
+
+test "a warm walk lists what the plain walk lists, and sees entries added under a restored mtime" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-wk-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        assert wk_tree(dir)
+        let cp = std.path.join(dir, "cache")
+        let tk = kc_key(5u64)
+        let plain = wk_plain(dir)
+        assert plain.len() == 3u64
+        assert wk_cached(dir, tk, cp, "t", std.i64.MAX) == plain
+        // Root, a and a/b; the skipped node_modules is never read.
+        assert load_hash_cache(tk, cp, "${dir} walk=t").len() == 3u64
+        assert wk_cached(dir, tk, cp, "t", std.i64.MAX) == plain
+        assert sh_ok(dir, "touch -m -d '2020-01-01 00:00:00' a/b && sleep 0.05 && printf 'n\\n' > a/b/new.ts && touch -m -d '2020-01-01 00:00:00' a/b")
+        let grown = wk_plain(dir)
+        assert grown.len() == 4u64 && wk_cached(dir, tk, cp, "t", std.i64.MAX) == grown
+        // A removed directory is no longer listed, and its entry is dropped.
+        assert sh_ok(dir, "rm -r a/b")
+        let shrunk = wk_plain(dir)
+        assert wk_cached(dir, tk, cp, "t", std.i64.MAX) == shrunk && load_hash_cache(tk, cp, "${dir} walk=t").len() == 2u64
+    }
+}
+
+test "a cache from another key, tag or format, or a directory in the racy window, is read fresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-wk-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        assert wk_tree(dir)
+        let cp = std.path.join(dir, "cache")
+        let tk = kc_key(6u64)
+        let plain = wk_plain(dir)
+        let sig = hc_sig(std.sys.Fs.stat(std.path.join(dir, "a"))?)
+        let ghost: Vec<str> = ["/a\t${sig}\t=/fghost.ts"]
+        save_hash_cache(kc_key(7u64), cp, "${dir} walk=t", ghost.clone())
+        assert wk_cached(dir, tk, cp, "t", std.i64.MAX) == plain
+        save_hash_cache(tk, cp, "${dir} walk=t", ghost.clone())
+        assert wk_cached(dir, tk, cp, "t2", std.i64.MAX) == plain
+        save_hash_cache(tk, cp, "${dir} walk=t", ghost)
+        // The same entry signed with this key and tag is trusted, so the checks above are not vacuous.
+        assert wk_cached(dir, tk, cp, "t", std.i64.MAX).contains("a/ghost.ts")
+        let odd: Vec<str> = ["/a\t${sig}\tfghost.ts"]
+        save_hash_cache(tk, cp, "${dir} walk=t", odd)
+        assert wk_cached(dir, tk, cp, "t", std.i64.MAX) == plain
+        let fresh = std.path.join(dir, "fresh")
+        assert wk_cached(dir, tk, fresh, "t", 0) == plain && load_hash_cache(tk, fresh, "${dir} walk=t").len() == 0u64
+    }
+}
