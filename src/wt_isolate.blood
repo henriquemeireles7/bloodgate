@@ -199,11 +199,15 @@ pub fn wt_gc_disk(root: str, limit_kb: u64, min_idle_s: u64, dry_run: bool) -> W
     let pick = wt_lru_pick(ws, sizes, limit_kb, min_idle_s)
     for i in 0u64..ws.len() {
         if ws[i].action == "prunable" { continue }
-        let why = wt_keep_reason(ws[i], min_idle_s)
-        ws[i].action = if !pick.contains(i) { if why.is_empty() { "kept: under the disk limit" } else { "kept: $why" } } else if dry_run { "would remove" } else { "" }
-        if !pick.contains(i) || dry_run { continue }
-        let r = px_git(root, ["worktree", "remove", ws[i].path.clone()])
-        ws[i].action = if r.ok { "removed" } else { "kept: ${std.text.trim(r.err)}" }
+        if !pick.contains(i) {
+            let why = wt_keep_reason(ws[i], min_idle_s)
+            ws[i].action = if why.is_empty() { "kept: under the disk limit" } else { "kept: $why" }
+        } else if dry_run {
+            ws[i].action = "would remove"
+        } else {
+            let r = px_git(root, ["worktree", "remove", ws[i].path.clone()])
+            ws[i].action = if r.ok { "removed" } else { "kept: ${std.text.trim(r.err)}" }
+        }
     }
     for i in pick {
         if ws[i].action == "removed" || ws[i].action == "would remove" { rep.after_kb = rep.after_kb - sizes[i] }

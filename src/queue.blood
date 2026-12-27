@@ -61,15 +61,7 @@ priv fn hash_worker(root_slash: str, files: [str], next_idx: std.sync.Atomic<u64
         let end = if start + batch > total { total } else { start + batch }
         for idx in start..end {
             let rel = files[idx]
-            let full = "${root_slash}${rel}"
-            buf.clear()
-            let ok = try {
-                std.sys.Fs.read_into(full, mut buf)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-            if ok {
+            if read_into_ok("${root_slash}${rel}", mut buf) {
                 out.push(HashedEntry { file: rel.clone(), sha256: sha256_hex(buf.view_of()) })
             }
         }
@@ -162,42 +154,17 @@ pub fn save_queue_store(path: str, store: QueueStore) needs { std.sys.Fs } fails
 }
 
 pub fn git_head_sha(root: str) -> str needs { std.sys.Process, std.sys.Env } {
-    let cmd = px_command("git", root)
-    cmd.args = ["rev-parse", "--short=12", "HEAD"]
-    try {
-        let out = std.sys.Process.run_status(cmd)?
-        let s = out.stdout.trim()
-        if s.is_empty() { "unknown" } else { s }
-    } catch {
-        std.sys.IoError { .. } => "unknown"
-    }
+    let s = px_git_out(root, ["rev-parse", "--short=12", "HEAD"])
+    if s.is_empty() { "unknown" } else { s }
 }
 
 pub fn git_branch_name(root: str) -> str needs { std.sys.Process, std.sys.Env } {
-    let cmd = px_command("git", root)
-    cmd.args = ["rev-parse", "--abbrev-ref", "HEAD"]
-    try {
-        let out = std.sys.Process.run_status(cmd)?
-        let s = out.stdout.trim()
-        if s.is_empty() { "detached" } else { s }
-    } catch {
-        std.sys.IoError { .. } => "detached"
-    }
+    let s = px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if s.is_empty() { "detached" } else { s }
 }
 
 pub fn run_shell_gate(root: str, gate_cmd: str) -> (bool, str) needs { std.sys.Process, std.sys.Env } {
     if gate_cmd.is_empty() { return (true, "bloodgate-check-only") }
-    let cmd = px_command("sh", root)
-    cmd.args = ["-c", gate_cmd.clone()]
-    try {
-        let res = std.sys.Process.run_status(cmd)?
-        let ok = match res.status {
-            .Code(c) => c == 0
-            _ => false
-        }
-        let detail = if ok { "gate command exited 0" } else { "gate command failed" }
-        (ok, detail)
-    } catch {
-        std.sys.IoError { .. } => (false, "could not spawn gate command")
-    }
+    let (ok, _) = run_shell_capture(root, gate_cmd)
+    (ok, if ok { "gate command exited 0" } else { "gate command failed" })
 }

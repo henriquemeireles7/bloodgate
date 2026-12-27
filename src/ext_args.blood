@@ -105,6 +105,11 @@ pub fn ext_format(a: ExtArgs) -> OutputFormat {
     if a.is_json() { .Json } else { .Text }
 }
 
+// bloodgate.json for an extension command; .None after printing why it could not be read.
+pub fn ext_config_or_emit(a: ExtArgs, root: str) -> Option<Config> needs { std.sys.Fs, std.sys.Stdio } {
+    resolve_config_or_emit(ParsedArgs { root: root.clone(), format: ext_format(a) })
+}
+
 pub fn list_has(xs: [str], s: str) -> bool {
     for x in xs {
         if x == s { return true }

@@ -181,7 +181,7 @@ pub fn cmd_rules(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs
     for f in rep.findings {
         if f.severity == "error" { rep.ok = false }
     }
-    rep.ms = (std.sys.Clock.now() - t0) / 1000000u64
+    rep.ms = ms_since(t0)
     let kind = ext_output_kind(a)
     if kind == "sarif" { write_stdout("${sarif_encode(rep.findings, ["${r.id}=${r.message}" for r in set.rules])}\n") }
     else if set.rules.len() == 0u64 && kind == "text" { write_stdout("rules: none configured; add structural_rules or semgrep_rule_files to bloodgate.json, or pass --pattern\n") }

@@ -74,10 +74,7 @@ pub fn git_tree_clean(root: str) -> bool needs { std.sys.Process, std.sys.Env } 
     ok && out.is_empty()
 }
 
-pub fn git_rev(root: str, rev: str) -> str needs { std.sys.Process, std.sys.Env } {
-    let (ok, out) = run_git_ok(root, ["rev-parse", "--verify", "--quiet", rev.clone()])
-    if ok { out } else { "" }
-}
+pub fn git_rev(root: str, rev: str) -> str needs { std.sys.Process, std.sys.Env } { px_git_out(root, ["rev-parse", "--verify", "--quiet", rev.clone()]) }
 
 priv fn trim_trailing_slash(p: str) -> str {
     if p.len() > 1u64 && p.ends_with("/") { p[0..(p.len() - 1u64)].clone() } else { p.clone() }
@@ -224,10 +221,7 @@ pub fn exec_step(root: str, step: StepConfig, env: Option<Vec<str>>) -> StepRun 
     cmd.timeout_ns = step.timeout_s * 1000000000u64
     try {
         let res = std.sys.Process.run_status(cmd)?
-        let ok = match res.status {
-            .Code(c) => c == 0
-            _ => false
-        }
+        let ok = res.status is .Code(0)
         StepRun { ok, output: "${res.stdout}\n${res.stderr}", ms: res.elapsed_ms.to_f64() }
     } catch {
         std.sys.IoError { .. } => StepRun { ok: false, output: "could not start `${step.cmd}` or it ran past timeout_s", ms: 0.0 }

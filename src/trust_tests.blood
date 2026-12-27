@@ -3,22 +3,8 @@ namespace bloodgate
 // Tamper tests: every way to fake a pass (edited or copied receipts, swapped or poisoned outputs, a lying
 // receipt, a hand-written CI ledger line) must end in the step running again or the line being ignored.
 
-priv fn tr_sh(cwd: str, script: str) -> bool needs { std.sys.Process, std.sys.Env } {
-    let cmd = px_command("sh", cwd)
-    cmd.args = ["-c", script.clone()]
-    try {
-        let res = std.sys.Process.run_status(cmd)?
-        match res.status {
-            .Code(c) => c == 0
-            _ => false
-        }
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
 priv fn tr_repo(dir: str) -> bool needs { std.sys.Process, std.sys.Env } {
-    tr_sh(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && mkdir -p src && printf 'one\\n' > src/a.txt && printf 'out/\\n' > .gitignore && git add -A && git commit -qm 'chore: seed'")
+    sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && mkdir -p src && printf 'one\\n' > src/a.txt && printf 'out/\\n' > .gitignore && git add -A && git commit -qm 'chore: seed'")
 }
 
 priv fn tr_step(id: str, cmd: str) -> StepConfig {
@@ -27,10 +13,6 @@ priv fn tr_step(id: str, cmd: str) -> StepConfig {
 
 priv fn tr_status(rep: GateReport) -> str {
     if rep.steps.len() == 0u64 { "" } else { rep.steps[0].status.clone() }
-}
-
-priv fn tr_lines(path: str) -> u64 needs { std.sys.Fs } {
-    read_text_or_empty(path).lines().len()
 }
 
 test "a receipt tag binds its key, its fields and the machine key" {
@@ -63,20 +45,20 @@ test "gate re-runs an edited receipt, and never trusts a swapped output in place
         build.outputs = ["out/bin"]
         let bs: Vec<StepConfig> = [build]
         let r1 = run_gate(repo, bs, GateOptions {})
-        assert r1.receipts && tr_status(r1) == "pass" && tr_lines(counter) == 1u64
+        assert r1.receipts && tr_status(r1) == "pass" && count_lines(counter) == 1u64
         let r2 = run_gate(repo, bs, GateOptions {})
-        assert tr_status(r2) == "cached" && r2.steps[0].tests == 4u64 && tr_lines(counter) == 1u64
+        assert tr_status(r2) == "cached" && r2.steps[0].tests == 4u64 && count_lines(counter) == 1u64
         let receipts = std.path.join(resolve_state_dir(repo), "receipts")
-        assert tr_sh(receipts, "for f in *; do sed -i.bak 's/^tests=4$$/tests=999/' \"$$f\" && rm -f \"$$f.bak\"; done")
+        assert sh_ok(receipts, "for f in *; do sed -i.bak 's/^tests=4$$/tests=999/' \"$$f\" && rm -f \"$$f.bak\"; done")
         let r3 = run_gate(repo, bs, GateOptions {})
-        assert tr_status(r3) == "pass" && r3.steps[0].tests == 4u64 && tr_lines(counter) == 2u64
+        assert tr_status(r3) == "pass" && r3.steps[0].tests == 4u64 && count_lines(counter) == 2u64
         std.sys.write_text(std.path.join(repo, "out/bin"), "evil\n")?
         let r4 = run_gate(repo, bs, GateOptions {})
-        assert tr_status(r4) == "cached" && r4.steps[0].detail.contains("verified cache") && tr_lines(counter) == 2u64
+        assert tr_status(r4) == "cached" && r4.steps[0].detail.contains("verified cache") && count_lines(counter) == 2u64
         assert read_text_or_empty(std.path.join(repo, "out/bin")) == "good\n"
-        assert tr_sh(std.path.join(resolve_state_dir(repo), "cache"), "rm -rf ./*") && tr_sh(repo, "printf 'evil\\n' > out/bin")
+        assert sh_ok(std.path.join(resolve_state_dir(repo), "cache"), "rm -rf ./*") && sh_ok(repo, "printf 'evil\\n' > out/bin")
         let r5 = run_gate(repo, bs, GateOptions {})
-        assert tr_status(r5) == "pass" && tr_lines(counter) == 3u64 && read_text_or_empty(std.path.join(repo, "out/bin")) == "good\n"
+        assert tr_status(r5) == "pass" && count_lines(counter) == 3u64 && read_text_or_empty(std.path.join(repo, "out/bin")) == "good\n"
     }
 }
 
@@ -92,13 +74,13 @@ test "a poisoned output cache is refused and dropped instead of restored" {
         build.outputs = ["out/bin"]
         let bs: Vec<StepConfig> = [build]
         assert tr_status(run_gate(repo, bs, GateOptions {})) == "pass"
-        assert tr_sh(repo, "rm -rf out")
+        assert sh_ok(repo, "rm -rf out")
         let restored = run_gate(repo, bs, GateOptions {})
-        assert tr_status(restored) == "cached" && restored.steps[0].detail.contains("verified cache") && tr_lines(counter) == 1u64
+        assert tr_status(restored) == "cached" && restored.steps[0].detail.contains("verified cache") && count_lines(counter) == 1u64
         let cache = std.path.join(resolve_state_dir(repo), "cache")
-        assert tr_sh(repo, "rm -rf out && for d in '$cache'/*; do printf 'evil\\n' > \"$$d/out/out/bin\"; done")
+        assert sh_ok(repo, "rm -rf out && for d in '$cache'/*; do printf 'evil\\n' > \"$$d/out/out/bin\"; done")
         let r = run_gate(repo, bs, GateOptions {})
-        assert tr_status(r) == "pass" && tr_lines(counter) == 2u64
+        assert tr_status(r) == "pass" && count_lines(counter) == 2u64
         assert read_text_or_empty(std.path.join(repo, "out/bin")) == "good\n"
     }
 }
@@ -118,7 +100,7 @@ test "an audit re-run catches a receipt that no longer reproduces" {
         assert tr_status(run_gate(repo, cs, GateOptions {})) == "cached"
         let audited = run_gate(repo, cs, GateOptions { audit_pct: 100u64 })
         assert !audited.ok && tr_status(audited) == "fail" && audited.steps[0].detail.contains("audit")
-        assert tr_lines(std.path.join(resolve_state_dir(repo), "audit.jsonl")) == 1u64
+        assert count_lines(std.path.join(resolve_state_dir(repo), "audit.jsonl")) == 1u64
         assert tr_status(run_gate(repo, cs, GateOptions {})) == "fail"
     }
 }
@@ -161,7 +143,7 @@ test "the shared input index gives the same receipt keys as a per-step listing" 
         defer std.test.TempDir.close_quiet(move tmp)
         let repo = std.test.TempDir.path(tmp)
         assert tr_repo(repo)
-        assert tr_sh(repo, "mkdir -p src/deep srcx && printf 'b\\n' > src/deep/b.txt && printf 'c\\n' > srcx/c.txt && printf 'd\\n' > top.txt && git add -A && git commit -qm 'chore: more'")
+        assert sh_ok(repo, "mkdir -p src/deep srcx && printf 'b\\n' > src/deep/b.txt && printf 'c\\n' > srcx/c.txt && printf 'd\\n' > top.txt && git add -A && git commit -qm 'chore: more'")
         let steps: Vec<StepConfig> = [
             tr_step("dir", "true"),
             StepConfig { id: "file", cmd: "true", inputs: ["top.txt", "src/deep"] },

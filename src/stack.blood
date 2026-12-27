@@ -280,10 +280,7 @@ pub fn stack_land(root: str, opts: TrainOptions) -> (StackReport, TrainReport) n
 }
 
 pub fn cmd_stack(a: ExtArgs, sub: str, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
-    let cfg = match resolve_config_or_emit(ParsedArgs { root: root.clone(), format: ext_format(a) }) {
-        .Some(c) => c
-        .None => { return 2u8 }
-    }
+    let .Some(cfg) = ext_config_or_emit(a, root) else { return 2u8 }
     let remote = if a.get("remote").is_empty() { cfg.land_remote.clone() } else { a.get("remote") }
     if sub == "land" {
         let (rep, tr) = stack_land(root, train_opts(a, cfg))

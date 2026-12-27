@@ -1,15 +1,13 @@
 namespace bloodgate
 
-priv fn scan_one_file(lits: DefaultLits, root_slash: str, idx: u64, rel: str, cfg: Config, pow_top: u64, mut buf: std.bytes.Bytes, mut stats: ScanStats) needs { std.sys.Fs } {
-    let full = "${root_slash}${rel}"
+// Replace buf with the file's bytes; false when it cannot be read.
+pub fn read_into_ok(path: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
     buf.clear()
-    let ok = try {
-        std.sys.Fs.read_into(full, mut buf)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !ok { return }
+    try { std.sys.Fs.read_into(path, mut buf)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn scan_one_file(lits: DefaultLits, root_slash: str, idx: u64, rel: str, cfg: Config, pow_top: u64, mut buf: std.bytes.Bytes, mut stats: ScanStats) needs { std.sys.Fs } {
+    if !read_into_ok("${root_slash}${rel}", mut buf) { return }
     let data = buf.view_of()
     if cfg.max_file_bytes > 0u64 && data.len() > cfg.max_file_bytes {
         stats.skipped_large = stats.skipped_large + 1u64

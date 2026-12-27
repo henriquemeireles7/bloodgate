@@ -90,7 +90,7 @@ pub fn hk_run_builtin(root: str, j: HkJob, files: [str]) -> PxResult needs { std
     let t0 = std.sys.Clock.now()
     let msgs: Vec<str> = []
     for f in files { hk_builtin_file(root, j.builtin, j.args, f, mut msgs) }
-    let ms = (std.sys.Clock.now() - t0) / 1000000u64
+    let ms = ms_since(t0)
     PxResult { id: j.id.clone(), ok: msgs.len() == 0u64, code: if msgs.len() == 0u64 { 0u64 } else { 1u64 }, out: std.text.join(msgs, "\n"), ms }
 }
 
@@ -105,7 +105,7 @@ pub fn hk_run_gate(root: str, all_files: bool, files: [str]) -> PxResult needs {
     let rep = try { run_check_report(p, cfg, baseline)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => { fail.out = "could not read staged files"; return fail }
     }
-    let ms = (std.sys.Clock.now() - t0) / 1000000u64
+    let ms = ms_since(t0)
     let out = if rep.ok && rep.findings.len() == 0u64 { "" } else { format_text_report(rep) }
     PxResult { id: "bloodgate-check", ok: rep.ok, code: if rep.ok { 0u64 } else { 1u64 }, out, ms }
 }

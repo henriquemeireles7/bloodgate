@@ -58,20 +58,6 @@ test "affected --explain: changed files, dependency chain and root files" {
     assert affected_because(pkgs, g, affected_marks(pkgs, g), 1u64) == ["root file bun.lock"]
 }
 
-priv fn tt_sh(cwd: str, script: str) -> bool needs { std.sys.Process, std.sys.Env } {
-    let cmd = px_command("sh", cwd)
-    cmd.args = ["-c", script.clone()]
-    try {
-        let res = std.sys.Process.run_status(cmd)?
-        match res.status {
-            .Code(c) => c == 0
-            _ => false
-        }
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
 priv fn tt_status(rep: TaskReport) -> str {
     std.text.join([n.status.clone() for n in rep.nodes], ",")
 }
@@ -82,7 +68,7 @@ test "task cache: hit, output restore, explain and failure blocking" {
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = std.test.TempDir.join(tmp, "repo")?
         std.sys.Fs.make_dir_all(dir)?
-        assert tt_sh(dir, "mkdir -p a/src b && git init -q -b main . && git config user.name t && git config user.email t@example.invalid && printf '{\"name\":\"r\",\"workspaces\":[\"a\",\"b\"]}' > package.json && printf '{\"name\":\"a\"}' > a/package.json && printf '{\"name\":\"b\",\"dependencies\":{\"a\":\"*\"}}' > b/package.json && echo 1 > a/src/x && echo dist/ > .gitignore && git add -A && git commit -qm init")
+        assert sh_ok(dir, "mkdir -p a/src b && git init -q -b main . && git config user.name t && git config user.email t@example.invalid && printf '{\"name\":\"r\",\"workspaces\":[\"a\",\"b\"]}' > package.json && printf '{\"name\":\"a\"}' > a/package.json && printf '{\"name\":\"b\",\"dependencies\":{\"a\":\"*\"}}' > b/package.json && echo 1 > a/src/x && echo dist/ > .gitignore && git add -A && git commit -qm init")
         let ext = ExtConfig { tasks: [TaskCfg { name: "build", cmd: "mkdir -p dist && cat ../a/src/x > dist/out && echo built $$BLOODGATE_PACKAGE | tee -a ../runs", depends_on: ["^build"], outputs: ["dist/"] }] }
         let opts = TaskOpts { tasks: ["build"], width: 2u64 }
         let r1 = run_tasks(dir, ext, opts)
@@ -91,11 +77,11 @@ test "task cache: hit, output restore, explain and failure blocking" {
         let r2 = run_tasks(dir, ext, opts)
         assert tt_status(r2) == "cached,cached"
         assert r2.nodes[0].output == "built a"
-        assert tt_sh(dir, "rm -rf a/dist b/dist")
+        assert sh_ok(dir, "rm -rf a/dist b/dist")
         let r3 = run_tasks(dir, ext, opts)
         assert tt_status(r3) == "cached,cached"
-        assert tt_sh(dir, "test \"$$(cat b/dist/out)\" = 1 && test $$(wc -l < runs) -eq 2")
-        assert tt_sh(dir, "echo 2 > a/src/x")
+        assert sh_ok(dir, "test \"$$(cat b/dist/out)\" = 1 && test $$(wc -l < runs) -eq 2")
+        assert sh_ok(dir, "echo 2 > a/src/x")
         let dry = run_tasks(dir, ext, TaskOpts { tasks: ["build"], dry_run: true })
         assert tt_status(dry) == "would-run,would-run"
         assert dry.nodes[0].reason == "changed a/src/x"

@@ -199,7 +199,7 @@ pub fn cmd_submit(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
         ext_emit(a, std.json.encode(q), format_submit_queue(q))
         return 0u8
     }
-    let .Some(cfg) = resolve_config_or_emit(ParsedArgs { root: root.clone(), format: ext_format(a) }) else { return 2u8 }
+    let .Some(cfg) = ext_config_or_emit(a, root) else { return 2u8 }
     let branch = a.word(0u64, git_branch_name(root))
     let head = git_rev(root, "refs/heads/$branch")
     let base = git_rev(root, "refs/remotes/${cfg.land_remote}/${cfg.land_branch}")

@@ -2,24 +2,6 @@ namespace bloodgate
 
 // `act --failed` and `services:` tests; the container engine is a fake shell script.
 
-priv fn an_sh(cwd: str, script: str) -> bool needs { std.sys.Process, std.sys.Env } {
-    let cmd = px_command("sh", cwd)
-    cmd.args = ["-c", script.clone()]
-    try {
-        let res = std.sys.Process.run_status(cmd)?
-        match res.status {
-            .Code(c) => c == 0
-            _ => false
-        }
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
-priv fn an_read(path: str) -> str needs { std.sys.Fs } {
-    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-}
-
 priv fn an_status(rep: ActReport, key: str) -> str {
     for j in rep.jobs {
         if j.job == key { return "${j.status}|${j.reason}" }
@@ -63,13 +45,13 @@ test "act services start through the engine, feed ports to steps and are removed
         let fake = std.path.join(dir, "fake-engine")
         let calls = std.path.join(dir, "calls.log")
         std.sys.write_text(fake, "#!/bin/sh\necho \"$$*\" >> '$calls'\ncase \"$$1\" in run) echo cid-1;; port) echo 0.0.0.0:49153;; inspect) echo healthy;; esac\n")?
-        assert an_sh(dir, "chmod +x fake-engine")
+        assert sh_ok(dir, "chmod +x fake-engine")
         let job = wf_jobs("w.yml", "jobs:\n  t:\n    services:\n      db:\n        image: postgres:16\n        ports: ['5432']\n        options: --health-cmd true\n    steps:\n      - run: echo \"$${{ job.services.db.ports[5432] }}\" > port.txt\n")[0]
         let host = ActHost { root: dir.clone(), state_dir: std.path.join(dir, ".state"), env: ["PATH=/usr/bin:/bin", "BLOODGATE_CONTAINER_ENGINE=$fake"], run_id: "7" }
         let res = act_run_job(host, job, [])
         assert res.status == "ok"
-        assert std.text.trim(an_read(std.path.join(dir, "port.txt"))) == "49153"
-        let log = an_read(calls)
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "port.txt"))) == "49153"
+        let log = read_text_or_empty(calls)
         assert std.text.contains(log, "run -d --name bloodgate-act-7-")
         assert std.text.contains(log, "rm -f -v bloodgate-act-7-")
         let off = host.clone()
@@ -85,14 +67,14 @@ test "act --failed re-runs only failed jobs and their dependents" {
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = std.test.TempDir.join(tmp, "repo")?
         std.sys.Fs.make_dir_all(std.path.join(dir, ".github/workflows"))?
-        assert an_sh(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && touch fail")
+        assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && touch fail")
         std.sys.write_text(std.path.join(dir, ".github/workflows/ci.yml"), "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo a >> runs.txt\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: test ! -f fail && echo b >> runs.txt\n  c:\n    needs: b\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo c >> runs.txt\n")?
         let r1 = run_act(dir, ActOptions { width: 1u64 })
         assert !r1.ok && an_status(r1, "c").starts_with("skipped")
-        assert an_sh(dir, "rm fail")
+        assert sh_ok(dir, "rm fail")
         let r2 = run_act(dir, ActOptions { width: 1u64, failed: true })
         assert r2.ok && r2.reran_from == r1.run_id
         assert an_status(r2, "a").starts_with("ok|passed in run")
-        assert std.text.trim(an_read(std.path.join(dir, "runs.txt"))) == "a\nb\nc"
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "runs.txt"))) == "a\nb\nc"
     }
 }

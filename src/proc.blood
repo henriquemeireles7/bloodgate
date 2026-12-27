@@ -101,7 +101,7 @@ priv fn px_exec(cmd: std.sys.Command, id: str, timeout_ms: u64) -> PxResult need
         PxResult { id: id.clone(), ok: code == 0u64 && !res.timed_out, code, out: res.stdout.clone(), err: res.stderr.clone(), ms: res.elapsed_ms, timed_out: res.timed_out }
     } catch {
         std.sys.IoError { .. } => {
-            let ms = (std.sys.Clock.now() - t0) / 1000000u64
+            let ms = ms_since(t0)
             let late = timeout_ms > 0u64 && ms + 5u64 >= timeout_ms
             let msg = if late { "timed out after ${timeout_ms} ms" } else { "could not start the command" }
             PxResult { id: id.clone(), ok: false, code: 124u64, err: msg, ms, timed_out: late, spawned: late }
@@ -136,10 +136,13 @@ pub fn px_git(cwd: str, move args: Vec<str>) -> PxResult needs { std.sys.Process
     px_argv(cwd, "git", move args)
 }
 
-pub fn px_git_out(cwd: str, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let r = px_git(cwd, move args)
-    if r.ok { std.text.trim(r.out) } else { "" }
+// Trimmed stdout of a git command, "" when it fails.
+pub fn px_git_out(cwd: str, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } {
+    let (ok, out) = run_git_ok(cwd, move args)
+    if ok { out } else { "" }
 }
+
+pub fn ms_since(t0: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - t0) / 1000000u64 }
 
 pub fn px_nonempty_lines(text: str) -> Vec<str> {
     let out: Vec<str> = []

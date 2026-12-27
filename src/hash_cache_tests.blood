@@ -16,7 +16,7 @@ test "the hash cache returns plain-read hashes and trusts only entries it signed
         let tmp = std.test.TempDir.with_prefix("bg-hc-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = std.test.TempDir.path(tmp)
-        assert tr_sh(dir, "mkdir -p src && printf 'one\\n' > src/a.txt && printf 'two\\n' > src/b.txt")
+        assert sh_ok(dir, "mkdir -p src && printf 'one\\n' > src/a.txt && printf 'two\\n' > src/b.txt")
         let files: Vec<str> = ["src/a.txt", "src/b.txt"]
         let tk = hc_key(1u64)
         let cp = std.path.join(dir, "cache")
@@ -41,13 +41,13 @@ test "an edit that restores the old mtime is read again, and fresh files are not
         let tmp = std.test.TempDir.with_prefix("bg-hc-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = std.test.TempDir.path(tmp)
-        assert tr_sh(dir, "printf 'one\\n' > a.txt && touch -m -d '2020-01-01 00:00:00' a.txt")
+        assert sh_ok(dir, "printf 'one\\n' > a.txt && touch -m -d '2020-01-01 00:00:00' a.txt")
         let files: Vec<str> = ["a.txt"]
         let tk = hc_key(3u64)
         let cp = std.path.join(dir, "cache")
         let before = hash_files_cached_before(dir, files, 1u64, tk, cp, std.i64.MAX)
         assert load_hash_cache(tk, cp, dir).len() == 1u64
-        assert tr_sh(dir, "sleep 0.05 && printf 'ONE\\n' > a.txt && touch -m -d '2020-01-01 00:00:00' a.txt")
+        assert sh_ok(dir, "sleep 0.05 && printf 'ONE\\n' > a.txt && touch -m -d '2020-01-01 00:00:00' a.txt")
         let after = hash_files_cached_before(dir, files, 1u64, tk, cp, std.i64.MAX)
         assert after == hash_files_parallel(dir, files, 1u64) && after != before
         let fresh = std.path.join(dir, "fresh")
@@ -62,8 +62,8 @@ test "the hash cache lives in each worktree's own git dir" {
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = std.test.TempDir.path(tmp)
         let repo = std.path.join(dir, "repo")
-        assert tr_sh(dir, "mkdir repo") && tr_repo(repo)
-        assert tr_sh(repo, "git worktree add -q ../side")
+        assert sh_ok(dir, "mkdir repo") && tr_repo(repo)
+        assert sh_ok(repo, "git worktree add -q ../side")
         assert hash_cache_path(repo, "inputs") == std.path.join(repo, ".git/bloodgate-hashcache-inputs")
         assert hash_cache_path(std.path.join(dir, "side"), "inputs").ends_with("/.git/worktrees/side/bloodgate-hashcache-inputs")
         assert hash_cache_path(dir, "inputs") == ""

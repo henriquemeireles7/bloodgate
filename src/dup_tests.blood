@@ -30,7 +30,7 @@ test "dup scan finds an exact copy, and a renamed one only with --renamed" {
         std.sys.write_text(std.path.join(dir, "src/b.ts"), "import x from 'y'\n\n${dt_body("pick", "out", "10")}")?
         std.sys.write_text(std.path.join(dir, "src/c.ts"), dt_body("choose", "res", "99"))?
         std.sys.write_text(std.path.join(dir, "notes.md"), dt_body("pick", "out", "10"))?
-        assert tt_sh(dir, "git init -q -b main . && git add -A")
+        assert sh_ok(dir, "git init -q -b main . && git add -A")
         let exact = run_dup(dir, [], DupOpts { min_tokens: 40u64 })
         assert !exact.ok && exact.files == 3u64 && exact.clones.len() == 1u64
         let c = exact.clones[0]

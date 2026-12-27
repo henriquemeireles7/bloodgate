@@ -125,10 +125,7 @@ pub fn run_git_env(cwd: str, move args: Vec<str>, env: Option<Vec<str>>) -> (boo
     cmd.args = move args
     try {
         let res = std.sys.Process.run_status(cmd)?
-        let ok = match res.status {
-            .Code(c) => c == 0
-            _ => false
-        }
+        let ok = res.status is .Code(0)
         let text = if ok { res.stdout.trim() } else { "${res.stderr.trim()} ${res.stdout.trim()}".trim() }
         (ok, text)
     } catch {
@@ -234,10 +231,7 @@ priv fn ensure_cached_dep(wt_dir: str, entry: LockEntry, deps_dir: str) -> Optio
     cmd.args = ["install", "--frozen-lockfile", "--ignore-scripts", "--silent"]
     let ok_install = try {
         let res = std.sys.Process.run_status(cmd)?
-        match res.status {
-            .Code(c) => c == 0
-            _ => false
-        }
+        res.status is .Code(0)
     } catch {
         std.sys.IoError { .. } => false
     }

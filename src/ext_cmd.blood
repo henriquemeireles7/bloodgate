@@ -95,10 +95,7 @@ priv fn cmd_train(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
         emit_cli_error(ext_format(a), "train needs at least one branch", "Nothing to land.", "Run `bloodgate train feat/a feat/b [--batch N] [--dry-run]`.")
         return 2u8
     }
-    let cfg = match resolve_config_or_emit(ParsedArgs { root: root.clone(), format: ext_format(a) }) {
-        .Some(c) => c
-        .None => { return 2u8 }
-    }
+    let .Some(cfg) = ext_config_or_emit(a, root) else { return 2u8 }
     let rep = run_train(root, a.words, train_opts(a, cfg))
     ext_emit(a, std.json.encode(rep), format_train_text(rep))
     if rep.ok { 0u8 } else { 1u8 }
@@ -202,10 +199,7 @@ priv fn cmd_wt_ext(a: ExtArgs, sub: str, root: str, ext: ExtConfig) -> u8 needs 
 
 priv fn cmd_cache(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let id = a.word(1u64, "")
-    let cfg = match resolve_config_or_emit(ParsedArgs { root: root.clone(), format: ext_format(a) }) {
-        .Some(c) => c
-        .None => { return 2u8 }
-    }
+    let .Some(cfg) = ext_config_or_emit(a, root) else { return 2u8 }
     for st in cfg.steps {
         if st.id != id { continue }
         let key = receipt_key_for(root, st, true, empty_input_index())

@@ -167,14 +167,7 @@ priv fn parse_numstat_total(text: str) -> u64 {
 }
 
 priv fn git_changed_lines_count(root: str, git_ref: str) -> u64 needs { std.sys.Process, std.sys.Env } {
-    let cmd = px_command("git", root)
-    cmd.args = ["diff", "--numstat", git_ref.clone()]
-    try {
-        let res = std.sys.Process.run_status(cmd)?
-        parse_numstat_total(res.stdout)
-    } catch {
-        std.sys.IoError { .. } => 0u64
-    }
+    parse_numstat_total(px_git_out(root, ["diff", "--numstat", git_ref.clone()]))
 }
 
 pub fn check_diff_scope(root: str, git_ref: str, changed_files: [str], cfg: Config, allow_protected: bool, max_files_ov: Option<u64>, max_lines_ov: Option<u64>) -> Vec<Finding> needs { std.sys.Process, std.sys.Env } {
@@ -244,17 +237,9 @@ pub struct HooksReport {
 }
 
 priv fn resolve_git_hooks_dir(root: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
-    let cmd = px_command("git", root)
-    cmd.args = ["rev-parse", "--git-path", "hooks"]
-    try {
-        let res = std.sys.Process.run_status(cmd)?
-        let s = res.stdout.trim()
-        if s.is_empty() { return .None }
-        if s.starts_with("/") { return .Some(s) }
-        .Some(std.path.join(root, s))
-    } catch {
-        std.sys.IoError { .. } => .None
-    }
+    let s = px_git_out(root, ["rev-parse", "--git-path", "hooks"])
+    if s.is_empty() { return .None }
+    if s.starts_with("/") { .Some(s) } else { .Some(std.path.join(root, s)) }
 }
 
 priv fn hook_script_for(name: str) -> str {
@@ -457,15 +442,12 @@ priv fn default_suites_for_repo(root: str) -> Vec<SuiteConfig> needs { std.sys.F
     out
 }
 
-priv fn run_shell_capture(root: str, gate_cmd: str) -> (bool, str) needs { std.sys.Process, std.sys.Env } {
+pub fn run_shell_capture(root: str, gate_cmd: str) -> (bool, str) needs { std.sys.Process, std.sys.Env } {
     let cmd = px_command("sh", root)
     cmd.args = ["-c", gate_cmd.clone()]
     try {
         let res = std.sys.Process.run_status(cmd)?
-        let ok = match res.status {
-            .Code(c) => c == 0
-            _ => false
-        }
+        let ok = res.status is .Code(0)
         (ok, "${res.stdout}\n${res.stderr}")
     } catch {
         std.sys.IoError { .. } => (false, "could not spawn suite command")

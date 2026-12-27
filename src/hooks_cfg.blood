@@ -175,14 +175,6 @@ pub fn hk_load_plan(root: str, hook: str, ext: ExtConfig) -> HkPlan needs { std.
     plan
 }
 
-priv fn hk_has_ext(path: str, exts: [str]) -> bool {
-    if exts.len() == 0u64 { return true }
-    for e in exts {
-        if path.ends_with(e) { return true }
-    }
-    false
-}
-
 priv fn hk_under_root(path: str, root: str) -> bool {
     root.is_empty() || path.starts_with(if root.ends_with("/") { root.clone() } else { "$root/" })
 }
@@ -192,7 +184,7 @@ pub fn hk_job_files(j: HkJob, files: [str]) -> Vec<str> {
     let exc = rx.compile(j.exclude_re)
     let out: Vec<str> = []
     for f in files {
-        if !hk_under_root(f, j.root) || !hk_has_ext(f, j.exts) { continue }
+        if !hk_under_root(f, j.root) || !matches_any_ext(f, j.exts) { continue }
         if j.globs.len() > 0u64 && !glob.matches_list(j.globs, f) { continue }
         if j.excludes.len() > 0u64 && glob.matches_list(j.excludes, f) { continue }
         if !j.files_re.is_empty() && !inc.search(f) { continue }

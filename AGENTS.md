@@ -28,7 +28,7 @@ This repository uses **direct-to-`main` serialized landing via `bloodgate`** —
    bloodgate wt finish <worktree-path>
    ```
    Or queue it and move on: `bloodgate submit` (the CI watcher lands it through the merge train; `bloodgate submit --wait` follows it). `land`, `train` and `submit` refuse commits that break the commit rules, even ones made with `--no-verify`.
-   A full-gate `land` records its commit green in the CI ledger, so do not re-run `ci run` after it. The CI watcher (`bloodgate ci alive . --start`; `land` restarts it when it is down) tests anything else that reaches `main` and posts `bloodgate/ci` commit statuses.
+   A full-gate `land` records its commit green in the CI ledger, so do not re-run `ci run` after it. The CI watcher (`bloodgate ci alive . --start`; `land` restarts it when it is down) tests anything else that reaches `main`. GitHub is only a mirror: no statuses or checks are posted there.
    `bloodgate land` fetches `origin/main`, refuses red `main` (unless `--allow-red` for a fix-forward), rebases cleanly, runs `bloodgate gate` with AVX2 SHA-256 receipts, acquires the local `flock` slot, re-verifies if `main` moved, and pushes fast-forward only.
 6. **Red main:** the watcher bisects a red tip to its first red commit, reruns it to rule out a flake, and lands `git revert` of it (`ci_revert_red`). The hook runs `git config bloodgate.onRedCmd` with tip and culprit so the author gets a board job. Fix forward on a new branch; never re-land the reverted commit unchanged.
 7. **No GitHub Actions.** CI runs on our server through bloodgate itself. Release with `scripts/release.sh vX.Y.Z` (tag must be CI-green; uploads a draft), smoke-test the draft on a real Mac, then `scripts/release.sh vX.Y.Z --publish`.
