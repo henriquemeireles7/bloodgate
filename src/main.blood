@@ -7,28 +7,30 @@ priv fn collect_target_files(p: ParsedArgs, cfg: Config, need_sorted: bool) -> V
     discover_files(p.root, cfg, need_sorted, !p.serial)
 }
 
-// `staged_all`: every staged path (ACMR), listed once per check and shared with the file scan.
-priv fn append_extra_findings(p: ParsedArgs, cfg: Config, staged_all: [str], mut stats: ScanStats) needs { std.sys.Process, std.sys.Env } {
-    if p.staged {
-        let scope_f = check_diff_scope(p.root, "", staged_all, cfg, p.allow_protected, p.max_files_override, p.max_diff_lines_override)
-        for f in move scope_f { stats.findings.push(move f) }
-        return
-    }
-    if !p.changed_ref.is_empty() {
-        let all_changed = try { discover_all_changed_paths(p.root, p.changed_ref)? } catch { std.sys.IoError { .. } => [] }
-        let scope_f = check_diff_scope(p.root, p.changed_ref, all_changed, cfg, p.allow_protected, p.max_files_override, p.max_diff_lines_override)
-        for f in move scope_f { stats.findings.push(move f) }
-    }
+// `listed`: every staged path (ACMR) or every path changed since --changed's ref, listed once
+// per check and shared with the file scan.
+priv fn append_extra_findings(p: ParsedArgs, cfg: Config, listed: [str], mut stats: ScanStats) needs { std.sys.Process, std.sys.Env } {
+    if !p.staged && p.changed_ref.is_empty() { return }
+    let scope_f = check_diff_scope(p.root, if p.staged { "" } else { p.changed_ref.clone() }, listed, cfg, p.allow_protected, p.max_files_override, p.max_diff_lines_override)
+    for f in move scope_f { stats.findings.push(move f) }
+}
+
+// The staged or changed paths a check needs for both its file list and its diff-scope rules.
+priv fn listed_paths(p: ParsedArgs) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    if p.staged { return discover_staged_paths(p.root)? }
+    if !p.changed_ref.is_empty() { return discover_all_changed_paths(p.root, p.changed_ref)? }
+    []
 }
 
 priv fn run_check_report(p: ParsedArgs, cfg: Config, baseline_opt: Option<Baseline>) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let workers = active_workers(p)
     let t0 = std.sys.Clock.now()
-    // A staged check lists the index once: the scan and the diff-scope rules read the same list.
-    let staged_all: Vec<str> = if p.staged { discover_staged_paths(p.root)? } else { [] }
-    let files = if p.staged && p.files_list.is_empty() { filter_scannable(staged_all.clone(), cfg) } else { collect_target_files(p, cfg, false)? }
+    // A staged or changed check asks git once: the scan and the diff-scope rules read the same list.
+    let listed = listed_paths(p)?
+    let from_list = p.files_list.is_empty() && (p.staged || !p.changed_ref.is_empty())
+    let files = if from_list { filter_scannable(listed.clone(), cfg) } else { collect_target_files(p, cfg, false)? }
     let stats = run_scan(p.root, files, cfg, workers)
-    append_extra_findings(p, cfg, staged_all, mut stats)
+    append_extra_findings(p, cfg, listed, mut stats)
     build_report(p, move stats, workers, (std.sys.Clock.now() - t0).to_f64() / 1000000.0, baseline_opt)
 }
 
