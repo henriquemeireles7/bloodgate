@@ -437,6 +437,13 @@ priv fn drop_slot_from_store(store_path: str, lock_path: str, repo_root: str, wt
     }
 }
 
+// Commits only this worktree holds. Removing a worktree on a branch keeps the branch, but removing a
+// detached one, or recycling either (`reset --hard`), drops them where only `git fsck` finds them.
+priv fn commits_finish_would_lose(wt: str, recycle: bool) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let (attached, _) = run_git_ok(wt, ["symbolic-ref", "-q", "HEAD"])
+    if attached && !recycle { 0u64 } else { wt_unpushed(wt) }
+}
+
 pub fn wt_finish(wt_path: str, pool_override: str, recycle: bool, force: bool, dry_run: bool) -> Result<WtFinishReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let t0 = std.sys.Clock.now()
     let exists = try { std.sys.Fs.exists(wt_path)? } catch { std.sys.IoError { .. } => false }
@@ -448,6 +455,10 @@ pub fn wt_finish(wt_path: str, pool_override: str, recycle: bool, force: bool, d
     if wt_real == repo_root { return .Err("refusing to finish or delete the main repository root: $repo_root") }
     if !force && git_is_dirty(wt_real) {
         return .Err("worktree has uncommitted changes (commit, discard, or pass --force)")
+    }
+    let lost = if force { 0u64 } else { commits_finish_would_lose(wt_real, recycle) }
+    if lost > 0u64 {
+        return .Err("worktree has $lost commit(s) on no branch, remote or tag (land them, `git branch <name>` them, or pass --force)")
     }
     let pool_dir = resolve_wt_pool_dir(repo_root, pool_override)
     let store_path = std.path.join(pool_dir, "pool.json")

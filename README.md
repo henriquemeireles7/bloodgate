@@ -143,7 +143,8 @@ clot wt pool . --size 4
 # Claim a warm worktree in ~3 ms (instant if SHA matches; resets cleanly if SHA moved)
 clot wt open . --name feat-payments --json
 
-# Recycle back to the warm pool when finished (refuses if dirty or pointed at main repo root)
+# Recycle back to the warm pool when finished (refuses if dirty, if it holds commits no branch,
+# remote or tag has, or if pointed at the main repo root; --force overrides)
 clot wt finish /path/to/worktree --recycle
 
 # Reap stale clean worktrees automatically
@@ -181,6 +182,8 @@ clot ci latest-green .          # newest green first-parent commit: what to depl
 ```
 
 `land` runs the gate *before* taking the slot, so many agents pre-flight in parallel. Inside the slot it makes no network call before the push: when a land from another worktree of the same clone moved main, it rebases and re-gates, and unaffected steps come back from receipts. A push that another clone beat is refused by the remote and goes round again from a fresh fetch (`--tries N`, then exit 4). Every attempt is one line in `<git-common-dir>/clot/lands.jsonl`; CI verdicts go to `ci.jsonl` next to it.
+
+**Tip: reuse the SSH connection.** Most of the time `land` spends in the slot is the SSH handshake of the push. Add `-o ControlMaster=auto -o ControlPath=~/.ssh/cm/%C -o ControlPersist=120` to `core.sshCommand` (after `mkdir -m 700 ~/.ssh/cm`) and later pushes reuse it: about 1.7 s down to 0.6 s here, and the key exchange is still the post-quantum one.
 
 **Each commit is tested once.** A full-gate `land` already ran every step on the exact commit it pushed, so it records that commit green in `ci.jsonl` and the watcher skips it. The watcher only runs commits that reached main some other way, such as a plain `git push` or a partial `--only` gate.
 
@@ -229,14 +232,14 @@ Every release's `SHA256SUMS` is signed twice on the maintainer's own machine, wh
 
 ### How clot tests and releases itself
 
-clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 140 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download or a bad signature is refused.
+clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 141 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download or a bad signature is refused.
 
 - **Landing:** `clot land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
 - **GitHub is a mirror:** we push there for discovery and backup only, so there are no Actions, checks or statuses. Verdicts live in the signed ledger `.git/bloodgate/ci.jsonl` (`clot ci status`). `ci_on_result` runs [`scripts/on-red.sh`](scripts/on-red.sh), which only acts on a red-main bisect.
 - **Releases:** [`scripts/release.sh`](scripts/release.sh) builds a tag only when our CI passed it. It builds Linux x86-64 natively and cross-builds macOS arm64 with zig ([`scripts/zig-cc-macos.sh`](scripts/zig-cc-macos.sh)), stops for `SHA256SUMS` to be signed on the maintainer machine, checks both signatures with the tag's own binary, uploads a signed draft, and installs it through `install.sh` with signatures required. After a smoke test on a real Mac, `--publish` makes it the latest release.
 - **Forks:** pull requests from forks get no automatic CI, so the server never runs untrusted code. A maintainer runs `clot ci run --sha <commit>` after reading the change.
 
-On clot itself, a cold `clot gate .` (check, 140 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
+On clot itself, a cold `clot gate .` (check, 141 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
 
 ## Merge Queue & Affected Suites
 
