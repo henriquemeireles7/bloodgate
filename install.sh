@@ -1,11 +1,11 @@
 #!/bin/sh
 # Install the clot prebuilt binary with signature (SLH-DSA + Ed25519) and SHA-256 verification.
-# Usage: curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodgate/main/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/clot/main/install.sh | sh
 # Options: sh -s -- --prefix /path/to/dir --version v0.1.0
 # CLOT_INSTALL_BASE_URL (or the older BLOODGATE_INSTALL_BASE_URL) overrides where assets come from (a mirror, or file:// in tests).
 set -eu
 
-REPO="henriquemeireles7/bloodgate"
+REPO="henriquemeireles7/clot"
 PREFIX="${PREFIX:-$HOME/.local}"
 VERSION="latest"
 

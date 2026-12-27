@@ -8,8 +8,8 @@ Written in <a href="https://blood-lang.org">Blood</a>. No package grants <code>.
 <p><em>clot was called bloodgate up to 0.6. The <code>bloodgate</code> command, <code>bloodgate.json</code>, <code>BLOODGATE_*</code> variables and <code>bloodgate-ok:</code> tags all keep working, and state an older version left (<code>.git/bloodgate</code>, <code>~/.cache/bloodgate-wt</code>, the trust key, <code>.bloodgate-wt.env</code>) is still used where it exists.</em></p>
 
 <p>
-  <a href="https://github.com/henriquemeireles7/bloodgate/commits/main"><img alt="CI: self-hosted clot" src="https://img.shields.io/badge/CI-self--hosted%20clot-dc1f3a"></a>
-  <a href="https://github.com/henriquemeireles7/bloodgate/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/henriquemeireles7/bloodgate?color=dc1f3a&amp;label=release"></a>
+  <a href="https://github.com/henriquemeireles7/clot/commits/main"><img alt="CI: self-hosted clot" src="https://img.shields.io/badge/CI-self--hosted%20clot-dc1f3a"></a>
+  <a href="https://github.com/henriquemeireles7/clot/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/henriquemeireles7/clot?color=dc1f3a&amp;label=release"></a>
   <img alt="Blood 0.0.23" src="https://img.shields.io/badge/Blood-0.0.23-dc1f3a">
   <img alt="No .Net capability" src="https://img.shields.io/badge/.Net%20cap-none-18191b">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-18191b"></a>
@@ -54,13 +54,13 @@ GitHub CI was built for humans opening 3 PRs a day. When 5 to 20 AI coding agent
 **AGENT** (paste straight into Claude Code, Codex, Gemini, or Cursor):
 
 ```text
-Install clot from https://github.com/henriquemeireles7/bloodgate, run `clot hooks install .`, and run `clot check . --format json` before every commit.
+Install clot from https://github.com/henriquemeireles7/clot, run `clot hooks install .`, and run `clot check . --format json` before every commit.
 ```
 
 **TERMINAL** (prebuilt binary for Linux x86-64 and macOS Apple Silicon, SHA-256 verified, no Blood/Clang needed):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodgate/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/clot/main/install.sh | sh
 ```
 
 Zero-config check on any repo:
@@ -76,7 +76,7 @@ clot setup-agent
 <summary>Build from source (Blood 0.0.23 + Clang 16+)</summary>
 
 ```sh
-git clone https://github.com/henriquemeireles7/bloodgate.git
+git clone https://github.com/henriquemeireles7/clot.git
 cd clot
 blood check
 blood test
@@ -475,7 +475,7 @@ Generate a starter config with `clot init .` or copy [`examples/clot.json`](exam
 ```yaml
 - name: Run clot
   run: |
-    curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodgate/main/install.sh | sh
+    curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/clot/main/install.sh | sh
     ~/.local/bin/clot check . --format sarif > clot.sarif
     ~/.local/bin/clot gate . --no-receipts   # your declared steps, same as local
 ```
