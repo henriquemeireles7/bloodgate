@@ -56,7 +56,8 @@ test "act: env files, shells, stand-ins and repo slugs" {
     assert pairs.len() == 3u64
     assert (kv_get(pairs, "MULTI") ?? "") == "line one\nline two"
     assert (kv_get(pairs, "B") ?? "") == "x=y"
-    assert act_shell_cmd("", "/t/s.sh") == "bash --noprofile --norc -eo pipefail '/t/s.sh'"
+    assert act_shell_cmd("", "/t/s.sh") == "exec bash --noprofile --norc -eo pipefail '/t/s.sh'"
+    assert act_shell_cmd("sh", "/t/s.sh") == "exec sh -e '/t/s.sh'"
     assert act_shell_cmd("bash -l {0}", "/t/s.sh") == "bash -l '/t/s.sh'"
     assert setup_tool("actions/setup-node").0 == "node"
     assert setup_tool("actions/checkout").0 == ""

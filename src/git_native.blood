@@ -124,3 +124,63 @@ pub fn status_v2_facts(ok: bool, out: str) -> (bool, str) {
     }
     (clean, head)
 }
+
+// A full object id: 40 (SHA-1) or 64 (SHA-256) lowercase hex digits.
+pub fn git_is_oid(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 40u64 && b.len() != 64u64 { return false }
+    for c in b {
+        if !(c >= 48u8 && c <= 57u8 || c >= 97u8 && c <= 102u8) { return false }
+    }
+    true
+}
+
+// The commit a ref names, from its loose file or packed-refs; "" when neither has it.
+pub fn git_ref_native(common: str, name: str) -> str needs { std.sys.Fs } {
+    let loose = std.text.trim(read_text_or_empty(std.path.join(common, name)))
+    if git_is_oid(loose) { return loose }
+    if !loose.is_empty() { return "" }
+    for l in std.text.lines(read_text_or_empty(std.path.join(common, "packed-refs"))) {
+        if l.starts_with("#") || l.starts_with("^") { continue }
+        let sp = std.bytes.find_byte(l, 0u64, l.len(), 32u8)
+        if sp < l.len() && l[(sp + 1u64)..l.len()] == name && git_is_oid(l[0u64..sp]) { return l[0u64..sp].clone() }
+    }
+    ""
+}
+
+// The common git dir when refs are plain files clot can read: "" with GIT_DIR set, a reftable store,
+// or no .git at the root.
+priv fn git_files_common(root: str) -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("GIT_DIR") is .Some(_) { return ("", "") }
+    let gd = git_dir_native(root)
+    let common = git_common_dir_native(gd)
+    if common.is_empty() || (std.sys.Fs.exists(std.path.join(common, "reftable")) ?? true) { return ("", "") }
+    (gd, common)
+}
+
+// What `git rev-parse --abbrev-ref HEAD` and `git rev-parse HEAD` print, read from files: the branch
+// ("HEAD" when detached) and the commit. .None when anything is unusual (an unborn branch, a ref
+// clot cannot find), and the caller asks git.
+pub fn git_head_native(root: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let (gd, common) = git_files_common(root)
+    if common.is_empty() { return .None }
+    let head = std.text.trim(read_text_or_empty(std.path.join(gd, "HEAD")))
+    if git_is_oid(head) { return .Some(("HEAD", head)) }
+    if !head.starts_with("ref: refs/heads/") { return .None }
+    let name = head[5u64..head.len()].clone()
+    let sha = git_ref_native(common, name)
+    if sha.is_empty() { return .None }
+    .Some((name[11u64..name.len()].clone(), sha))
+}
+
+// What `git symbolic-ref --short refs/remotes/origin/HEAD` names after "origin/": "" when origin has no
+// HEAD (git fails there too); .None when the file is not a plain symbolic ref.
+pub fn git_origin_head_native(root: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let (_gd, common) = git_files_common(root)
+    if common.is_empty() { return .None }
+    let p = std.path.join(common, "refs/remotes/origin/HEAD")
+    if !(std.sys.Fs.exists(p) ?? true) { return .Some("") }
+    let t = std.text.trim(read_text_or_empty(p))
+    if !t.starts_with("ref: refs/remotes/origin/") || t.contains("\n") { return .None }
+    .Some(t[25u64..t.len()].clone())
+}

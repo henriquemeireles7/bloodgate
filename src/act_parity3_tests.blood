@@ -222,3 +222,103 @@ test "composite actions: inner steps and inputs stay inside; outputs and the cal
         assert std.text.trim(read_text_or_empty(std.path.join(dir, "c.txt"))) == "outer in-outer-[] []"
     }
 }
+
+test "hashFiles file list: one git listing keeps odd names and drops ignored files; find outside git" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-hfl-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = parity_repo(tmp, [(".gitignore", "*.log\n"), ("a b.txt", "1"), ("sub/é.txt", "2"), ("x.log", "3"), ("q\"t.txt", "4")])
+        let files = act_tree_files(dir, [])
+        files.sort()
+        assert files == [".gitignore", "a b.txt", "q\"t.txt", "sub/é.txt"]
+        let plain = std.path.join(std.test.TempDir.path(tmp), "plain")
+        let _m = try { std.sys.Fs.make_dir_all(std.path.join(plain, "d"))?; true } catch { std.sys.IoError { .. } => false }
+        let _w = try { std.sys.write_text(std.path.join(plain, "d/f.txt"), "x")?; true } catch { std.sys.IoError { .. } => false }
+        assert act_tree_files(plain, []) == ["d/f.txt"]
+        assert hf_nul_paths("./a\u{0}b/c\u{0}\u{0}") == ["a", "b/c"] && hf_nul_paths("") == []
+    }
+}
+
+test "glob matching with the pattern parsed once agrees with gh_match, and --workflow takes the file stem" {
+    provide { std.sys.Host } {
+        let pats = ["**/*.js", "src/*", "v[12].*", "ab?c", "a\\*b", "**", "docs/**/x+.md"]
+        let texts = ["a.js", "x/y/a.js", "src/a", "src/a/b", "v1.0", "ac", "abc", "a*b", "", "docs/q/xx.md", "docs/x.md"]
+        for p in pats {
+            let atoms = gh_atoms(p)
+            for t in texts { assert gh_match_atoms(atoms, t) == gh_match(p, t) }
+        }
+        assert gh_match("docs/**/x+.md", "docs/q/xx.md") && !gh_match("src/*", "src/a/b")
+        let tmp = std.test.TempDir.with_prefix("bg-wfs-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let _m = try { std.sys.Fs.make_dir_all(std.path.join(dir, ".github/workflows"))?; true } catch { std.sys.IoError { .. } => false }
+        let _w = try { std.sys.write_text(std.path.join(dir, ".github/workflows/ci.yml"), "on: push\n")?; true } catch { std.sys.IoError { .. } => false }
+        let _y = try { std.sys.write_text(std.path.join(dir, ".github/workflows/rel.yaml"), "on: push\n")?; true } catch { std.sys.IoError { .. } => false }
+        assert wf_files(dir, "ci") == [".github/workflows/ci.yml"] && wf_files(dir, "rel") == [".github/workflows/rel.yaml"]
+        assert wf_files(dir, "ci.yml") == [".github/workflows/ci.yml"] && wf_files(dir, "c") == []
+    }
+}
+
+test "git facts from files match git: branch, commit, packed refs, detached, worktrees, origin HEAD" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-gh-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(std.test.TempDir.path(tmp), "r")
+        let _d = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        assert sh_ok(dir, "git init -q -b trunk . && git config user.name t && git config user.email t@example.invalid")
+        assert git_head_native(dir) == .None
+        assert sh_ok(dir, "git commit -q --allow-empty -m one")
+        let want = (px_git_out(dir, ["rev-parse", "--abbrev-ref", "HEAD"]), px_git_out(dir, ["rev-parse", "HEAD"]))
+        assert want.0 == "trunk" && git_head_native(dir) == .Some(want.clone())
+        assert sh_ok(dir, "git pack-refs --all && test ! -e .git/refs/heads/trunk")
+        assert git_head_native(dir) == .Some(want.clone())
+        assert sh_ok(dir, "git worktree add -q ../wt -b side")
+        assert git_head_native(std.path.join(std.test.TempDir.path(tmp), "wt")) == .Some(("side", want.1.clone()))
+        assert sh_ok(dir, "git checkout -q --detach")
+        assert git_head_native(dir) == .Some(("HEAD", want.1.clone()))
+        assert git_origin_head_native(dir) == .Some("") && act_base_branch(dir, ActOptions {}) == "main"
+        assert sh_ok(dir, "git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/dev")
+        assert git_origin_head_native(dir) == .Some("dev") && act_base_branch(dir, ActOptions {}) == "dev"
+        assert git_ref_native(std.path.join(dir, ".git"), "refs/heads/none") == "" && !git_is_oid("abc") && git_is_oid(want.1)
+        assert act_cfg_value("user.name A B\nremote.origin.url git@h:o/r.git\nuser.name C", "user.name") == "C"
+        assert act_cfg_value("", "user.name") == ""
+    }
+}
+
+test "hashFiles digest cache: signed stat entries skip reads, edits miss, values match, the key stays home" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-hfc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = parity_repo(tmp, [("a.lock", "one"), ("sub/b.lock", "two"), ("c.txt", "x")])
+        let tk: Vec<u8> = [7u8 for _ in 0u64..32u64]
+        let files = act_tree_files(dir, [])
+        let plain = hf_hash(dir, ["**/*.lock"], files)
+        assert !plain.is_empty() && hf_hash_with(dir, ["**/*.lock"], files, tk, 9223372036854775807) == plain
+        let cache = hash_cache_path(dir, "hashfiles")
+        assert std.text.contains(read_text_or_empty(cache), "sub/b.lock\t")
+        assert hf_hash_with(dir, ["**/*.lock"], files, tk, 9223372036854775807) == plain
+        assert hf_hash_with(dir, ["*.txt"], files, tk, 9223372036854775807) == hf_hash(dir, ["*.txt"], files)
+        assert std.text.contains(read_text_or_empty(cache), "a.lock\t") && std.text.contains(read_text_or_empty(cache), "c.txt\t")
+        let _w = try { std.sys.write_text(std.path.join(dir, "a.lock"), "ONE")?; true } catch { std.sys.IoError { .. } => false }
+        let fresh = hf_hash(dir, ["**/*.lock"], files)
+        assert fresh != plain && hf_hash_with(dir, ["**/*.lock"], files, tk, 9223372036854775807) == fresh
+        assert hf_hash_with(dir, ["**/*.lock"], files, [9u8 for _ in 0u64..32u64], 9223372036854775807) == fresh
+        let t = act_ticket(ActHost { hf_tk: tk.clone(), secrets: ["A=1"] }, ActJob {}, [], ActRunnerCfg {}, "/r", "", "{}")
+        assert t.host.hf_tk.len() == 0u64 && !std.text.contains(std.json.encode(t), "\"hf_tk\":[7")
+    }
+}
+
+test "act_mask: one pass hides overlapping, nested and repeated secrets whole, byte-exact elsewhere" {
+    assert act_mask(["bcde", "ab"], "xabcdey") == "x***y"
+    assert act_mask(["ab", "bc"], "abc abd") == "*** ***d"
+    assert act_mask(["secret", "cre"], "a secret, a cream") == "a ***, a ***am"
+    assert act_mask(["k1", "v2"], "k1v2") == "******" && act_mask(["k1"], "k1") == "***" && act_mask(["k1"], "k") == "k"
+    assert act_mask(["é-π"], "x é-π y é") == "x *** y é" && act_mask(["Z"], "aZbZ") == "a***b***"
+    assert act_mask([], "same") == "same" && act_mask(["zz"], "") == ""
+    let big = std.text.Builder.new()
+    for i in 0u64..20000u64 { big.push_line("line $i token-$i") }
+    let ms: Vec<str> = ["token-777", "token-19999"]
+    for i in 0u64..200u64 { ms.push("gen-$i-value") }
+    let got = act_mask(ms, big.finish())
+    assert std.text.contains(got, "line 777 ***\n") && std.text.contains(got, "line 19999 ***\n") && std.text.contains(got, "line 778 token-778\n")
+}

@@ -97,29 +97,42 @@ priv fn act_run_batch(host: ActHost, jobs: [ActJob], mut done: Vec<ActJobResult>
 
 priv fn act_host(root: str, opts: ActOptions) -> ActHost needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let env = px_env_with([])
-    let url = px_git_out(root, ["remote", "get-url", "origin"])
+    // One git process for the config facts; HEAD comes from files when they are plain.
+    let cfg = px_git_out(root, ["config", "--get-regexp", "^(user\\.name|remote\\.origin\\.url)$$"])
+    let url = act_cfg_value(cfg, "remote.origin.url")
     let repo = act_repo_slug(url, root)
-    let actor = px_git_out(root, ["config", "user.name"])
-    let branch = px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    let actor = act_cfg_value(cfg, "user.name")
+    let (branch, sha) = git_head_native(root) ?? (px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"]), px_git_out(root, ["rev-parse", "HEAD"]))
     ActHost {
-        root: root.clone(), state_dir: resolve_state_dir(root), env: env.clone(), sha: px_git_out(root, ["rev-parse", "HEAD"]),
+        root: root.clone(), state_dir: resolve_state_dir(root), env: env.clone(), sha,
         branch: branch.clone(), repository: repo, git_ref: if opts.git_ref.is_empty() { "refs/heads/$branch" } else { opts.git_ref.clone() },
         base: act_base_branch(root, opts), vars: opts.vars.clone(),
         actor: if actor.is_empty() { "local" } else { actor }, event: opts.event.clone(),
         run_id: "${now_epoch_s() * 1000u64 + (std.sys.Clock.now() / 1000000u64) % 1000u64}", isolate: opts.isolate, force: opts.force, services: opts.services,
         inputs: opts.inputs.clone(), event_path: opts.event_path.clone(), event_vars: opts.event_vars.clone(),
         secrets: if opts.secret_file { opts.secrets.clone() } else { env.clone() }, secrets_env: !opts.secret_file,
-        runners: if load_ext_config(root) is .Ok(x) { x.act_runners } else { [] }
+        runners: if load_ext_config(root) is .Ok(x) { x.act_runners } else { [] }, hf_tk: trust_key()
     }
 }
 
 // The branch a pull request targets: --base, else the event payload, else origin's default branch, else main.
-pub fn act_base_branch(root: str, opts: ActOptions) -> str needs { std.sys.Process, std.sys.Env } {
+pub fn act_base_branch(root: str, opts: ActOptions) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if !opts.base.is_empty() { return opts.base.clone() }
     let ev = kv_get(opts.event_vars, "github.event.pull_request.base.ref") ?? ""
     if !ev.is_empty() { return ev }
+    let native = git_origin_head_native(root)
+    if native is .Some(b) { return if b.is_empty() { "main" } else { b } }
     let head = px_git_out(root, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
     if head.starts_with("origin/") { glob.drop_bytes(head, 7u64) } else { "main" }
+}
+
+// The value of one key in `git config --get-regexp` output ("key value" lines; the last one wins, as in git).
+pub fn act_cfg_value(out: str, key: str) -> str {
+    let v = ""
+    for l in std.text.lines(out) {
+        if l.starts_with("$key ") { v = l[(key.len() + 1u64)..l.len()].clone() }
+    }
+    v
 }
 
 // The trigger for filters; changed files are worked out only when some workflow filters on paths.

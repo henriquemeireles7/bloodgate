@@ -99,6 +99,8 @@ pub struct ActHost {
     pub wf_groups: Vec<str> = []
     // act_runners from clot.json: jobs whose runs-on labels match run there (act_remote.blood).
     pub runners: Vec<ActRunnerCfg> = []
+    // The machine key that signs the hashFiles digest cache; never sent to a runner (act_ticket).
+    pub hf_tk: Vec<u8> = []
 }
 
 // One job's mutable state while its steps run.
@@ -265,12 +267,13 @@ priv fn act_collect(mut r: ActRun, step_id: str) needs { std.sys.Fs } {
     }
 }
 
+// The built-in shells replace the wrapper sh (exec), so a step costs one process, not two.
 pub fn act_shell_cmd(shell: str, file: str) -> str {
     let q = sh_quote(file)
-    if shell.is_empty() || shell == "bash" { return "bash --noprofile --norc -eo pipefail $q" }
-    if shell == "sh" { return "sh -e $q" }
-    if shell == "python" { return "\"$$(command -v python3 || command -v python)\" $q" }
-    if shell == "pwsh" || shell == "powershell" { return "pwsh -command \". $q\"" }
+    if shell.is_empty() || shell == "bash" { return "exec bash --noprofile --norc -eo pipefail $q" }
+    if shell == "sh" { return "exec sh -e $q" }
+    if shell == "python" { return "exec \"$$(command -v python3 || command -v python)\" $q" }
+    if shell == "pwsh" || shell == "powershell" { return "exec pwsh -command \". $q\"" }
     if std.text.contains(shell, "{0}") { return std.text.replace(shell, "{0}", q) }
     "$shell $q"
 }

@@ -105,16 +105,48 @@ pub fn act_mask_values(pairs: [str]) -> Vec<str> {
     out
 }
 
-// Longest values first, so a secret that contains another is hidden whole.
+// Every byte inside any occurrence of any mask is hidden, and each run of hidden bytes prints as one
+// ***, so overlapping or nested secrets never leave a piece showing. One pass over the text: a table
+// of the masks' first two bytes picks the few positions worth comparing, so 200 masks over a 10 MB
+// log cost about one scan, not 200 replaces. A 1-byte mask (none come from act_mask_values or
+// ::add-mask::) is still hidden, through the slow path.
 pub fn act_mask(masks: [str], text: str) -> str {
     if masks.len() == 0u64 { return text.clone() }
-    let ms = masks.to_vec()
-    ms.sort_by { (x: str, y: str) -> std.Ordering => if x.len() > y.len() { .Less } else if x.len() < y.len() { .Greater } else { .Equal } }
-    let out = text.clone()
-    for m in ms {
-        if !m.is_empty() { out = std.text.replace(out, m, "***") }
+    let t: [u8] = text
+    let n = t.len()
+    let pre: Vec<bool> = [false for _ in 0u64..65536u64]
+    let any_short = false
+    for m in masks {
+        let mb: [u8] = m
+        if mb.len() >= 2u64 { pre[mb[0].to_u64() * 256u64 + mb[1].to_u64()] = true } else if mb.len() == 1u64 { any_short = true }
     }
-    out
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let cov = 0u64
+    for i in 0u64..n {
+        let k = if i + 1u64 < n { t[i].to_u64() * 256u64 + t[i + 1u64].to_u64() } else { 0u64 }
+        if i + 1u64 < n && pre[k] { cov = mask_cover(masks, t, i, cov, mut out) }
+        if i >= cov { out.push_byte(t[i]) }
+    }
+    let res = std.text.from_utf8_lossy(out.view_of())
+    if !any_short { return res }
+    for m in masks {
+        if m.len() == 1u64 { res = std.text.replace(res, m, "***") }
+    }
+    res
+}
+
+// Extends the hidden run with every mask that occurs at t[i..]; prints *** when a new run starts.
+priv fn mask_cover(masks: [str], t: [u8], i: u64, cov: u64, mut out: std.bytes.Bytes) -> u64 {
+    let c = cov
+    for m in masks {
+        let mb: [u8] = m
+        let end = i + mb.len()
+        if mb.len() < 2u64 || end > t.len() || end <= c || mb[0] != t[i] || mb[1] != t[i + 1u64] { continue }
+        if !std.bytes.eq(t[i..end], mb) { continue }
+        if i >= c { out.push_str("***") }
+        c = end
+    }
+    c
 }
 
 // Sets inputs.*, github.event.*, and secrets.* for one job, and its log masks.

@@ -73,51 +73,107 @@ pub fn hf_pat(work: str, p: str) -> str {
     if neg { "!$s" } else { s }
 }
 
+// One hashFiles pattern, parsed once: "!" excludes.
+pub struct HfPat {
+    pub neg: bool = false
+    pub atoms: Vec<GhAtom> = []
+}
+
+pub fn hf_compile(pats: [str]) -> Vec<HfPat> {
+    [HfPat { neg: p.starts_with("!"), atoms: gh_atoms(if p.starts_with("!") { glob.drop_bytes(p, 1u64) } else { p.clone() }) } for p in pats]
+}
+
 // The pattern matches the file or one of its parent directories.
-priv fn hf_hit(pat: str, f: str) -> bool {
-    if gh_match(pat, f) { return true }
-    let b: [u8] = f
+priv fn hf_hit(atoms: [GhAtom], b: [u8]) -> bool {
+    if gh_match_atoms(atoms, b) { return true }
     for k in 0u64..b.len() {
-        if b[k] == 47u8 && gh_match(pat, std.text.from_utf8_lossy(b[0..k])) { return true }
+        if b[k] == 47u8 && gh_match_atoms(atoms, b[0..k]) { return true }
     }
     false
 }
 
 // Ordered include/exclude over the file and its directories: the last pattern that matches decides.
-pub fn hf_wanted(pats: [str], f: str) -> bool {
+pub fn hf_wanted_in(pats: [HfPat], f: str) -> bool {
     let inc = false
     for p in pats {
-        let neg = p.starts_with("!")
-        if inc != neg { continue }
-        if hf_hit(if neg { glob.drop_bytes(p, 1u64) } else { p.clone() }, f) { inc = !neg }
+        if inc != p.neg { continue }
+        if hf_hit(p.atoms, f) { inc = !p.neg }
     }
     inc
 }
 
-// hashFiles over a known file list (paths relative to work).
-pub fn hf_hash(work: str, patterns: [str], files: [str]) -> str needs { std.sys.Fs } {
-    let pats: Vec<str> = [hf_pat(work, p) for p in patterns]
+// hashFiles as GitHub computes it: SHA-256 over the SHA-256 of each matching file, in path order.
+// With the machine key, per-file digests come from the signed stat cache in the work tree's git dir
+// (the gate's own cache format, under "hashfiles"), so matrix jobs and later runs read only files
+// that changed. Files changed in the last 2 s (`limit`) are always read.
+pub fn hf_hash_with(work: str, patterns: [str], files: [str], tk: [u8], limit: i64) -> str needs { std.sys.Fs } {
+    let pats = hf_compile([hf_pat(work, p) for p in patterns])
     let picked: Vec<str> = []
-    for f in files { if hf_wanted(pats, f) { picked.push(f.clone()) } }
+    for f in files { if hf_wanted_in(pats, f) { picked.push(f.clone()) } }
     picked.sort()
     let all = std.bytes.Bytes.with_capacity(32u64 * picked.len() + 1u64)
     let any = false
-    for f in picked {
-        let got: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(std.path.join(work, f))?) } catch { std.sys.IoError { .. } => .None }
-        if got is .Some(data) {
-            for x in std.crypto.sha256(data) { all.push_byte(x) }
-            any = true
-        }
+    for d in hf_digests(work, picked, tk, limit) {
+        if d.is_empty() { continue }
+        hf_push_hex(mut all, d)
+        any = true
     }
     if !any { return "" }
     sha256_hex(all.view_of())
 }
 
+priv fn hf_nibble(c: u8) -> u8 { if c >= 97u8 { c - 87u8 } else { c - 48u8 } }
+
+// A lowercase hex digest back to its bytes.
+priv fn hf_push_hex(mut all: std.bytes.Bytes, hex: str) {
+    let b: [u8] = hex
+    let i = 0u64
+    while i + 1u64 < b.len() {
+        all.push_byte(hf_nibble(b[i]) * 16u8 + hf_nibble(b[i + 1u64]))
+        i = i + 2u64
+    }
+}
+
+// The hex SHA-256 of each file ("" when it cannot be read). Entries of other files stay in the cache.
+priv fn hf_digests(work: str, files: [str], tk: [u8], limit: i64) -> Vec<str> needs { std.sys.Fs } {
+    let path = if tk.len() == 32u64 { hash_cache_path(work, "hashfiles") } else { "" }
+    let cache = load_hash_cache(tk, path, work)
+    let dirty = false
+    let out: Vec<str> = []
+    for f in files {
+        let p = std.path.join(work, f)
+        let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(p)?) } catch { std.sys.IoError { .. } => .None }
+        let sig = if !path.is_empty() && st is .Some(s) && hc_stable(s, f, limit) { hc_sig(s) } else { "" }
+        if !sig.is_empty() && hc_cached_sha(cache, f, sig) is .Some(sha) { out.push(sha); continue }
+        let got: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(p)?) } catch { std.sys.IoError { .. } => .None }
+        let sha = if got is .Some(data) { sha256_hex(data) } else { "" }
+        if !sig.is_empty() && !sha.is_empty() { cache.insert(f.clone(), "$sig\t$sha"); dirty = true }
+        out.push(sha)
+    }
+    if dirty { save_hash_cache(tk, path, work, [ "$k\t${cache.get_cloned(k) ?? ""}" for k in cache.keys() ]) }
+    out
+}
+
 // Tracked and untracked files under the work tree, not git-ignored (any file outside git).
 pub fn act_tree_files(work: str, env: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let script = "if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then git ls-files -z -co --exclude-standard | tr '\\000' '\\n'; else find . -type f | sed 's|^\\./||'; fi"
+    // One git process in a repo (NUL-separated, so no quoting of odd names); find outside one.
+    let script = "git ls-files -z -co --exclude-standard 2>/dev/null || find . -name .git -prune -o -type f -print0"
     let res = px_run_in(PxJob { id: "hashfiles", cwd: work.clone(), script, timeout_ms: 120000u64 }, .Some(env.to_vec()))
-    px_nonempty_lines(res.out)
+    hf_nul_paths(res.out)
+}
+
+// NUL-separated paths, with find's "./" taken off.
+pub fn hf_nul_paths(out: str) -> Vec<str> {
+    let b: [u8] = out
+    let files: Vec<str> = []
+    let start = 0u64
+    for i in 0u64..(b.len() + 1u64) {
+        if i < b.len() && b[i] != 0u8 { continue }
+        let s = if i >= start + 2u64 && b[start] == 46u8 && b[start + 1u64] == 47u8 { start + 2u64 } else { start }
+        if i > s { files.push(std.text.from_utf8_lossy(b[s..i])) }
+        start = i + 1u64
+    }
+    files
 }
 
 // Puts each hashFiles(...) value the step uses into its expression context.
@@ -127,7 +183,8 @@ pub fn act_hash_pre(mut r: ActRun, st: ActStep) needs { std.sys.Fs, std.sys.Proc
     let calls = hf_calls(text)
     if calls.len() == 0u64 { return }
     let files = act_tree_files(r.work, r.host.env)
-    for args in calls { r.ctx.vars.insert(hf_key(args), hf_hash(r.work, args, files)) }
+    let limit = std.sys.Clock.wall().ns - HC_RACY_NS
+    for args in calls { r.ctx.vars.insert(hf_key(args), hf_hash_with(r.work, args, files, r.host.hf_tk, limit)) }
 }
 
 // ---- actions/cache ----

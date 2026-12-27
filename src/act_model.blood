@@ -302,7 +302,9 @@ pub fn wf_files(root: str, only: str) -> Vec<str> needs { std.sys.Fs } {
         let n = en.name
         if !(n.ends_with(".yml") || n.ends_with(".yaml")) { continue }
         let rel = ".github/workflows/$n"
-        if only.is_empty() || only == n || only == rel || std.text.ends_with(only, "/$n") { out.push(rel) }
+        // A bare stem ("ci") picks ci.yml or ci.yaml, as the README shows `--workflow ci`.
+        let stem = if n.ends_with(".yaml") { n[0u64..(n.len() - 5u64)] } else { n[0u64..(n.len() - 4u64)] }
+        if only.is_empty() || only == n || only == stem || only == rel || std.text.ends_with(only, "/$n") { out.push(rel) }
     }
     out.sort()
     out

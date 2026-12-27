@@ -100,19 +100,23 @@ priv fn gh_row(a: GhAtom, s: [u8], next: [bool], mut cur: Vec<bool>) {
 }
 
 // True when text matches the whole pattern.
-pub fn gh_match(pat: str, text: str) -> bool {
-    let atoms = gh_atoms(pat)
-    let s: [u8] = text
-    let next: Vec<bool> = [false for _ in 0u64..(s.len() + 1u64)]
-    next[s.len()] = true
+pub fn gh_match(pat: str, text: str) -> bool { gh_match_atoms(gh_atoms(pat), text) }
+
+// gh_match with the pattern parsed once (hashFiles tests one pattern against every file). The two
+// rows are reused: gh_row writes every cell, so nothing from the row before leaks in.
+pub fn gh_match_atoms(atoms: [GhAtom], s: [u8]) -> bool {
+    let n = s.len()
+    let a: Vec<bool> = [false for _ in 0u64..(n + 1u64)]
+    let b: Vec<bool> = [false for _ in 0u64..(n + 1u64)]
+    a[n] = true
+    let in_a = true
     let k = atoms.len()
     while k > 0u64 {
         k = k - 1u64
-        let cur: Vec<bool> = [false for _ in 0u64..(s.len() + 1u64)]
-        gh_row(atoms[k], s, next, mut cur)
-        next = cur
+        if in_a { gh_row(atoms[k], s, a, mut b) } else { gh_row(atoms[k], s, b, mut a) }
+        in_a = !in_a
     }
-    next[0]
+    if in_a { a[0] } else { b[0] }
 }
 
 // Ordered include/exclude: the last pattern that matches decides; no match means excluded.

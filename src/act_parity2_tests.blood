@@ -154,3 +154,8 @@ test "act --isolate: actions/cache misses, saves after success, then hits; resto
         assert sh_ok(dir, "test $$(ls .git/clot/act/cache | wc -l) -eq 2")
     }
 }
+
+// Test shorthands: compile patterns per call, and hashFiles reading every file (no cache key).
+fn hf_wanted(pats: [str], f: str) -> bool { hf_wanted_in(hf_compile(pats), f) }
+
+fn hf_hash(work: str, patterns: [str], files: [str]) -> str needs { std.sys.Fs } { hf_hash_with(work, patterns, files, [], 0) }
