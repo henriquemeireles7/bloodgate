@@ -203,18 +203,24 @@ priv fn lf_checkstyle_sev(s: str) -> str {
     "error"
 }
 
+// The next `<...>` tag at or after byte `i`: its inner text and the byte after `>`.
+pub fn xml_next_tag(b: [u8], i: u64) -> Option<(str, u64)> {
+    let lt = std.bytes.find_byte(b, i, b.len(), 60u8)
+    if lt >= b.len() { return .None }
+    let gt = std.bytes.find_byte(b, lt, b.len(), 62u8)
+    if gt >= b.len() { return .None }
+    .Some((std.text.from_utf8_lossy(b[(lt + 1u64)..gt]), gt + 1u64))
+}
+
 pub fn lint_parse_checkstyle(tool: str, root: str, dir: str, out: str) -> Vec<UFinding> {
     let fs: Vec<UFinding> = []
     let b: [u8] = out
     let file = ""
     let i = 0u64
     while i < b.len() {
-        let lt = std.bytes.find_byte(b, i, b.len(), 60u8)
-        if lt >= b.len() { break }
-        let gt = std.bytes.find_byte(b, lt, b.len(), 62u8)
-        if gt >= b.len() { break }
-        let tag = std.text.from_utf8_lossy(b[(lt + 1u64)..gt])
-        i = gt + 1u64
+        let .Some(t) = xml_next_tag(b, i) else { break }
+        let (tag, nx) = t
+        i = nx
         if tag.starts_with("file ") || tag.starts_with("file\t") || tag.starts_with("file\n") {
             file = lint_rel(root, dir, lint_xml_attr(tag, "name"))
             continue

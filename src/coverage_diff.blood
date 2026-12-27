@@ -1,0 +1,263 @@
+namespace clot
+
+// `clot coverage diff`: how much of the changed code the tests ran. Reads an lcov tracefile
+// (`SF:` / `DA:line,hits`) or a Cobertura XML report (`<class filename>` / `<line number hits>`,
+// resolved against its `<source>` dirs), takes the lines added since the base (`git diff -U0`,
+// working tree included), and counts only the added lines the report instruments.
+
+@derive(std.Json, Eq, Show)
+pub struct CovFile {
+    pub file: str = ""
+    // Instrumented lines, ascending, and the hit count of each.
+    pub lines: Vec<u64> = []
+    pub hits: Vec<u64> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CovDiffFile {
+    pub file: str = ""
+    pub covered: u64 = 0
+    pub total: u64 = 0
+    pub uncovered: Vec<u64> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CovDiffReport {
+    pub ok: bool = true
+    pub report: str = ""
+    pub base: str = ""
+    pub min: u64 = 80
+    pub covered: u64 = 0
+    pub total: u64 = 0
+    // Covered share in hundredths of a percent (8750 = 87.50%); 10000 when no changed line is instrumented.
+    pub pct_x100: u64 = 10000
+    pub files: Vec<CovDiffFile> = []
+    // Changed files the report does not mention (not measured).
+    pub unmeasured: Vec<str> = []
+    pub error: str = ""
+}
+
+priv fn cov_num(s: str) -> u64 { std.text.parse_u64(std.text.trim(s)) ?? 0u64 }
+
+priv fn cov_file(file: str, m: Map<u64, u64>) -> CovFile {
+    let ks: Vec<u64> = [k for k in m.keys()]
+    ks.sort()
+    CovFile { file: file.clone(), hits: [m.get_cloned(k) ?? 0u64 for k in ks], lines: ks }
+}
+
+// Records of one file merged (several classes or test runs over the same file) by the highest hits.
+priv fn cov_add(mut acc: Map<str, Map<u64, u64>>, file: str, line: u64, hits: u64) {
+    if file.is_empty() || line == 0u64 { return }
+    let m = acc.get_cloned(file) ?? Map.new()
+    let more = match m.get_cloned(line) { .Some(have) => hits > have, .None => true }
+    if more { m.insert(line, hits) }
+    acc.insert(file.clone(), m)
+}
+
+priv fn cov_files(acc: Map<str, Map<u64, u64>>) -> Vec<CovFile> {
+    [cov_file(f, acc.get_cloned(f) ?? Map.new()) for f in acc.keys()]
+}
+
+pub fn cov_parse_lcov(text: str) -> Vec<CovFile> {
+    let acc: Map<str, Map<u64, u64>> = Map.new()
+    let file = ""
+    for l in std.text.lines(text) {
+        let t = std.text.trim(l)
+        if t.starts_with("SF:") { file = glob.drop_bytes(t, 3u64); continue }
+        if t == "end_of_record" { file = ""; continue }
+        if !t.starts_with("DA:") { continue }
+        let parts = std.text.split(glob.drop_bytes(t, 3u64), ",")
+        if parts.len() < 2u64 { continue }
+        cov_add(mut acc, file, cov_num(parts[0]), cov_num(parts[1]))
+    }
+    cov_files(acc)
+}
+
+// Cobertura: `<source>` dirs, then each `<class filename>` with its `<line number hits>`.
+pub fn cov_parse_cobertura(text: str) -> (Vec<CovFile>, Vec<str>) {
+    let acc: Map<str, Map<u64, u64>> = Map.new()
+    let sources: Vec<str> = []
+    let b: [u8] = text
+    let file = ""
+    let i = 0u64
+    while i < b.len() {
+        let .Some(t) = xml_next_tag(b, i) else { break }
+        let (tag, nx) = t
+        i = nx
+        if tag == "source" {
+            let end = std.bytes.find_byte(b, i, b.len(), 60u8)
+            let src = std.text.trim(lint_xml_unescape(std.text.from_utf8_lossy(b[i..end])))
+            if !src.is_empty() { sources.push(src) }
+        } else if tag.starts_with("class ") {
+            file = lint_xml_attr(tag, "filename")
+        } else if tag.starts_with("line ") {
+            cov_add(mut acc, file, cov_num(lint_xml_attr(tag, "number")), cov_num(lint_xml_attr(tag, "hits")))
+        }
+    }
+    (cov_files(acc), sources)
+}
+
+// A report path as a repo path: root prefix and `./` dropped; a relative path that is not in the repo
+// is tried under each Cobertura source and under the report's own dir and its parent.
+pub fn cov_repo_path(root: str, p: str, bases: [str]) -> str needs { std.sys.Fs } {
+    let q = lint_rel(root, ".", if p.starts_with("file://") { glob.drop_bytes(p, 7u64) } else { p.clone() })
+    if q.starts_with("/") || (std.sys.Fs.exists(std.path.join(root, q)) ?? false) { return q }
+    for d in bases {
+        let rel = lint_rel(root, ".", d)
+        let cand = if rel.is_empty() || rel == "." { q.clone() } else { std.path.join(rel, q) }
+        if std.sys.Fs.exists(std.path.join(root, cand)) ?? false { return cand }
+    }
+    q
+}
+
+// Line numbers inside the added spans of `file`.
+priv fn cov_added(spans: [LineSpan], file: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in spans {
+        if s.file != file { continue }
+        for n in s.from..(s.to + 1u64) { out.push(n) }
+    }
+    out
+}
+
+priv fn cov_hit(f: CovFile, n: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = f.lines.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let k = f.lines[mid]
+        if k == n { return .Some(f.hits[mid]) }
+        if k < n { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+// The diff-coverage verdict for added spans against a parsed report (paths already repo-relative).
+pub fn cov_diff(files: [CovFile], spans: [LineSpan], min: u64) -> CovDiffReport {
+    let rep = CovDiffReport { min }
+    let changed: Vec<str> = []
+    for s in spans {
+        if !changed.contains(s.file) { changed.push(s.file.clone()) }
+    }
+    for f in changed {
+        let at = 0u64
+        while at < files.len() && files[at].file != f { at = at + 1u64 }
+        if at >= files.len() { rep.unmeasured.push(f.clone()); continue }
+        let d = CovDiffFile { file: f.clone() }
+        for n in cov_added(spans, f) {
+            let .Some(h) = cov_hit(files[at], n) else { continue }
+            d.total = d.total + 1u64
+            if h > 0u64 { d.covered = d.covered + 1u64 } else { d.uncovered.push(n) }
+        }
+        rep.covered = rep.covered + d.covered
+        rep.total = rep.total + d.total
+        if d.total > 0u64 { rep.files.push(d) }
+    }
+    if rep.total > 0u64 { rep.pct_x100 = rep.covered * 10000u64 / rep.total }
+    rep.ok = rep.pct_x100 >= min * 100u64
+    rep
+}
+
+// `12-14, 20` from ascending line numbers.
+pub fn cov_ranges(ns: [u64]) -> str {
+    let parts: Vec<str> = []
+    let i = 0u64
+    while i < ns.len() {
+        let j = i
+        while j + 1u64 < ns.len() && ns[j + 1u64] == ns[j] + 1u64 { j = j + 1u64 }
+        parts.push(if j == i { "${ns[i]}" } else { "${ns[i]}-${ns[j]}" })
+        i = j + 1u64
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn cov_pct(x100: u64) -> str {
+    let frac = x100 % 100u64
+    "${x100 / 100u64}.${if frac < 10u64 { "0" } else { "" }}$frac%"
+}
+
+pub fn format_cov_diff(rep: CovDiffReport) -> str {
+    if !rep.error.is_empty() { return "coverage diff: ${rep.error}\n" }
+    let out = std.text.Builder.new()
+    for f in rep.files {
+        let pct = cov_pct(f.covered * 10000u64 / f.total)
+        out.push_line("  ${f.file}  ${f.covered}/${f.total} ($pct)${if f.uncovered.len() > 0u64 { "  missing: ${cov_ranges(f.uncovered)}" } else { "" }}")
+    }
+    if rep.unmeasured.len() > 0u64 { out.push_line("  not in the report: ${std.text.join(rep.unmeasured, ", ")}") }
+    let verdict = if rep.ok { "PASS" } else { "FAIL" }
+    let what = if rep.total == 0u64 { "no changed line is instrumented" } else { "${rep.covered}/${rep.total} changed lines covered (${cov_pct(rep.pct_x100)})" }
+    out.push_line("coverage diff: $verdict  $what, min ${rep.min}%, ${rep.report} vs ${rep.base}")
+    out.finish()
+}
+
+priv fn cov_default_reports() -> Vec<str> {
+    ["coverage/lcov.info", "lcov.info", "coverage/cobertura-coverage.xml", "coverage.xml", "cobertura.xml", "coverage/coverage.xml"]
+}
+
+priv fn cov_abs(root: str, p: str) -> str { if p.starts_with("/") { p.clone() } else { std.path.join(root, p) } }
+
+// The report to read: --lcov / --cobertura, then diff_coverage.report, then the usual output paths.
+pub fn cov_pick_report(root: str, lcov: str, cobertura: str, cfg: DiffCoverageCfg) -> (str, str) needs { std.sys.Fs } {
+    if !lcov.is_empty() { return (lcov.clone(), "lcov") }
+    if !cobertura.is_empty() { return (cobertura.clone(), "cobertura") }
+    if !cfg.report.is_empty() { return (cfg.report.clone(), cfg.format.clone()) }
+    for p in cov_default_reports() {
+        if std.sys.Fs.exists(std.path.join(root, p)) ?? false { return (p.clone(), "") }
+    }
+    ("", "")
+}
+
+// A report's files with repo-relative paths, or why it cannot be used.
+pub fn cov_load(root: str, path: str, format: str) -> Result<Vec<CovFile>, str> needs { std.sys.Fs } {
+    let text = read_text_or_empty(cov_abs(root, path))
+    if text.is_empty() { return .Err("cannot read $path") }
+    let xml = format == "cobertura" || (format.is_empty() && std.text.contains(text, "<coverage"))
+    let none: Vec<str> = []
+    let (files, sources) = if xml { cov_parse_cobertura(text) } else { (cov_parse_lcov(text), none) }
+    if files.len() == 0u64 { return .Err("$path has no line records (read as ${if xml { "cobertura" } else { "lcov" }})") }
+    let dir = std.path.parent(path) ?? "."
+    let bases: Vec<str> = [s.clone() for s in sources]
+    bases.push(dir.clone())
+    bases.push(std.path.parent(dir) ?? ".")
+    .Ok([CovFile { file: cov_repo_path(root, f.file, bases), lines: f.lines.clone(), hits: f.hits.clone() } for f in files])
+}
+
+// Added spans since `base`, plus every line of each untracked file.
+pub fn cov_changed_spans(root: str, base: str) -> Vec<LineSpan> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (spans, untracked) = lint_changed_spans(root, base)
+    for f in untracked {
+        let n = std.text.lines(read_text_or_empty(std.path.join(root, f))).len()
+        if n > 0u64 { spans.push(LineSpan { file: f.clone(), from: 1u64, to: n }) }
+    }
+    spans
+}
+
+pub fn cmd_coverage(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let sub = a.word(0u64, "diff")
+    if sub != "diff" {
+        emit_cli_error(ext_format(a), "unknown command 'coverage $sub'", "coverage takes diff.", "Run `clot coverage diff --lcov coverage/lcov.info`.")
+        return 2u8
+    }
+    let (path, format) = cov_pick_report(root, a.get("lcov"), a.get("cobertura"), ext.diff_coverage)
+    let base = ext_base(a, root)
+    let rep = CovDiffReport { report: path.clone(), base: base.clone(), min: a.num("min", ext.diff_coverage.min) }
+    let files: Result<Vec<CovFile>, str> = if path.is_empty() { Result.Err("no report: pass --lcov FILE or --cobertura FILE, or set diff_coverage.report") } else { cov_load(root, path, format) }
+    match files {
+        .Err(why) => {
+            rep.ok = false
+            rep.error = why
+            ext_emit(a, std.json.encode(rep), format_cov_diff(rep))
+            return 2u8
+        }
+        .Ok(fs) => {
+            // The report itself is often an untracked file of the change.
+            let own = lint_rel(root, ".", path)
+            let spans = [x.clone() for x in cov_changed_spans(root, base) if x.file != own]
+            let r = cov_diff(fs, spans, rep.min)
+            r.report = path
+            r.base = base
+            ext_emit(a, std.json.encode(r), format_cov_diff(r))
+            if r.ok { 0u8 } else { 1u8 }
+        }
+    }
+}

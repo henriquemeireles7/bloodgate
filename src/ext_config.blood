@@ -50,6 +50,15 @@ pub struct LintToolCfg {
     pub configs: Vec<str> = []
 }
 
+// `clot coverage diff` defaults: the report and the least covered share of changed lines.
+@derive(std.Json, Eq, Show)
+pub struct DiffCoverageCfg {
+    pub report: str = ""
+    // lcov | cobertura | "" (from the file)
+    pub format: str = ""
+    pub min: u64 = 80
+}
+
 @derive(std.Json, Eq, Show)
 pub struct BranchPolicyCfg {
     // Glob on the target branch name ("main", "release/*").
@@ -119,6 +128,7 @@ pub struct ExtConfig {
     pub ci_workflows: bool = false
     // Remote runners for act jobs by runs-on labels: [{labels, exec, dir, clot}] (act_remote.blood).
     pub act_runners: Vec<ActRunnerCfg> = []
+    pub diff_coverage: DiffCoverageCfg = DiffCoverageCfg {}
 }
 
 pub fn ext_config_path(root: str) -> str needs { std.sys.Fs } {
