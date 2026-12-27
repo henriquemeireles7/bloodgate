@@ -136,4 +136,31 @@ EOF
 }
 test_linux_arm64 aarch64 clot
 test_linux_arm64 arm64 bloodgate
-echo "test-install: install, run, tamper, deleted-signature, old-name, linux-arm64 and pinned-hash checks ok ($asset); $signed"
+
+# Local atomic installer (scripts/install-local.sh): cold install, repeat no-op, and tampered-binary rollback.
+local_bin="$tmp/local-bin"
+out_cold=$(CLOT_INSTALL_DIR="$local_bin" sh "$root/scripts/install-local.sh" "$bin" "$scan" "$issue" 2>&1) || {
+  echo "$out_cold"; fail "install-local.sh cold install failed"
+}
+printf '%s\n' "$out_cold" | grep -q 'installed=3 unchanged=0' || { echo "$out_cold"; fail "install-local.sh cold counts wrong"; }
+[ "$(readlink "$local_bin/bloodgate")" = "clot" ] || fail "install-local.sh bloodgate symlink wrong"
+[ "$(readlink "$local_bin/bloodgate-scan")" = "clot-scan" ] || fail "install-local.sh bloodgate-scan symlink wrong"
+"$local_bin/clot" version | grep -q "^clot " || fail "install-local.sh installed clot does not run"
+"$local_bin/clot-scan" --version >/dev/null || fail "install-local.sh installed clot-scan does not run"
+[ -z "$(find "$local_bin" -maxdepth 1 -name '.*')" ] || fail "install-local.sh left temp files after cold install"
+
+out_noop=$(CLOT_INSTALL_DIR="$local_bin" sh "$root/scripts/install-local.sh" "$bin" "$scan" "$issue" 2>&1) || {
+  echo "$out_noop"; fail "install-local.sh repeat no-op failed"
+}
+printf '%s\n' "$out_noop" | grep -q 'installed=0 unchanged=3' || { echo "$out_noop"; fail "install-local.sh no-op counts wrong"; }
+
+printf '#!/bin/sh\necho corrupted\nexit 1\n' > "$tmp/bad-scan"
+chmod 755 "$tmp/bad-scan"
+if CLOT_INSTALL_DIR="$local_bin" sh "$root/scripts/install-local.sh" "$bin" "$tmp/bad-scan" "$issue" >"$tmp/bad-local.log" 2>&1; then
+  fail "install-local.sh accepted a bad clot-scan binary"
+fi
+[ -z "$(find "$local_bin" -maxdepth 1 -name '.*')" ] || fail "install-local.sh left temp files after failed install"
+cmp -s "$scan" "$local_bin/clot-scan" || fail "install-local.sh corrupted existing working clot-scan on failure"
+"$local_bin/clot-scan" --version >/dev/null || fail "install-local.sh broke existing clot-scan on failure"
+
+echo "test-install: install, run, tamper, deleted-signature, old-name, linux-arm64, install-local and pinned-hash checks ok ($asset); $signed"
