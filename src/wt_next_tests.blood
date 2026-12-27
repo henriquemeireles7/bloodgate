@@ -116,6 +116,26 @@ test "wt finish recycles a clean worktree while the warm pool has room, and remo
     }
 }
 
+test "wt finish detaches a clean slot in place, and resets one behind the main HEAD" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-wts-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        let pool = std.test.TempDir.join(tmp, "pool")?
+        assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && echo a > a && git add a && git commit -qm init && git worktree add -q --detach ../s2 && echo b > b && git add b && git commit -qm b && git worktree add -q -b at ../s1")
+        let up = std.path.parent(dir) ?? "."
+        let s1 = std.path.join(up, "s1")
+        let s2 = std.path.join(up, "s2")
+        let same_head = "! git symbolic-ref -q HEAD && test \"$$(git rev-parse HEAD)\" = \"$$(git -C ../repo rev-parse HEAD)\" && test -f b && test -z \"$$(git status --porcelain)\""
+        assert wt_finish(s1, pool, true, false, false) is .Ok(_)
+        assert sh_ok(s1, same_head) && sh_ok(dir, "git rev-parse -q --verify at")
+        assert sh_ok(s2, "test ! -e b")
+        assert wt_finish(s2, pool, true, false, false) is .Ok(_)
+        assert sh_ok(s2, same_head)
+    }
+}
+
 test "wt conflicts: the same final bytes in both worktrees is a same-file note, not a likely conflict" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("bg-wt-same-")?

@@ -333,6 +333,19 @@ priv fn reset_warm_slot(wt_path: str, sha: str) -> Result<(), str> needs { std.s
     .Ok(())
 }
 
+// A clean slot already at SHA only needs its HEAD detached: checkout and clean would change nothing,
+// and on a large tree they cost a full index refresh and directory walk.
+priv fn settle_slot(wt_path: str, sha: str, clean: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if clean {
+        let head = match git_toplevel_and_sha(wt_path, "HEAD") { .Ok((_, h)) => h, .Err(_) => "" }
+        if head == sha {
+            let (ok, _) = run_git_retry(wt_path, ["update-ref", "--no-deref", "HEAD", sha.clone()])
+            if ok { return .Ok(()) }
+        }
+    }
+    reset_warm_slot(wt_path, sha)
+}
+
 priv fn create_cold_worktree(repo_root: str, dest: str, sha: str) -> Result<WtOpenMode, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     create_worktree(repo_root, dest, sha, WtOpenOpts {})
 }
@@ -545,7 +558,8 @@ pub fn wt_finish(wt_path: str, pool_override: str, recycle: bool, force: bool, d
             return .Err("worktree is in use by active process(es): ${std.text.join(active, ", ")} (exit them or pass --force)")
         }
     }
-    if !force && git_is_dirty(wt_real) {
+    let clean = !force && !git_is_dirty(wt_real)
+    if !force && !clean {
         return .Err("worktree has uncommitted changes (commit, discard, or pass --force)")
     }
     let lost = if force { 0u64 } else { commits_finish_would_lose(wt_real, recycle) }
@@ -560,7 +574,7 @@ pub fn wt_finish(wt_path: str, pool_override: str, recycle: bool, force: bool, d
     }
     if recycle {
         let (_, sha) = git_toplevel_and_sha(repo_root, "HEAD")?
-        reset_warm_slot(wt_real, sha)?
+        settle_slot(wt_real, sha, clean)?
         // A worktree made outside the pool still joins it: without the dir the store lock fails and the slot is lost.
         let _ = try { std.sys.Fs.make_dir_all(pool_dir)?; true } catch { std.sys.IoError { .. } => false }
         mark_slot_recycled(store_path, lock_path, repo_root, wt_real, sha, now_epoch_s())
