@@ -131,7 +131,9 @@ pub fn wt_find_conflicts(sets: [WtChangeSet]) -> Vec<WtConflict> {
 }
 
 priv fn wt_changes_script(base: str) -> str {
-    "mb=$$(git merge-base HEAD ${sh_quote(base)}) || exit 3; git -c core.quotePath=false diff -U0 --no-color --no-ext-diff --no-renames \"$$mb\" || exit 4; echo @@@untracked; git -c core.quotePath=false ls-files --others --exclude-standard"
+    let d = "git -c core.quotePath=false diff -U0 --no-color --no-ext-diff --no-renames"
+    // --merge-base (git 2.30+) saves a process; older git takes the two-step path.
+    "$d --merge-base ${sh_quote(base)} 2>/dev/null || { mb=$$(git merge-base HEAD ${sh_quote(base)}) || exit 3; $d \"$$mb\" || exit 4; }; echo @@@untracked; git -c core.quotePath=false ls-files --others --exclude-standard"
 }
 
 pub fn wt_conflicts(root: str, base_ref: str, all: bool) -> WtConflictReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
