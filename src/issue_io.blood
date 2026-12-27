@@ -1,0 +1,147 @@
+namespace clot
+
+// Beads-compatible JSONL: one issue per line, sorted by id, in the field names `bd` and `br` export
+// (`description`, `issue_type`, `dependencies[{issue_id, depends_on_id, type}]`, RFC 3339 times). So issues
+// move between clot, beads and beads_rust both ways, and an export diffs cleanly in a backup repo.
+
+@derive(std.Json, Eq, Show)
+pub struct BeadDep {
+    pub issue_id: str = ""
+    pub depends_on_id: str = ""
+    pub r#type: str = "blocks"
+    pub created_at: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BeadComment {
+    pub author: str = ""
+    pub text: str = ""
+    pub created_at: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Bead {
+    pub id: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub status: str = "open"
+    pub priority: i64 = 2
+    pub issue_type: str = "task"
+    pub assignee: str = ""
+    pub labels: Vec<str> = []
+    pub created_at: str = ""
+    pub created_by: str = ""
+    pub updated_at: str = ""
+    pub closed_at: str = ""
+    pub close_reason: str = ""
+    pub dependencies: Vec<BeadDep> = []
+    pub comments: Vec<BeadComment> = []
+    // clot's own: which repo the issue belongs to and how long its claim lasts.
+    pub repo: str = ""
+    pub lease_until: str = ""
+}
+
+priv fn bead_time(ms: i64) -> str { if ms > 0 { issue_rfc3339(ms) } else { "" } }
+
+pub fn issue_to_bead(it: Issue, deps: [IssueDep], comments: [IssueEvent]) -> Bead {
+    let bd: Vec<BeadDep> = []
+    if !it.parent.is_empty() { bd.push(BeadDep { issue_id: it.id.clone(), depends_on_id: it.parent.clone(), r#type: "parent-child" }) }
+    for d in deps {
+        if d.issue == it.id { bd.push(BeadDep { issue_id: d.issue.clone(), depends_on_id: d.on.clone(), r#type: d.kind.clone() }) }
+    }
+    Bead {
+        id: it.id.clone(), title: it.title.clone(), description: it.body.clone(), status: it.status.clone(), priority: it.priority,
+        issue_type: it.kind.clone(), assignee: it.assignee.clone(), labels: it.labels.clone(), created_at: bead_time(it.created_ms),
+        created_by: it.created_by.clone(), updated_at: bead_time(it.updated_ms), closed_at: bead_time(it.closed_ms),
+        close_reason: it.reason.clone(), dependencies: bd,
+        comments: [BeadComment { author: c.actor.clone(), text: c.detail.clone(), created_at: bead_time(c.at_ms) } for c in comments],
+        repo: it.repo.clone(), lease_until: if it.status == "in_progress" { bead_time(it.lease_ms) } else { "" }
+    }
+}
+
+// Every issue of the repo (or of all repos), as JSONL.
+pub fn issue_export(mut db: bsqlite.Database, ctx: IssueCtx, all: bool) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let items = issue_list(mut db, ctx, IssueFilter { status: "all", all: all, limit: 1000000u64 })?
+    items.sort_by({ a, b => std.text.cmp(a.id, b.id) })
+    let out = std.text.Builder.new()
+    for it in items {
+        let comments = [e.clone() for e in issue_events_of(mut db, it.id)? if e.kind == "comment"]
+        out.push_line(std.json.encode(issue_to_bead(it, issue_deps_of(mut db, it.id)?, comments)))
+    }
+    out.finish()
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ImportReport {
+    pub issues: u64 = 0
+    pub deps: u64 = 0
+    pub comments: u64 = 0
+    pub skipped: u64 = 0
+    pub bad_lines: Vec<u64> = []
+}
+
+// beads statuses clot derives instead of storing: `blocked` comes from dependencies, `deferred` and
+// `pinned` stay open. A tombstone (a deleted issue) is skipped.
+priv fn bead_status(s: str) -> str {
+    if s == "closed" || s == "in_progress" { s.clone() } else if s == "tombstone" { "" } else { "open" }
+}
+
+// Loads JSONL from bd, br or `clot issue export` in one transaction. An issue already here is replaced
+// only when the import's copy is at least as new (last writer wins on `updated_at`).
+pub fn issue_import(mut db: bsqlite.Database, ctx: IssueCtx, text: str) -> ImportReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    issue_tx_begin(mut db)?
+    let res = try issue_import_in(mut db, ctx, text)
+    issue_tx_end(mut db, res is .Ok(_))?
+    match res {
+        .Ok(r) => r
+        .Err(e) => { fail e }
+    }
+}
+
+priv fn issue_import_in(mut db: bsqlite.Database, ctx: IssueCtx, text: str) -> ImportReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rep = ImportReport {}
+    let beads: Vec<Bead> = []
+    let line_no = 0u64
+    for l in std.text.lines(text) {
+        line_no = line_no + 1u64
+        let t = std.text.trim(l)
+        if t.is_empty() { continue }
+        let b = try { std.json.decode<Bead>(t)? } catch { _ => { rep.bad_lines.push(line_no); continue } }
+        if b.id.is_empty() || b.title.is_empty() || bead_status(b.status).is_empty() { rep.skipped = rep.skipped + 1u64; continue }
+        if issue_put_bead(mut db, ctx, b)? { rep.issues = rep.issues + 1u64 } else { rep.skipped = rep.skipped + 1u64 }
+        beads.push(b)
+    }
+    // Links after every issue exists, so a line may point at one further down.
+    for b in beads {
+        for d in b.dependencies {
+            let child = if d.issue_id.is_empty() { b.id.clone() } else { d.issue_id.clone() }
+            if d.r#type == "parent-child" {
+                let p: Vec<bsqlite.OwnedVal> = [iq_text(d.depends_on_id), iq_text(child)]
+                let _ = db.exec_params("UPDATE issues SET parent = ? WHERE id = ?", p.view_of())?
+            } else if !d.depends_on_id.is_empty() && child != d.depends_on_id {
+                let p: Vec<bsqlite.OwnedVal> = [iq_text(child), iq_text(d.depends_on_id), iq_text(d.r#type), iq_i(issue_parse_time(d.created_at))]
+                rep.deps = rep.deps + db.exec_params("INSERT OR IGNORE INTO deps(issue, on_id, kind, created_ms) VALUES(?, ?, ?, ?)", p.view_of())?.to_u64()
+            }
+        }
+        for c in b.comments {
+            let p: Vec<bsqlite.OwnedVal> = [iq_text(b.id), iq_i(issue_parse_time(c.created_at)), iq_text(c.author), iq_text(c.text), iq_text(b.id), iq_i(issue_parse_time(c.created_at)), iq_text(c.text)]
+            rep.comments = rep.comments + db.exec_params("INSERT INTO events(issue, at_ms, actor, kind, detail) SELECT ?, ?, ?, 'comment', ? WHERE NOT EXISTS (SELECT 1 FROM events WHERE issue = ? AND at_ms = ? AND kind = 'comment' AND detail = ?)", p.view_of())?.to_u64()
+        }
+    }
+    rep
+}
+
+priv fn issue_put_bead(mut db: bsqlite.Database, ctx: IssueCtx, b: Bead) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let created = issue_parse_time(b.created_at)
+    let updated = std.num.max(issue_parse_time(b.updated_at), created)
+    let status = bead_status(b.status)
+    let p: Vec<bsqlite.OwnedVal> = [
+        iq_text(b.id), iq_text(if b.repo.is_empty() { ctx.repo.clone() } else { b.repo.clone() }), iq_text(b.title), iq_text(b.description),
+        iq_text(if b.issue_type.is_empty() { "task" } else { b.issue_type.clone() }), iq_text(status), iq_i(std.num.min(std.num.max(b.priority, 0), 4)),
+        iq_text(b.assignee), iq_i(issue_parse_time(b.lease_until)), iq_text(issue_labels_text(b.labels)),
+        iq_text(if b.created_by.is_empty() { ctx.actor.clone() } else { b.created_by.clone() }), iq_i(created), iq_i(updated),
+        iq_i(if status == "closed" { std.num.max(issue_parse_time(b.closed_at), updated) } else { 0 }), iq_text(b.close_reason)
+    ]
+    let sql = "INSERT INTO issues(id, repo, title, body, kind, status, priority, assignee, lease_ms, labels, created_by, created_ms, updated_ms, closed_ms, reason) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET repo = excluded.repo, title = excluded.title, body = excluded.body, kind = excluded.kind, status = excluded.status, priority = excluded.priority, assignee = excluded.assignee, lease_ms = excluded.lease_ms, labels = excluded.labels, updated_ms = excluded.updated_ms, closed_ms = excluded.closed_ms, reason = excluded.reason WHERE excluded.updated_ms >= issues.updated_ms"
+    db.exec_params(sql, p.view_of())? > 0
+}

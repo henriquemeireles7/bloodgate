@@ -10,15 +10,15 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" }
     if a == "queue" { return b == "approve" || b == "train" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" }
-    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test"
+    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready"
 }
 
 priv fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine"]
 }
 
 priv fn ext_sub_start(first: str) -> u64 {
-    if first == "hooks" || first == "queue" || first == "wt" || first == "stack" { 2u64 } else { 1u64 }
+    if first == "hooks" || first == "queue" || first == "wt" || first == "stack" || first == "issue" { 2u64 } else { 1u64 }
 }
 
 // The repository to work on: --root, else the first word naming a directory (`secrets ../app`),
@@ -269,18 +269,20 @@ priv fn cmd_verify_release(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio }
 }
 
 // Task and branch names are not paths, even when a directory has the same name.
-priv fn takes_plain_words(first: str) -> bool { first == "test" || first == "task" || first == "branch-check" || first == "stack" || is_workflow_cmd(first) }
+priv fn takes_plain_words(first: str) -> bool { first == "test" || first == "issue" || first == "ready" || first == "task" || first == "branch-check" || first == "stack" || is_workflow_cmd(first) }
 
 pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let first = args[0]
-    let sub = if args.len() > 1u64 { args[1].clone() } else { "" }
-    let a = parse_ext_args(args, ext_sub_start(first), ext_bool_flags())
+    let bare_issue = first == "issue" && (args.len() < 2u64 || args[1].starts_with("-"))
+    let sub = if first == "ready" { "ready" } else if bare_issue { "list" } else if args.len() > 1u64 { args[1].clone() } else { "" }
+    let a = parse_ext_args(args, if bare_issue { 1u64 } else { ext_sub_start(first) }, ext_bool_flags())
     if !a.error.is_empty() {
         emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `clot --help` to see valid commands and flags.")
         return 2u8
     }
     if first == "verify-release" { return cmd_verify_release(a) }
     let root = if takes_plain_words(first) { ext_root_plain(a) } else { ext_root(mut a) }
+    if first == "issue" || first == "ready" { return cmd_issue(a, sub, root) }
     let ext = match load_ext_config(root) {
         .Ok(c) => c
         .Err(msg) => {

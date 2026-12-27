@@ -232,14 +232,36 @@ Every release's `SHA256SUMS` is signed twice on the maintainer's own machine, wh
 
 ### How clot tests and releases itself
 
-clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 142 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download, a bad signature or a stripped one is refused.
+clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 156 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download, a bad signature or a stripped one is refused.
 
 - **Landing:** `clot land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
 - **GitHub is a mirror:** we push there for discovery and backup only, so there are no Actions, checks or statuses. Verdicts live in the signed ledger `.git/clot/ci.jsonl` (`clot ci status`). `ci_on_result` runs [`scripts/on-red.sh`](scripts/on-red.sh), which only acts on a red-main bisect.
 - **Releases:** [`scripts/release.sh`](scripts/release.sh) builds a tag only when our CI passed it. It builds Linux x86-64 natively and cross-builds macOS arm64 with zig ([`scripts/zig-cc-macos.sh`](scripts/zig-cc-macos.sh)), stops for `SHA256SUMS` to be signed on the maintainer machine, checks both signatures with the tag's own binary, uploads a signed draft, and installs it through `install.sh` with signatures required. After a smoke test on a real Mac, `--publish` makes it the latest release.
 - **Forks:** pull requests from forks get no automatic CI, so the server never runs untrusted code. A maintainer runs `clot ci run --sha <commit>` after reading the change.
 
-On clot itself, a cold `clot gate .` (check, 142 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
+On clot itself, a cold `clot gate .` (check, 156 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
+
+## Issues: one local tracker for tasks and commits
+
+Agents need a queue of work they can read and claim in milliseconds, without a hosted tracker or a network call. `clot issue` keeps issues, dependencies, claims, comments and an index of landed commits in one SQLite file under the clone's git dir (`.git/clot/issues.db`, written by [bsqlite](https://github.com/anomalyco/blood), SQLite in Blood), shared by every worktree. The idea comes from [beads](https://github.com/steveyegge/beads) and [beads_rust](https://github.com/Dicklesworthstone/beads_rust), and the export is their JSONL format.
+
+```sh
+clot issue create "Rate-limit the login route" --priority 1 --kind bug --label auth
+clot issue create "Add the limiter store" --blocks cl-3f2a     # or: --needs ID, --parent EPIC, --discovered-from ID
+clot ready                                  # unblocked work, most urgent first (--json for agents)
+clot issue claim                            # takes the top ready issue for this worktree (2 h lease, --lease 30m)
+git commit -m 'fix(auth): limit logins'     # prepare-commit-msg adds `Task: <id>` from the claim
+clot issue close --reason "limiter on /login"   # prints what became ready
+clot issue show cl-3f2a                     # deps both ways, history, and the commits that name it
+clot issue log                              # landed commits: sha, CI verdict, task, issues
+clot issue prime                            # a short brief for an agent starting a session
+clot issue export > issues.jsonl            # beads JSONL, sorted; `clot issue import` reads bd/br exports
+```
+
+- **Ready is computed, not stored.** An issue is ready when it is open (or its claim's lease ran out), it is not an epic, and nothing it or its parent needs is still open. `dep add` refuses a loop.
+- **A claim is one conditional `UPDATE`.** Two agents asking at once get one winner; the loser moves on to the next ready issue. A claim names the worktree, so commits there get `Task: <id>` and `clot issue close` with no id closes the one you hold.
+- **Commits index themselves.** Every CI verdict (watcher, `land`, `train`) records the commits it covers with their `Task:` trailer and verdict; a passing verdict closes issues named in `Closes:` or `Fixes:`. The signed `ci.jsonl` ledger stays the authority on "is main green".
+- **Private by default.** Nothing leaves the machine: no sync, no push. `CLOT_DB=/path/all.db` points several repos at one file (rows name their repo; `--all` lists across them). `CLOT_ACTOR` names the agent, default `$USER`.
 
 ## Merge Queue & Affected Suites
 

@@ -58,9 +58,10 @@ pub fn append_ci_result(state_dir: str, r: CiResult) needs { std.sys.Fs, std.sys
     append_line(ci_ledger_path(state_dir), std.json.encode(signed))
 }
 
-// One CI verdict: a signed ledger line, then the hook.
-pub fn record_ci_result(root: str, state_dir: str, hook: str, r: CiResult) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+// One CI verdict: a signed ledger line, the issue store's commit index (issue_link.blood), then the hook.
+pub fn record_ci_result(root: str, state_dir: str, hook: str, r: CiResult) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     append_ci_result(state_dir, r)
+    issue_index_ci(root, r.sha, r.status)
     ci_notify(root, hook, r, "")
 }
 

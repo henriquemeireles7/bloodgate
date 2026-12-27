@@ -106,8 +106,8 @@ pub fn add_trailer(msg: str, line: str) -> str {
     b.finish()
 }
 
-// The task for a new commit: $CLOT_TASK, else the first line `git config clot.taskCmd` prints
-// within 5 s. The trailer key is `git config clot.taskTrailer` (default Task).
+// The task for a new commit: $CLOT_TASK, else the issue this worktree holds (`clot issue claim`), else the
+// first line `git config clot.taskCmd` prints within 5 s. The trailer key is `git config clot.taskTrailer` (default Task).
 priv fn task_source(root: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let key = "Task"
     let cmd = ""
@@ -117,7 +117,9 @@ priv fn task_source(root: str) -> (str, str) needs { std.sys.Fs, std.sys.Process
         if p.before == "clot.taskcmd" || (p.before == "bloodgate.taskcmd" && cmd.is_empty()) { cmd = std.text.trim(p.after) }
     }
     let env = env_var("TASK") ?? ""
-    if !env.is_empty() || cmd.is_empty() { return (key, std.text.trim(env)) }
+    if !env.is_empty() { return (key, std.text.trim(env)) }
+    let held = issue_held_here(root)
+    if !held.is_empty() || cmd.is_empty() { return (key, held) }
     let r = px_run(PxJob { id: "task-cmd", cwd: root.clone(), script: cmd, timeout_ms: 5000u64 })
     let lines = if r.ok { px_nonempty_lines(r.out) } else { [] }
     (key, if lines.len() > 0u64 { std.text.trim(lines[0]) } else { "" })

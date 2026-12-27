@@ -1,0 +1,137 @@
+namespace clot
+
+// The commit side of the store: every CI verdict indexes the commits it covers, with their task trailer,
+// the issues they name and the verdict, so `clot issue show` lists the commits for an issue and
+// `clot issue log` shows what landed, for which task, and whether CI passed. A green verdict closes the
+// issues a covered commit names in `Closes:` or `Fixes:`. The signed ledger stays the source of truth
+// for "is main green"; the `ci` column is a copy for reading.
+
+@derive(std.Json, Eq, Show)
+pub struct CommitRow {
+    pub sha: str
+    pub subject: str
+    pub author: str = ""
+    pub at_ms: i64 = 0
+    pub task: str = ""
+    pub ci: str = ""
+    pub issues: Vec<str> = []
+}
+
+// (key, issue id) for each issue a message names: `Closes: cl-1a2b`, `Fixes: cl-1, cl-2`, `Refs: …`,
+// and the `Task:` trailer when it holds an issue id.
+pub fn commit_issue_refs(msg: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for l in std.text.lines(msg) {
+        let t = std.text.trim(l)
+        let p = try { std.text.split_once(t, ":")? } catch { std.NotFound { .. } => { continue } }
+        let key = std.text.lower(std.text.trim(p.before))
+        if key != "closes" && key != "fixes" && key != "refs" && key != "task" { continue }
+        for w in std.text.split(std.text.replace(p.after, ",", " "), " ") {
+            let id = std.text.trim(w)
+            if id.starts_with("cl-") && id.len() > 3u64 && !out.contains((key.clone(), id.clone())) { out.push((key.clone(), id)) }
+        }
+    }
+    out
+}
+
+priv fn commit_task_of(msg: str) -> str {
+    for l in std.text.lines(msg) {
+        let t = std.text.trim(l)
+        if t.starts_with("Task:") { return std.text.trim(t[5u64..t.len()]) }
+    }
+    ""
+}
+
+priv const LOG_FMT: str = "--format=%H%x1f%an%x1f%ct%x1f%B%x1e"
+
+// Records the verdict on `sha` and, when it passed, indexes every commit since the last indexed one.
+pub fn issue_index_ci(root: str, sha: str, status: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if sha.is_empty() || (env_var("NO_ISSUES") ?? "") == "1" { return }
+    let ctx = issue_ctx(root, "clot-ci")
+    let db = try { issue_open(ctx.db_path)? } catch { _ => { return } }
+    defer { bsqlite.Database.close(move db) }
+    let _ = try { issue_index_in(mut db, ctx, root, sha, status)?; true } catch { _ => false }
+}
+
+priv fn issue_index_in(mut db: bsqlite.Database, ctx: IssueCtx, root: str, sha: str, status: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bsqlite.Error } {
+    let green = status == "pass"
+    let key = "indexed:${ctx.repo}"
+    let last = iq_meta(mut db, key)?
+    let raw = if green { issue_git_log(root, last, sha) } else { "" }
+    issue_tx_begin(mut db)?
+    let res = try {
+        for rec in std.text.split(raw, "\u{1e}") { issue_index_commit(mut db, ctx, rec)? }
+        let p: Vec<bsqlite.OwnedVal> = [iq_text(status), iq_text(sha)]
+        let _ = db.exec_params("UPDATE commits SET ci = ? WHERE sha = ?", p.view_of())?
+        if green && !raw.is_empty() { iq_set_meta(mut db, key, sha)? }
+    }
+    issue_tx_end(mut db, res is .Ok(_))?
+    if res is .Err(e) { fail e }
+}
+
+// Commits in last..sha, oldest first; the newest 300 when nothing was indexed yet or `last` is gone.
+priv fn issue_git_log(root: str, last: str, sha: str) -> str needs { std.sys.Process, std.sys.Env } {
+    if last == sha { return "" }
+    if !last.is_empty() {
+        let (ok, out) = run_git_ok(root, ["log", "--reverse", LOG_FMT, "$last..$sha"])
+        if ok { return out }
+    }
+    let (ok, out) = run_git_ok(root, ["log", "--reverse", "-n", "300", LOG_FMT, sha.clone()])
+    if ok { out } else { "" }
+}
+
+priv fn issue_index_commit(mut db: bsqlite.Database, ctx: IssueCtx, rec: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let f = std.text.split(std.text.trim(rec), "\u{1f}")
+    if f.len() < 4u64 || f[0u64].len() < 7u64 { return }
+    let msg = f[3u64]
+    let at = try { std.num.parse_u64(std.text.trim(f[2u64]))?.to_i64() * 1000 } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+    let lines = std.text.lines(std.text.trim(msg))
+    let subject = if lines.is_empty() { "" } else { std.text.trim(lines[0u64]) }
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(f[0u64]), iq_text(ctx.repo), iq_text(subject), iq_text(f[1u64]), iq_i(at), iq_text(commit_task_of(msg))]
+    let n = db.exec_params("INSERT OR IGNORE INTO commits(sha, repo, subject, author, at_ms, task) VALUES(?, ?, ?, ?, ?, ?)", p.view_of())?
+    if n == 0 { return }
+    for (key, id) in commit_issue_refs(msg) {
+        if issue_get(mut db, id)?.is_none() { continue }
+        let lp: Vec<bsqlite.OwnedVal> = [iq_text(f[0u64]), iq_text(id), iq_text(key)]
+        let _ = db.exec_params("INSERT OR IGNORE INTO links(sha, issue, kind) VALUES(?, ?, ?)", lp.view_of())?
+        if key == "closes" || key == "fixes" {
+            let _ = issue_close(mut db, ctx, id, "landed in ${f[0u64][0u64..12u64]}")?
+        }
+    }
+}
+
+priv fn commit_rows(mut db: bsqlite.Database, sql: str, p: [bsqlite.OwnedVal]) -> Vec<CommitRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(sql, p)?
+    let out: Vec<CommitRow> = []
+    for r in rs.rows {
+        let sha = iq_str(r, 0u64)
+        let lp: Vec<bsqlite.OwnedVal> = [iq_text(sha)]
+        let ls = db.query_params("SELECT DISTINCT issue FROM links WHERE sha = ? ORDER BY issue", lp.view_of())?
+        out.push(CommitRow {
+            sha: sha, subject: iq_str(r, 1u64), author: iq_str(r, 2u64), at_ms: iq_int(r, 3u64),
+            task: iq_str(r, 4u64), ci: iq_str(r, 5u64), issues: [iq_str(l, 0u64) for l in ls.rows]
+        })
+    }
+    out
+}
+
+pub fn issue_commit_log(mut db: bsqlite.Database, ctx: IssueCtx, task: str, limit: u64) -> Vec<CommitRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !task.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo), iq_text(task), iq_i(limit.to_i64())]
+        return commit_rows(mut db, "SELECT sha, subject, author, at_ms, task, ci FROM commits WHERE repo = ? AND task = ? ORDER BY at_ms DESC, rowid DESC LIMIT ?", p.view_of())?
+    }
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo), iq_i(limit.to_i64())]
+    commit_rows(mut db, "SELECT sha, subject, author, at_ms, task, ci FROM commits WHERE repo = ? ORDER BY at_ms DESC, rowid DESC LIMIT ?", p.view_of())?
+}
+
+pub fn issue_commits_of(mut db: bsqlite.Database, id: str) -> Vec<CommitRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(id), iq_text(id)]
+    commit_rows(mut db, "SELECT sha, subject, author, at_ms, task, ci FROM commits WHERE sha IN (SELECT sha FROM links WHERE issue = ?) OR task = ? ORDER BY at_ms", p.view_of())?
+}
+
+// The issue this worktree holds, for the prepare-commit-msg hook; "" without a store (the hook never makes one).
+pub fn issue_held_here(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(db) = issue_open_existing(issue_db_path(root)) else { return "" }
+    defer { bsqlite.Database.close(move db) }
+    try { issue_held_in(mut db, root)? } catch { _ => "" }
+}

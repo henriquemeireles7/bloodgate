@@ -1,0 +1,153 @@
+namespace clot
+
+// The issue tracker against real stores in temp dirs: readiness, claim races, leases, the commit index and
+// beads JSONL both ways.
+
+priv fn it_ctx(path: str, actor: str, now: i64) -> IssueCtx {
+    IssueCtx { db_path: path.clone(), repo: "app", actor: actor.clone(), worktree: "/wt/$actor", now_ms: now }
+}
+
+priv fn it_ids(xs: [Issue]) -> Vec<str> { [x.id.clone() for x in xs] }
+
+test "ready lists open work by priority and hides an issue until what it needs closes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-issue-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let ctx = it_ctx(std.test.TempDir.join(tmp, "sub/issues.db")?, "ann", 1000)
+        let db = issue_open(ctx.db_path)?
+        defer { bsqlite.Database.close(move db) }
+        let schema = issue_create(mut db, ctx, NewIssue { title: "schema", priority: 1 })?
+        let api = issue_create(mut db, ctx, NewIssue { title: "api", priority: 0, links: [("needs", schema.clone())] })?
+        let docs = issue_create(mut db, ctx, NewIssue { title: "docs", priority: 3 })?
+        let epic = issue_create(mut db, ctx, NewIssue { title: "launch", kind: "epic", priority: 0, links: [("needs", docs.clone())] })?
+        let child = issue_create(mut db, ctx, NewIssue { title: "post", parent: epic.clone() })?
+        assert schema.starts_with("cl-") && schema.len() == 7u64 && schema != api
+        assert it_ids(issue_ready(mut db, ctx, 10u64)?) == [schema.clone(), docs.clone()]
+        assert issue_waiting_on(mut db, child)? == [docs.clone()]
+        let none: Vec<str> = []
+        let freed = issue_close(mut db, ctx, schema, "done")? ?? none.clone()
+        assert freed == [api.clone()]
+        assert issue_close(mut db, ctx, schema, "again")?.is_none()
+        assert it_ids(issue_ready(mut db, ctx, 10u64)?) == [api.clone(), docs.clone()]
+        let freed2 = issue_close(mut db, ctx, docs, "done")? ?? none.clone()
+        assert freed2.len() == 2u64 && freed2.contains(epic) && freed2.contains(child)
+        assert it_ids(issue_ready(mut db, ctx, 10u64)?) == [api.clone(), child.clone()]
+        assert issue_dep_add(mut db, ctx, schema, api, "blocks")?.contains("loop")
+        assert issue_dep_add(mut db, ctx, api, api, "blocks")?.contains("itself")
+        assert issue_reopen(mut db, ctx, schema)? && !issue_ready(mut db, ctx, 10u64)?.contains(issue_get(mut db, api)? ?? Issue { id: "", title: "" })
+        assert issue_list(mut db, ctx, IssueFilter {})?.len() == 4u64 && issue_list(mut db, ctx, IssueFilter { status: "all" })?.len() == 5u64
+    }
+}
+
+test "only one agent wins a claim, a lease runs out, and the holder renews it" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-issue-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.test.TempDir.join(tmp, "issues.db")?
+        let ann = it_ctx(path, "ann", 1000)
+        let bob = it_ctx(path, "bob", 2000)
+        let db = issue_open(path)?
+        defer { bsqlite.Database.close(move db) }
+        let a = issue_create(mut db, ann, NewIssue { title: "a", priority: 1 })?
+        let b = issue_create(mut db, ann, NewIssue { title: "b", priority: 2 })?
+        let mine = issue_claim(mut db, ann, a, 5000)?
+        assert mine.ok && mine.lease_ms == 6000
+        let lost = issue_claim(mut db, bob, a, 5000)?
+        assert !lost.ok && lost.why.contains("claimed by ann")
+        let next = issue_claim_next(mut db, bob, 5000)?
+        assert next.ok && next.id == b
+        assert issue_held_in(mut db, "/wt/ann")? == a && issue_held_in(mut db, "/wt/bob")? == b
+        assert !issue_claim_next(mut db, it_ctx(path, "cat", 3000), 5000)?.ok
+        assert issue_claim(mut db, ann, a, 9000)?.ok
+        let late = it_ctx(path, "cat", 20000)
+        assert it_ids(issue_ready(mut db, late, 10u64)?) == [a.clone(), b.clone()]
+        let stolen = issue_claim(mut db, late, a, 1000)?
+        assert stolen.ok && (issue_get(mut db, a)? ?? Issue { id: "", title: "" }).assignee == "cat"
+        assert issue_unclaim(mut db, late, a)? && !issue_unclaim(mut db, late, a)?
+        assert [e.kind.clone() for e in issue_events_of(mut db, a)?] == ["created", "claimed", "claimed", "claimed", "unclaimed"]
+    }
+}
+
+test "a passing CI verdict indexes commits, links their issues and closes what they fix" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-issue-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "app")?
+        assert sh_ok(std.test.TempDir.path(tmp), "mkdir app") && git_init_repo(repo) && commit_file(repo, "a.txt", "a")
+        let ctx = issue_ctx(repo, "ann")
+        assert ctx.repo == "app" && ctx.db_path.ends_with("/issues.db")
+        let id = it_file_and_claim(ctx)?
+        assert issue_held_here(repo) == id
+        assert sh_ok(repo, "echo b > b.txt && git add -A && git commit -qm 'fix: b' -m 'Task: $id' -m 'Closes: $id, cl-none'")
+        let sha = git_rev(repo, "HEAD")
+        issue_index_ci(repo, sha, "fail")
+        assert it_log(ctx, "")?.len() == 0u64
+        issue_index_ci(repo, sha, "pass")
+        let log = it_log(ctx, "")?
+        assert log.len() == 2u64 && log[0u64].sha == sha && log[0u64].ci == "pass" && log[0u64].task == id && log[0u64].issues == [id.clone()]
+        let (it, commits) = it_issue(ctx, id)?
+        assert it.status == "closed" && it.reason.starts_with("landed in ") && commits == 1u64
+        issue_index_ci(repo, sha, "pass")
+        assert it_log(ctx, id)?.len() == 1u64
+    }
+}
+
+// Each helper opens the store and closes it again, as every clot command does.
+priv fn it_file_and_claim(ctx: IssueCtx) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = issue_open(ctx.db_path)?
+    defer { bsqlite.Database.close(move db) }
+    let id = issue_create(mut db, ctx, NewIssue { title: "fix it" })?
+    let _ = issue_claim(mut db, ctx, id, 60000)?
+    id
+}
+
+priv fn it_log(ctx: IssueCtx, task: str) -> Vec<CommitRow> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = issue_open(ctx.db_path)?
+    defer { bsqlite.Database.close(move db) }
+    issue_commit_log(mut db, ctx, task, 10u64)?
+}
+
+priv fn it_issue(ctx: IssueCtx, id: str) -> (Issue, u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = issue_open(ctx.db_path)?
+    defer { bsqlite.Database.close(move db) }
+    (issue_get(mut db, id)? ?? Issue { id: "", title: "" }, issue_commits_of(mut db, id)?.len())
+}
+
+test "issues round-trip through beads JSONL and a bd export imports" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-issue-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let ctx = it_ctx(std.test.TempDir.join(tmp, "a.db")?, "ann", 1798337030000)
+        let db = issue_open(ctx.db_path)?
+        defer { bsqlite.Database.close(move db) }
+        let a = issue_create(mut db, ctx, NewIssue { title: "a", labels: ["ui", "ui", "p"] })?
+        let _b = issue_create(mut db, ctx, NewIssue { title: "b", body: "line\n\"quoted\"", links: [("needs", a.clone()), ("related", a.clone())] })?
+        assert issue_comment(mut db, ctx, a, "found it")?
+        let text = issue_export(mut db, ctx, false)?
+        assert text.contains("\"issue_type\":\"task\"") && text.contains("\"depends_on_id\":\"$a\"") && text.contains("2026-12-27T")
+        let other = it_ctx(std.test.TempDir.join(tmp, "b.db")?, "bob", 5)
+        let db2 = issue_open(other.db_path)?
+        defer { bsqlite.Database.close(move db2) }
+        let r = issue_import(mut db2, other, text)?
+        assert r.issues == 2u64 && r.deps == 2u64 && r.comments == 1u64 && r.bad_lines.is_empty()
+        assert issue_export(mut db2, other, false)? == text
+        assert issue_import(mut db2, other, text)?.comments == 0u64
+        let bd = "{\"id\":\"bd-1\",\"title\":\"epic\",\"status\":\"open\",\"priority\":1,\"issue_type\":\"epic\",\"created_at\":\"2025-10-01T10:00:00.5+02:00\"}\n{\"id\":\"bd-1.1\",\"title\":\"kid\",\"status\":\"blocked\",\"priority\":9,\"issue_type\":\"task\",\"dependencies\":[{\"issue_id\":\"bd-1.1\",\"depends_on_id\":\"bd-1\",\"type\":\"parent-child\"},{\"issue_id\":\"bd-1.1\",\"depends_on_id\":\"bd-2\",\"type\":\"blocks\"}]}\n{\"id\":\"bd-2\",\"title\":\"gone\",\"status\":\"tombstone\"}\nnot json\n"
+        let r2 = issue_import(mut db2, other, bd)?
+        assert r2.issues == 2u64 && r2.skipped == 1u64 && r2.bad_lines == [4u64]
+        let kid = issue_get(mut db2, "bd-1.1")? ?? Issue { id: "", title: "" }
+        assert kid.parent == "bd-1" && kid.status == "open" && kid.priority == 4
+        assert (issue_get(mut db2, "bd-1")? ?? Issue { id: "", title: "" }).created_ms == 1759305600500
+    }
+}
+
+test "issue words parse: priorities, leases, times and commit trailers" {
+    assert issue_priority_of("P1", 2) == 1 && issue_priority_of("high", 2) == 1 && issue_priority_of("", 2) == 2 && issue_priority_of("7", 2) == -1
+    assert issue_duration_ms("2h", 5) == 7200000 && issue_duration_ms("90s", 5) == 90000 && issue_duration_ms("x", 5) == 5
+    assert issue_rfc3339(0) == "1970-01-01T00:00:00Z" && issue_rfc3339(1798337030123) == "2026-12-27T02:03:50Z"
+    assert issue_parse_time("2026-12-27T02:03:50.123Z") == 1798337030123 && issue_parse_time("2000-02-29T00:00:00-01:00") == 951786000000
+    assert issue_parse_time("soon") == 0 && issue_clock(1798337030123) == "2026-12-27 02:03"
+    assert commit_issue_refs("fix: x\n\nTask: j_abc\nCloses: cl-1a2b, cl-3c4d\nfixes: cl-1a2b\nRefs: #12") == [("closes", "cl-1a2b"), ("closes", "cl-3c4d"), ("fixes", "cl-1a2b")]
+    assert issue_labels_text([" a", "b", "a", ""]) == ",a,b," && issue_labels_of(",a,b,") == ["a", "b"]
+    assert issue_check_new(NewIssue { title: " " }).contains("title") && issue_check_new(NewIssue { title: "x", kind: "story" }).contains("kind")
+}

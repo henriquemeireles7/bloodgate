@@ -44,16 +44,16 @@
     {
       "id": "blood-check",
       "cmd": "blood check",
-      "inputs": ["src/", "core/", "scan/", "package.blood", "workspace.blood"],
+      "inputs": ["src/", "core/", "scan/", "package.blood", "package.lock", "workspace.blood"],
       "timeout_s": 300
     },
     {
       "id": "blood-test",
       "cmd": "blood test",
       "after": ["blood-check"],
-      "inputs": ["src/", "core/", "scan/", "package.blood", "workspace.blood"],
+      "inputs": ["src/", "core/", "scan/", "package.blood", "package.lock", "workspace.blood"],
       "timeout_s": 900,
-      "min_tests": 143
+      "min_tests": 156
     },
     {
       "id": "bandage",
@@ -64,7 +64,7 @@
       "id": "build",
       "after": ["blood-test"],
       "cmd": "mkdir -p build && blood build clot.main -o build/clot-next && blood build clot.scan.main -o build/clot-scan-next",
-      "inputs": ["src/", "core/", "scan/", "package.blood", "workspace.blood"],
+      "inputs": ["src/", "core/", "scan/", "package.blood", "package.lock", "workspace.blood"],
       "outputs": ["build/clot-next", "build/clot-scan-next"],
       "timeout_s": 900
     },
@@ -84,7 +84,7 @@
       "id": "install",
       "cmd": "sh scripts/test-install.sh ./build/clot-next ./build/clot-scan-next",
       "after": ["build"],
-      "inputs": ["install.sh", "scripts/test-install.sh", "src/", "core/", "scan/", "package.blood", "workspace.blood"],
+      "inputs": ["install.sh", "scripts/test-install.sh", "src/", "core/", "scan/", "package.blood", "package.lock", "workspace.blood"],
       "timeout_s": 60
     }
   ],
@@ -92,7 +92,7 @@
     {
       "branch": "main",
       "required": ["caps", "blood-check", "blood-test", "bandage", "build", "self-check", "perf", "install"],
-      "min_tests": 143
+      "min_tests": 156
     }
   ],
   "land_remote": "origin",

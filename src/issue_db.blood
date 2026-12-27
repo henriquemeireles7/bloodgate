@@ -1,0 +1,197 @@
+namespace clot
+
+// The issue tracker's store: one SQLite file (bsqlite, SQLite written in Blood) under the clone's git common
+// dir, so every worktree of a clone and every agent on the machine reads and writes the same issues, claims
+// and commit index. `CLOT_DB=/path/all.db` points several repositories at one file; every row names its repo.
+// No network, no daemon: each command opens the file, does one short transaction and closes it.
+
+pub const ISSUE_SCHEMA_VERSION: i64 = 1
+
+priv const ISSUE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS issues (
+  id TEXT PRIMARY KEY, repo TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'task', status TEXT NOT NULL DEFAULT 'open', priority INTEGER NOT NULL DEFAULT 2,
+  assignee TEXT NOT NULL DEFAULT '', worktree TEXT NOT NULL DEFAULT '', lease_ms INTEGER NOT NULL DEFAULT 0,
+  labels TEXT NOT NULL DEFAULT '', parent TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '',
+  created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0,
+  closed_ms INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS issues_queue ON issues(repo, status, priority, created_ms);
+CREATE INDEX IF NOT EXISTS issues_worktree ON issues(worktree);
+CREATE TABLE IF NOT EXISTS deps (
+  issue TEXT NOT NULL, on_id TEXT NOT NULL, kind TEXT NOT NULL, created_ms INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (issue, on_id, kind)
+);
+CREATE INDEX IF NOT EXISTS deps_on ON deps(on_id);
+CREATE TABLE IF NOT EXISTS events (
+  issue TEXT NOT NULL, at_ms INTEGER NOT NULL, actor TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS events_issue ON events(issue, at_ms);
+CREATE TABLE IF NOT EXISTS commits (
+  sha TEXT PRIMARY KEY, repo TEXT NOT NULL, subject TEXT NOT NULL, author TEXT NOT NULL DEFAULT '',
+  at_ms INTEGER NOT NULL DEFAULT 0, task TEXT NOT NULL DEFAULT '', ci TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS commits_repo ON commits(repo, at_ms);
+CREATE TABLE IF NOT EXISTS links (
+  sha TEXT NOT NULL, issue TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (sha, issue, kind)
+);
+CREATE INDEX IF NOT EXISTS links_issue ON links(issue);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+"""
+
+// Who is acting, where, and when: one per command.
+@derive(Eq, Show)
+pub struct IssueCtx {
+    pub db_path: str
+    pub repo: str
+    pub actor: str
+    pub worktree: str
+    pub now_ms: i64
+}
+
+// --- locating the store ---
+
+pub fn issue_db_path(root: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if env_var("DB") is .Some(p) { if !p.is_empty() { return p } }
+    std.path.join(resolve_state_dir(root), "issues.db")
+}
+
+// The clone's name: the directory holding its git common dir (`~/src/app/.git` -> `app`). Linked worktrees
+// share it, so issues filed in one show up in all of them.
+pub fn issue_repo_name(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if env_var("REPO") is .Some(r) { if !r.is_empty() { return r } }
+    let common = git_common_dir_native(git_dir_native(root))
+    let base = if common.is_empty() { root.clone() } else if (std.path.file_name(common) ?? "") == ".git" { std.path.parent(common) ?? common } else { common }
+    std.path.file_name(base) ?? "repo"
+}
+
+// `--actor`, else $CLOT_ACTOR, else $USER.
+pub fn issue_actor(given: str) -> str needs { std.sys.Env } {
+    if !given.is_empty() { return given.clone() }
+    if env_var("ACTOR") is .Some(a) { if !a.is_empty() { return a } }
+    std.sys.Env.var("USER") ?? "agent"
+}
+
+pub fn issue_now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+pub fn issue_ctx(root: str, actor: str) -> IssueCtx needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    IssueCtx { db_path: issue_db_path(root), repo: issue_repo_name(root), actor: issue_actor(actor), worktree: root.clone(), now_ms: issue_now_ms() }
+}
+
+// --- opening ---
+
+// Opens (and on first use creates) the store. A writer that holds the lock makes us wait up to 5 s.
+pub fn issue_open(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() {
+        let _made = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+    }
+    let tries = 0u64
+    while true {
+        match move try issue_open_once(path) {
+            .Ok(db) => { return move db }
+            .Err(.Busy) => if tries >= 40u64 { fail bsqlite.Error.Busy }
+            .Err(e) => { fail e }
+        }
+        std.time.sleep(std.time.millis(if tries < 6u64 { 1i64 << tries.to_i64() } else { 50i64 }))
+        tries = tries + 1u64
+    }
+    fail bsqlite.Error.Busy
+}
+
+priv fn issue_open_once(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    db.set_busy_timeout(std.time.millis(5000i64))
+    let ready = try issue_schema_ready(mut db)
+    if ready is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+// Opens the store only when it already exists: read-side hooks never create a database in a repo that
+// does not track issues.
+pub fn issue_open_existing(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } {
+    let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !there { return .None }
+    match move try issue_open(path) {
+        .Ok(db) => .Some(move db)
+        .Err(_) => .None
+    }
+}
+
+priv fn issue_schema_ready(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let v = db.query("PRAGMA user_version")?
+    if !v.rows.is_empty() && iq_int(v.rows[0u64], 0u64) >= ISSUE_SCHEMA_VERSION { return }
+    let mode = db.query("PRAGMA journal_mode")?
+    if mode.rows.is_empty() || iq_str(mode.rows[0u64], 0u64) != "wal" { let _ = db.exec("PRAGMA journal_mode=WAL")? }
+    let _ = db.exec("BEGIN IMMEDIATE; ${ISSUE_SCHEMA} PRAGMA user_version=${ISSUE_SCHEMA_VERSION}; COMMIT")?
+}
+
+// Runs `body` in one write transaction: all of it lands or none of it does.
+pub fn issue_tx_begin(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } { let _ = db.exec("BEGIN IMMEDIATE")? }
+
+pub fn issue_tx_end(mut db: bsqlite.Database, ok: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(if ok { "COMMIT" } else { "ROLLBACK" })?
+}
+
+// --- values ---
+
+pub fn iq_text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Text(std.bytes.of_str(s)) }
+
+pub fn iq_i(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
+
+pub fn iq_str(row: bsqlite.OutRow, i: u64) -> str {
+    if i >= row.vals.len() { return "" }
+    match row.vals[i] {
+        .Text(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .Blob(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .Int(n) => std.text.show(n)
+        .Real(f) => std.text.show(f)
+        .Null => ""
+    }
+}
+
+pub fn iq_int(row: bsqlite.OutRow, i: u64) -> i64 {
+    if i >= row.vals.len() { return 0 }
+    match row.vals[i] {
+        .Int(n) => n
+        .Real(f) => f.to_i64()
+        _ => 0
+    }
+}
+
+pub fn iq_meta(mut db: bsqlite.Database, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(key)]
+    let rs = db.query_params("SELECT v FROM meta WHERE k = ?", p.view_of())?
+    if rs.rows.is_empty() { "" } else { iq_str(rs.rows[0u64], 0u64) }
+}
+
+pub fn iq_set_meta(mut db: bsqlite.Database, key: str, val: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(key), iq_text(val)]
+    let _ = db.exec_params("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", p.view_of())?
+}
+
+pub fn issue_err_text(e: bsqlite.Error) -> str {
+    match e {
+        .Busy => "the issue database is busy (another agent is writing); try again"
+        .Constraint => "that would break a database rule (duplicate id or dependency)"
+        .Corrupt | .Truncated | .InvalidHeader => "the issue database is damaged; restore it with `clot issue import` from an export"
+        _ => "issue database error: ${e}"
+    }
+}
+
+// --- ids ---
+
+// `cl-` and the first hex digits of SHA-256(repo, title, actor, time): four digits, longer on a clash.
+pub fn issue_id_for(seed: str, digits: u64) -> str {
+    let h = sha256_hex(std.bytes.of_str(seed).view_of())
+    let n = std.num.min(digits, h.len())
+    "cl-${h[0u64..n]}"
+}
+
+pub fn issue_event(mut db: bsqlite.Database, ctx: IssueCtx, id: str, kind: str, detail: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(id), iq_i(ctx.now_ms), iq_text(ctx.actor), iq_text(kind), iq_text(detail)]
+    let _ = db.exec_params("INSERT INTO events(issue, at_ms, actor, kind, detail) VALUES(?, ?, ?, ?, ?)", p.view_of())?
+}
