@@ -1,0 +1,160 @@
+namespace clot
+
+// Workflow commands a step prints, read as the GitHub runner reads them:
+// - `::error|warning|notice file=F,line=L,col=C,title=T::message` become annotations on the job
+//   (in the report and JSON) and an `Error: message` log line.
+// - `::add-mask::v` hides v from then on; `::debug::m` shows only with ACTIONS_STEP_DEBUG=true.
+// - `::group::t` / `::endgroup::` mark log sections; `::stop-commands::TOKEN` ignores commands
+//   until `::TOKEN::`.
+// - The old `::set-output name=x::v` and `::save-state name=x::v` still work, with a note.
+//   `::set-env` and `::add-path` stay disabled, as on GitHub.
+// Values use GitHub's escapes: %25 %0D %0A in messages, and also %3A %2C in properties.
+
+@derive(std.Json, Eq, Show)
+pub struct ActAnnotation {
+    pub level: str = ""
+    pub file: str = ""
+    pub line: u64 = 0
+    pub col: u64 = 0
+    pub title: str = ""
+    pub message: str = ""
+    pub step: str = ""
+}
+
+// What one step's output asked for.
+pub struct ActCmdOut {
+    pub log: str = ""
+    pub masks: Vec<str> = []
+    pub outputs: Vec<str> = []
+    pub state: Vec<str> = []
+    pub notes: Vec<str> = []
+    pub annotations: Vec<ActAnnotation> = []
+}
+
+pub fn gh_unescape(s: str, prop: bool) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out = std.text.replace(std.text.replace(s, "%0D", "\r"), "%0A", "\n")
+    if prop { out = std.text.replace(std.text.replace(out, "%3A", ":"), "%2C", ",") }
+    std.text.replace(out, "%25", "%")
+}
+
+// `name a=1,b=2::data` -> (name, [a=1, b=2], data); .None when the line is no command.
+pub fn gh_command(line: str) -> Option<(str, Vec<str>, str)> {
+    let t = std.text.trim(line)
+    if !t.starts_with("::") { return .None }
+    let rest = glob.drop_bytes(t, 2u64)
+    let end = text_find(rest, "::") ?? 0u64
+    if end == 0u64 { return .None }
+    let head = rest[0u64..end].clone()
+    let data = glob.drop_bytes(rest, end + 2u64)
+    let sp = text_find(head, " ")
+    let name = if sp is .Some(k) { head[0u64..k].clone() } else { head.clone() }
+    let props: Vec<str> = []
+    if sp is .Some(k) {
+        for p in std.text.split(glob.drop_bytes(head, k + 1u64), ",") {
+            if p.contains("=") { props.push("${std.text.trim(kv_key(p))}=${gh_unescape(kv_val(p), true)}") }
+        }
+    }
+    .Some((name, props, gh_unescape(data, false)))
+}
+
+priv fn gh_annotation(level: str, props: [str], msg: str, step: str) -> ActAnnotation {
+    ActAnnotation {
+        level: level.clone(), file: kv_get(props, "file") ?? "", line: std.text.parse_u64(kv_get(props, "line") ?? "") ?? 0u64,
+        col: std.text.parse_u64(kv_get(props, "col") ?? "") ?? 0u64, title: kv_get(props, "title") ?? "", message: msg.clone(), step: step.clone()
+    }
+}
+
+priv fn gh_level_word(level: str) -> str {
+    if level == "error" { return "Error" }
+    if level == "warning" { return "Warning" }
+    "Notice"
+}
+
+// One command line: updates `o` and returns what the log shows for it ("\t" for nothing).
+priv fn gh_apply(mut o: ActCmdOut, name: str, props: [str], data: str, step: str, debug: bool) -> str {
+    if name == "add-mask" {
+        let v = std.text.trim(data)
+        if v.len() >= 2u64 { o.masks.push(v) }
+        return "\t"
+    }
+    if name == "error" || name == "warning" || name == "notice" {
+        o.annotations.push(gh_annotation(name, props, data, step))
+        return "${gh_level_word(name)}: $data"
+    }
+    if name == "debug" { return if debug { "##[debug]$data" } else { "\t" } }
+    if name == "group" { return "> $data" }
+    if name == "endgroup" { return "\t" }
+    if name == "set-output" || name == "save-state" {
+        let k = kv_get(props, "name") ?? ""
+        if !k.is_empty() {
+            if name == "set-output" { kv_set(mut o.outputs, k, data) } else { kv_set(mut o.state, k, data) }
+        }
+        let note = "::$name is deprecated; write to $$GITHUB_${if name == "set-output" { "OUTPUT" } else { "STATE" }} instead"
+        if !list_has(o.notes, note) { o.notes.push(note) }
+        return "\t"
+    }
+    if name == "set-env" || name == "add-path" {
+        o.notes.push("::$name is disabled on GitHub (use $$GITHUB_${if name == "set-env" { "ENV" } else { "PATH" }}); it was ignored")
+        return "\t"
+    }
+    "\t"
+}
+
+// Reads every command in a step's output; o.log is the output as the log shows it.
+pub fn act_read_cmds(output: str, step: str, debug: bool) -> ActCmdOut {
+    let o = ActCmdOut {}
+    if !output.contains("::") { o.log = output.clone(); return o }
+    let b = std.text.Builder.new()
+    let stop = ""
+    for l in std.text.lines(output) {
+        let cmd = gh_command(l)
+        if !stop.is_empty() {
+            if std.text.trim(l) == "::$stop::" { stop = ""; continue }
+            b.push_line(l)
+            continue
+        }
+        if cmd is .Some(c) {
+            if c.0 == "stop-commands" && !c.2.is_empty() { stop = c.2.clone(); continue }
+            let shown = gh_apply(mut o, c.0, c.1, c.2, step, debug)
+            if shown != "\t" { b.push_line(shown) }
+            continue
+        }
+        b.push_line(l)
+    }
+    o.log = b.finish()
+    o
+}
+
+// True when ACTIONS_STEP_DEBUG is set to true as a variable or a secret.
+pub fn act_debug_on(r: ActRun) -> bool {
+    let v = std.text.lower(kv_get(r.host.vars, "ACTIONS_STEP_DEBUG") ?? (kv_get(r.host.secrets, "ACTIONS_STEP_DEBUG") ?? ""))
+    v == "true"
+}
+
+priv fn act_push_note(mut r: ActRun, x: ActAnnotation) {
+    let y = x.clone()
+    y.message = act_mask(r.masks, x.message)
+    y.title = act_mask(r.masks, x.title)
+    r.annotations.push(y)
+}
+
+// Applies a step's commands to the job and logs its output; returns the step outputs it set.
+pub fn act_take_output(mut r: ActRun, step_id: str, name: str, out: str, err: str) -> Vec<str> {
+    let debug = act_debug_on(r)
+    let a = act_read_cmds(out, name, debug)
+    let e = act_read_cmds(err, name, debug)
+    for m in a.masks { r.masks.push(m.clone()) }
+    for m in e.masks { r.masks.push(m.clone()) }
+    for x in a.annotations { act_push_note(mut r, x) }
+    for x in e.annotations { act_push_note(mut r, x) }
+    for n in a.notes {
+        if !list_has(r.notes, n) { r.notes.push(n.clone()) }
+    }
+    for p in a.state { kv_set(mut r.state, kv_key(p), kv_val(p)) }
+    r.log.push(act_mask(r.masks, "== $name ==\n${a.log}${e.log}"))
+    if !step_id.is_empty() {
+        for p in a.outputs { r.ctx.vars.insert("steps.$step_id.outputs.${kv_key(p)}", kv_val(p)) }
+    }
+    a.outputs
+}

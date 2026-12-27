@@ -1,0 +1,155 @@
+namespace clot
+
+// Remote runners for `clot act` and the CI watcher, like self-hosted runners with labels:
+//   "act_runners": [{ "labels": ["macos", "arm64"], "exec": "ssh mac", "dir": "/tmp/clot-runner" }]
+// A job whose `runs-on` labels are all in one runner's labels (plus the implicit `self-hosted`) runs
+// there instead of here. `exec` is any command that runs its last argument as a shell command on
+// that machine (`ssh host`, `sh -c` for this one), and `clot` must be installed there:
+// 1. The work tree (tracked and untracked, not ignored, no .git) is copied with tar into
+//    <dir>/<run>-<job>.
+// 2. A job ticket (the job, its needs results, the run's facts and only the secrets the job names)
+//    goes on stdin to `clot act remote-job`, which runs the job with the same engine there.
+// 3. The result, the job log and the step summary come back after marker lines; the copy is removed.
+// The runner keeps its own <dir>/state, so actions/cache hits across runs there. Nothing here
+// opens a connection: `exec` does, with the user's own ssh setup.
+
+@derive(std.Json, Eq, Show)
+pub struct ActRunnerCfg {
+    pub labels: Vec<str> = []
+    pub exec: str = ""
+    pub dir: str = "/tmp/clot-runner"
+    pub clot: str = "clot"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ActTicket {
+    pub host: ActHost
+    pub job: ActJob
+    pub needs: Vec<str> = []
+    // The event payload file's text, when the run has one (--event-path).
+    pub event_json: str = ""
+}
+
+// The first runner that has every `runs-on` label (case-insensitive); none for this machine.
+pub fn act_runner_for(runners: [ActRunnerCfg], runs_on: str) -> Option<ActRunnerCfg> {
+    let want: Vec<str> = []
+    for l in std.text.split(runs_on, ",") { if !std.text.trim(l).is_empty() { want.push(std.text.lower(std.text.trim(l))) } }
+    if want.len() == 0u64 { return .None }
+    for rn in runners {
+        if rn.exec.is_empty() { continue }
+        let have: Vec<str> = ["self-hosted"]
+        for l in rn.labels { have.push(std.text.lower(l)) }
+        let all = true
+        for w in want { if !list_has(have, w) { all = false; break } }
+        if all { return .Some(rn.clone()) }
+    }
+    .None
+}
+
+pub fn act_runner_dir(rn: ActRunnerCfg, run_id: str, slug: str) -> str { "${rn.dir}/$run_id-$slug" }
+
+// Copies the work tree to `rdir` there: files that exist, without .git.
+pub fn runner_sync_cmd(exec: str, rdir: str) -> str {
+    let list = "{ git ls-files -z -co --exclude-standard 2>/dev/null || find . -name .git -prune -o -type f -print0; } | tr '\\000' '\\n' | sed -e 's|^\\./||' | while IFS= read -r f; do if [ -e \"$$f\" ] || [ -L \"$$f\" ]; then printf '%s\\n' \"$$f\"; fi; done"
+    "$list | tar -cf - -T - | $exec ${sh_quote("mkdir -p ${sh_quote(rdir)} && tar -xf - -C ${sh_quote(rdir)}")}"
+}
+
+pub fn runner_run_cmd(rn: ActRunnerCfg, rdir: str, ticket: str) -> str {
+    "${rn.exec} ${sh_quote("cd ${sh_quote(rdir)} && ${rn.clot} act remote-job")} < ${sh_quote(ticket)}"
+}
+
+pub fn runner_clean_cmd(exec: str, rdir: str) -> str { "$exec ${sh_quote("rm -rf ${sh_quote(rdir)}")}" }
+
+priv fn runner_mark(run_id: str, part: str) -> str { "::clot-remote-$part-$run_id::" }
+
+// The text `clot act remote-job` prints: the result JSON, then the log and summary after markers.
+pub fn remote_job_output(run_id: str, res: ActJobResult, log: str, summary: str) -> str {
+    "${runner_mark(run_id, "result")}${std.json.encode(res)}\n${runner_mark(run_id, "log")}\n$log\n${runner_mark(run_id, "summary")}\n$summary"
+}
+
+// (result, log, summary) from that text; none when the result marker or JSON is missing.
+pub fn parse_remote_output(run_id: str, out: str) -> Option<(ActJobResult, str, str)> {
+    let rm = runner_mark(run_id, "result")
+    let lm = "\n${runner_mark(run_id, "log")}\n"
+    let sm = "\n${runner_mark(run_id, "summary")}\n"
+    let at = text_find(out, rm)
+    if at is .None { return .None }
+    let rest = glob.drop_bytes(out, (at ?? 0u64) + rm.len())
+    let li = text_find(rest, lm) ?? rest.len()
+    let b: [u8] = rest
+    let json = std.text.from_utf8_lossy(b[0..li])
+    let tail = glob.drop_bytes(rest, if li + lm.len() <= rest.len() { li + lm.len() } else { rest.len() })
+    let si = text_find(tail, sm) ?? tail.len()
+    let tb: [u8] = tail
+    let log = std.text.from_utf8_lossy(tb[0..si])
+    let summary = glob.drop_bytes(tail, if si + sm.len() <= tail.len() { si + sm.len() } else { tail.len() })
+    let res: Option<ActJobResult> = try { Option.Some(std.json.decode<ActJobResult>(json)?) } catch { std.json.Bad { .. } => Option.None }
+    if res is .Some(r) { return .Some((r, log, summary)) }
+    .None
+}
+
+// The ticket for one job: the run's facts as they apply there, and only the secrets the job names.
+pub fn act_ticket(host: ActHost, j: ActJob, needs: [str], rn: ActRunnerCfg, rdir: str, group: str, event_json: str) -> ActTicket {
+    let h = host.clone()
+    h.root = rdir.clone()
+    h.state_dir = "${rn.dir}/state"
+    h.env = []
+    h.runners = []
+    h.isolate = false
+    // The runner was picked by its labels, so it runs the job whatever runs-on says about the OS.
+    h.force = true
+    h.secrets = act_used_secrets(host.secrets, std.json.encode(j))
+    h.secrets_env = false
+    h.event_path = ""
+    if !group.is_empty() { h.held_groups.push(group.clone()) }
+    ActTicket { host: h, job: j.clone(), needs: needs.to_vec(), event_json: event_json.clone() }
+}
+
+priv fn runner_fail(j: ActJob, rn: ActRunnerCfg, why: str, tail: str) -> ActJobResult {
+    ActJobResult { workflow: j.workflow.clone(), job: j.key.clone(), label: j.label.clone(), matrix: j.matrix.clone(), status: "fail", reason: "runner '${rn.exec}': $why", tail: tail.clone() }
+}
+
+// Runs one job on a remote runner and brings its result, log and summary back into `r.tmp`.
+pub fn act_remote_job(r: ActRun, rn: ActRunnerCfg, needs: [str], slug: str, t0: u64) -> ActJobResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let j = r.job
+    let rdir = act_runner_dir(rn, r.host.run_id, slug)
+    let env: Option<Vec<str>> = .Some(r.host.env.clone())
+    let sync = px_run_in(PxJob { id: "runner sync", cwd: r.work.clone(), script: runner_sync_cmd(rn.exec, rdir), timeout_ms: 1800000u64 }, env)
+    if !sync.ok { return runner_fail(j, rn, "could not copy the work tree", px_tail(sync.err, 10u64)) }
+    let ev = if r.host.event_path.is_empty() { "" } else { read_text_or_empty(r.host.event_path) }
+    let ticket = std.path.join(r.tmp, "ticket.json")
+    let _w = try { std.sys.write_text(ticket, std.json.encode(act_ticket(r.host, j, needs, rn, rdir, r.group, ev)))?; true } catch { std.sys.IoError { .. } => false }
+    let min = if j.timeout_min > 0u64 { j.timeout_min } else { 360u64 }
+    let run = px_run_in(PxJob { id: "runner job", cwd: r.work.clone(), script: runner_run_cmd(rn, rdir, ticket), timeout_ms: min * 60000u64 + 60000u64 }, env)
+    let _rm = try { std.sys.Fs.remove(ticket)?; true } catch { std.sys.IoError { .. } => false }
+    let _c = px_run_in(PxJob { id: "runner clean", cwd: r.work.clone(), script: runner_clean_cmd(rn.exec, rdir), timeout_ms: 300000u64 }, env)
+    let got = parse_remote_output(r.host.run_id, run.out)
+    if got is .None { return runner_fail(j, rn, if run.timed_out { "timed out" } else { "`${rn.clot} act remote-job` gave no result (exit ${run.code})" }, px_tail("${run.out}${run.err}", 10u64)) }
+    let (res, log, summary) = got ?? (ActJobResult {}, "", "")
+    res.log = std.path.join(r.tmp, "job.log")
+    let _l = try { std.sys.write_text(res.log, log)?; true } catch { std.sys.IoError { .. } => false }
+    if !res.summary.is_empty() {
+        res.summary = std.path.join(r.tmp, "summary.md")
+        let _s = try { std.sys.write_text(res.summary, summary)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    res.notes.push("ran on runner [${std.text.join(rn.labels.clone(), ", ")}] via ${rn.exec}")
+    res.ms = ms_since(t0)
+    res
+}
+
+// `clot act remote-job`: runs the ticket on stdin here and prints remote_job_output.
+pub fn run_remote_ticket(text: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let t: Option<ActTicket> = try { Option.Some(std.json.decode<ActTicket>(text)?) } catch { std.json.Bad { .. } => Option.None }
+    if t is .None { return .None }
+    let tk = t ?? ActTicket { host: ActHost {}, job: ActJob {} }
+    let host = tk.host.clone()
+    host.env = px_env_with([])
+    if !tk.event_json.is_empty() {
+        host.event_path = std.path.join(host.root, ".clot-event.json")
+        let _e = try { std.sys.write_text(host.event_path, tk.event_json)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let res = act_run_job(host, tk.job, tk.needs)
+    let log = if res.log.is_empty() { "" } else { read_text_or_empty(res.log) }
+    let summary = if res.summary.is_empty() { "" } else { read_text_or_empty(res.summary) }
+    .Some(remote_job_output(host.run_id, res, log, summary))
+}

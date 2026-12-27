@@ -1,0 +1,236 @@
+namespace clot
+
+// JSON values for `clot act` expressions. Expression values stay strings; an array or object is
+// its JSON text. This file turns those strings into values and back, for fromJSON(), toJSON(),
+// join(), contains() on arrays, `.*` object filters, property access on a function result, and
+// whole context objects (`toJSON(matrix)`) built from the dotted keys a job stores.
+
+@derive(Eq, Show)
+pub enum Jv {
+    Null
+    Bool(bool)
+    Num(str)
+    Str(str)
+    Arr(Vec<Jv>)
+    Obj(Vec<JvField>)
+}
+
+@derive(Eq, Show)
+pub struct JvField {
+    pub key: str
+    pub val: Jv
+}
+
+priv fn jv_read_arr(c: std.json.Cursor, depth: u64) -> Jv fails { std.json.Bad } {
+    let items: Vec<Jv> = []
+    let cur = c
+    let more = true
+    while more {
+        let ne = cur.next_elem()?
+        if ne is .Some(el) { items.push(jv_read(el, depth + 1u64)?) } else { more = false }
+    }
+    .Arr(items)
+}
+
+priv fn jv_read_obj(c: std.json.Cursor, depth: u64) -> Jv fails { std.json.Bad } {
+    let fs: Vec<JvField> = []
+    let cur = c
+    let more = true
+    while more {
+        let nf = cur.next_field()?
+        if nf is .Some(f) { fs.push(JvField { key: f.key_str()?, val: jv_read(f.value, depth + 1u64)? }) } else { more = false }
+    }
+    .Obj(fs)
+}
+
+priv fn jv_read(c: std.json.Cursor, depth: u64) -> Jv fails { std.json.Bad } {
+    let k = c.kind()?
+    if k is .Null { return .Null }
+    if k is .Bool { return .Bool(c.as_bool()?) }
+    if k is .Number { return .Num(std.text.from_utf8_lossy(c.raw()?)) }
+    if k is .Str { return .Str(c.as_str()?) }
+    if depth > 32u64 { return .Null }
+    if k is .Array { return jv_read_arr(c, depth)? }
+    jv_read_obj(c, depth)?
+}
+
+// One JSON document, or None when `text` is not exactly one.
+pub fn jv_parse(text: str) -> Option<Jv> {
+    let t = std.text.trim(text)
+    let b: [u8] = t
+    if b.len() == 0u64 { return .None }
+    let got: Option<Jv> = try {
+        let c = std.json.Cursor.new(b)
+        let v = jv_read(c, 0u64)?
+        if c.raw()?.len() == b.len() { .Some(v) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+    got
+}
+
+// A number as Actions writes one: optional '-', digits, optional fraction and exponent.
+pub fn jv_is_num(s: str) -> bool {
+    let b: [u8] = s
+    let i = if b.len() > 0u64 && b[0] == 45u8 { 1u64 } else { 0u64 }
+    if i >= b.len() || !std.text.is_ascii_digit(b[i]) { return false }
+    let dot = false
+    while i < b.len() {
+        let c = b[i]
+        if c == 46u8 && !dot { dot = true } else if !std.text.is_ascii_digit(c) { return false }
+        i = i + 1u64
+    }
+    b[b.len() - 1u64] != 46u8
+}
+
+// The value an expression string stands for: JSON text for arrays/objects, else a scalar.
+pub fn jv_of(s: str) -> Jv {
+    if s.starts_with("[") || s.starts_with("{") {
+        if jv_parse(s) is .Some(v) { return v }
+    }
+    if s == "true" { return .Bool(true) }
+    if s == "false" { return .Bool(false) }
+    if jv_is_num(s) { return .Num(s.clone()) }
+    .Str(s.clone())
+}
+
+// Back to an expression string: null is "", arrays and objects are compact JSON.
+pub fn jv_text(v: Jv) -> str {
+    match v {
+        .Null => ""
+        .Bool(b) => if b { "true" } else { "false" }
+        .Num(n) => n.clone()
+        .Str(s) => s.clone()
+        _ => jv_json(v, false)
+    }
+}
+
+priv fn jv_pad(mut out: std.text.Builder, pretty: bool, level: u64) {
+    if !pretty { return }
+    out.push_str("\n")
+    for _i in 0u64..level { out.push_str("  ") }
+}
+
+priv fn jv_write(v: Jv, mut out: std.text.Builder, pretty: bool, level: u64) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Num(n) => out.push_str(n)
+        .Str(s) => out.push_str(std.json.encode(s))
+        .Arr(items) => {
+            out.push_str("[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_str(",") }
+                jv_pad(mut out, pretty, level + 1u64)
+                jv_write(items[i], mut out, pretty, level + 1u64)
+            }
+            if items.len() > 0u64 { jv_pad(mut out, pretty, level) }
+            out.push_str("]")
+        }
+        .Obj(fs) => {
+            out.push_str("{")
+            for i in 0u64..fs.len() {
+                if i > 0u64 { out.push_str(",") }
+                jv_pad(mut out, pretty, level + 1u64)
+                out.push_str("${std.json.encode(fs[i].key)}:${if pretty { " " } else { "" }}")
+                jv_write(fs[i].val, mut out, pretty, level + 1u64)
+            }
+            if fs.len() > 0u64 { jv_pad(mut out, pretty, level) }
+            out.push_str("}")
+        }
+    }
+}
+
+// JSON text; `pretty` indents by two spaces, as toJSON() does on GitHub.
+pub fn jv_json(v: Jv, pretty: bool) -> str {
+    let out = std.text.Builder.new()
+    jv_write(v, mut out, pretty, 0u64)
+    out.finish()
+}
+
+// `v.key` (object keys match case-insensitively, as in Actions) or `v[3]`.
+pub fn jv_get(v: Jv, key: str) -> Jv {
+    match v {
+        .Obj(fs) => {
+            let lk = std.text.lower(key)
+            for f in fs {
+                if std.text.lower(f.key) == lk { return f.val.clone() }
+            }
+            .Null
+        }
+        .Arr(items) => {
+            let i = std.text.parse_u64(key) ?? 18446744073709551615u64
+            if i < items.len() { items[i].clone() } else { .Null }
+        }
+        _ => .Null
+    }
+}
+
+// Follows dotted segments; a `*` segment maps the rest of the path over every element.
+pub fn jv_path(v: Jv, segs: [str]) -> Jv {
+    if segs.len() == 0u64 { return v.clone() }
+    let rest = segs[1u64..segs.len()].to_vec()
+    if segs[0] != "*" { return jv_path(jv_get(v, segs[0]), rest) }
+    let elems: Vec<Jv> = match v {
+        .Arr(items) => items.clone()
+        .Obj(fs) => [f.val.clone() for f in fs]
+        _ => []
+    }
+    let out: Vec<Jv> = []
+    for e in elems {
+        let got = jv_path(e, rest)
+        if !(got is .Null) { out.push(got) }
+    }
+    .Arr(out)
+}
+
+priv fn jv_seg_index(key: str) -> u64 { std.text.parse_u64(key) ?? 18446744073709551615u64 }
+
+// Rebuilds an object from (rest-of-path, value) pairs; keys 0..n-1 become an array.
+priv fn jv_tree(pairs: [(str, str)]) -> Jv {
+    if pairs.len() == 1u64 && pairs[0].0.is_empty() { return jv_of(pairs[0].1) }
+    let keys: Vec<str> = []
+    let groups: Map<str, Vec<(str, str)>> = Map.new()
+    for p in pairs {
+        if p.0.is_empty() { continue }
+        let b: [u8] = p.0
+        let dot = std.bytes.find_byte(b, 0u64, b.len(), 46u8)
+        let head = if dot >= b.len() { p.0.clone() } else { std.text.from_utf8_lossy(b[0..dot]) }
+        let tail = if dot >= b.len() { "" } else { std.text.from_utf8_lossy(b[(dot + 1u64)..b.len()]) }
+        if !groups.contains(head) { keys.push(head.clone()); groups.insert(head.clone(), []) }
+        let g = groups.get_cloned(head) ?? []
+        g.push((tail, p.1.clone()))
+        groups.insert(head.clone(), g)
+    }
+    let is_arr = keys.len() > 0u64
+    for k in keys {
+        if jv_seg_index(k) >= keys.len() { is_arr = false }
+    }
+    if is_arr {
+        let items: Vec<Jv> = [.Null for _ in keys]
+        for k in keys { items[jv_seg_index(k)] = jv_tree(groups.get_cloned(k) ?? []) }
+        return .Arr(items)
+    }
+    .Obj([JvField { key: k.clone(), val: jv_tree(groups.get_cloned(k) ?? []) } for k in keys])
+}
+
+// The object under `prefix` (e.g. "matrix", "github.event"), from every "prefix.*" key.
+pub fn jv_context(vars: Map<str, str>, prefix: str) -> Option<Jv> {
+    let want = "$prefix."
+    let ks: Vec<str> = []
+    for k in vars.keys() {
+        if k.starts_with(want) { ks.push(k.clone()) }
+    }
+    if ks.len() == 0u64 { return .None }
+    ks.sort()
+    let pairs: Vec<(str, str)> = [(glob.drop_bytes(k, want.len()), vars.get_cloned(k) ?? "") for k in ks]
+    .Some(jv_tree(pairs))
+}
+
+// A YAML node as JSON text (scalars stay strings), so matrix values that are maps or lists survive.
+pub fn yml_to_json(n: yml.Node) -> str {
+    match n {
+        .Null => "null"
+        .Str(s) => std.json.encode(s)
+        .Seq(items) => "[${std.text.join([yml_to_json(i) for i in items], ",")}]"
+        .Map(es) => "{${std.text.join(["${std.json.encode(e.key)}:${yml_to_json(e.val)}" for e in es], ",")}}"
+    }
+}

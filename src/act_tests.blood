@@ -39,9 +39,9 @@ test "act: triggers, branch filters and needs waves" {
     let doc = yml.parse("on:\n  push:\n    branches: [main, 'release/**']\n  pull_request:\njobs: {}\n")
     assert list_has(wf_events(doc), "push")
     assert list_has(wf_events(doc), "pull_request")
-    assert wf_branch_ok(doc, "push", "release/1.2")
-    assert !wf_branch_ok(doc, "push", "feature")
-    assert wf_branch_ok(doc, "pull_request", "feature")
+    assert act_trigger_ok(doc, ActTrigger { event: "push", git_ref: "refs/heads/release/1.2" })
+    assert !act_trigger_ok(doc, ActTrigger { event: "push", git_ref: "refs/heads/feature" })
+    assert act_trigger_ok(doc, ActTrigger { event: "pull_request", git_ref: "refs/heads/feature" })
     assert wf_events(yml.parse("on: [push, workflow_dispatch]\n")).len() == 2u64
     let jobs = wf_jobs("ci.yml", "jobs:\n  a:\n    steps: []\n  b:\n    needs: a\n    steps: []\n  c:\n    needs: [a, b]\n    steps: []\n  d:\n    needs: d\n    steps: []\n")
     let lv = act_levels(jobs)

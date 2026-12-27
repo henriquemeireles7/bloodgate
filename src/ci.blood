@@ -176,15 +176,37 @@ priv fn ensure_ci_checkout(root: str, dir: str, sha: str) -> Result<(), str> nee
     if cok { .Ok(()) } else { .Err("clean failed: $cmsg") }
 }
 
-priv fn load_steps_at(dir: str) -> Vec<StepConfig> needs { std.sys.Fs } {
-    let cfg: Option<Config> = try {
+priv fn load_cfg_at(dir: str) -> Option<Config> needs { std.sys.Fs } {
+    try {
         load_config_if_exists(config_path_in(dir))?
     } catch {
         std.json.Bad { .. } | std.sys.IoError { .. } | std.Malformed { .. } => Option.None
     }
-    match cfg {
+}
+
+priv fn load_steps_at(dir: str) -> Vec<StepConfig> needs { std.sys.Fs } {
+    match load_cfg_at(dir) {
         .Some(c) => c.steps
         .None => []
+    }
+}
+
+// The branch CI follows, from the commit's clot.json (land_branch, default main).
+priv fn ci_branch_at(dir: str) -> str needs { std.sys.Fs } {
+    if load_cfg_at(dir) is .Some(c) { return c.land_branch.clone() }
+    "main"
+}
+
+// Fires due on.schedule crons from the CI checkout (the last tip CI ran), under the CI lock.
+pub fn ci_schedule_tick(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let state_dir = resolve_state_dir(root)
+    let dir = std.path.join(state_dir, "ci-checkout")
+    if !(std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false) || !ci_workflows_on(dir) { return [] }
+    let lock = std.path.join(state_dir, "ci.lock")
+    try {
+        std.sys.Fs.with_lock(lock, .Exclusive, { => act_schedule_tick(dir, state_dir, ci_branch_at(dir), now_min()) })?
+    } catch {
+        std.sys.IoError { .. } => []
     }
 }
 
@@ -220,10 +242,12 @@ priv fn ci_locked(root: str, dir: str, sha: str, use_receipts: bool, jobs: u64, 
     let steps = load_steps_at(dir)
     if steps.len() == 0u64 { return .Err("no `steps` in clot.json at $sha") }
     let rep = run_gate(dir, steps, GateOptions { use_receipts, jobs })
+    let failed = failed_ids(rep)
+    if ci_workflows_on(dir) { for f in ci_act_failures(dir, ci_branch_at(dir)) { failed.push(f.clone()) } }
     .Ok(CiResult {
-        sha: sha.clone(), status: if rep.ok { "pass" } else { "fail" },
+        sha: sha.clone(), status: if failed.len() == 0u64 && rep.ok { "pass" } else { "fail" },
         seconds: (std.sys.Clock.now() - t0).to_f64() / 1000000000.0, at_s: now_epoch_s(),
-        ran: rep.ran, cached: rep.cached, failed_steps: failed_ids(rep)
+        ran: rep.ran, cached: rep.cached, failed_steps: failed
     })
 }
 

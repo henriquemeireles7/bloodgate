@@ -327,9 +327,11 @@ with `blood run` and 19-24 ms for `bun -e 1`.
 The jobs teams usually spread over `act`, pre-commit/lefthook, Turborepo/Nx, gitleaks, Semgrep, a lint runner and a merge queue, in the same binary and with the same zero-network rule. Each command takes `--json`, and the finding commands also take `--sarif`.
 
 ```sh
-# GitHub Actions on this machine: needs order, matrix, if:, GITHUB_ENV/OUTPUT, no Docker
+# GitHub Actions on this machine: needs order, matrix, if:, GITHUB_ENV/OUTPUT, containers when docker/podman exist
 clot act --list
 clot act --workflow ci --job test --event push
+clot act --ref refs/tags/v1.2.0 --base main --var region=eu --var-file .vars
+clot act schedule                     # every on.schedule cron and its next fire time (UTC)
 
 # Your existing .pre-commit-config.yaml or lefthook.yml, run on the staged snapshot
 clot hooks run pre-commit            # --all-files, --no-fix, --no-stash, --jobs N
@@ -430,8 +432,15 @@ clot submit --status                  # position and ETA from recent train times
 ```
 
 - **`act --input`** fills `inputs.*` and `github.event.inputs.*` (defaults come from the workflow's `workflow_dispatch` inputs) and switches the event to `workflow_dispatch`. **`--eventpath`** loads a JSON payload into `github.event.*` and `$GITHUB_EVENT_PATH`. **`--secret-file`** reads `NAME=value` lines and is then the only source of `secrets.*`: every secret value, and anything a step prints with `::add-mask::`, shows as `***` in logs, tails and the JSON report (values of 2+ characters). Without it, act keeps mapping your environment to `secrets.*`, unmasked.
-- **Reusable workflows:** a job with `uses: ./.github/workflows/x.yml` runs that workflow's jobs in its place (named `caller / job`), with its `with:` as inputs and only the secrets it maps (or all of them with `secrets: inherit`). A job that `needs:` the caller waits for all of them. A remote reusable workflow needs the network and is skipped. Job `outputs:` are not passed back yet.
-- **`act`** runs `run:` steps natively. `actions/checkout`, `cache`, `upload-artifact`/`download-artifact` and `setup-node`/`python`/`go`/`java` have local stand-ins; any other `uses:` step is reported as skipped, never fetched.
+- **Reusable workflows:** a job with `uses: ./.github/workflows/x.yml` runs that workflow's jobs in its place (named `caller / job`), with its `with:` as inputs and only the secrets it maps (or all of them with `secrets: inherit`). A job that `needs:` the caller waits for all of them. Its `on.workflow_call.outputs` come back as `needs.<caller>.outputs.*`. A remote reusable workflow needs the network and is skipped.
+- **`act`** runs `run:` steps natively. `actions/checkout`, `upload-artifact`/`download-artifact` and `setup-node`/`python`/`go`/`java` have local stand-ins; any other remote `uses:` step is reported as skipped, never fetched. Local actions run as composite (with their own `steps.*` and `inputs.*`, outputs passed back), node (`pre`, `main`, `post` with `pre-if`/`post-if` and `STATE_*`) or docker actions.
+- **`actions/cache`** (and `cache/restore`, `cache/save`) keeps caches in the state dir: exact `key` hit, then the newest `restore-keys` prefix match, `cache-hit` output, saved after the job only on a miss. **`hashFiles()`** hashes the matching files (globs, `!` excludes) as GitHub does, so keys match between runs.
+- **Workflow commands:** `::error`/`::warning`/`::notice` with `file`, `line` and `title` show up as annotations in the report, `$GITHUB_STEP_SUMMARY` as the job summary, plus `::group::`, `::add-mask::`, `::stop-commands::` and `$GITHUB_STATE`.
+- **Matrix and concurrency:** `include`/`exclude`, `fail-fast` (a failed matrix job cancels its siblings, on by default), `max-parallel`, `continue-on-error`, and `concurrency:` groups on workflows and jobs (`cancel-in-progress` cancels the older run, across terminals, under a file lock).
+- **Events and filters:** `--ref` and `--base` set the branch, tag or pull-request base that `branches`, `tags` and `paths` filters see (GitHub glob rules: `*`, `**`, `?`, `+`, `[a-z]`, `!` negation). `--var NAME=value` and `--var-file` fill `vars.*`. `run-name`, `environment` and expression functions such as `fromJSON`, `toJSON`, `format`, `join`, `contains` and `startsWith` are evaluated.
+- **`on: schedule`** crons follow POSIX rules (when both day fields are set, either one fires; names such as `MON` and `JAN`; `7` is Sunday). **`on: workflow_run`** runs after the named workflows finish, with `types` and `branches` filters and `github.event.workflow_run.conclusion`, up to 3 levels, as on GitHub. With `"ci_workflows": true` in `clot.json`, the CI watcher runs push workflows on each new tip, fires due crons (catching up at most the last 60 minutes after downtime), and a failing workflow job turns that commit red.
+- **Containers:** with docker or podman on PATH, `container:` starts the image once per job with the work tree mounted at the same path, and every `run:` step runs inside it (bash when the image has it, else sh). With `services:`, the job gets its own network, so the job container reaches `postgres:5432` by service id. `uses: docker://image` steps and local Docker actions (an image or a Dockerfile) run with `INPUT_*`, `args` and `entrypoint`. Without an engine, or with `--no-services`, the job runs here and the report says so.
+- **Remote runners:** `"act_runners": [{ "labels": ["macos", "arm64"], "exec": "ssh mac" }]` in `clot.json` sends a job whose `runs-on` labels all match (plus the implicit `self-hosted`) to that machine. clot copies the work tree there with tar over `exec`, runs `clot act remote-job` with a job ticket on stdin (only the secrets the job names), and brings back the result, outputs, log and summary. `exec` is your own command (`ssh host`, `sh -c` for this machine); clot itself opens no connection, and `clot` must be installed on the runner.
 - **`hooks run`** saves unstaged edits to a patch, runs fixers one at a time and checkers in parallel, then puts the patch back. If the patch conflicts, it keeps the file and prints its path, so no edit is lost. Hooks from remote pre-commit repos run through built-in stand-ins (`trailing-whitespace`, `end-of-file-fixer`, `check-merge-conflict`, `detect-private-key`, `check-added-large-files`, `check-json`). A remote hook without a stand-in is reported as "needs network" and is not run.
 - **`affected`** marks the packages under the changed files plus everything that depends on them. A root lockfile or shared manifest marks every package. `--run` runs a command in each one, in dependency waves, and a failure blocks only its dependents.
 - **`secrets`** skips placeholders, code expressions and test fixtures in its generic entropy rule. Known-format tokens (cloud keys, GitHub/Stripe/Slack tokens, private keys) still fire everywhere.
@@ -498,11 +507,11 @@ clot itself does not use Actions: see [How clot tests and releases itself](#how-
 
 ## Good to know
 
-`clot` is v0.6 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
+`clot` is v0.7 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
 
 - **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already do deep AST and type checks. `clot lint` runs them on the right files and caches their results; it does not reimplement them.
 - **Token patterns, not a full parser.** `check` custom rules use SIMD literal matching. `rules` matches tokens with bracket balancing, so it handles the common Semgrep patterns. It has no type information and no `pattern-inside`, and it says which rules it skipped. Its regexes run in linear time.
-- **`act` is not a container runner.** Jobs run on this machine with its tools. `container:` jobs run here with a note, `services:` are not started and Docker actions are skipped, all reported in the run.
+- **`act` runs here, not on GitHub's images.** Jobs use this machine's tools (or a job container, when docker or podman is installed, or a runner from `act_runners`). Remote `uses:` actions and remote reusable workflows need the network and are skipped, never fetched; vendor them under `.github/actions` to run them.
 - **Platform floor.** Prebuilt binaries target Linux x86-64 (AVX2, glibc 2.28+) and macOS 15+ Apple Silicon.
 
 ## License

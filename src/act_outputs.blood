@@ -1,0 +1,92 @@
+namespace clot
+
+// Job outputs for `clot act`, as on GitHub:
+// - `jobs.<id>.outputs.<name>: ${{ steps.x.outputs.y }}` is evaluated when the job ends; a later job
+//   reads it as `needs.<id>.outputs.<name>`. A matrix job gives the last non-empty value of its runs.
+// - An output that would carry a masked secret is dropped with a note, never passed on.
+// - A job that calls a reusable workflow gets that workflow's `on.workflow_call.outputs`, evaluated
+//   over the called jobs' outputs (`jobs.<inner>.outputs.<name>`), and one `needs.<caller>.result`
+//   for all of its jobs together.
+
+// Evaluates the job's `outputs:` into res.outputs (name=value).
+pub fn act_job_outputs(r: ActRun, mut res: ActJobResult) {
+    for p in r.job.outputs {
+        let v = ax_interp(kv_val(p), r.ctx)
+        if r.masks.len() > 0u64 && act_mask(r.masks, v) != v {
+            res.notes.push("output '${kv_key(p)}' holds a secret, so it is not passed on")
+            continue
+        }
+        res.outputs.push("${kv_key(p)}=$v")
+    }
+}
+
+// The result of several runs together: failure, then cancelled, then success, else skipped.
+pub fn act_merge_result(statuses: [str]) -> str {
+    if statuses.len() == 0u64 { return "skipped" }
+    if list_has(statuses, "fail") { return "failure" }
+    if list_has(statuses, "cancelled") { return "cancelled" }
+    if list_has(statuses, "skipped") { return "skipped" }
+    if list_has(statuses, "pending") { return "skipped" }
+    "success"
+}
+
+priv fn act_member(jobs: [ActJob], k: u64, wf: str, n: str) -> bool {
+    jobs[k].workflow == wf && (jobs[k].key == n || jobs[k].key.starts_with("$n/"))
+}
+
+// Outputs of a direct need: later matrix runs override earlier ones, empty values do not.
+priv fn act_direct_outputs(done: [ActJobResult], idx: [u64], n: str, mut out: Vec<str>) {
+    let vals: Vec<str> = []
+    for k in idx {
+        for p in done[k].outputs {
+            if !kv_val(p).is_empty() || kv_get(vals, kv_key(p)) is .None { kv_set(mut vals, kv_key(p), kv_val(p)) }
+        }
+    }
+    for p in vals { out.push("$n.outputs.$p") }
+}
+
+// Outputs of a reusable-workflow call, from on.workflow_call.outputs over the called jobs.
+priv fn act_call_outputs(jobs: [ActJob], done: [ActJobResult], idx: [u64], n: str, mut out: Vec<str>) {
+    let decl: Vec<str> = []
+    let ctx = AxCtx { vars: Map.new() }
+    for k in idx {
+        if jobs[k].call_key == n && decl.len() == 0u64 { decl = jobs[k].call_outputs.clone() }
+        let sub = glob.drop_bytes(jobs[k].key, n.len() + 1u64)
+        ctx.vars.insert("jobs.$sub.result", act_merge_result([done[k].status.clone()]))
+        for p in done[k].outputs {
+            if !kv_val(p).is_empty() || !ctx.vars.contains("jobs.$sub.outputs.${kv_key(p)}") { ctx.vars.insert("jobs.$sub.outputs.${kv_key(p)}", kv_val(p)) }
+        }
+    }
+    for p in decl { out.push("$n.outputs.${kv_key(p)}=${ax_interp(kv_val(p), ctx)}") }
+}
+
+// `needs` facts for job j as pairs: "<need>=<result>" and "<need>.outputs.<name>=<value>".
+pub fn act_needs_ctx(jobs: [ActJob], done: [ActJobResult], j: ActJob) -> Vec<str> {
+    let out: Vec<str> = []
+    let names = if j.need_names.len() > 0u64 { j.need_names.clone() } else { j.needs.clone() }
+    for n in names {
+        let idx: Vec<u64> = []
+        let direct = false
+        for k in 0u64..jobs.len() {
+            if !act_member(jobs, k, j.workflow, n) || done[k].status == "expanded" { continue }
+            idx.push(k)
+            if jobs[k].key == n { direct = true }
+        }
+        out.push("$n=${act_merge_result([done[k].status.clone() for k in idx])}")
+        if direct { act_direct_outputs(done, idx, n, mut out) } else { act_call_outputs(jobs, done, idx, n, mut out) }
+    }
+    out
+}
+
+// The status a job's `if:` sees from its needs: failure, then cancelled, else success.
+pub fn act_needs_status(needs_ctx: [str]) -> str {
+    let st = "success"
+    for p in needs_ctx {
+        let k = kv_key(p)
+        if k.contains(".") { continue }
+        let v = kv_val(p)
+        if v == "failure" { return "failure" }
+        if v == "cancelled" { st = "cancelled" } else if v == "skipped" && st == "success" { st = "failure" }
+    }
+    st
+}

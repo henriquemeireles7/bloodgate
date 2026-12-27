@@ -92,6 +92,13 @@ pub fn cache_entries(state_dir: str) -> Vec<CacheEntry> needs { std.sys.Fs } {
         let b = mtime_s(std.path.join(p, "used"))
         out.push(CacheEntry { area: "steps", path: p.clone(), bytes: tree_bytes(p), used_s: if b > a { b } else if a > 0u64 { a } else { mtime_s(p) } })
     }
+    // actions/cache entries from `clot act --isolate`; a restore touches the key file.
+    let acts = std.path.join(std.path.join(state_dir, "act"), "cache")
+    for e in list_names(acts) {
+        if e.kind != .Dir { continue }
+        let p = std.path.join(acts, e.name)
+        out.push(CacheEntry { area: "act", path: p.clone(), bytes: tree_bytes(p), used_s: mtime_s(std.path.join(p, "key")) })
+    }
     let lint = std.path.join(state_dir, "lint")
     for t in list_names(lint) {
         if t.kind != .Dir { continue }
@@ -107,7 +114,7 @@ pub fn cache_entries(state_dir: str) -> Vec<CacheEntry> needs { std.sys.Fs } {
 
 pub fn cache_stats_of(state_dir: str, entries: [CacheEntry]) -> CacheStats {
     let st = CacheStats { state_dir: state_dir.clone() }
-    for name in ["steps", "lint"] {
+    for name in ["steps", "lint", "act"] {
         let a = CacheArea { area: name.clone() }
         for e in entries {
             if e.area != name { continue }
@@ -163,7 +170,7 @@ pub fn run_cache_prune(state_dir: str, max_bytes: u64, max_age_s: u64, now_s: u6
     for k in keep { rep.kept_bytes = rep.kept_bytes + k.bytes }
     for e in drop {
         let gone = dry_run || try {
-            if e.area == "steps" { std.sys.Fs.remove_tree(e.path)? } else { std.sys.Fs.remove(e.path)? }
+            if e.area != "lint" { std.sys.Fs.remove_tree(e.path)? } else { std.sys.Fs.remove(e.path)? }
             true
         } catch {
             std.sys.IoError { .. } => false

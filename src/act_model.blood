@@ -16,6 +16,7 @@ pub struct ActStep {
     pub if_expr: str = ""
     pub shell: str = ""
     pub continue_on_error: bool = false
+    pub continue_expr: str = ""
     pub timeout_min: u64 = 0
 }
 
@@ -46,6 +47,29 @@ pub struct ActJob {
     pub call_from: str = ""
     pub call_matrix: Vec<str> = []
     pub call_error: str = ""
+    // `outputs:` as name=expression, evaluated when the job ends.
+    pub outputs: Vec<str> = []
+    // `needs:` as written, before reusable-workflow calls were expanded (for needs.<id>.*).
+    pub need_names: Vec<str> = []
+    // For the jobs of a called workflow: the caller's key and the workflow's on.workflow_call.outputs.
+    pub call_key: str = ""
+    pub call_outputs: Vec<str> = []
+    pub fail_fast: bool = true
+    pub max_parallel: u64 = 0
+    pub job_index: u64 = 0
+    pub job_total: u64 = 1
+    pub concurrency: str = ""
+    pub cancel_expr: str = ""
+    pub wf_name: str = ""
+    pub wf_concurrency: str = ""
+    pub wf_cancel: str = ""
+    // A matrix that needs values known only at run time (`${{ fromJSON(needs.x.outputs.m) }}`), as JSON.
+    pub matrix_src: str = ""
+    pub environment: str = ""
+    pub continue_expr: str = ""
+    pub run_name: str = ""
+    // The `container:` block (0 or 1 entries, id "job").
+    pub cont_svc: Vec<ActService> = []
 }
 
 pub fn kv_key(kv: str) -> str { px_env_key(kv) }
@@ -68,6 +92,18 @@ pub fn kv_set(mut pairs: Vec<str>, key: str, val: str) {
         if kv_key(pairs[i]) == key { pairs[i] = "$key=$val"; return }
     }
     pairs.push("$key=$val")
+}
+
+// A raw value when it holds an expression, else "" (so plain booleans stay on the fast path).
+pub fn ax_expr_or_empty(v: str) -> str { if v.contains("$${{") { v.clone() } else { "" } }
+
+// A scalar as its text; a list or map as JSON, so matrix values that are objects keep their fields.
+pub fn yml_val(n: yml.Node) -> str { if n is .Str(s) { s.clone() } else if n is .Null { "" } else { yml_to_json(n) } }
+
+priv fn node_vals(n: yml.Node) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in n.entries() { out.push("${e.key}=${yml_val(e.val)}") }
+    out
 }
 
 priv fn node_pairs(n: yml.Node) -> Vec<str> {
@@ -93,7 +129,7 @@ priv fn parse_step(n: yml.Node) -> ActStep {
         id: n.get("id").str_val(), name: n.get("name").str_val(), run: n.get("run").str_val(),
         uses: n.get("uses").str_val(), with: node_pairs(n.get("with")), env: node_pairs(n.get("env")),
         wd: n.get("working-directory").str_val(), if_expr: n.get("if").str_val(), shell: n.get("shell").str_val(),
-        continue_on_error: n.get("continue-on-error").is_true(),
+        continue_on_error: n.get("continue-on-error").is_true(), continue_expr: ax_expr_or_empty(n.get("continue-on-error").str_val()),
         timeout_min: std.text.parse_u64(n.get("timeout-minutes").str_val()) ?? 0u64
     }
 }
@@ -124,7 +160,7 @@ priv fn cross(combos: [Vec<str>], key: str, vals: [yml.Node]) -> Vec<Vec<str>> {
     for c in combos {
         for v in vals {
             let n = c.clone()
-            n.push("$key=${v.str_val()}")
+            n.push("$key=${yml_val(v)}")
             out.push(n)
         }
     }
@@ -133,7 +169,7 @@ priv fn cross(combos: [Vec<str>], key: str, vals: [yml.Node]) -> Vec<Vec<str>> {
 
 priv fn apply_includes(mut combos: Vec<Vec<str>>, incs: [yml.Node], axes: [str]) {
     for inc_node in incs {
-        let inc = node_pairs(inc_node)
+        let inc = node_vals(inc_node)
         let fitted = false
         for i in 0u64..combos.len() {
             if !include_fits(combos[i], inc, axes) { continue }
@@ -160,7 +196,7 @@ pub fn expand_matrix(m: yml.Node) -> Vec<Vec<str>> {
     for c in combos {
         let drop = false
         for ex in m.get("exclude").items() {
-            if combo_matches(c, node_pairs(ex)) { drop = true }
+            if combo_matches(c, node_vals(ex)) { drop = true }
         }
         if !drop { kept.push(c.clone()) }
     }
@@ -191,10 +227,29 @@ priv fn job_base(wf: str, key: str, j: yml.Node, wf_env: [str], defaults: yml.No
         shell: run_defaults.get("shell").str_or(defaults.get("shell").str_val()), steps: parse_steps(j.get("steps")),
         timeout_min: std.text.parse_u64(j.get("timeout-minutes").str_val()) ?? 0u64,
         continue_on_error: j.get("continue-on-error").is_true(),
-        container: if cont is .Map(_) { cont.get("image").str_val() } else { cont.str_val() }, services: svc,
+        container: if cont is .Map(_) { cont.get("image").str_val() } else { cont.str_val() }, services: svc, cont_svc: parse_container(cont),
         svc: parse_services(j.get("services")), call: j.get("uses").str_val(), call_with: node_pairs(j.get("with")),
-        call_secrets: node_pairs(j.get("secrets")), call_inherit: j.get("secrets").str_val() == "inherit"
+        call_secrets: node_pairs(j.get("secrets")), call_inherit: j.get("secrets").str_val() == "inherit",
+        outputs: node_pairs(j.get("outputs")), fail_fast: j.get("strategy").get("fail-fast").str_val() != "false",
+        max_parallel: std.text.parse_u64(j.get("strategy").get("max-parallel").str_val()) ?? 0u64,
+        concurrency: conc_group(j.get("concurrency")), cancel_expr: j.get("concurrency").get("cancel-in-progress").str_val(),
+        environment: j.get("environment").str_or(j.get("environment").get("name").str_val()),
+        continue_expr: ax_expr_or_empty(j.get("continue-on-error").str_val())
     }
+}
+
+// `concurrency: name` or `concurrency: {group: name, cancel-in-progress: ...}`.
+pub fn conc_group(n: yml.Node) -> str { if n is .Map(_) { n.get("group").str_val() } else { n.str_val() } }
+
+// True when any part of a matrix is an expression, so it can only expand once its inputs are known.
+pub fn matrix_is_dynamic(m: yml.Node) -> bool {
+    if m is .Str(s) { return s.contains("$${{") }
+    for e in m.entries() {
+        if e.val is .Str(s) {
+            if s.contains("$${{") { return true }
+        }
+    }
+    false
 }
 
 // All jobs of one workflow file, matrix-expanded, in file order.
@@ -206,13 +261,34 @@ pub fn wf_jobs(path: str, src: str) -> Vec<ActJob> {
     let out: Vec<ActJob> = []
     for e in doc.get("jobs").entries() {
         let base = job_base(path, e.key, e.val, wf_env, defaults)
-        for combo in expand_matrix(e.val.get("strategy").get("matrix")) {
-            let j = base.clone()
-            j.matrix = combo.clone()
-            j.label = job_label(e.key, combo)
-            j.input_defaults = inputs.clone()
-            out.push(j)
+        base.input_defaults = inputs.clone()
+        base.wf_name = doc.get("name").str_or(path)
+        base.wf_concurrency = conc_group(doc.get("concurrency"))
+        base.wf_cancel = doc.get("concurrency").get("cancel-in-progress").str_val()
+        base.run_name = doc.get("run-name").str_val()
+        let m = e.val.get("strategy").get("matrix")
+        if matrix_is_dynamic(m) {
+            base.matrix_src = yml_to_json(m)
+            base.label = e.key.clone()
+            out.push(base)
+            continue
         }
+        for j in matrix_jobs(base, expand_matrix(m)) { out.push(j.clone()) }
+    }
+    out
+}
+
+// One job per matrix combination, with strategy.job-index / job-total set.
+pub fn matrix_jobs(base: ActJob, combos: [Vec<str>]) -> Vec<ActJob> {
+    let out: Vec<ActJob> = []
+    for i in 0u64..combos.len() {
+        let j = base.clone()
+        j.matrix = combos[i].clone()
+        j.label = job_label(base.key, combos[i])
+        j.job_index = i
+        j.job_total = combos.len()
+        j.matrix_src = ""
+        out.push(j)
     }
     out
 }
@@ -232,23 +308,14 @@ pub fn wf_files(root: str, only: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-// Branch filters of a push/pull_request trigger (`branches`, `branches-ignore`); empty branch passes.
-pub fn wf_branch_ok(doc: yml.Node, event: str, branch: str) -> bool {
-    let trig = doc.get("on").get(event)
-    if branch.is_empty() || !(trig is .Map(_)) { return true }
-    let inc = trig.get("branches").str_list()
-    let exc = trig.get("branches-ignore").str_list()
-    if inc.len() > 0u64 && !glob.matches_list(inc, branch) { return false }
-    !(exc.len() > 0u64 && glob.matches_list(exc, branch))
-}
-
-// Jobs from every selected workflow that runs on `event` (or all, when `event` is empty).
-pub fn act_load_jobs(root: str, only_wf: str, event: str, branch: str) -> Vec<ActJob> needs { std.sys.Fs } {
+// Jobs from every selected workflow whose trigger filters let `t` through (all, when the event is empty).
+pub fn act_load_jobs_for(root: str, only_wf: str, t: ActTrigger) -> Vec<ActJob> needs { std.sys.Fs } {
     let out: Vec<ActJob> = []
+    let event = t.event.clone()
     for f in wf_files(root, only_wf) {
         let src = read_text_or_empty(std.path.join(root, f))
         let doc = yml.parse(src)
-        let listens = list_has(wf_events(doc), event) && wf_branch_ok(doc, event, branch)
+        let listens = list_has(wf_events(doc), event) && act_trigger_ok(doc, t)
         if !event.is_empty() && !listens && only_wf.is_empty() { continue }
         for j in act_expand_calls(root, wf_jobs(f, src), 0u64, [f.clone()]) { out.push(j.clone()) }
     }

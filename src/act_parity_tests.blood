@@ -1,0 +1,83 @@
+namespace clot
+
+// v0.8 local-CI parity: job and reusable-workflow outputs, composite outputs, JSON functions and
+// `*` filters, run-time matrices and strategy.*, secret scoping, and the features after them.
+
+// A git repo at <tmp>/repo with the given files (path, text).
+priv fn parity_repo(tmp: std.test.TempDir, files: [(str, str)]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let dir = std.path.join(std.test.TempDir.path(tmp), "repo")
+    let _d = try { std.sys.Fs.make_dir_all(std.path.join(dir, ".github/workflows"))?; true } catch { std.sys.IoError { .. } => false }
+    assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid")
+    for f in files {
+        let p = std.path.join(dir, f.0)
+        let _m = try { std.sys.Fs.make_dir_all(std.path.parent(p) ?? dir)?; true } catch { std.sys.IoError { .. } => false }
+        let _w = try { std.sys.write_text(p, f.1)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    dir
+}
+
+priv fn label_status(rep: ActReport, label: str) -> str {
+    for j in rep.jobs {
+        if j.label == label { return "${j.status}|${j.reason}" }
+    }
+    ""
+}
+
+test "expressions: fromJSON, toJSON, join, contains on arrays, and * filters over event lists" {
+    let ctx = AxCtx { vars: Map.new() }
+    for p in act_event_vars("{\"pull_request\":{\"labels\":[{\"name\":\"bug\"},{\"name\":\"ui\"}]}}") ?? [] { ctx.vars.insert(kv_key(p), kv_val(p)) }
+    assert ax_interp("$${{ join(fromJSON('[\"a\",\"b\"]'), '-') }}", ctx) == "a-b"
+    assert ax_interp("$${{ fromJSON('{\"a\":[1,2]}').a[1] }}", ctx) == "2"
+    assert ax_interp("$${{ join(github.event.pull_request.labels.*.name, ',') }}", ctx) == "bug,ui"
+    assert ax_cond("contains(github.event.pull_request.labels.*.name, 'ui')", ctx)
+    assert !ax_cond("contains(github.event.pull_request.labels.*.name, 'u')", ctx)
+    assert ax_cond("contains('hello', 'ELL')", ctx)
+    assert ax_interp("$${{ toJSON(fromJSON('[1]')) }}", ctx) == "[\n  1\n]"
+    assert ax_interp("$${{ fromJSON('true') && 'yes' }}", ctx) == "yes"
+    assert ax_interp("$${{ join('solo') }}", ctx) == "solo"
+}
+
+test "secrets from the environment: only names a job uses are secrets, and 1-character ones get a note" {
+    let refs = secret_refs("a $${{ secrets.Deploy_Key }} b secrets.x-y $${{ secrets }}")
+    assert refs.len() == 2u64 && refs.contains("DEPLOY_KEY") && refs.contains("X-Y")
+    assert act_used_secrets(["HOME=/root", "deploy_key=v1", "PATH=/bin"], "run: $${{ secrets.DEPLOY_KEY }}") == ["deploy_key=v1"]
+    assert act_used_secrets(["HOME=/root"], "run: echo hi") == []
+    let line = ActLedgerLine { run_id: "7", workflow: "w.yml", job: "plan", status: "ok", outputs: ["list=[1]"] }
+    assert act_reused_result(ActJob { workflow: "w.yml", key: "plan", label: "plan" }, "7", [line]).outputs == ["list=[1]"]
+}
+
+test "act outputs: job, composite and reusable outputs reach needs; a run-time matrix expands with strategy.*" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-par-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = parity_repo(tmp, [
+            (".github/actions/greet/action.yml", "name: greet\noutputs:\n  msg:\n    value: $${{ steps.g.outputs.m }}-ok\nruns:\n  using: composite\n  steps:\n    - id: g\n      shell: bash\n      run: echo \"m=hey\" >> \"$$GITHUB_OUTPUT\"\n"),
+            (".github/workflows/lib.yml", "on:\n  workflow_call:\n    inputs:\n      who:\n        default: x\n    outputs:\n      built:\n        value: $${{ jobs.b.outputs.art }}\njobs:\n  b:\n    runs-on: ubuntu-latest\n    outputs:\n      art: art-$${{ inputs.who }}\n    steps:\n      - run: echo build\n"),
+            (".github/workflows/ci.yml", "on: push\njobs:\n  plan:\n    runs-on: ubuntu-latest\n    outputs:\n      list: $${{ steps.p.outputs.list }}\n      greet: hi-$${{ steps.p.outputs.who }}\n      comp: $${{ steps.gr.outputs.msg }}\n    steps:\n      - id: p\n        run: |\n          echo 'list=[\"a\",\"b\"]' >> \"$$GITHUB_OUTPUT\"\n          echo \"who=bob\" >> \"$$GITHUB_OUTPUT\"\n      - id: gr\n        uses: ./.github/actions/greet\n  fan:\n    needs: plan\n    strategy:\n      matrix:\n        part: $${{ fromJSON(needs.plan.outputs.list) }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"fan $${{ matrix.part }} $${{ strategy.job-index }}/$${{ strategy.job-total }} $${{ needs.plan.outputs.greet }}\" >> fan.txt\n  call:\n    needs: plan\n    uses: ./.github/workflows/lib.yml\n    with:\n      who: $${{ needs.plan.outputs.greet }}\n  after:\n    needs: [plan, call, fan]\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"after $${{ needs.call.result }} $${{ needs.call.outputs.built }} $${{ needs.fan.result }} $${{ needs.plan.outputs.comp }}\" > after.txt\n  home:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"home=$$HOME\"\n")
+        ])
+        let rep = run_act(dir, ActOptions { width: 1u64 })
+        assert rep.ok
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "fan.txt"))) == "fan a 0/2 hi-bob\nfan b 1/2 hi-bob"
+        assert label_status(rep, "fan (a)") == "ok|" && label_status(rep, "fan (b)") == "ok|" && label_status(rep, "fan") == ""
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "after.txt"))) == "after success art-hi-bob success hey-ok"
+        for j in rep.jobs {
+            if j.job == "home" { assert !read_text_or_empty(j.log).contains("home=***") }
+        }
+        let again = run_act(dir, ActOptions { width: 1u64, failed: true })
+        assert again.ok && label_status(again, "plan").starts_with("ok|passed in run")
+    }
+}
+
+test "act: a run-time matrix with no values fails the job; one whose needs failed is skipped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-parm-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = parity_repo(tmp, [
+            (".github/workflows/ci.yml", "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    outputs:\n      m: '{\"x\":[]}'\n    steps:\n      - run: true\n  bad:\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 3\n  empty:\n    needs: a\n    strategy:\n      matrix: $${{ fromJSON(needs.a.outputs.m) }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n  later:\n    needs: bad\n    strategy:\n      matrix:\n        x: $${{ fromJSON(needs.bad.outputs.none) }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n")
+        ])
+        let rep = run_act(dir, ActOptions { width: 1u64 })
+        assert !rep.ok
+        assert an_status(rep, "empty") == "fail|strategy.matrix gave no values"
+        assert an_status(rep, "later") == "skipped|a needed job did not succeed"
+    }
+}

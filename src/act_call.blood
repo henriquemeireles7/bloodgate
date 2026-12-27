@@ -105,17 +105,6 @@ pub fn act_mask_values(pairs: [str]) -> Vec<str> {
     out
 }
 
-// Adds every `::add-mask::VALUE` a step printed.
-pub fn act_add_masks(mut masks: Vec<str>, output: str) {
-    for l in std.text.lines(output) {
-        let t = std.text.trim(l)
-        if t.starts_with("::add-mask::") {
-            let v = std.text.trim(glob.drop_bytes(t, 12u64))
-            if v.len() >= 2u64 { masks.push(v) }
-        }
-    }
-}
-
 // Longest values first, so a secret that contains another is hidden whole.
 pub fn act_mask(masks: [str], text: str) -> str {
     if masks.len() == 0u64 { return text.clone() }
@@ -132,8 +121,9 @@ pub fn act_mask(masks: [str], text: str) -> str {
 pub fn act_ctx_inputs(mut r: ActRun) {
     let h = r.host
     for p in h.event_vars { ctx_set(mut r, kv_key(p), kv_val(p)) }
+    let pool = if h.secrets_env { act_used_secrets(h.secrets, std.json.encode(r.job)) } else { h.secrets.clone() }
     let caller = AxCtx { vars: r.ctx.vars.clone() }
-    for p in h.secrets { caller.vars.insert("secrets.${kv_key(p)}", kv_val(p)) }
+    for p in pool { caller.vars.insert("secrets.${kv_key(p)}", kv_val(p)) }
     for p in r.job.call_matrix { caller.vars.insert("matrix.${kv_key(p)}", kv_val(p)) }
     let inputs: Vec<str> = []
     for p in r.job.input_defaults { kv_set(mut inputs, kv_key(p), ax_interp(kv_val(p), caller)) }
@@ -147,12 +137,42 @@ pub fn act_ctx_inputs(mut r: ActRun) {
     r.inputs = inputs
     let secrets: Vec<str> = []
     if r.job.call_from.is_empty() || r.job.call_inherit {
-        for p in h.secrets { secrets.push(p.clone()) }
+        for p in pool { secrets.push(p.clone()) }
     } else {
         for p in r.job.call_secrets { secrets.push("${kv_key(p)}=${ax_interp(kv_val(p), caller)}") }
     }
     for p in secrets { ctx_set(mut r, "secrets.${kv_key(p)}", kv_val(p)) }
     r.masks = act_mask_values(secrets)
+    for p in secrets {
+        let t = std.text.trim(kv_val(p))
+        if t.len() == 1u64 { r.notes.push("secret '${kv_key(p)}' is 1 character, so logs cannot hide it") }
+    }
+}
+
+// Names after `secrets.` in a job's text, upper-cased (secret names ignore case on GitHub).
+pub fn secret_refs(text: str) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let b: [u8] = text
+    let at = 0u64
+    while text_find(glob.drop_bytes(text, at), "secrets.") is .Some(k) {
+        let s = at + k + 8u64
+        let e = s
+        while e < b.len() && (std.text.is_ascii_alnum(b[e]) || b[e] == 95u8 || b[e] == 45u8) { e = e + 1u64 }
+        if e > s { names.insert(std.text.upper(std.text.from_utf8_lossy(b[s..e]))) }
+        at = e
+    }
+    names
+}
+
+// The pairs whose name the job text uses as secrets.<NAME>.
+pub fn act_used_secrets(pairs: [str], job_text: str) -> Vec<str> {
+    let want = secret_refs(job_text)
+    let out: Vec<str> = []
+    if want.len() == 0u64 { return out }
+    for p in pairs {
+        if want.contains(std.text.upper(kv_key(p))) { out.push(p.clone()) }
+    }
+    out
 }
 
 priv fn act_call_path(uses: str) -> str {
@@ -176,6 +196,7 @@ priv fn act_called_jobs(root: str, caller: ActJob, depth: u64, stack: [str]) -> 
     let st = stack.to_vec()
     st.push(path.clone())
     let inner = act_expand_calls(root, wf_jobs(path, src), depth + 1u64, st)
+    let outs = wf_call_outputs(yml.parse(src))
     let out: Vec<ActJob> = []
     for ij in inner {
         let j = ij.clone()
@@ -183,6 +204,11 @@ priv fn act_called_jobs(root: str, caller: ActJob, depth: u64, stack: [str]) -> 
         j.key = "${caller.key}/${ij.key}"
         j.label = "${caller.label} / ${ij.label}"
         j.needs = if ij.needs.len() == 0u64 { caller.needs.clone() } else { ["${caller.key}/$n" for n in ij.needs] }
+        j.need_names = []
+        if ij.call_key.is_empty() {
+            j.call_key = caller.key.clone()
+            j.call_outputs = outs.clone()
+        }
         if j.call_from.is_empty() {
             j.call_from = path.clone()
             j.call_with = caller.call_with.clone()
@@ -221,7 +247,8 @@ priv fn act_rewire_needs(mut out: Vec<ActJob>) {
     for j in out { keys.insert(j.key.clone()) }
     for i in 0u64..out.len() {
         let nn: Vec<str> = []
-        for n in out[i].needs {
+        let named = out[i].needs.clone()
+        for n in named {
             if keys.contains(n) {
                 if !list_has(nn, n) { nn.push(n.clone()) }
                 continue
@@ -230,6 +257,14 @@ priv fn act_rewire_needs(mut out: Vec<ActJob>) {
                 if o.0.starts_with("$n/") && o.1 == out[i].workflow && !list_has(nn, o.0) { nn.push(o.0.clone()) }
             }
         }
+        if nn != out[i].needs { out[i].need_names = named }
         out[i].needs = nn
     }
+}
+
+// `on.workflow_call.outputs` of a called workflow, as name=expression over its `jobs.*.outputs`.
+pub fn wf_call_outputs(doc: yml.Node) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in wf_on(doc).get("workflow_call").get("outputs").entries() { out.push("${e.key}=${e.val.get("value").str_or(e.val.str_val())}") }
+    out
 }

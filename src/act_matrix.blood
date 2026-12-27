@@ -1,0 +1,74 @@
+namespace clot
+
+// Matrices known only at run time, as on GitHub: `matrix: ${{ fromJSON(needs.plan.outputs.m) }}`
+// or one axis like `os: ${{ fromJSON(inputs.targets) }}`. The job waits as one placeholder until
+// its wave starts, then its matrix is evaluated against its needs and inputs and it becomes one
+// job per combination. A matrix that gives no values fails the job, as GitHub does.
+
+// The needs pairs from act_needs_ctx as context keys: needs.<id>.result and needs.<id>.outputs.*.
+pub fn act_needs_vars(mut vars: Map<str, str>, needs_ctx: [str]) {
+    for p in needs_ctx {
+        let k = kv_key(p)
+        vars.insert(if k.contains(".") { "needs.$k" } else { "needs.$k.result" }, kv_val(p))
+    }
+}
+
+// The matrix of a dynamic job, with each `${{ }}` part evaluated.
+pub fn act_eval_matrix(src: str, ctx: AxCtx) -> yml.Node {
+    let m = yml.parse(src)
+    if m is .Str(s) { return yml.parse(ax_interp(s, ctx)) }
+    let es: Vec<yml.Entry> = []
+    for e in m.entries() {
+        let v = e.val.clone()
+        if e.val is .Str(s) {
+            if s.contains("$${{") { v = yml.parse(ax_interp(s, ctx)) }
+        }
+        es.push(yml.Entry { key: e.key.clone(), val: v })
+    }
+    yml.Node.Map(es)
+}
+
+// True when the matrix has at least one axis with values or one include entry.
+pub fn matrix_has_values(m: yml.Node) -> bool {
+    for e in m.entries() {
+        if e.key == "exclude" { continue }
+        if e.val is .Seq(vals) {
+            if vals.len() > 0u64 { return true }
+        }
+    }
+    false
+}
+
+priv fn act_matrix_ctx(host: ActHost, needs_ctx: [str]) -> AxCtx {
+    let ctx = AxCtx { vars: Map.new() }
+    act_needs_vars(mut ctx.vars, needs_ctx)
+    for p in host.inputs { ctx.vars.insert("inputs.${kv_key(p)}", kv_val(p)) }
+    for p in host.event_vars { ctx.vars.insert(kv_key(p), kv_val(p)) }
+    ctx
+}
+
+// Expands the dynamic matrices of one wave. The placeholder is marked "expanded" and never runs;
+// its combinations are appended at the same wave. When its needs did not succeed it stays as one
+// job, which then skips (or runs once for `if: always()`).
+pub fn act_expand_wave(host: ActHost, mut jobs: Vec<ActJob>, mut done: Vec<ActJobResult>, mut run_mask: Vec<bool>, mut lv: Vec<u64>, wave: u64) {
+    let n = jobs.len()
+    for i in 0u64..n {
+        if lv[i] != wave || !run_mask[i] || jobs[i].matrix_src.is_empty() { continue }
+        let needs_ctx = act_needs_ctx(jobs, done, jobs[i])
+        let m = act_eval_matrix(jobs[i].matrix_src, act_matrix_ctx(host, needs_ctx))
+        if !matrix_has_values(m) {
+            if act_needs_status(needs_ctx) != "success" { continue }
+            run_mask[i] = false
+            done[i] = ActJobResult { workflow: jobs[i].workflow.clone(), job: jobs[i].key.clone(), label: jobs[i].label.clone(), status: "fail", reason: "strategy.matrix gave no values" }
+            continue
+        }
+        run_mask[i] = false
+        done[i] = ActJobResult { workflow: jobs[i].workflow.clone(), job: jobs[i].key.clone(), label: jobs[i].label.clone(), status: "expanded" }
+        for j in matrix_jobs(jobs[i], expand_matrix(m)) {
+            jobs.push(j.clone())
+            done.push(ActJobResult { status: "pending" })
+            run_mask.push(true)
+            lv.push(wave)
+        }
+    }
+}

@@ -5,7 +5,8 @@ namespace clot
 // Actions. Supported: contexts by dotted path (matrix.*, env.*, github.*, runner.*, steps.*.outputs.*,
 // needs.*.result, inputs.*, secrets.*), 'strings', numbers, true/false/null, ! == != < <= > >=
 // && || ( ), and success() always() failure() cancelled() contains() startsWith() endsWith()
-// format() join() toJSON(). hashFiles() returns "" (no network or cache key server to feed).
+// format() join() toJSON() fromJSON(), `.*` filters and property access on results (act_json.blood).
+// hashFiles() is resolved by the job before evaluation (act_cache.blood), since it reads files.
 
 pub struct AxCtx {
     pub vars: Map<str, str>
@@ -36,17 +37,18 @@ priv fn ax_op_len(b: [u8], i: u64) -> u64 {
 }
 
 priv fn ax_read_string(b: [u8], start: u64, mut out: Vec<AxTok>) -> u64 {
-    let s = std.text.Builder.new()
+    // Bytes, not Builder: string literals may hold any UTF-8 byte (Builder.push_byte is ASCII-only).
+    let s = std.bytes.Bytes.with_capacity(16u64)
     let i = start + 1u64
     while i < b.len() {
         if b[i] == 39u8 {
-            if i + 1u64 < b.len() && b[i + 1u64] == 39u8 { s.push_str("'"); i = i + 2u64; continue }
+            if i + 1u64 < b.len() && b[i + 1u64] == 39u8 { s.push_byte(39u8); i = i + 2u64; continue }
             break
         }
         s.push_byte(b[i])
         i = i + 1u64
     }
-    out.push(AxTok { kind: 2u8, text: s.finish() })
+    out.push(AxTok { kind: 2u8, text: std.text.from_utf8_lossy(s.view_of()) })
     i + 1u64
 }
 
@@ -131,12 +133,75 @@ priv fn ax_call(name: str, args: [str], ctx: AxCtx) -> str {
     if n == "always" { return "true" }
     if n == "failure" { return ax_bool(ctx.status == "failure") }
     if n == "cancelled" { return ax_bool(ctx.status == "cancelled") }
-    if n == "contains" { return ax_bool(std.text.contains(a0, a1)) }
+    if n == "contains" { return ax_bool(ax_contains(args, a0, a1)) }
     if n == "startswith" { return ax_bool(a0.starts_with(a1)) }
     if n == "endswith" { return ax_bool(std.text.ends_with(a0, a1)) }
     if n == "format" { return ax_format(args) }
-    if (n == "tojson" || n == "join") && args.len() > 0u64 { return args[0].clone() }
+    if n == "hashfiles" { return ctx.vars.get_cloned(hf_key(args)) ?? "" }
+    if args.len() == 0u64 { return "" }
+    if n == "fromjson" { return if jv_parse(args[0]) is .Some(v) { jv_text(v) } else { "" } }
+    if n == "tojson" { return jv_json(jv_of(args[0]), true) }
+    if n == "join" { return ax_join(args) }
     ""
+}
+
+// contains(): an array (JSON text) holds an equal element; else a case-insensitive substring.
+priv fn ax_contains(args: [str], a0: str, a1: str) -> bool {
+    if args[0].starts_with("[") {
+        if jv_parse(args[0]) is .Some(v) {
+            if v is .Arr(items) {
+                for it in items {
+                    if std.text.lower(jv_text(it)) == a1 { return true }
+                }
+                return false
+            }
+        }
+    }
+    std.text.contains(a0, a1)
+}
+
+// join(array, sep = ","): elements of a JSON array joined; a plain string is returned as it is.
+priv fn ax_join(args: [str]) -> str {
+    let sep = if args.len() > 1u64 { args[1].clone() } else { "," }
+    if jv_of(args[0]) is .Arr(items) { return std.text.join([jv_text(i) for i in items], sep) }
+    args[0].clone()
+}
+
+// A context value by dotted path. A miss falls back to: a `*` filter, a shorter key whose value is
+// JSON (`matrix.cfg.os` when matrix.cfg holds an object), or the object of every "path.*" key.
+pub fn ax_lookup(vars: Map<str, str>, path: str) -> str {
+    if vars.get_cloned(path) is .Some(v) { return v }
+    let segs = std.text.split(path, ".")
+    let k = segs.len()
+    while k > 1u64 {
+        k = k - 1u64
+        let head = std.text.join(segs[0u64..k].to_vec(), ".")
+        let base: Option<Jv> = if vars.get_cloned(head) is .Some(v) { .Some(jv_of(v)) } else if list_has(segs[k..segs.len()].to_vec(), "*") { jv_context(vars, head) } else { .None }
+        if base is .Some(b) { return jv_text(jv_path(b, segs[k..segs.len()].to_vec())) }
+    }
+    if jv_context(vars, path) is .Some(obj) { return jv_text(obj) }
+    ""
+}
+
+// `.a.b` and `[k]` after a value (a function result such as fromJSON(...)).
+priv fn ax_postfix(mut p: AxP, v: str, ctx: AxCtx) -> str {
+    let cur = v.clone()
+    loop {
+        let t = ax_peek(p)
+        if t.kind == 1u8 && t.text.starts_with(".") {
+            p.i = p.i + 1u64
+            cur = jv_text(jv_path(jv_of(cur), std.text.split(glob.drop_bytes(t.text, 1u64), ".")))
+            continue
+        }
+        if t.kind == 4u8 && t.text == "[" {
+            p.i = p.i + 1u64
+            let k = ax_or(mut p, ctx)
+            ax_eat(mut p, "]")
+            cur = jv_text(jv_get(jv_of(cur), k))
+            continue
+        }
+        return cur
+    }
 }
 
 priv fn ax_primary(mut p: AxP, ctx: AxCtx) -> str {
@@ -149,6 +214,7 @@ priv fn ax_primary(mut p: AxP, ctx: AxCtx) -> str {
     p.i = p.i + 1u64
     if t.kind == 2u8 || t.kind == 3u8 { return t.text.clone() }
     if t.kind != 1u8 { return "" }
+    if jv_is_num(t.text) { return t.text.clone() }
     if t.text == "true" || t.text == "false" { return t.text.clone() }
     if t.text == "null" { return "" }
     if ax_eat(mut p, "(") {
@@ -157,7 +223,7 @@ priv fn ax_primary(mut p: AxP, ctx: AxCtx) -> str {
             args.push(ax_or(mut p, ctx))
             ax_eat(mut p, ",")
         }
-        return ax_call(t.text, args, ctx)
+        return ax_postfix(mut p, ax_call(t.text, args, ctx), ctx)
     }
     // `a.b['c']` / `a.b[0]` read the same variable as `a.b.c` / `a.b.0`.
     let path = t.text.clone()
@@ -166,7 +232,7 @@ priv fn ax_primary(mut p: AxP, ctx: AxCtx) -> str {
         ax_eat(mut p, "]")
         path = "$path.$k"
     }
-    ctx.vars.get_cloned(path) ?? ""
+    ax_lookup(ctx.vars, path)
 }
 
 priv fn ax_unary(mut p: AxP, ctx: AxCtx) -> str {
@@ -213,7 +279,8 @@ pub fn ax_eval(src: str, ctx: AxCtx) -> str {
 pub fn ax_interp(s: str, ctx: AxCtx) -> str {
     let b: [u8] = s
     if !std.text.contains(s, "$${{") { return s.clone() }
-    let out = std.text.Builder.new()
+    // Bytes, not Builder: literal text may hold any UTF-8 byte (Builder.push_byte is ASCII-only).
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16u64)
     let i = 0u64
     while i < b.len() {
         if i + 2u64 < b.len() && b[i] == 36u8 && b[i + 1u64] == 123u8 && b[i + 2u64] == 123u8 {
@@ -228,7 +295,7 @@ pub fn ax_interp(s: str, ctx: AxCtx) -> str {
         out.push_byte(b[i])
         i = i + 1u64
     }
-    out.finish()
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn ax_unwrap(src: str) -> str {

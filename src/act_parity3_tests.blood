@@ -1,0 +1,224 @@
+namespace clot
+
+// v0.8 local-CI parity, part 3: cron schedules, workflow_run chains, CI workflow failures, and
+// non-ASCII text in expressions.
+
+// 2026-12-27 00:00 UTC (a Sunday), in minutes since the epoch.
+priv fn sun0() -> u64 { 29972160u64 }
+
+test "cron: lists, ranges, steps, names, 7 as Sunday, and invalid fields" {
+    let a = cron_parse("1-30/10,59 */6 * JAN-MAR mon-fri") ?? Cron {}
+    assert a.min == ((1u64 << 1u64) | (1u64 << 11u64) | (1u64 << 21u64) | (1u64 << 59u64))
+    assert a.hour == (1u64 | (1u64 << 6u64) | (1u64 << 12u64) | (1u64 << 18u64))
+    assert a.mon == (14u64) && a.dow == 62u64 && a.dom_star && !a.dow_star
+    assert (cron_parse("5/20 * * * *") ?? Cron {}).min == ((1u64 << 5u64) | (1u64 << 25u64) | (1u64 << 45u64))
+    assert cron_parse("0 0 * * 7") == cron_parse("0 0 * * SUN") && cron_parse("0 0 * * 0") == cron_parse("0 0 * * sun")
+    assert cron_parse("  0\t0 * *  *  ") is .Some(_)
+    for bad in ["60 * * * *", "* * *", "* * * * * *", "*/0 * * * *", "5-1 * * * *", "* * * * FOO", "x * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "1,,2 * * * *", ""] {
+        assert cron_parse(bad) is .None
+    }
+}
+
+test "cron: next fire times, the day-of-month or day-of-week rule, and dates that never come" {
+    let every15 = cron_parse("*/15 * * * *") ?? Cron {}
+    assert cron_next(every15, sun0()) == .Some(sun0() + 15u64) && cron_next(every15, sun0() - 1u64) == .Some(sun0())
+    let weekdays = cron_parse("0 9 * * MON-FRI") ?? Cron {}
+    assert cron_next(weekdays, sun0()) == .Some(29974140u64)
+    // Thursday 2026-12-31 10:00 -> Friday 2027-01-01 09:00, across the year end.
+    assert cron_next(weekdays, 29977920u64 + 600u64) == .Some(29979360u64 + 540u64)
+    // Both day fields restricted: the 1st of the month OR any Monday.
+    let either = cron_parse("0 0 1 * MON") ?? Cron {}
+    assert cron_next(either, sun0()) == .Some(29973600u64)
+    assert cron_next(either, 29973600u64) == .Some(29979360u64)
+    assert cron_next(cron_parse("0 0 30 2 *") ?? Cron {}, sun0()) is .None
+    assert cron_next(cron_parse("0 12 29 2 *") ?? Cron {}, sun0()) is .Some(_)
+    assert fmt_utc_min(29974140u64) == "2026-12-28 09:00 UTC" && fmt_utc_min(0u64) == "1970-01-01 00:00 UTC"
+}
+
+test "schedule ticks: the first tick and a clock step back fire nothing; catch-up stops at 60 minutes" {
+    assert act_tick_window(.None, 100u64) is .None
+    assert act_tick_window(.Some(100u64), 100u64) is .None && act_tick_window(.Some(150u64), 100u64) is .None
+    assert act_tick_window(.Some(90u64), 100u64) == .Some((90u64, 100u64))
+    assert act_tick_window(.Some(0u64), 1000u64) == .Some((940u64, 1000u64))
+    let ss = [ActSchedule { workflow: "a", cron: "*/15 * * * *", valid: true }, ActSchedule { workflow: "b", cron: "0 9 * * *", valid: true }, ActSchedule { workflow: "c", cron: "bad" }]
+    let due = act_due(ss, sun0(), sun0() + 15u64)
+    assert due.len() == 1u64 && due[0].workflow == "a"
+    assert act_due(ss, sun0() + 1u64, sun0() + 14u64).len() == 0u64
+    assert act_due(ss, sun0(), sun0() + 600u64).len() == 2u64
+}
+
+test "act schedule: lists each cron with its next time; the watcher tick fires due ones with github.event.schedule" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-cron-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = parity_repo(tmp, [
+            (".github/workflows/nightly.yml", "on:\n  schedule:\n    - cron: '*/15 * * * *'\n    - cron: 'nope'\njobs:\n  n:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"$${{ github.event_name }} $${{ github.event.schedule }}\" >> fired.txt\n"),
+            (".github/workflows/push.yml", "on: push\njobs:\n  p:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo push >> fired.txt\n")
+        ])
+        let ss = act_schedules(dir, sun0())
+        assert ss.len() == 2u64 && ss[0].valid && ss[0].next_min == sun0() + 15u64 && !ss[1].valid
+        let text = format_act_schedules(ss)
+        assert std.text.contains(text, "nightly.yml  '*/15 * * * *'  next 2026-12-27 00:15 UTC") && std.text.contains(text, "invalid cron")
+        assert format_act_schedules([]) == "act schedule: no workflow has on.schedule\n"
+        let state = std.path.join(dir, ".git/clot")
+        assert act_schedule_tick(dir, state, "main", sun0()).len() == 0u64
+        let lines = act_schedule_tick(dir, state, "main", sun0() + 20u64)
+        assert lines.len() == 1u64 && std.text.contains(lines[0], "nightly.yml '*/15 * * * *': ok")
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "fired.txt"))) == "schedule */15 * * * *"
+        assert act_schedule_tick(dir, state, "main", sun0() + 21u64).len() == 0u64
+    }
+}
+
+test "workflow_run: a finished workflow triggers followers by name with its conclusion, types and branches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-wfrun-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = parity_repo(tmp, [
+            (".github/workflows/ci.yml", "name: CI\non: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: test -f ok.flag\n"),
+            (".github/workflows/follow.yml", "name: Follow\non:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]\njobs:\n  f:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"$${{ github.event_name }} $${{ github.event.action }} $${{ github.event.workflow_run.conclusion }} $${{ github.event.workflow_run.name }}\" >> chain.txt\n"),
+            (".github/workflows/third.yml", "on:\n  workflow_run:\n    workflows: [Follow]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo third >> chain.txt\n"),
+            (".github/workflows/other.yml", "on:\n  workflow_run:\n    workflows: [CI]\n    branches: [release/**]\njobs:\n  o:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo other >> chain.txt\n")
+        ])
+        let opts = ActOptions { width: 2u64, git_ref: "refs/heads/main" }
+        let rep = run_act(dir, opts)
+        assert !rep.ok && rep.jobs.len() == 1u64
+        assert act_wf_conclusions(rep) == [".github/workflows/ci.yml=failure"]
+        let chained = act_chain(dir, opts, rep)
+        assert chained.len() == 2u64 && chained[0].ok && chained[1].ok
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "chain.txt"))) == "workflow_run completed failure CI\nthird"
+        assert act_run_targets(dir, ".github/workflows/ci.yml", "CI", "release/1").len() == 2u64
+        assert ci_act_failures(dir, "main") == ["act:.github/workflows/ci.yml/a"]
+        assert !ci_workflows_on(dir)
+        let _w = try { std.sys.write_text(std.path.join(dir, "ok.flag"), "")?; true } catch { std.sys.IoError { .. } => false }
+        assert ci_act_failures(dir, "main").len() == 0u64
+    }
+}
+
+test "act: non-ASCII text in names, strings and run lines passes through expressions intact" {
+    let ctx = AxCtx { vars: Map.new() }
+    ctx.vars.insert("github.ref_name", "main")
+    assert ax_interp("café $${{ github.ref_name }} ñ", ctx) == "café main ñ"
+    assert ax_interp("naïve $${{ 'ünï' }} ok — ✓", ctx) == "naïve ünï ok — ✓"
+    assert ax_cond("'ü' == 'ü'", ctx) && ax_eval("format('{0}→{1}', 'α', 'β')", ctx) == "α→β"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-u8-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = parity_repo(tmp, [(".github/workflows/ü.yml", "name: café\non: push\njobs:\n  é:\n    name: café $${{ github.ref_name }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"naïve $${{ 'ünï' }} ok\" > u.txt\n")])
+        let rep = run_act(dir, ActOptions { git_ref: "refs/heads/main" })
+        assert rep.ok && rep.jobs.len() == 1u64 && rep.jobs[0].label == "é" && std.text.contains(format_act_text(rep), "é")
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "u.txt"))) == "naïve ünï ok"
+    }
+}
+
+test "container jobs: steps exec in the job container with its env; services share its network; Docker actions run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-box-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = parity_repo(tmp, [
+            ("fake-engine", "#!/bin/sh\necho \"$$*\" >> \"$$CALLS\"\ncase \"$$1\" in\n  run) if [ \"$$2\" = --rm ]; then shift 2; while [ $$# -gt 0 ]; do case \"$$1\" in -v|--network|--entrypoint) shift 2;; -w) cd \"$$2\"; shift 2;; -e) export \"$$2\"; shift 2;; *) break;; esac; done; img=\"$$1\"; shift; echo \"image=$$img args=$$* in=$$INPUT_WHO\" >> docker.txt; exit 0; fi; echo cid-9;;\n  exec) shift; while [ $$# -gt 0 ]; do case \"$$1\" in -w) cd \"$$2\"; shift 2;; -e) export \"$$2\"; shift 2;; *) break;; esac; done; shift; exec \"$$@\";;\n  port) echo 0.0.0.0:5;;\n  inspect) echo healthy;;\nesac\nexit 0\n"),
+            (".github/actions/d/action.yml", "name: d\ninputs:\n  who:\n    default: amy\nruns:\n  using: docker\n  image: Dockerfile\n  args: ['$${{ inputs.who }} x']\n"),
+            (".github/actions/d/Dockerfile", "FROM alpine:3\n")
+        ])
+        assert sh_ok(dir, "chmod +x fake-engine")
+        let calls = std.path.join(dir, "calls.log")
+        let wf = "jobs:\n  c:\n    runs-on: ubuntu-latest\n    container:\n      image: alpine:3\n      env:\n        IN_BOX: yes\n    services:\n      db:\n        image: postgres:16\n    env:\n      FOO: bar\n    steps:\n      - run: echo \"$$FOO $$GITHUB_JOB $$IN_BOX\" > box.txt\n      - uses: docker://alpine:3\n        with:\n          args: echo hi\n          who: bob\n      - uses: ./.github/actions/d\n"
+        let job = wf_jobs("w.yml", wf)[0]
+        assert job.cont_svc.len() == 1u64 && job.cont_svc[0].image == "alpine:3" && (kv_get(job.cont_svc[0].env, "IN_BOX") ?? "") == "yes"
+        let host = ActHost { root: dir.clone(), state_dir: std.path.join(dir, ".state"), env: ["PATH=/usr/bin:/bin", "CLOT_CONTAINER_ENGINE=${std.path.join(dir, "fake-engine")}", "CALLS=$calls", "IN_BOX=yes"], run_id: "8" }
+        let res = act_run_job(host, job, [])
+        assert res.status == "ok"
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "box.txt"))) == "bar c yes"
+        let log = read_text_or_empty(calls)
+        assert std.text.contains(log, "network create clot-act-8-") && std.text.contains(log, "network rm clot-act-8-")
+        assert std.text.contains(log, "run -d --name clot-act-8-") && std.text.contains(log, "-job --network clot-act-8-")
+        assert std.text.contains(log, "--entrypoint tail alpine:3 -f /dev/null") && std.text.contains(log, "-e IN_BOX=yes")
+        assert std.text.contains(log, "--network-alias db") && std.text.contains(log, "exec -w $dir -e ")
+        assert std.text.contains(log, "-e FOO=bar") && !std.text.contains(log, "-e PATH=")
+        assert std.text.contains(log, "build -q -t clot-act-") && std.text.contains(log, "rm -f clot-act-8-")
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "docker.txt"))) == "image=alpine:3 args=echo hi in=bob\nimage=${docker_tag("./.github/actions/d")} args=amy x in=amy"
+        assert any_note(res.notes, "container alpine:3 via fake-engine")
+        let bare = host.clone()
+        bare.services = false
+        let r2 = act_run_job(bare, job, [])
+        assert any_note(r2.notes, "not in container alpine:3 (--no-services)") && svc_engine(["PATH=/nonexistent"]) == ""
+        assert r2.steps.len() == 3u64 && r2.steps[1].status == "skipped" && std.text.contains(r2.steps[1].detail, "needs Docker")
+        assert box_env(["A=1", "B=2"], ["A=1", "B=3", "C=4", "PATH=/x"]) == ["B=3", "C=4"]
+        assert box_shell_cmd("", "/t/s.sh") == "if command -v bash >/dev/null 2>&1; then exec bash --noprofile --norc -eo pipefail '/t/s.sh'; else exec sh -e '/t/s.sh'; fi"
+        assert box_exec_cmd("e", "n", "/w", ["K=v"], ["/a"], "x") == "'e' exec -w '/w' -e 'K=v' 'n' sh -c 'PATH='\\''/a'\\'':\"$$PATH\"; export PATH; x'"
+    }
+}
+
+priv fn any_note(notes: [str], part: str) -> bool {
+    for n in notes { if std.text.contains(n, part) { return true } }
+    false
+}
+
+test "remote runners: runs-on labels pick a runner, the tree copies without .git, and a ticket runs there" {
+    let rs = [ActRunnerCfg { labels: ["macOS", "arm64"], exec: "ssh mac" }, ActRunnerCfg { labels: ["gpu"], exec: "" }, ActRunnerCfg { labels: ["linux", "gpu"], exec: "ssh box" }]
+    assert (act_runner_for(rs, "self-hosted,macos") ?? ActRunnerCfg {}).exec == "ssh mac"
+    assert (act_runner_for(rs, "gpu") ?? ActRunnerCfg {}).exec == "ssh box"
+    assert act_runner_for(rs, "ubuntu-latest") is .None && act_runner_for(rs, "macos,gpu") is .None && act_runner_for(rs, "") is .None
+    let res = ActJobResult { workflow: "w", label: "t", status: "fail", reason: "x", outputs: ["o=1"] }
+    let text = remote_job_output("9", res, "line 1\nline 2", "## sum")
+    let got = parse_remote_output("9", "noise before\n$text")
+    assert got is .Some(_)
+    let (r2, log, sum) = got ?? (ActJobResult {}, "", "")
+    assert r2 == res && log == "line 1\nline 2" && sum == "## sum"
+    assert parse_remote_output("8", text) is .None && parse_remote_output("9", "::clot-remote-result-9::{bad") is .None
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-remote-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = parity_repo(tmp, [
+            (".gitignore", "*.log\n"), ("src/a.txt", "a\n"), ("gone.txt", "g\n"), ("skip.log", "x\n"),
+            (".github/workflows/m.yml", "on: push\njobs:\n  mac:\n    runs-on: [self-hosted, macos]\n    outputs:\n      where: $${{ steps.w.outputs.where }}\n    steps:\n      - id: w\n        run: |\n          echo \"where=$$PWD\" >> \"$$GITHUB_OUTPUT\"\n          echo \"### remote $${{ secrets.TOKEN }}\" >> \"$$GITHUB_STEP_SUMMARY\"\n          cat src/a.txt new.txt\n")
+        ])
+        assert sh_ok(dir, "git add -A && git commit -qm init && rm gone.txt && echo n > new.txt")
+        let rdir = std.path.join(std.test.TempDir.path(tmp), "runner/run-1")
+        assert sh_ok(dir, runner_sync_cmd("sh -c", rdir))
+        assert read_text_or_empty(std.path.join(rdir, "src/a.txt")) == "a\n" && read_text_or_empty(std.path.join(rdir, "new.txt")) == "n\n"
+        assert !(std.sys.Fs.exists(std.path.join(rdir, ".git")) ?? true) && !(std.sys.Fs.exists(std.path.join(rdir, "skip.log")) ?? true) && !(std.sys.Fs.exists(std.path.join(rdir, "gone.txt")) ?? true)
+        let job = wf_jobs(".github/workflows/m.yml", read_text_or_empty(std.path.join(dir, ".github/workflows/m.yml")))[0]
+        let rn = ActRunnerCfg { labels: ["macos"], exec: "sh -c", dir: std.path.join(std.test.TempDir.path(tmp), "runner") }
+        let host = ActHost { root: dir.clone(), state_dir: std.path.join(dir, ".state"), env: ["PATH=/usr/bin:/bin"], run_id: "5", secrets: ["TOKEN=t0k", "OTHER=nope"], secrets_env: true, runners: [rn.clone()] }
+        let tk = act_ticket(host, job, ["prev=success"], rn, rdir, "g1", "")
+        assert tk.host.secrets == ["TOKEN=t0k"] && tk.host.env.len() == 0u64 && tk.host.runners.len() == 0u64 && list_has(tk.host.held_groups, "g1")
+        assert tk.host.root == rdir && std.text.ends_with(tk.host.state_dir, "runner/state")
+        let out = run_remote_ticket(std.json.encode(tk)) ?? ""
+        let back = parse_remote_output("5", out)
+        assert back is .Some(_)
+        let (rr, rlog, rsum) = back ?? (ActJobResult {}, "", "")
+        assert rr.status == "ok" && rr.outputs == ["where=$rdir"] && std.text.contains(rlog, "a\nn") && std.text.contains(rsum, "### remote ***")
+        assert run_remote_ticket("{nope") is .None
+        assert runner_run_cmd(rn, "/r/x", "/t/k.json") == "sh -c 'cd '\\''/r/x'\\'' && clot act remote-job' < '/t/k.json'"
+    }
+}
+
+test "act: run-name, environment and continue-on-error take expressions; vars reach every context" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-rn-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = parity_repo(tmp, [(".github/workflows/r.yml", "name: Rel\nrun-name: Deploy $${{ vars.ENV }} by $${{ github.actor }}\non: push\njobs:\n  d:\n    runs-on: ubuntu-latest\n    environment: $${{ vars.ENV }}-eu\n    continue-on-error: $${{ matrix.exp }}\n    strategy:\n      matrix:\n        exp: [true, false]\n    steps:\n      - run: test \"$${{ matrix.exp }}\" = false\n      - run: echo \"$${{ vars.ENV }} $$E\" > v-$${{ matrix.exp }}.txt\n        env:\n          E: $${{ vars.ENV }}\n")])
+        let rep = run_act(dir, ActOptions { width: 1u64, vars: ["ENV=prod"] })
+        assert rep.ok && rep.jobs.len() == 2u64
+        assert rep.run_names == [".github/workflows/r.yml=Deploy prod by t"]
+        assert rep.jobs[0].environment == "prod-eu" && rep.jobs[1].environment == "prod-eu"
+        assert label_status(rep, "d (true)").starts_with("ok") && label_status(rep, "d (false)").starts_with("ok")
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "v-false.txt"))) == "prod prod"
+        assert !(std.sys.Fs.exists(std.path.join(dir, "v-true.txt")) ?? true)
+        assert std.text.contains(format_act_text(rep), "Deploy prod by t")
+    }
+}
+
+test "composite actions: inner steps and inputs stay inside; outputs and the caller's steps survive" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-comp-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = parity_repo(tmp, [
+            (".github/actions/c/action.yml", "name: c\ninputs:\n  x:\n    default: d\noutputs:\n  got:\n    value: $${{ steps.a.outputs.v }}\nruns:\n  using: composite\n  steps:\n    - id: a\n      shell: bash\n      run: echo \"v=in-$${{ inputs.x }}-[$${{ steps.a.outputs.v }}]\" >> \"$$GITHUB_OUTPUT\"\n"),
+            (".github/workflows/c.yml", "on: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - id: a\n        run: echo \"v=outer\" >> \"$$GITHUB_OUTPUT\"\n      - id: c\n        uses: ./.github/actions/c\n        with:\n          x: $${{ steps.a.outputs.v }}\n      - run: echo \"$${{ steps.a.outputs.v }} $${{ steps.c.outputs.got }} [$${{ inputs.x }}]\" > c.txt\n")
+        ])
+        let rep = run_act(dir, ActOptions { width: 1u64 })
+        assert rep.ok
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "c.txt"))) == "outer in-outer-[] []"
+    }
+}

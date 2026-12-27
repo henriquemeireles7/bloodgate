@@ -28,6 +28,11 @@ pub struct ActJobResult {
     pub log: str = ""
     pub tail: str = ""
     pub notes: Vec<str> = []
+    pub outputs: Vec<str> = []
+    pub annotations: Vec<ActAnnotation> = []
+    pub environment: str = ""
+    // The job's $GITHUB_STEP_SUMMARY text, saved as a file; empty when no step wrote one.
+    pub summary: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -39,6 +44,8 @@ pub struct ActReport {
     pub ledger: str = ""
     pub run_id: str = ""
     pub reran_from: str = ""
+    // run-name per workflow, as "file=name".
+    pub run_names: Vec<str> = []
 }
 
 pub struct ActOptions {
@@ -56,10 +63,15 @@ pub struct ActOptions {
     pub event_vars: Vec<str> = []
     pub secrets: Vec<str> = []
     pub secret_file: bool = false
+    // --ref (refs/heads/x or refs/tags/v1; default: the current branch) and --base for pull requests.
+    pub git_ref: str = ""
+    pub base: str = ""
+    // --var / --var-file: the vars.* context.
+    pub vars: Vec<str> = []
 }
 
 // Facts about the repo and machine shared by every job of one run.
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct ActHost {
     pub root: str = ""
     pub state_dir: str = ""
@@ -77,6 +89,16 @@ pub struct ActHost {
     pub event_path: str = ""
     pub event_vars: Vec<str> = []
     pub secrets: Vec<str> = []
+    // True when secrets come from the environment (no --secret-file): only names a job uses count.
+    pub secrets_env: bool = false
+    pub git_ref: str = ""
+    pub base: str = ""
+    pub vars: Vec<str> = []
+    // Workflow-level concurrency groups this run holds, and "workflow\tgroup\ttoken" per group.
+    pub held_groups: Vec<str> = []
+    pub wf_groups: Vec<str> = []
+    // act_runners from clot.json: jobs whose runs-on labels match run there (act_remote.blood).
+    pub runners: Vec<ActRunnerCfg> = []
 }
 
 // One job's mutable state while its steps run.
@@ -95,6 +117,19 @@ pub struct ActRun {
     pub inputs: Vec<str> = []
     pub masks: Vec<str> = []
     pub event_file: str = ""
+    pub annotations: Vec<ActAnnotation> = []
+    // Values saved with $GITHUB_STATE or ::save-state, read by post steps as STATE_<name>.
+    pub state: Vec<str> = []
+    // Post steps of local node actions, run in reverse order when the job ends.
+    pub posts: Vec<ActStep> = []
+    pub summary: Vec<str> = []
+    // The job-level concurrency group it holds and its token there.
+    pub group: str = ""
+    pub token: str = ""
+    // The running job container, its engine and network (act_container.blood); "" when none.
+    pub cont: str = ""
+    pub engine: str = ""
+    pub network: str = ""
 }
 
 pub fn runner_os() -> str { if std.os.macos() { "macOS" } else if std.os.windows() { "Windows" } else { "Linux" } }
@@ -144,19 +179,33 @@ priv fn env_merge(base: [str], extra: [str]) -> Vec<str> {
 
 priv fn ctx_set(mut r: ActRun, key: str, val: str) { r.ctx.vars.insert(key.clone(), val.clone()) }
 
-priv fn act_init_ctx(mut r: ActRun, needs_results: [str]) {
-    let h = r.host
+// github.* and runner.* for job j, as key=value pairs.
+pub fn act_github_pairs(h: ActHost, j: ActJob, work: str, tmp: str) -> Vec<str> {
     let owner = first_or(std.text.split(h.repository, "/"), "")
-    let pairs: Vec<str> = [
-        "github.sha=${h.sha}", "github.ref=refs/heads/${h.branch}", "github.ref_name=${h.branch}",
-        "github.event_name=${h.event}", "github.workspace=${r.work}", "github.repository=${h.repository}",
+    let pr = h.event == "pull_request" || h.event == "pull_request_target"
+    [
+        "github.sha=${h.sha}", "github.ref=${h.git_ref}", "github.ref_name=${ref_short(h.git_ref)}",
+        "github.ref_type=${if h.git_ref.starts_with("refs/tags/") { "tag" } else { "branch" }}",
+        "github.head_ref=${if pr { h.branch.clone() } else { "" }}", "github.base_ref=${if pr { h.base.clone() } else { "" }}",
+        "github.workflow=${j.wf_name}", "github.run_attempt=1", "github.server_url=https://github.com",
+        "github.event_name=${h.event}", "github.workspace=$work", "github.repository=${h.repository}",
         "github.repository_owner=$owner", "github.actor=${h.actor}", "github.run_id=${h.run_id}",
-        "github.run_number=1", "github.job=${r.job.key}", "runner.os=${runner_os()}", "runner.temp=${r.tmp}",
+        "github.run_number=1", "github.job=${j.key}", "runner.os=${runner_os()}", "runner.temp=$tmp",
         "runner.arch=${if std.os.macos() { "ARM64" } else { "X64" }}", "env.ACT=true"
     ]
-    for p in pairs { ctx_set(mut r, kv_key(p), kv_val(p)) }
+}
+
+priv fn act_init_ctx(mut r: ActRun, needs_results: [str]) {
+    let h = r.host
+    for p in act_github_pairs(h, r.job, r.work, r.tmp) { ctx_set(mut r, kv_key(p), kv_val(p)) }
     for p in r.job.matrix { ctx_set(mut r, "matrix.${kv_key(p)}", kv_val(p)) }
-    for p in needs_results { ctx_set(mut r, "needs.${kv_key(p)}.result", kv_val(p)) }
+    for p in h.vars { ctx_set(mut r, "vars.${kv_key(p)}", kv_val(p)) }
+    act_needs_vars(mut r.ctx.vars, needs_results)
+    let sp: Vec<str> = [
+        "strategy.job-index=${r.job.job_index}", "strategy.job-total=${r.job.job_total}",
+        "strategy.fail-fast=${r.job.fail_fast}", "strategy.max-parallel=${if r.job.max_parallel == 0u64 { r.job.job_total } else { r.job.max_parallel }}"
+    ]
+    for p in sp { ctx_set(mut r, kv_key(p), kv_val(p)) }
     act_ctx_inputs(mut r)
     for p in r.job.env {
         let v = ax_interp(kv_val(p), r.ctx)
@@ -165,19 +214,21 @@ priv fn act_init_ctx(mut r: ActRun, needs_results: [str]) {
     }
 }
 
-priv fn act_files(r: ActRun) -> (str, str, str, str) {
+priv fn act_files(r: ActRun) -> (str, str, str, str, str) {
     let base = std.path.join(r.tmp, "s${r.n}")
-    ("$base.env", "$base.out", "$base.path", "$base.summary")
+    ("$base.env", "$base.out", "$base.path", "$base.summary", "$base.state")
 }
 
 pub fn act_step_env(mut r: ActRun, step_env: [str], extra: [str]) -> Vec<str> {
-    let (envf, outf, pathf, sumf) = act_files(r)
+    let (envf, outf, pathf, sumf, statef) = act_files(r)
     let e: Vec<str> = [
         "CI=true", "GITHUB_ACTIONS=true", "ACT=true", "CLOT_ACT=1", "BLOODGATE_ACT=1", "GITHUB_WORKSPACE=${r.work}",
-        "GITHUB_SHA=${r.host.sha}", "GITHUB_REF=refs/heads/${r.host.branch}", "GITHUB_REF_NAME=${r.host.branch}",
+        "GITHUB_SHA=${r.host.sha}", "GITHUB_REF=${r.host.git_ref}", "GITHUB_REF_NAME=${ref_short(r.host.git_ref)}",
+        "GITHUB_REF_TYPE=${if r.host.git_ref.starts_with("refs/tags/") { "tag" } else { "branch" }}", "GITHUB_WORKFLOW=${r.job.wf_name}",
+        "GITHUB_HEAD_REF=${if r.host.event.starts_with("pull_request") { r.host.branch.clone() } else { "" }}", "GITHUB_BASE_REF=${if r.host.event.starts_with("pull_request") { r.host.base.clone() } else { "" }}",
         "GITHUB_EVENT_NAME=${r.host.event}", "GITHUB_REPOSITORY=${r.host.repository}", "GITHUB_ACTOR=${r.host.actor}",
         "GITHUB_RUN_ID=${r.host.run_id}", "GITHUB_JOB=${r.job.key}", "RUNNER_OS=${runner_os()}", "RUNNER_TEMP=${r.tmp}",
-        "GITHUB_ENV=$envf", "GITHUB_OUTPUT=$outf", "GITHUB_PATH=$pathf", "GITHUB_STEP_SUMMARY=$sumf",
+        "GITHUB_ENV=$envf", "GITHUB_OUTPUT=$outf", "GITHUB_PATH=$pathf", "GITHUB_STEP_SUMMARY=$sumf", "GITHUB_STATE=$statef",
         "GITHUB_EVENT_PATH=${r.event_file}"
     ]
     for p in r.env { e.push(p.clone()) }
@@ -196,7 +247,10 @@ pub fn act_step_env(mut r: ActRun, step_env: [str], extra: [str]) -> Vec<str> {
 
 // Reads what the step wrote to $GITHUB_ENV, $GITHUB_OUTPUT and $GITHUB_PATH.
 priv fn act_collect(mut r: ActRun, step_id: str) needs { std.sys.Fs } {
-    let (envf, outf, pathf, _s) = act_files(r)
+    let (envf, outf, pathf, sumf, statef) = act_files(r)
+    for p in parse_env_file(read_text_or_empty(statef)) { kv_set(mut r.state, kv_key(p), kv_val(p)) }
+    let sum = read_text_or_empty(sumf)
+    if !sum.is_empty() { r.summary.push(act_mask(r.masks, sum)) }
     for p in parse_env_file(read_text_or_empty(envf)) {
         kv_set(mut r.env, kv_key(p), kv_val(p))
         ctx_set(mut r, "env.${kv_key(p)}", kv_val(p))
@@ -244,9 +298,10 @@ priv fn act_run_script(mut r: ActRun, st: ActStep, name: str) -> ActStepResult n
     let _w = try { std.sys.write_text(file, "$body\n")?; true } catch { std.sys.IoError { .. } => false }
     let shell = if st.shell.is_empty() { r.job.shell.clone() } else { st.shell.clone() }
     let env = act_step_env(mut r, st.env, [])
-    let res = px_run_in(PxJob { id: name.clone(), cwd: act_cwd(r, st.wd), script: act_shell_cmd(shell, file), env: .Some(env), timeout_ms: act_timeout_ms(r, st) }, .None)
-    act_add_masks(mut r.masks, res.out)
-    r.log.push(act_mask(r.masks, "== $name ==\n${res.out}${res.err}"))
+    let cwd = act_cwd(r, st.wd)
+    let cmd = if r.cont.is_empty() { act_shell_cmd(shell, file) } else { act_boxed(r, cwd, env, box_shell_cmd(shell, file)) }
+    let res = px_run_in(PxJob { id: name.clone(), cwd, script: cmd, env: .Some(env), timeout_ms: act_timeout_ms(r, st) }, .None)
+    let _o = act_take_output(mut r, st.id, name, res.out, res.err)
     if r.masks.len() > 0u64 { let _rm = try { std.sys.Fs.remove(file)?; true } catch { std.sys.IoError { .. } => false } }
     let detail = if res.timed_out { "timed out" } else if res.ok { "" } else { "exit ${res.code}" }
     ActStepResult { name: name.clone(), status: if res.ok { "ok" } else { "fail" }, detail, ms: res.ms, code: res.code }
@@ -254,26 +309,31 @@ priv fn act_run_script(mut r: ActRun, st: ActStep, name: str) -> ActStepResult n
 
 // Runs one step (or a composite action's steps) and appends results; returns false when it failed.
 pub fn act_step(mut r: ActRun, st: ActStep, prefix: str, mut out: Vec<ActStepResult>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    act_hash_pre(mut r, st)
     let name = act_mask(r.masks, "$prefix${ax_interp(act_step_name(st), r.ctx)}")
     r.n = r.n + 1u64
     if !ax_cond(st.if_expr, r.ctx) {
-        let why = if st.if_expr.is_empty() { "an earlier step failed" } else { "if: ${st.if_expr}" }
+        let why = if r.ctx.status == "cancelled" && st.if_expr.is_empty() { "the job was cancelled" } else if st.if_expr.is_empty() { "an earlier step failed" } else { "if: ${st.if_expr}" }
         out.push(ActStepResult { name: name.clone(), status: "skipped", detail: why })
         return true
     }
     let res = if st.uses.is_empty() { act_run_script(mut r, st, name) } else { act_uses(mut r, st, name, mut out) }
     act_collect(mut r, st.id)
     let failed = res.status == "fail"
+    let go_on = act_continue(st.continue_on_error, st.continue_expr, r.ctx)
     if !st.id.is_empty() {
         let outcome = if failed { "failure" } else if res.status == "skipped" { "skipped" } else { "success" }
         ctx_set(mut r, "steps.${st.id}.outcome", outcome)
-        ctx_set(mut r, "steps.${st.id}.conclusion", if failed && st.continue_on_error { "success" } else { outcome })
+        ctx_set(mut r, "steps.${st.id}.conclusion", if failed && go_on { "success" } else { outcome })
     }
     let shown = res.clone()
-    if failed && st.continue_on_error { shown.detail = "${res.detail} (continue-on-error)" }
+    if failed && go_on { shown.detail = "${res.detail} (continue-on-error)" }
     out.push(shown)
-    !failed || st.continue_on_error
+    !failed || go_on
 }
+
+// continue-on-error: true, or an expression such as ${{ matrix.experimental }}.
+pub fn act_continue(flag: bool, expr: str, ctx: AxCtx) -> bool { flag || !expr.is_empty() && ax_interp(expr, ctx) == "true" }
 
 priv fn act_runs_on_skip(runs_on: str) -> str {
     let l = std.text.lower(runs_on)
@@ -284,22 +344,8 @@ priv fn act_runs_on_skip(runs_on: str) -> str {
     ""
 }
 
-priv fn act_job_notes(j: ActJob) -> Vec<str> {
-    let notes: Vec<str> = []
-    if !j.container.is_empty() { notes.push("ran on this machine, not in container ${j.container}") }
-    notes
-}
-
 priv fn act_skip_job(j: ActJob, reason: str) -> ActJobResult {
     ActJobResult { workflow: j.workflow.clone(), job: j.key.clone(), label: j.label.clone(), matrix: j.matrix.clone(), status: "skipped", reason: reason.clone() }
-}
-
-priv fn act_needs_status(j: ActJob, needs_results: [str]) -> str {
-    for n in j.needs {
-        let st = kv_get(needs_results, n) ?? "success"
-        if st != "success" { return "failure" }
-    }
-    "success"
 }
 
 // A reusable-workflow call that could not be expanded: "skip: ..." skips the job, anything else fails it.
@@ -319,16 +365,18 @@ priv fn act_write_event(mut r: ActRun) needs { std.sys.Fs } {
 
 pub fn act_run_job(host: ActHost, j: ActJob, needs_results: [str]) -> ActJobResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
-    let skip = act_runs_on_skip(ax_interp(j.runs_on, AxCtx { vars: matrix_vars(j) }))
-    if !skip.is_empty() && !host.force { return act_skip_job(j, "$skip (use --force to run anyway)") }
+    let runs_on = ax_interp(j.runs_on, AxCtx { vars: matrix_vars(j) })
+    let skip = act_runs_on_skip(runs_on)
+    let runner = act_runner_for(host.runners, runs_on)
+    if !skip.is_empty() && !host.force && runner is .None { return act_skip_job(j, "$skip (use --force to run anyway)") }
+    if ff_tripped(host, j) { return act_cancel_job(j, "a matrix sibling failed (fail-fast)") }
     let slug = act_slug("${(std.path.file_name(j.workflow) ?? "")}-${j.label}")
     let base = std.path.join(std.path.join(host.state_dir, "act"), "jobs")
     let r = ActRun { host: host.clone(), job: j.clone(), work: host.root.clone(), tmp: std.path.join(base, slug), ctx: AxCtx { vars: Map.new() } }
     let _m = try { std.sys.Fs.remove_tree(r.tmp)?; true } catch { std.sys.IoError { .. } => false }
     let _d = try { std.sys.Fs.make_dir_all(r.tmp)?; true } catch { std.sys.IoError { .. } => false }
     if !j.call_error.is_empty() { return act_call_error_job(j) }
-    if host.isolate { r.work = act_isolate(host, slug) }
-    r.ctx.status = act_needs_status(j, needs_results)
+    r.ctx.status = act_needs_status(needs_results)
     act_init_ctx(mut r, needs_results)
     act_write_event(mut r)
     if !ax_cond(j.if_expr, r.ctx) {
@@ -337,14 +385,69 @@ pub fn act_run_job(host: ActHost, j: ActJob, needs_results: [str]) -> ActJobResu
     }
     // A job that runs anyway (`if: failure()` / `always()`) starts its own steps from success.
     r.ctx.status = "success"
-    let res = ActJobResult { workflow: j.workflow.clone(), job: j.key.clone(), label: j.label.clone(), matrix: j.matrix.clone(), notes: act_job_notes(j) }
-    let svc_err = act_services_up(mut r, slug)
+    let group = if j.concurrency.is_empty() { "" } else { ax_interp(j.concurrency, r.ctx) }
+    if group.is_empty() || list_has(host.held_groups, group) { return act_body_on(mut r, runner, slug, t0, needs_results) }
+    let token = "${host.run_id}/${j.label}"
+    match conc_acquire(host.state_dir, group, token, ax_interp(j.cancel_expr, r.ctx) == "true") {
+        .Held(l) => {
+            r.group = group.clone()
+            r.token = token.clone()
+            let res = act_body_on(mut r, runner, slug, t0, needs_results)
+            conc_release(host.state_dir, group, token, move l)
+            res
+        }
+        .Superseded => act_cancel_job(j, "a newer run is waiting in concurrency group '$group'")
+        .Unlocked => act_body_on(mut r, runner, slug, t0, needs_results)
+    }
+}
+
+// The job's steps here, or on the remote runner its runs-on labels picked.
+priv fn act_body_on(mut r: ActRun, runner: Option<ActRunnerCfg>, slug: str, t0: u64, needs: [str]) -> ActJobResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if runner is .Some(rn) {
+        let res = act_remote_job(r, rn, needs, slug, t0)
+        if res.status == "fail" && ff_applies(r.job) { ff_trip(r.host, r.job) }
+        return res
+    }
+    act_job_body(mut r, slug, t0)
+}
+
+priv fn act_cancel_job(j: ActJob, reason: str) -> ActJobResult {
+    let res = act_skip_job(j, reason)
+    res.status = "cancelled"
+    res
+}
+
+// Why this job should stop now: a failed matrix sibling or a cancel from its concurrency group.
+pub fn act_cancel_reason(r: ActRun) -> str needs { std.sys.Fs } {
+    if ff_tripped(r.host, r.job) { return "cancelled: a matrix sibling failed (fail-fast)" }
+    if conc_cancel_asked(r.host.state_dir, r.group, r.token) { return "cancelled by a newer run in concurrency group '${r.group}'" }
+    for e in r.host.wf_groups {
+        let parts = std.text.split(e, "\t")
+        if parts.len() == 3u64 && parts[0] == r.job.workflow && conc_cancel_asked(r.host.state_dir, parts[1], parts[2]) { return "cancelled by a newer run in concurrency group '${parts[1]}'" }
+    }
+    ""
+}
+
+priv fn act_job_body(mut r: ActRun, slug: str, t0: u64) -> ActJobResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let host = r.host
+    let j = r.job
+    if host.isolate {
+        r.work = act_isolate(host, slug)
+        ctx_set(mut r, "github.workspace", r.work)
+    }
+    let res = ActJobResult { workflow: j.workflow.clone(), job: j.key.clone(), label: j.label.clone(), matrix: j.matrix.clone() }
+    let svc_err = act_boxes_up(mut r, slug)
     if !svc_err.is_empty() {
         r.ctx.status = "failure"
         res.reason = svc_err.clone()
         res.tail = px_tail(last_or(r.log, ""), 20u64)
     }
+    res.environment = ax_interp(j.environment, r.ctx)
     for st in (if svc_err.is_empty() { j.steps.clone() } else { [] }) {
+        if r.ctx.status != "cancelled" {
+            let why = act_cancel_reason(r)
+            if !why.is_empty() { r.ctx.status = "cancelled"; res.reason = why }
+        }
         if !act_step(mut r, st, "", mut res.steps) && r.ctx.status == "success" {
             r.ctx.status = "failure"
             let last = res.steps[res.steps.len() - 1u64]
@@ -352,8 +455,16 @@ pub fn act_run_job(host: ActHost, j: ActJob, needs_results: [str]) -> ActJobResu
             res.tail = px_tail(last_or(r.log, ""), 20u64)
         }
     }
-    if r.ctx.status != "success" && !j.continue_on_error { res.status = "fail" }
-    act_services_down(r)
+    act_run_posts(mut r, mut res.steps)
+    if r.ctx.status == "cancelled" { res.status = "cancelled" } else if r.ctx.status != "success" && !act_continue(j.continue_on_error, j.continue_expr, r.ctx) { res.status = "fail" }
+    if res.status == "fail" && ff_applies(j) { ff_trip(host, j) }
+    act_job_outputs(r, mut res)
+    res.annotations = r.annotations.clone()
+    if r.summary.len() > 0u64 {
+        res.summary = std.path.join(r.tmp, "summary.md")
+        let _s = try { std.sys.write_text(res.summary, std.text.join(r.summary.clone(), "\n"))?; true } catch { std.sys.IoError { .. } => false }
+    }
+    act_boxes_down(r)
     for n in r.notes { res.notes.push(n.clone()) }
     res.log = std.path.join(r.tmp, "job.log")
     let _l = try { std.sys.write_text(res.log, std.text.join(r.log.clone(), "\n"))?; true } catch { std.sys.IoError { .. } => false }

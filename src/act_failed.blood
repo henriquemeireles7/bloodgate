@@ -10,6 +10,7 @@ pub struct ActLedgerLine {
     pub workflow: str = ""
     pub job: str = ""
     pub status: str = ""
+    pub outputs: Vec<str> = []
 }
 
 pub fn act_ledger_path(state_dir: str) -> str { std.path.join(std.path.join(state_dir, "act"), "runs.jsonl") }
@@ -63,6 +64,8 @@ priv fn act_needs_rerun(jobs: [ActJob], mask: [bool], j: ActJob) -> bool {
     false
 }
 
-pub fn act_reused_result(j: ActJob, run_id: str) -> ActJobResult {
-    ActJobResult { workflow: j.workflow.clone(), job: j.key.clone(), label: j.label.clone(), matrix: j.matrix.clone(), status: "ok", reason: "passed in run $run_id; reused (--failed)" }
+// A job that passed last run, reused as success with the outputs it gave then.
+pub fn act_reused_result(j: ActJob, run_id: str, prev: [ActLedgerLine]) -> ActJobResult {
+    let outs = if act_line_of(prev, j) is .Some(p) { p.outputs.clone() } else { [] }
+    ActJobResult { workflow: j.workflow.clone(), job: j.key.clone(), label: j.label.clone(), matrix: j.matrix.clone(), status: "ok", reason: "passed in run $run_id; reused (--failed)", outputs: outs }
 }

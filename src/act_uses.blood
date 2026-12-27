@@ -4,9 +4,10 @@ namespace clot
 // - actions/checkout: the work tree is already here.
 // - setup-node/bun/python/go/java/deno/pnpm, rust-toolchain: use the local toolchain, report its
 //   version next to the one the workflow asks for, and fail if the tool is not installed.
-// - actions/cache: files already persist between local runs.
+// - actions/cache: restore and save under --isolate, else files already persist (act_cache.blood).
 // - upload-artifact / download-artifact: copy to and from <state>/act/artifacts/<name>.
-// - `./path` actions: composite actions run their steps; node actions run `node <main>` locally.
+// - `./path` actions: composite actions run their steps; node actions run `node <main>` locally;
+//   Docker actions and `docker://` steps run through docker or podman (act_container.blood).
 // Anything else is skipped with "needs network", never silently passed.
 
 priv fn uses_name(uses: str) -> str {
@@ -81,6 +82,21 @@ priv fn local_action_doc(r: ActRun, uses: str) -> yml.Node needs { std.sys.Fs } 
     yml.parse(src)
 }
 
+// The context entries under these prefixes, as key=value.
+pub fn ctx_scope(c: AxCtx, prefixes: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in c.vars.keys() {
+        for p in prefixes { if k.starts_with(p) { out.push("$k=${c.vars.get_cloned(k) ?? ""}"); break } }
+    }
+    out
+}
+
+pub fn ctx_drop(mut c: AxCtx, prefixes: [str]) {
+    for k in c.vars.keys() {
+        for p in prefixes { if k.starts_with(p) { let _x = c.vars.remove(k); break } }
+    }
+}
+
 priv fn input_env_name(k: str) -> str {
     "INPUT_${std.text.replace(std.text.ascii_upper_str(k), " ", "_")}"
 }
@@ -90,28 +106,92 @@ priv fn act_local_action(mut r: ActRun, st: ActStep, name: str, mut out: Vec<Act
     let using = std.text.lower(doc.get("runs").get("using").str_val())
     if using.is_empty() { return ActStepResult { name: name.clone(), status: "fail", detail: "no action.yml in ${st.uses}" } }
     let with = with_vals(r, st)
+    // A composite action sees only its own steps.* and inputs.*; the caller's come back after it.
+    let outer: Vec<str> = if using == "composite" { ctx_scope(r.ctx, ["steps.", "inputs."]) } else { [] }
+    if using == "composite" { ctx_drop(mut r.ctx, ["steps.", "inputs."]) }
+    let inputs = action_inputs(mut r, doc, with)
+    if using == "composite" { return act_composite(mut r, st, name, doc, outer, mut out) }
+    if using.starts_with("node") { return act_node_action(mut r, st, name, doc.get("runs"), inputs) }
+    if using == "docker" { return act_docker_action(mut r, st, name, doc.get("runs"), inputs) }
+    ActStepResult { name: name.clone(), status: "skipped", detail: "action runs on $using, which clot does not run" }
+}
+
+// Sets inputs.* from with: (or each input's default) and returns them as INPUT_* env lines.
+priv fn action_inputs(mut r: ActRun, doc: yml.Node, with: [str]) -> Vec<str> {
     let inputs: Vec<str> = []
     for e in doc.get("inputs").entries() {
         let v = kv_get(with, e.key) ?? ax_interp(e.val.get("default").str_val(), r.ctx)
         ctx_set(mut r, "inputs.${e.key}", v)
         inputs.push("${input_env_name(e.key)}=$v")
     }
-    if using == "composite" {
-        let ok = true
-        for sub in parse_steps(doc.get("runs").get("steps")) {
-            if !act_step(mut r, sub, "$name > ", mut out) { ok = false }
+    inputs
+}
+
+// Runs a composite action's steps, then restores the caller's steps.* and inputs.* and sets its outputs.
+priv fn act_composite(mut r: ActRun, st: ActStep, name: str, doc: yml.Node, outer: [str], mut out: Vec<ActStepResult>) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ok = true
+    for sub in parse_steps(doc.get("runs").get("steps")) {
+        if !act_step(mut r, sub, "$name > ", mut out) { ok = false }
+    }
+    let outs: Vec<str> = []
+    for e in doc.get("outputs").entries() { outs.push("${e.key}=${ax_interp(e.val.get("value").str_val(), r.ctx)}") }
+    ctx_drop(mut r.ctx, ["steps.", "inputs."])
+    for p in outer { r.ctx.vars.insert(kv_key(p), kv_val(p)) }
+    if !st.id.is_empty() {
+        for p in outs { ctx_set(mut r, "steps.${st.id}.outputs.${kv_key(p)}", kv_val(p)) }
+    }
+    ActStepResult { name: name.clone(), status: if ok { "ok" } else { "fail" }, detail: "composite action" }
+}
+
+// A node action: pre (when pre-if holds), main, and a post step queued for the end of the job.
+priv fn act_node_action(mut r: ActRun, st: ActStep, name: str, runs: yml.Node, inputs: [str]) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pre = runs.get("pre").str_val()
+    if !pre.is_empty() && ax_cond(runs.get("pre-if").str_or("always()"), r.ctx) {
+        let pr = act_node_file(mut r, st, "Pre ${name}", pre, inputs)
+        if pr.status == "fail" { return pr }
+    }
+    let res = act_node_file(mut r, st, name, runs.get("main").str_val(), inputs)
+    let post = runs.get("post").str_val()
+    if !post.is_empty() {
+        r.posts.push(ActStep { id: st.id.clone(), name: "Post ${name}", uses: st.uses.clone(), run: post, if_expr: runs.get("post-if").str_or("always()"), env: [p.clone() for p in inputs] })
+    }
+    res
+}
+
+// A docker action: runs.image (docker:// or a Dockerfile), runs.env, runs.args and runs.entrypoint.
+priv fn act_docker_action(mut r: ActRun, st: ActStep, name: str, runs: yml.Node, inputs: [str]) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let env: Vec<str> = [p.clone() for p in inputs]
+    for p in runs.get("env").entries() { env.push("${p.key}=${ax_interp(p.val.str_val(), r.ctx)}") }
+    let args = std.text.join([sh_quote(ax_interp(a, r.ctx)) for a in runs.get("args").str_list()], " ")
+    act_docker(mut r, st, name, runs.get("image").str_val(), std.path.join(r.work, st.uses), args, runs.get("entrypoint").str_val(), env)
+}
+
+// Runs one file of a local node action (main, pre or post) with its inputs as INPUT_* and state as STATE_*.
+pub fn act_node_file(mut r: ActRun, st: ActStep, name: str, file: str, inputs: [str]) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let script = std.path.join(std.path.join(r.work, st.uses), file)
+    let extra: Vec<str> = [p.clone() for p in inputs]
+    for p in r.state { extra.push("STATE_${kv_key(p)}=${kv_val(p)}") }
+    let env = act_step_env(mut r, st.env, extra)
+    let res = px_run_in(PxJob { id: name.clone(), cwd: r.work.clone(), script: "node ${sh_quote(script)}", env: .Some(env), timeout_ms: 3600000u64 }, .None)
+    let _o = act_take_output(mut r, st.id, name, res.out, res.err)
+    ActStepResult { name: name.clone(), status: if res.ok { "ok" } else { "fail" }, detail: if res.ok { "local node action" } else { "exit ${res.code}" }, ms: res.ms, code: res.code }
+}
+
+// Post steps run last, newest first, each when its post-if holds (default always()).
+pub fn act_run_posts(mut r: ActRun, mut out: Vec<ActStepResult>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let k = r.posts.len()
+    while k > 0u64 {
+        k = k - 1u64
+        let p = r.posts[k].clone()
+        r.n = r.n + 1u64
+        if !ax_cond(p.if_expr, r.ctx) {
+            out.push(ActStepResult { name: p.name.clone(), status: "skipped", detail: "post-if: ${p.if_expr}" })
+            continue
         }
-        return ActStepResult { name: name.clone(), status: if ok { "ok" } else { "fail" }, detail: "composite action" }
+        let res = if p.uses == "actions/cache/save" { act_cache_save(mut r, p.name, kv_get(p.with, "key") ?? "", px_nonempty_lines(kv_get(p.with, "path") ?? "")) } else { act_node_file(mut r, p, p.name, p.run, p.env) }
+        if res.status == "fail" { r.ctx.status = "failure" }
+        out.push(res)
     }
-    if using.starts_with("node") {
-        let main = std.path.join(std.path.join(r.work, st.uses), doc.get("runs").get("main").str_val())
-        let env = act_step_env(mut r, st.env, inputs)
-        let res = px_run_in(PxJob { id: name.clone(), cwd: r.work.clone(), script: "node ${sh_quote(main)}", env: .Some(env), timeout_ms: 3600000u64 }, .None)
-        act_add_masks(mut r.masks, res.out)
-        r.log.push(act_mask(r.masks, "== $name ==\n${res.out}${res.err}"))
-        return ActStepResult { name: name.clone(), status: if res.ok { "ok" } else { "fail" }, detail: if res.ok { "local node action" } else { "exit ${res.code}" }, ms: res.ms, code: res.code }
-    }
-    ActStepResult { name: name.clone(), status: "skipped", detail: "action runs on $using (needs Docker)" }
 }
 
 pub fn act_uses(mut r: ActRun, st: ActStep, name: str, mut out: Vec<ActStepResult>) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -119,17 +199,19 @@ pub fn act_uses(mut r: ActRun, st: ActStep, name: str, mut out: Vec<ActStepResul
     if u.starts_with("./") { return act_local_action(mut r, st, name, mut out) }
     let n = uses_name(u)
     if n == "actions/checkout" { return ActStepResult { name: name.clone(), status: "stand-in", detail: "using the local work tree" } }
-    if n == "actions/cache" || n == "actions/cache/restore" || n == "actions/cache/save" {
-        return ActStepResult { name: name.clone(), status: "stand-in", detail: "files persist between local runs" }
-    }
     let with = with_vals(r, st)
+    if n == "actions/cache" || n == "actions/cache/restore" || n == "actions/cache/save" { return act_cache(mut r, st, n, name, with) }
     if n == "actions/upload-artifact" || n == "actions/download-artifact" {
         return act_artifact(mut r, n == "actions/upload-artifact", with, name)
     }
     let (tool, key) = setup_tool(n)
     if !tool.is_empty() { return act_setup(mut r, tool, kv_get(with, key) ?? "", name) }
-    let why = if u.starts_with("docker://") { "needs Docker" } else { "needs network" }
-    ActStepResult { name: name.clone(), status: "skipped", detail: "$why: uses $u" }
+    if u.starts_with("docker://") {
+        let inputs: Vec<str> = []
+        for p in with { if kv_key(p) != "args" && kv_key(p) != "entrypoint" { inputs.push("${input_env_name(kv_key(p))}=${kv_val(p)}") } }
+        return act_docker(mut r, st, name, u, "", kv_get(with, "args") ?? "", kv_get(with, "entrypoint") ?? "", inputs)
+    }
+    ActStepResult { name: name.clone(), status: "skipped", detail: "needs network: uses $u" }
 }
 
 // A detached worktree at HEAD plus the current uncommitted and untracked files, for `--isolate`.

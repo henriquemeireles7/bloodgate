@@ -364,7 +364,7 @@ test "act inputs, event payloads and masks: defaults, flattening and longest-fir
     assert act_event_json(["env=prod", "note=a \"q\""]) == "{\"inputs\":{\"env\":\"prod\",\"note\":\"a \\\"q\\\"\"}}"
     let masks = act_mask_values(["A=pass-word-1", "B=x", "C=line-one\nline-two"])
     assert masks == ["pass-word-1", "line-one\nline-two", "line-one", "line-two"]
-    act_add_masks(mut masks, "hello\n::add-mask::gen-7781\n  ::add-mask:: \n")
+    for m in act_read_cmds("hello\n::add-mask::gen-7781\n  ::add-mask:: \n", "", false).masks { masks.push(m.clone()) }
     assert masks.len() == 5u64 && masks[4] == "gen-7781"
     assert act_mask(masks, "token pass-word-1 and gen-7781; line-one") == "token *** and ***; ***"
     assert act_mask(["abc", "abcdef"], "abcdef abc") == "*** ***" && act_mask([], "same") == "same"
@@ -401,10 +401,10 @@ test "act runs reusable local workflows in place of the calling job, with inputs
         assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid")
         std.sys.write_text(std.path.join(dir, ".github/workflows/lib.yml"), "on:\n  workflow_call:\n    inputs:\n      target:\n        default: none\n      mode:\n        default: fast\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"build $${{ inputs.target }} $${{ inputs.mode }} [$${{ secrets.TOKEN }}] [$${{ secrets.OTHER }}]\" >> calls.txt\n  test:\n    needs: build\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"test $${{ inputs.target }}\" >> calls.txt\n")?
         std.sys.write_text(std.path.join(dir, ".github/workflows/ci.yml"), "on: push\njobs:\n  pre:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo pre >> calls.txt\n  call:\n    needs: pre\n    strategy:\n      matrix:\n        t: [web]\n    uses: ./.github/workflows/lib.yml\n    with:\n      target: $${{ matrix.t }}-app\n    secrets:\n      TOKEN: $${{ secrets.MAIN_TOKEN }}\n  post:\n    needs: call\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo post >> calls.txt\n  remote:\n    uses: acme/shared/.github/workflows/x.yml@v1\n  missing:\n    uses: ./.github/workflows/nope.yml\n")?
-        let jobs = act_load_jobs(dir, "", "push", "main")
+        let jobs = act_load_jobs_for(dir, "", ActTrigger { event: "push", git_ref: "refs/heads/main" })
         assert [j.key.clone() for j in jobs] == ["pre", "call/build", "call/test", "post", "remote", "missing"]
         assert jobs[1].needs == ["pre"] && jobs[2].needs == ["call/build"] && jobs[3].needs == ["call/build", "call/test"] && jobs[2].label == "call (web) / test"
-        assert act_load_jobs(dir, "", "workflow_call", "").len() == 2u64
+        assert act_load_jobs_for(dir, "", ActTrigger { event: "workflow_call" }).len() == 2u64
         let rep = run_act(dir, ActOptions { width: 2u64, secret_file: true, secrets: ["MAIN_TOKEN=mt-55-local-only", "OTHER=nope-not-passed"] })
         assert !rep.ok
         assert std.text.trim(read_text_or_empty(std.path.join(dir, "calls.txt"))) == "pre\nbuild web-app fast [mt-55-local-only] []\ntest web-app\npost"

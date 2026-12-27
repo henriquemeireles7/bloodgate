@@ -262,7 +262,14 @@ priv fn ext_abs(p: str) -> str needs { std.sys.Env } {
     std.path.join(std.sys.Env.var("PWD") ?? ".", p)
 }
 
-// Loads --eventpath and --secret-file into opts; false (after an error) when one is unusable.
+// --ref as a full ref: main -> refs/heads/main, tags/v1 -> refs/tags/v1, refs/... as given.
+pub fn act_ref_arg(r: str) -> str {
+    if r.is_empty() || r.starts_with("refs/") { return r.clone() }
+    if r.starts_with("tags/") { return "refs/$r" }
+    "refs/heads/$r"
+}
+
+// Loads --eventpath, --var-file and --secret-file into opts; false (after an error) when one is unusable.
 priv fn act_opts_files(a: ExtArgs, mut opts: ActOptions) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let ep = a.get("eventpath")
     if !ep.is_empty() {
@@ -271,6 +278,12 @@ priv fn act_opts_files(a: ExtArgs, mut opts: ActOptions) -> bool needs { std.sys
         if vars is .Some(vs) { opts.event_vars = vs } else {
             emit_cli_error(ext_format(a), "--eventpath '$ep' is not a JSON object", "The event payload must be a JSON object, as GitHub writes to GITHUB_EVENT_PATH.", "Save one with `echo '{\"ref\":\"refs/heads/main\"}' > event.json`.")
             return false
+        }
+    }
+    let vf = a.get("var-file")
+    if !vf.is_empty() {
+        for p in parse_env_file(read_text_or_empty(vf)) {
+            if kv_get(opts.vars, kv_key(p)) is .None { opts.vars.push(p.clone()) }
         }
     }
     let sf = a.get("secret-file")
@@ -287,12 +300,18 @@ priv fn act_opts_files(a: ExtArgs, mut opts: ActOptions) -> bool needs { std.sys
 
 priv fn cmd_act(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     if a.word(0u64, "") == "lint" { return cmd_act_lint(a, root) }
+    if a.word(0u64, "") == "remote-job" { return cmd_act_remote(a) }
+    if a.word(0u64, "") == "schedule" {
+        let ss = act_schedules(root, now_min())
+        ext_emit(a, std.json.encode(ss), format_act_schedules(ss))
+        return 0u8
+    }
     let ev = a.get("event")
     let inputs = a.all("input")
     let opts = ActOptions {
         workflow: a.get("workflow"), job: a.get("job"), event: if !ev.is_empty() { ev } else if inputs.len() > 0u64 { "workflow_dispatch" } else { "push" },
         width: a.num("jobs", std.tasks.Tasks.width()), isolate: a.has("isolate"), list: a.has("list"), force: a.has("force"),
-        failed: a.has("failed"), services: !a.has("no-services"), inputs
+        failed: a.has("failed"), services: !a.has("no-services"), inputs, git_ref: act_ref_arg(a.get("ref")), base: a.get("base"), vars: a.all("var")
     }
     for p in opts.inputs {
         if !p.contains("=") || kv_key(p).is_empty() {
@@ -310,13 +329,41 @@ priv fn cmd_act(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process
         return 2u8
     }
     if opts.list {
-        let jobs = act_select(act_load_jobs(root, opts.workflow, opts.event, px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"])), opts.job)
+        let host = ActHost { git_ref: if opts.git_ref.is_empty() { "refs/heads/${px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"])}" } else { opts.git_ref.clone() }, base: act_base_branch(root, opts) }
+        let jobs = act_select(act_load_jobs_for(root, opts.workflow, act_trigger_of(root, host, opts)), opts.job)
         ext_emit(a, std.json.encode(jobs), format_act_list(jobs))
         return 0u8
     }
     let rep = run_act(root, opts)
-    ext_emit(a, std.json.encode(rep), format_act_text(rep))
-    if rep.ok { 0u8 } else { 1u8 }
+    let chained: Vec<ActReport> = if opts.workflow.is_empty() && opts.job.is_empty() && !opts.failed && opts.event != "workflow_run" { act_chain(root, opts, rep) } else { [] }
+    act_emit_reports(a, rep, chained)
+}
+
+// The runner side of a remote job: run the ticket on stdin and print the marked result.
+priv fn cmd_act_remote(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let out = run_remote_ticket(read_stdin_all())
+    if out is .Some(text) { write_stdout(text); return 0u8 }
+    emit_cli_error(ext_format(a), "bad job ticket on stdin", "`clot act remote-job` reads the JSON ticket another clot sends to its runner.", "Configure act_runners in clot.json; clot sends the ticket itself.")
+    2u8
+}
+
+// One report, or the run plus the workflow_run chains it set off (JSON: an array).
+priv fn act_emit_reports(a: ExtArgs, rep: ActReport, chained: [ActReport]) -> u8 needs { std.sys.Stdio } {
+    if chained.len() == 0u64 {
+        ext_emit(a, std.json.encode(rep), format_act_text(rep))
+        return if rep.ok { 0u8 } else { 1u8 }
+    }
+    let all: Vec<ActReport> = [rep.clone()]
+    let text = std.text.Builder.new()
+    text.push_str(format_act_text(rep))
+    let ok = rep.ok
+    for r in chained {
+        text.push_str("\nworkflow_run:\n${format_act_text(r)}")
+        ok = ok && r.ok
+        all.push(r.clone())
+    }
+    ext_emit(a, std.json.encode(all), text.finish())
+    if ok { 0u8 } else { 1u8 }
 }
 
 // The agent workflow commands (commit_audit.blood, submit.blood): their words are branches, ranges and files.

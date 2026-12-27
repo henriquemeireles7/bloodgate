@@ -1,0 +1,301 @@
+namespace clot
+
+// hashFiles() and actions/cache for `clot act`.
+// - hashFiles('pattern', ...): files in the work tree (tracked plus untracked, not git-ignored, so a
+//   local node_modules does not change keys) that match, in path order. Like the runner, each file's
+//   SHA-256 digest is hashed again into one SHA-256; "" when nothing matches. Patterns use workflow
+//   glob rules (act_filters.blood), `!` excludes, and a pattern naming a directory covers its files.
+//   Calls are resolved per step before its expressions are evaluated, since they read files.
+// - actions/cache, actions/cache/restore, actions/cache/save keep entries in
+//   <state>/act/cache/<id>/{key,version,ref,data.tar}. The version is a hash of the path list, as on
+//   GitHub, so entries for other paths never restore. Lookup goes through this ref, then the base
+//   branch: exact key (cache-hit=true), else the newest entry whose key starts with the key or a
+//   restore-keys line, in order (cache-hit=false, cache-matched-key). Save runs as a post step when
+//   the job succeeded and the key was not an exact hit; an existing key is never overwritten.
+//   At most 64 entries are kept, least recently written first out.
+// - Entries are only written and restored under --isolate, where each job starts from a fresh tree.
+//   Without it the files are already in place, so the step reports cache-hit=false and touches
+//   nothing. Paths outside the work tree (~/.npm, /tmp/...) are never written back to this machine.
+
+priv fn hf_quoted(b: [u8], start: u64) -> Option<(str, u64)> {
+    let s = std.bytes.Bytes.with_capacity(32u64)
+    let i = start
+    while i < b.len() {
+        if b[i] != 39u8 { s.push_byte(b[i]); i = i + 1u64; continue }
+        if i + 1u64 < b.len() && b[i + 1u64] == 39u8 { s.push_byte(39u8); i = i + 2u64; continue }
+        return .Some((std.text.from_utf8_lossy(s.view_of()), i + 1u64))
+    }
+    .None
+}
+
+// The arguments of a call starting after "(", when they are all 'quoted' strings.
+priv fn hf_args(b: [u8], start: u64) -> Option<Vec<str>> {
+    let args: Vec<str> = []
+    let i = start
+    while i < b.len() {
+        let c = b[i]
+        if c == 41u8 { return .Some(args) }
+        if c == 32u8 || c == 44u8 || c == 9u8 { i = i + 1u64; continue }
+        if c != 39u8 { return .None }
+        let got = hf_quoted(b, i + 1u64)
+        if got is .Some((v, next)) {
+            args.push(v)
+            i = next
+        } else { return .None }
+    }
+    .None
+}
+
+// The argument lists of the hashFiles(...) calls in text.
+pub fn hf_calls(text: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let low = std.text.lower(text)
+    let b: [u8] = if low.len() == text.len() { text } else { low }
+    let parts = std.text.split(low, "hashfiles(")
+    let pos = 0u64
+    for k in 0u64..parts.len() {
+        pos = pos + parts[k].len()
+        if k + 1u64 == parts.len() { break }
+        pos = pos + 10u64
+        if hf_args(b, pos) is .Some(a) { out.push(a) }
+    }
+    out
+}
+
+pub fn hf_key(args: [str]) -> str { "hashFiles:${std.text.join(args.to_vec(), "\n")}" }
+
+// A pattern relative to the work tree: "./x" and "<work>/x" become "x"; "!" stays in front.
+pub fn hf_pat(work: str, p: str) -> str {
+    let neg = p.starts_with("!")
+    let s = if neg { glob.drop_bytes(p, 1u64) } else { p.clone() }
+    if s.starts_with("${work}/") { s = glob.drop_bytes(s, work.len() + 1u64) }
+    while s.starts_with("./") { s = glob.drop_bytes(s, 2u64) }
+    if neg { "!$s" } else { s }
+}
+
+// The pattern matches the file or one of its parent directories.
+priv fn hf_hit(pat: str, f: str) -> bool {
+    if gh_match(pat, f) { return true }
+    let b: [u8] = f
+    for k in 0u64..b.len() {
+        if b[k] == 47u8 && gh_match(pat, std.text.from_utf8_lossy(b[0..k])) { return true }
+    }
+    false
+}
+
+// Ordered include/exclude over the file and its directories: the last pattern that matches decides.
+pub fn hf_wanted(pats: [str], f: str) -> bool {
+    let inc = false
+    for p in pats {
+        let neg = p.starts_with("!")
+        if inc != neg { continue }
+        if hf_hit(if neg { glob.drop_bytes(p, 1u64) } else { p.clone() }, f) { inc = !neg }
+    }
+    inc
+}
+
+// hashFiles over a known file list (paths relative to work).
+pub fn hf_hash(work: str, patterns: [str], files: [str]) -> str needs { std.sys.Fs } {
+    let pats: Vec<str> = [hf_pat(work, p) for p in patterns]
+    let picked: Vec<str> = []
+    for f in files { if hf_wanted(pats, f) { picked.push(f.clone()) } }
+    picked.sort()
+    let all = std.bytes.Bytes.with_capacity(32u64 * picked.len() + 1u64)
+    let any = false
+    for f in picked {
+        let got: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(std.path.join(work, f))?) } catch { std.sys.IoError { .. } => .None }
+        if got is .Some(data) {
+            for x in std.crypto.sha256(data) { all.push_byte(x) }
+            any = true
+        }
+    }
+    if !any { return "" }
+    sha256_hex(all.view_of())
+}
+
+// Tracked and untracked files under the work tree, not git-ignored (any file outside git).
+pub fn act_tree_files(work: str, env: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let script = "if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then git ls-files -z -co --exclude-standard | tr '\\000' '\\n'; else find . -type f | sed 's|^\\./||'; fi"
+    let res = px_run_in(PxJob { id: "hashfiles", cwd: work.clone(), script, timeout_ms: 120000u64 }, .Some(env.to_vec()))
+    px_nonempty_lines(res.out)
+}
+
+// Puts each hashFiles(...) value the step uses into its expression context.
+pub fn act_hash_pre(mut r: ActRun, st: ActStep) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let text = std.text.join([st.run.clone(), st.name.clone(), st.if_expr.clone(), std.text.join(st.with, "\n"), std.text.join(st.env, "\n")], "\n")
+    if !std.text.contains(std.text.lower(text), "hashfiles(") { return }
+    let calls = hf_calls(text)
+    if calls.len() == 0u64 { return }
+    let files = act_tree_files(r.work, r.host.env)
+    for args in calls { r.ctx.vars.insert(hf_key(args), hf_hash(r.work, args, files)) }
+}
+
+// ---- actions/cache ----
+
+pub struct AcHit {
+    pub dir: str = ""
+    pub key: str = ""
+    pub exact: bool = false
+}
+
+pub fn ac_root(state_dir: str) -> str { std.path.join(std.path.join(state_dir, "act"), "cache") }
+
+pub fn ac_version(paths: [str]) -> str { sha256_hex(std.text.join(paths.to_vec(), "\n"))[0u64..16u64].clone() }
+
+priv fn ac_is_glob(s: str) -> bool { std.text.contains(s, "*") || std.text.contains(s, "?") || std.text.contains(s, "[") }
+
+// A path relative to the work tree, or .None when it points outside it.
+pub fn ac_rel(work: str, p: str) -> Option<str> {
+    let s = hf_pat(work, p)
+    if s.starts_with("~") || s.starts_with("/") || s == ".." || s.starts_with("../") || std.text.contains(s, "/../") { return .None }
+    .Some(if s.is_empty() { "." } else { s })
+}
+
+// (dir, key, version, ref) of every entry, newest first.
+priv fn ac_entries(r: ActRun) -> Vec<(str, str, str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let root = ac_root(r.host.state_dir)
+    let out: Vec<(str, str, str, str)> = []
+    let res = px_run_in(PxJob { id: "cache-ls", cwd: ".", script: "cd ${sh_quote(root)} 2>/dev/null && ls -t", timeout_ms: 20000u64 }, .Some(r.host.env.clone()))
+    for d in px_nonempty_lines(res.out) {
+        let dir = std.path.join(root, d)
+        let key = read_text_or_empty(std.path.join(dir, "key"))
+        if key.is_empty() { continue }
+        out.push((dir, key, read_text_or_empty(std.path.join(dir, "version")), read_text_or_empty(std.path.join(dir, "ref"))))
+    }
+    out
+}
+
+// The refs whose entries this run may restore: its own, then the base branch.
+priv fn ac_refs(h: ActHost) -> Vec<str> {
+    let refs: Vec<str> = [h.git_ref.clone()]
+    let base = if h.base.is_empty() { "refs/heads/main" } else if h.base.starts_with("refs/") { h.base.clone() } else { "refs/heads/${h.base}" }
+    if base != h.git_ref { refs.push(base) }
+    refs
+}
+
+priv fn ac_pick(es: [(str, str, str, str)], ver: str, rf: str, key: str, prefixes: [str]) -> Option<AcHit> {
+    for e in es { if e.2 == ver && e.3 == rf && e.1 == key { return .Some(AcHit { dir: e.0.clone(), key: e.1.clone(), exact: true }) } }
+    for p in prefixes {
+        for e in es { if e.2 == ver && e.3 == rf && e.1.starts_with(p) { return .Some(AcHit { dir: e.0.clone(), key: e.1.clone() }) } }
+    }
+    .None
+}
+
+pub fn ac_find(r: ActRun, key: str, restore_keys: [str], paths: [str]) -> Option<AcHit> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let es = ac_entries(r)
+    let ver = ac_version(paths)
+    let prefixes: Vec<str> = [key.clone()]
+    for k in restore_keys { prefixes.push(k.clone()) }
+    for rf in ac_refs(r.host) {
+        let hit = ac_pick(es, ver, rf, key, prefixes)
+        if hit is .Some(_) { return hit }
+    }
+    .None
+}
+
+priv fn ac_out(mut r: ActRun, id: str, name: str, val: str) {
+    if !id.is_empty() { r.ctx.vars.insert("steps.$id.outputs.$name", val.clone()) }
+}
+
+priv fn ac_fail(name: str, why: str) -> ActStepResult { ActStepResult { name: name.clone(), status: "fail", detail: why.clone(), code: 1u64 } }
+
+// Files and directories that the path lines name inside the work tree, with `!` lines as excludes.
+pub fn ac_targets(r: ActRun, paths: [str]) -> (Vec<str>, Vec<str>, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let picks: Vec<str> = []
+    let excludes: Vec<str> = []
+    let outside = 0u64
+    let globs: Vec<str> = []
+    for p in paths {
+        let rel = ac_rel(r.work, p)
+        if rel is .Some(s) {
+            if s.starts_with("!") { excludes.push(glob.drop_bytes(s, 1u64)) } else if ac_is_glob(s) { globs.push(s) } else if std.sys.Fs.exists(std.path.join(r.work, s)) ?? false { picks.push(s) }
+        } else { outside = outside + 1u64 }
+    }
+    if globs.len() > 0u64 {
+        let res = px_run_in(PxJob { id: "cache-find", cwd: r.work.clone(), script: "find . -name .git -prune -o -print | sed -e 's|^\\./||' -e '/^\\.$$/d'", timeout_ms: 300000u64 }, .Some(r.host.env.clone()))
+        for f in px_nonempty_lines(res.out) { if ac_any_match(globs, f) { picks.push(f.clone()) } }
+    }
+    (ac_roots(picks), excludes, outside)
+}
+
+priv fn ac_any_match(globs: [str], f: str) -> bool {
+    for g in globs { if gh_match(g, f) { return true } }
+    false
+}
+
+// Drops paths under another picked path, so the archive holds each file once.
+priv fn ac_roots(picks: [str]) -> Vec<str> {
+    let s = picks.to_vec()
+    s.sort()
+    let out: Vec<str> = []
+    for p in s {
+        let n = out.len()
+        if n > 0u64 && (p == out[n - 1u64] || p.starts_with("${out[n - 1u64]}/")) { continue }
+        out.push(p.clone())
+    }
+    out
+}
+
+priv fn ac_with_lines(with: [str], k: str) -> Vec<str> { px_nonempty_lines(kv_get(with, k) ?? "") }
+
+// actions/cache and actions/cache/restore: restore now; actions/cache also saves in a post step.
+pub fn act_cache(mut r: ActRun, st: ActStep, n: str, name: str, with: [str]) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let key = std.text.trim(kv_get(with, "key") ?? "")
+    let paths = ac_with_lines(with, "path")
+    if key.is_empty() { return ac_fail(name, "input required and not supplied: key") }
+    if paths.len() == 0u64 { return ac_fail(name, "input required and not supplied: path") }
+    if n == "actions/cache/save" { return act_cache_save(mut r, name, key, paths) }
+    ac_out(mut r, st.id, "cache-primary-key", key)
+    if !r.host.isolate {
+        ac_out(mut r, st.id, "cache-hit", "false")
+        return ActStepResult { name: name.clone(), status: "stand-in", detail: "files persist between local runs (cache-hit=false; --isolate restores and saves entries)" }
+    }
+    let hit = ac_find(r, key, ac_with_lines(with, "restore-keys"), paths)
+    let save = n == "actions/cache"
+    if hit is .Some(h) {
+        ac_out(mut r, st.id, "cache-hit", if h.exact { "true" } else { "false" })
+        ac_out(mut r, st.id, "cache-matched-key", h.key)
+        if save && !h.exact { act_cache_post(mut r, st, name, key, paths) }
+        if (kv_get(with, "lookup-only") ?? "") == "true" { return ActStepResult { name: name.clone(), status: "ok", detail: "cache found: ${h.key} (lookup-only)" } }
+        return act_cache_restore(mut r, name, h)
+    }
+    ac_out(mut r, st.id, "cache-hit", "false")
+    if (kv_get(with, "fail-on-cache-miss") ?? "") == "true" { return ac_fail(name, "no cache entry for key $key") }
+    if save { act_cache_post(mut r, st, name, key, paths) }
+    ActStepResult { name: name.clone(), status: "ok", detail: "cache not found for key $key" }
+}
+
+priv fn act_cache_post(mut r: ActRun, st: ActStep, name: str, key: str, paths: [str]) {
+    let with: Vec<str> = ["key=$key", "path=${std.text.join(paths.to_vec(), "\n")}"]
+    r.posts.push(ActStep { id: st.id.clone(), name: "Post $name", uses: "actions/cache/save", if_expr: "success()", with })
+}
+
+priv fn act_cache_restore(mut r: ActRun, name: str, h: AcHit) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tar = std.path.join(h.dir, "data.tar")
+    let res = px_run_in(PxJob { id: "cache-restore", cwd: r.work.clone(), script: "touch ${sh_quote(std.path.join(h.dir, "key"))} && tar -xf ${sh_quote(tar)} -C .", timeout_ms: 1800000u64 }, .Some(r.host.env.clone()))
+    if !res.ok { return ActStepResult { name: name.clone(), status: "ok", detail: "cache ${h.key} could not be restored: ${std.text.trim(res.err)}", ms: res.ms } }
+    let how = if h.exact { "restored" } else { "restored from restore key" }
+    ActStepResult { name: name.clone(), status: "ok", detail: "$how ${h.key}", ms: res.ms }
+}
+
+// Saves the paths under key unless that key exists for this ref and path list.
+pub fn act_cache_save(mut r: ActRun, name: str, key: str, paths: [str]) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !r.host.isolate { return ActStepResult { name: name.clone(), status: "stand-in", detail: "files persist between local runs (--isolate saves entries)" } }
+    let ver = ac_version(paths)
+    let id = sha256_hex("$ver\n${r.host.git_ref}\n$key")[0u64..16u64].clone()
+    let root = ac_root(r.host.state_dir)
+    let dir = std.path.join(root, id)
+    if std.sys.Fs.exists(std.path.join(dir, "key")) ?? false { return ActStepResult { name: name.clone(), status: "ok", detail: "cache already exists for key $key; not saved" } }
+    let (picks, excludes, outside) = ac_targets(r, paths)
+    let skipped = if outside > 0u64 { "; $outside path(s) outside the work tree stay on this machine" } else { "" }
+    if picks.len() == 0u64 { return ActStepResult { name: name.clone(), status: "ok", detail: "no files at the cache paths; not saved$skipped" } }
+    let tmp = "$dir.tmp-${r.host.run_id}"
+    let list = std.path.join(r.tmp, "cache-$id.list")
+    let _w = try { std.sys.write_text(list, "${std.text.join(picks, "\n")}\n")?; true } catch { std.sys.IoError { .. } => false }
+    let ex = std.text.join([" --exclude=${sh_quote(e)}" for e in excludes], "")
+    let q = sh_quote(tmp)
+    let script = "rm -rf $q && mkdir -p $q && tar -cf $q/data.tar$ex -T ${sh_quote(list)} && printf '%s' ${sh_quote(key)} > $q/key && printf '%s' $ver > $q/version && printf '%s' ${sh_quote(r.host.git_ref)} > $q/ref && rm -rf ${sh_quote(dir)} && mv $q ${sh_quote(dir)} && cd ${sh_quote(root)} && ls -t | grep -v tmp- | tail -n +65 | while read -r d; do rm -rf \"$$d\"; done"
+    let res = px_run_in(PxJob { id: "cache-save", cwd: r.work.clone(), script, timeout_ms: 1800000u64 }, .Some(r.host.env.clone()))
+    if !res.ok { return ActStepResult { name: name.clone(), status: "ok", detail: "cache not saved: ${std.text.trim(res.err)}", ms: res.ms } }
+    ActStepResult { name: name.clone(), status: "ok", detail: "saved ${picks.len()} path(s) as $key$skipped", ms: res.ms }
+}

@@ -1,0 +1,156 @@
+namespace clot
+
+// v0.8 local-CI parity, part 2: workflow globs and trigger filters, workflow commands, node action
+// pre/post with state, step summaries, vars, fail-fast and max-parallel, concurrency files, and
+// hashFiles with actions/cache.
+
+test "workflow globs: * stays in a segment, ** crosses, ? + [] and \\ escapes, last pattern wins" {
+    assert !gh_match("*", "a/b") && gh_match("**", "a/b") && gh_match("*", "a.b")
+    assert gh_match("docs/**", "docs/a/b.md") && !gh_match("docs/*", "docs/a/b.md")
+    assert gh_match("**/*.js", "a.js") && gh_match("**/*.js", "x/y/a.js") && !gh_match("**/*.js", "a.jsx")
+    assert gh_match("v[12].*", "v1.0") && !gh_match("v[12].*", "v3.0") && gh_match("[a-c]x", "bx")
+    assert gh_match("ab?c", "ac") && gh_match("ab?c", "abc") && !gh_match("ab?c", "abbc")
+    assert gh_match("ab+c", "abbc") && !gh_match("ab+c", "ac")
+    assert gh_match("a\\*b", "a*b") && !gh_match("a\\*b", "axb")
+    assert !gh_filter(["feature/**", "!feature/x"], "feature/x") && gh_filter(["feature/**", "!feature/x"], "feature/y")
+    assert gh_filter(["**", "!docs/**", "docs/keep.md"], "docs/keep.md") && !gh_filter(["**", "!docs/**"], "docs/a.md")
+}
+
+test "trigger filters: branches, tags, paths, paths-ignore and pull_request types like GitHub" {
+    let doc = yml.parse("on:\n  push:\n    branches: [main]\n    paths: ['src/**']\n  pull_request:\n    branches: [main]\n    types: [opened, labeled]\n")
+    let push = ActTrigger { event: "push", git_ref: "refs/heads/main", changed: .Some(["src/a.ts"]) }
+    assert act_trigger_ok(doc, push)
+    assert !act_trigger_ok(doc, ActTrigger { event: "push", git_ref: "refs/heads/main", changed: .Some(["docs/a.md"]) })
+    assert act_trigger_ok(doc, ActTrigger { event: "push", git_ref: "refs/heads/main" })
+    assert !act_trigger_ok(doc, ActTrigger { event: "push", git_ref: "refs/heads/dev", changed: .Some(["src/a.ts"]) })
+    assert !act_trigger_ok(doc, ActTrigger { event: "push", git_ref: "refs/tags/v1" })
+    assert act_trigger_ok(doc, ActTrigger { event: "pull_request", git_ref: "refs/heads/topic", base: "main", action: "labeled", changed: .Some(["src/a.ts"]) })
+    assert !act_trigger_ok(doc, ActTrigger { event: "pull_request", base: "main", action: "synchronize" })
+    assert !act_trigger_ok(doc, ActTrigger { event: "pull_request", base: "dev", action: "opened" })
+    let tags = yml.parse("on:\n  push:\n    tags: ['v*']\n    paths: ['src/**']\n")
+    assert act_trigger_ok(tags, ActTrigger { event: "push", git_ref: "refs/tags/v1.2", changed: .Some(["docs/a.md"]) })
+    assert !act_trigger_ok(tags, ActTrigger { event: "push", git_ref: "refs/heads/main" })
+    let ign = yml.parse("on:\n  push:\n    paths-ignore: ['docs/**']\n")
+    assert !act_trigger_ok(ign, ActTrigger { event: "push", git_ref: "refs/heads/x", changed: .Some(["docs/a.md"]) })
+    assert act_trigger_ok(ign, ActTrigger { event: "push", git_ref: "refs/heads/x", changed: .Some(["docs/a.md", "src/b.ts"]) })
+    assert ref_short("refs/heads/feat/x") == "feat/x" && act_ref_arg("tags/v1") == "refs/tags/v1" && act_ref_arg("dev") == "refs/heads/dev"
+}
+
+test "workflow commands: annotations with escapes, masks, stop-commands, debug, set-output" {
+    let text = "a\n::error file=x.ts,line=3,col=2,title=Bad%2C one::it%0Abroke\n::add-mask::s3cret\n::stop-commands::tok\n::warning::hidden\n::tok::\n::debug::dbg\n::set-output name=o::v\n::notice::n%25\nend"
+    let o = act_read_cmds(text, "s1", false)
+    assert o.annotations.len() == 2u64
+    let e = o.annotations[0]
+    assert e.level == "error" && e.file == "x.ts" && e.line == 3u64 && e.col == 2u64 && e.title == "Bad, one" && e.message == "it\nbroke" && e.step == "s1"
+    assert o.annotations[1].level == "notice" && o.annotations[1].message == "n%"
+    assert list_has(o.masks, "s3cret") && list_has(o.outputs, "o=v")
+    assert std.text.contains(o.log, "::warning::hidden") && !std.text.contains(o.log, "dbg") && std.text.contains(o.log, "end")
+    assert o.notes.len() > 0u64
+    assert std.text.contains(act_read_cmds("::debug::dbg", "s", true).log, "dbg")
+    assert act_read_cmds("plain", "s", false).log == "plain"
+}
+
+test "act: node action pre/main/post share state; ::error, step summary and vars reach the report" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-par2-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = parity_repo(tmp, [
+            ("bin/node", "#!/bin/sh\nexec sh \"$$@\"\n"),
+            (".github/actions/n/action.yml", "name: n\ninputs:\n  who:\n    default: nobody\nruns:\n  using: node20\n  pre: pre.js\n  main: main.js\n  post: post.js\n"),
+            (".github/actions/n/pre.js", "echo \"pre $$INPUT_WHO\" >> n.txt\n"),
+            (".github/actions/n/main.js", "echo main >> n.txt\necho \"k=v1\" >> \"$$GITHUB_STATE\"\n"),
+            (".github/actions/n/post.js", "echo \"post $$STATE_k\" >> n.txt\n"),
+            (".github/workflows/ci.yml", "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: chmod +x bin/node && echo \"$$PWD/bin\" >> \"$$GITHUB_PATH\"\n      - uses: ./.github/actions/n\n        with:\n          who: $${{ vars.WHO }}\n      - run: |\n          echo \"::error file=src/a.ts,line=4::bad thing\"\n          echo \"### done\" >> \"$$GITHUB_STEP_SUMMARY\"\n")
+        ])
+        let rep = run_act(dir, ActOptions { width: 1u64, vars: ["WHO=bob"] })
+        assert rep.ok
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "n.txt"))) == "pre bob\nmain\npost v1"
+        let j = rep.jobs[0]
+        assert j.annotations.len() == 1u64 && j.annotations[0].level == "error" && j.annotations[0].file == "src/a.ts" && j.annotations[0].line == 4u64
+        assert std.text.contains(read_text_or_empty(j.summary), "### done")
+        assert std.text.contains(format_act_text(rep), "error src/a.ts:4")
+    }
+}
+
+test "act: fail-fast cancels later matrix jobs under max-parallel; fail-fast false runs them all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-par3-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let wf = "on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    strategy:\n      fail-fast: FF\n      max-parallel: 1\n      matrix:\n        n: [1, 2, 3]\n    steps:\n      - run: test $${{ matrix.n }} != 2\n"
+        let dir = parity_repo(tmp, [(".github/workflows/a.yml", std.text.replace(wf, "FF", "true")), (".github/workflows/b.yml", std.text.replace(wf, "FF", "false"))])
+        let a = run_act(dir, ActOptions { width: 4u64, workflow: "a.yml" })
+        assert !a.ok && label_status(a, "t (2)").starts_with("fail") && label_status(a, "t (3)") == "cancelled|a matrix sibling failed (fail-fast)"
+        let b = run_act(dir, ActOptions { width: 4u64, workflow: "b.yml" })
+        assert label_status(b, "t (3)").starts_with("ok") && label_status(b, "t (1)").starts_with("ok")
+        let jobs: Vec<ActJob> = [ActJob { workflow: "w", key: "m", max_parallel: 2u64 }, ActJob { workflow: "w", key: "m", max_parallel: 2u64 }, ActJob { workflow: "w", key: "m", max_parallel: 2u64 }, ActJob { workflow: "w", key: "x" }]
+        assert act_batches(jobs, [0u64, 1u64, 2u64, 3u64]) == [[0u64, 1u64, 3u64], [2u64]]
+    }
+}
+
+test "concurrency files: the holder token, a cancel request, and release clearing both" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-conc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = std.test.TempDir.path(tmp)
+        match conc_acquire(state, "deploy-main", "run1/a", false) {
+            .Held(l) => {
+                let base = conc_base(state, "deploy-main")
+                assert read_text_or_empty("$base.holder") == "run1/a"
+                assert !conc_cancel_asked(state, "deploy-main", "run1/a")
+                let _w = try { std.sys.write_text("$base.cancel", "run1/a")?; true } catch { std.sys.IoError { .. } => false }
+                assert conc_cancel_asked(state, "deploy-main", "run1/a") && !conc_cancel_asked(state, "", "run1/a")
+                conc_release(state, "deploy-main", "run1/a", move l)
+                assert read_text_or_empty("$base.holder") == "" && !conc_cancel_asked(state, "deploy-main", "run1/a")
+            }
+            .Superseded => { assert false }
+            .Unlocked => { assert false }
+        }
+    }
+}
+
+test "hashFiles: quoted calls, ordered patterns with directories, and the digest of digests" {
+    assert hf_calls("a $${{ hashFiles('x', '**/*.lock') }} b HASHFILES('it''s') hashFiles(x)") == [["x", "**/*.lock"], ["it's"]]
+    assert hf_wanted(["**/*.lock", "!sub/x.lock"], "a/y.lock") && !hf_wanted(["**/*.lock", "!sub/x.lock"], "sub/x.lock")
+    assert hf_wanted(["src"], "src/a/b.ts") && !hf_wanted(["src"], "srcx/a.ts") && !hf_wanted(["**", "!node_modules"], "node_modules/a/b.js")
+    assert hf_pat("/w", "/w/src/**") == "src/**" && hf_pat("/w", "!./a") == "!a"
+    assert ac_rel("/w", "~/.npm") is .None && ac_rel("/w", "../x") is .None && ac_rel("/w", "/w/out") == .Some("out")
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-hf-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let w = std.test.TempDir.path(tmp)
+        let _a = try { std.sys.write_text(std.path.join(w, "a.lock"), "a")?; true } catch { std.sys.IoError { .. } => false }
+        let _b = try { std.sys.write_text(std.path.join(w, "b.lock"), "b")?; true } catch { std.sys.IoError { .. } => false }
+        let both = std.bytes.Bytes.with_capacity(64u64)
+        for x in std.crypto.sha256(std.bytes.of_str("a")) { both.push_byte(x) }
+        for x in std.crypto.sha256(std.bytes.of_str("b")) { both.push_byte(x) }
+        assert hf_hash(w, ["*.lock"], ["b.lock", "a.lock"]) == sha256_hex(both.view_of())
+        assert hf_hash(w, ["*.none"], ["b.lock", "a.lock"]) == ""
+        let ctx = AxCtx { vars: Map.new() }
+        ctx.vars.insert(hf_key(["*.lock"]), "abc")
+        assert ax_interp("k-$${{ hashFiles('*.lock') }}", ctx) == "k-abc" && ax_interp("k-$${{ hashFiles('x') }}", ctx) == "k-"
+    }
+}
+
+test "act --isolate: actions/cache misses, saves after success, then hits; restore-keys match by prefix" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-cache-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = parity_repo(tmp, [
+            ("lock.txt", "1\n"),
+            (".github/workflows/c.yml", "on: push\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - id: c\n        uses: actions/cache@v4\n        with:\n          path: out\n          key: deps-$${{ hashFiles('lock.txt') }}\n          restore-keys: deps-\n      - if: steps.c.outputs.cache-hit != 'true'\n        run: mkdir -p out && echo built > out/f\n      - run: test -f out/f\n")
+        ])
+        assert sh_ok(dir, "git add -A && git commit -qm init")
+        let one = format_act_text(run_act(dir, ActOptions { width: 1u64, isolate: true }))
+        assert std.text.contains(one, "cache not found for key deps-") && std.text.contains(one, "saved 1 path(s) as deps-")
+        let two = run_act(dir, ActOptions { width: 1u64, isolate: true })
+        assert two.ok
+        let t2 = format_act_text(two)
+        assert std.text.contains(t2, "restored deps-") && std.text.contains(t2, "skip  Run mkdir") && !std.text.contains(t2, "Post actions/cache")
+        assert sh_ok(dir, "echo 2 > lock.txt && git commit -qam bump")
+        let three = run_act(dir, ActOptions { width: 1u64, isolate: true })
+        assert three.ok
+        let t3 = format_act_text(three)
+        assert std.text.contains(t3, "restored from restore key deps-") && std.text.contains(t3, "saved 1 path(s)")
+        assert sh_ok(dir, "test $$(ls .git/clot/act/cache | wc -l) -eq 2")
+    }
+}

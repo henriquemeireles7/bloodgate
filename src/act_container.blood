@@ -1,0 +1,175 @@
+namespace clot
+
+// Job containers and Docker actions for `clot act`, when docker or podman is on PATH:
+// - `container:` starts the image once per job (`run -d`, kept alive with `tail -f /dev/null`)
+//   with the work tree and the job's temp dir mounted at the same paths, its env, ports, volumes
+//   and options. Every `run:` step then runs inside it through `exec -w <dir> -e ...`, with bash
+//   when the image has it, else sh, as on GitHub. Stand-in and node action steps stay on this
+//   machine, so their files land in the same mounted tree.
+// - With services, the job gets its own network: the job container reaches each service by its id
+//   as the host name (`postgres:5432`), as on GitHub.
+// - `uses: docker://image` and local actions with `runs.using: docker` (an image or a Dockerfile,
+//   built once per action) run `run --rm` with INPUT_* and the step env, `args` and `entrypoint`.
+// - Without an engine, or with --no-services, the job runs on this machine and says so in a note;
+//   Docker steps are skipped with the reason.
+// The engine pulls images itself; clot opens no connection of its own.
+
+// The `container:` block as an ActService (id "job"); none when the job has no container.
+pub fn parse_container(n: yml.Node) -> Vec<ActService> {
+    if n is .Map(_) {
+        let env: Vec<str> = []
+        for p in n.get("env").entries() { env.push("${p.key}=${p.val.str_val()}") }
+        return [ActService { id: "job", image: n.get("image").str_val(), ports: n.get("ports").str_list(), env, options: n.get("options").str_val(), volumes: n.get("volumes").str_list() }]
+    }
+    let img = n.str_val()
+    if img.is_empty() { [] } else { [ActService { id: "job", image: img }] }
+}
+
+// `run -d` for the job container: same-path mounts, the work dir, and an idle entrypoint.
+pub fn box_run_cmd(engine: str, name: str, network: str, s: ActService, mounts: [str], work: str) -> str {
+    let parts: Vec<str> = [sh_quote(engine), "run", "-d", "--name", sh_quote(name)]
+    if !network.is_empty() { parts.push("--network"); parts.push(sh_quote(network)) }
+    for m in mounts { parts.push("-v"); parts.push(sh_quote("$m:$m")) }
+    parts.push("-w")
+    parts.push(sh_quote(work))
+    for p in s.ports { parts.push("-p"); parts.push(sh_quote(p)) }
+    for e in s.env { parts.push("-e"); parts.push(sh_quote(e)) }
+    for v in s.volumes { parts.push("-v"); parts.push(sh_quote(v)) }
+    if !s.options.is_empty() { parts.push(s.options.clone()) }
+    parts.push("--entrypoint")
+    parts.push("tail")
+    parts.push(sh_quote(s.image))
+    parts.push("-f")
+    parts.push("/dev/null")
+    std.text.join(parts, " ")
+}
+
+// The values a step adds on top of this machine's environment: what goes into the container.
+pub fn box_env(host_env: [str], env: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in env {
+        let k = kv_key(p)
+        if k == "PATH" || k.is_empty() { continue }
+        if kv_get(host_env, k) != .Some(kv_val(p)) { out.push(p.clone()) }
+    }
+    out
+}
+
+// `exec` of one command in the job container; GITHUB_PATH additions go in front of its own PATH.
+pub fn box_exec_cmd(engine: str, name: str, cwd: str, env: [str], path_add: [str], cmd: str) -> str {
+    let parts: Vec<str> = [sh_quote(engine), "exec", "-w", sh_quote(cwd)]
+    for e in env { parts.push("-e"); parts.push(sh_quote(e)) }
+    parts.push(sh_quote(name))
+    let pre = if path_add.len() == 0u64 { "" } else { "PATH=${sh_quote(std.text.join(path_add.to_vec(), ":"))}:\"$$PATH\"; export PATH; " }
+    parts.push("sh")
+    parts.push("-c")
+    parts.push(sh_quote("$pre$cmd"))
+    std.text.join(parts, " ")
+}
+
+// The default shell inside a container: bash when the image has it, else sh.
+pub fn box_shell_cmd(shell: str, file: str) -> str {
+    if !shell.is_empty() { return act_shell_cmd(shell, file) }
+    let q = sh_quote(file)
+    "if command -v bash >/dev/null 2>&1; then exec bash --noprofile --norc -eo pipefail $q; else exec sh -e $q; fi"
+}
+
+// The script that runs `cmd` for a step: as is, or inside the job container.
+pub fn act_boxed(r: ActRun, cwd: str, env: [str], cmd: str) -> str {
+    if r.cont.is_empty() { return cmd.clone() }
+    box_exec_cmd(r.engine, r.cont, cwd, box_env(r.host.env, env), r.path_add, cmd)
+}
+
+priv fn box_sh(r: ActRun, id: str, script: str, timeout_ms: u64) -> PxResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    px_run_in(PxJob { id: id.clone(), cwd: r.work.clone(), script: script.clone(), timeout_ms }, .Some(r.host.env.clone()))
+}
+
+priv fn box_set(mut r: ActRun, key: str, val: str) { r.ctx.vars.insert(key.clone(), val.clone()) }
+
+// Starts the job container (and its network when there are services); "" or why the job cannot run.
+priv fn act_box_up(mut r: ActRun, slug: str, engine: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let spec = r.job.cont_svc[0]
+    let s = ActService { id: "job", image: ax_interp(spec.image, r.ctx), options: ax_interp(spec.options, r.ctx), ports: [ax_interp(p, r.ctx) for p in spec.ports], env: ["${kv_key(p)}=${ax_interp(kv_val(p), r.ctx)}" for p in spec.env], volumes: [ax_interp(v, r.ctx) for v in spec.volumes] }
+    if s.image.is_empty() { return "container: has no image" }
+    r.engine = engine.clone()
+    if r.job.svc.len() > 0u64 {
+        let net = "clot-act-${r.host.run_id}-$slug"
+        if !box_sh(r, "network", "${sh_quote(engine)} network create ${sh_quote(net)} >/dev/null", 60000u64).ok { return "could not create the job network $net" }
+        r.network = net
+    }
+    let name = "clot-act-${r.host.run_id}-$slug-job"
+    let res = box_sh(r, "container", box_run_cmd(engine, name, r.network, s, [r.work.clone(), r.tmp.clone()], r.work), 1800000u64)
+    r.log.push(act_mask(r.masks, "== container (${s.image}) ==\n${res.out}${res.err}"))
+    if !res.ok { return "container ${s.image} did not start: ${std.text.trim(px_tail(res.err, 3u64))}" }
+    r.cont = name
+    box_set(mut r, "job.container.id", std.text.trim(res.out))
+    box_set(mut r, "job.container.network", r.network)
+    r.notes.push("container ${s.image} via ${(std.path.file_name(engine) ?? engine)}")
+    ""
+}
+
+// Job container, then services; "" or why the job cannot run.
+pub fn act_boxes_up(mut r: ActRun, slug: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if r.job.cont_svc.len() > 0u64 {
+        let img = r.job.cont_svc[0].image
+        let engine = if r.host.services { svc_engine(r.host.env) } else { "" }
+        if !r.host.services { r.notes.push("ran on this machine, not in container $img (--no-services)") }
+        else if engine.is_empty() { r.notes.push("ran on this machine, not in container $img (no docker or podman on PATH)") }
+        else {
+            let why = act_box_up(mut r, slug, engine)
+            if !why.is_empty() { return why }
+        }
+    }
+    act_services_up(mut r, slug)
+}
+
+pub fn act_boxes_down(r: ActRun) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    act_services_down(r)
+    if r.engine.is_empty() { return }
+    let e = sh_quote(r.engine)
+    let cmds: Vec<str> = []
+    if !r.cont.is_empty() { cmds.push("$e rm -f ${sh_quote(r.cont)} >/dev/null 2>&1") }
+    if !r.network.is_empty() { cmds.push("$e network rm ${sh_quote(r.network)} >/dev/null 2>&1") }
+    if cmds.len() > 0u64 { let _d = box_sh(r, "container down", std.text.join(cmds, "; "), 120000u64) }
+}
+
+// ---- Docker actions ----
+
+// `run --rm` for a Docker action step; `args` is passed through the shell, so quotes group words.
+pub fn docker_step_cmd(engine: str, network: str, mounts: [str], work: str, env: [str], entrypoint: str, image: str, args: str) -> str {
+    let parts: Vec<str> = [sh_quote(engine), "run", "--rm"]
+    if !network.is_empty() { parts.push("--network"); parts.push(sh_quote(network)) }
+    for m in mounts { parts.push("-v"); parts.push(sh_quote("$m:$m")) }
+    parts.push("-w")
+    parts.push(sh_quote(work))
+    for e in env { parts.push("-e"); parts.push(sh_quote(e)) }
+    if !entrypoint.is_empty() { parts.push("--entrypoint"); parts.push(sh_quote(entrypoint)) }
+    parts.push(sh_quote(image))
+    if !args.is_empty() { parts.push(args.clone()) }
+    std.text.join(parts, " ")
+}
+
+// A local tag for an action's Dockerfile image.
+pub fn docker_tag(uses: str) -> str { "clot-act-${std.text.lower(act_slug(std.text.replace(uses, "/", "-")))}:local" }
+
+// Runs a Docker action: `image` is docker://ref, or a Dockerfile path inside `dir` to build first.
+pub fn act_docker(mut r: ActRun, st: ActStep, name: str, image: str, dir: str, args: str, entrypoint: str, inputs: [str]) -> ActStepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let engine = if r.host.services { svc_engine(r.host.env) } else { "" }
+    if engine.is_empty() {
+        let why = if r.host.services { "no docker or podman on PATH" } else { "--no-services" }
+        return ActStepResult { name: name.clone(), status: "skipped", detail: "needs Docker ($why): uses ${st.uses}" }
+    }
+    let img = image.clone()
+    if img.starts_with("docker://") { img = glob.drop_bytes(img, 9u64) } else {
+        img = docker_tag(st.uses)
+        let b = box_sh(r, "docker build", "${sh_quote(engine)} build -q -t ${sh_quote(img)} -f ${sh_quote(std.path.join(dir, image))} ${sh_quote(dir)}", 3600000u64)
+        r.log.push(act_mask(r.masks, "== build ${st.uses} ==\n${b.out}${b.err}"))
+        if !b.ok { return ActStepResult { name: name.clone(), status: "fail", detail: "docker build failed: ${std.text.trim(px_tail(b.err, 3u64))}", code: b.code } }
+    }
+    let env = act_step_env(mut r, st.env, inputs)
+    let cmd = docker_step_cmd(engine, r.network, [r.work.clone(), r.tmp.clone()], r.work, box_env(r.host.env, env), entrypoint, img, args)
+    let res = px_run_in(PxJob { id: name.clone(), cwd: r.work.clone(), script: cmd, env: .Some(r.host.env.clone()), timeout_ms: act_timeout_ms(r, st) }, .None)
+    let _o = act_take_output(mut r, st.id, name, res.out, res.err)
+    let detail = if res.timed_out { "timed out" } else if res.ok { "docker $img" } else { "exit ${res.code}" }
+    ActStepResult { name: name.clone(), status: if res.ok { "ok" } else { "fail" }, detail, ms: res.ms, code: res.code }
+}

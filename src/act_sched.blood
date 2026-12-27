@@ -60,22 +60,6 @@ priv fn act_need_level(jobs: [ActJob], lv: [u64], i: u64) -> u64 {
     best
 }
 
-priv fn act_needs_results(jobs: [ActJob], done: [ActJobResult], j: ActJob) -> Vec<str> {
-    let out: Vec<str> = []
-    for n in j.needs {
-        let st = "success"
-        let seen = false
-        for k in 0u64..jobs.len() {
-            if jobs[k].workflow != j.workflow || jobs[k].key != n { continue }
-            seen = true
-            let s = done[k].status
-            if s == "fail" { st = "failure" } else if s == "skipped" && st == "success" { st = "skipped" }
-        }
-        out.push("$n=${if seen { st } else { "skipped" }}")
-    }
-    out
-}
-
 priv fn act_worker(host: ActHost, jobs: [ActJob], needs: [Vec<str>], idx: [u64], next_idx: std.sync.Atomic<u64>) -> Vec<(u64, ActJobResult)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let out: Vec<(u64, ActJobResult)> = []
     loop {
@@ -86,9 +70,16 @@ priv fn act_worker(host: ActHost, jobs: [ActJob], needs: [Vec<str>], idx: [u64],
     out
 }
 
+// A wave in max-parallel batches (act_conc.blood); each batch runs on the worker pool.
 priv fn act_run_wave(host: ActHost, jobs: [ActJob], mut done: Vec<ActJobResult>, idx: [u64], width: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    for b in act_batches(jobs, idx) {
+        if b.len() > 0u64 { act_run_batch(host, jobs, mut done, b, width) }
+    }
+}
+
+priv fn act_run_batch(host: ActHost, jobs: [ActJob], mut done: Vec<ActJobResult>, idx: [u64], width: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
     let needs: Vec<Vec<str>> = []
-    for i in idx { needs.push(act_needs_results(jobs, done, jobs[i])) }
+    for i in idx { needs.push(act_needs_ctx(jobs, done, jobs[i])) }
     let w = if width > idx.len() { idx.len() } else { width }
     if w <= 1u64 {
         for k in 0u64..idx.len() { done[idx[k]] = act_run_job(host, jobs[idx[k]], needs[k]) }
@@ -109,14 +100,36 @@ priv fn act_host(root: str, opts: ActOptions) -> ActHost needs { std.sys.Env, st
     let url = px_git_out(root, ["remote", "get-url", "origin"])
     let repo = act_repo_slug(url, root)
     let actor = px_git_out(root, ["config", "user.name"])
+    let branch = px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"])
     ActHost {
         root: root.clone(), state_dir: resolve_state_dir(root), env: env.clone(), sha: px_git_out(root, ["rev-parse", "HEAD"]),
-        branch: px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"]), repository: repo,
+        branch: branch.clone(), repository: repo, git_ref: if opts.git_ref.is_empty() { "refs/heads/$branch" } else { opts.git_ref.clone() },
+        base: act_base_branch(root, opts), vars: opts.vars.clone(),
         actor: if actor.is_empty() { "local" } else { actor }, event: opts.event.clone(),
         run_id: "${now_epoch_s() * 1000u64 + (std.sys.Clock.now() / 1000000u64) % 1000u64}", isolate: opts.isolate, force: opts.force, services: opts.services,
         inputs: opts.inputs.clone(), event_path: opts.event_path.clone(), event_vars: opts.event_vars.clone(),
-        secrets: if opts.secret_file { opts.secrets.clone() } else { env.clone() }
+        secrets: if opts.secret_file { opts.secrets.clone() } else { env.clone() }, secrets_env: !opts.secret_file,
+        runners: if load_ext_config(root) is .Ok(x) { x.act_runners } else { [] }
     }
+}
+
+// The branch a pull request targets: --base, else the event payload, else origin's default branch, else main.
+pub fn act_base_branch(root: str, opts: ActOptions) -> str needs { std.sys.Process, std.sys.Env } {
+    if !opts.base.is_empty() { return opts.base.clone() }
+    let ev = kv_get(opts.event_vars, "github.event.pull_request.base.ref") ?? ""
+    if !ev.is_empty() { return ev }
+    let head = px_git_out(root, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+    if head.starts_with("origin/") { glob.drop_bytes(head, 7u64) } else { "main" }
+}
+
+// The trigger for filters; changed files are worked out only when some workflow filters on paths.
+pub fn act_trigger_of(root: str, host: ActHost, opts: ActOptions) -> ActTrigger needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let t = ActTrigger { event: opts.event.clone(), git_ref: host.git_ref.clone(), base: host.base.clone(), action: kv_get(opts.event_vars, "github.event.action") ?? "" }
+    for f in wf_files(root, opts.workflow) {
+        let src = read_text_or_empty(std.path.join(root, f))
+        if src.contains("paths") { t.changed = act_changed_files(root); break }
+    }
+    t
 }
 
 // owner/repo from a git remote URL (https or scp-style), else local/<dir name>.
@@ -129,34 +142,104 @@ pub fn act_repo_slug(url: str, root: str) -> str {
 
 pub fn run_act(root: str, opts: ActOptions) -> ActReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
-    let jobs = act_select(act_load_jobs(root, opts.workflow, opts.event, px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"])), opts.job)
-    let rep = ActReport { event: opts.event.clone() }
     let host = act_host(root, opts)
+    let jobs = act_select(act_load_jobs_for(root, opts.workflow, act_trigger_of(root, host, opts)), opts.job)
+    let rep = ActReport { event: opts.event.clone() }
     rep.run_id = host.run_id.clone()
     rep.ledger = act_ledger_path(host.state_dir)
     let done: Vec<ActJobResult> = [ActJobResult { status: "pending" } for _ in jobs]
     let run_mask: Vec<bool> = [true for _ in jobs]
     if opts.failed { run_mask = act_prepare_failed(mut rep, jobs, mut done) }
     let lv = act_levels(jobs)
-    let max = 0u64
-    for l in lv {
-        if l != 18446744073709551615u64 && l > max { max = l }
+    let max = act_max_level(lv)
+    rep.run_names = act_run_names(host, jobs)
+    let wf = act_wf_groups(host, jobs)
+    let held: Vec<std.sys.Fs.Lock> = []
+    let held_ix: Vec<u64> = []
+    for k in 0u64..wf.len() {
+        let parts = std.text.split(wf[k], "\t")
+        match conc_acquire(host.state_dir, parts[0], parts[2], parts[3] == "true") {
+            .Held(l) => {
+                held.push(move l)
+                held_ix.push(k)
+                host.held_groups.push(parts[0].clone())
+                host.wf_groups.push("${parts[1]}\t${parts[0]}\t${parts[2]}")
+            }
+            .Superseded => act_cancel_workflow(jobs, mut done, mut run_mask, parts[1], parts[0])
+            .Unlocked => {}
+        }
     }
     for wave in 0u64..(max + 1u64) {
+        act_expand_wave(host, mut jobs, mut done, mut run_mask, mut lv, wave)
         let idx: Vec<u64> = []
         for i in 0u64..jobs.len() {
             if lv[i] == wave && run_mask[i] { idx.push(i) }
         }
         if idx.len() > 0u64 { act_run_wave(host, jobs, mut done, idx, opts.width) }
     }
-    for i in 0u64..jobs.len() {
-        let r = if lv[i] == 18446744073709551615u64 { act_cycle_result(jobs[i]) } else { done[i].clone() }
-        if r.status == "fail" { rep.ok = false }
-        append_line(rep.ledger, "{\"run_id\":\"${host.run_id}\",\"at_s\":${now_epoch_s()},\"sha\":\"${host.sha}\",\"event\":\"${opts.event}\",\"workflow\":${std.json.encode(r.workflow)},\"job\":${std.json.encode(r.label)},\"matrix\":${std.json.encode(r.matrix)},\"status\":\"${r.status}\",\"ms\":${r.ms},\"reason\":${std.json.encode(r.reason)}}")
-        rep.jobs.push(r)
+    let hk = 0u64
+    for l in move held {
+        let parts = std.text.split(wf[held_ix[hk]], "\t")
+        conc_release(host.state_dir, parts[0], parts[2], move l)
+        hk = hk + 1u64
     }
+    act_finish_report(host, opts, jobs, lv, done, mut rep)
     rep.ms = ms_since(t0)
     rep
+}
+
+// The deepest wave that is not part of a needs cycle.
+priv fn act_max_level(lv: [u64]) -> u64 {
+    let max = 0u64
+    for l in lv {
+        if l != 18446744073709551615u64 && l > max { max = l }
+    }
+    max
+}
+
+// Appends each finished job to the ledger and the report (cycles fail, expanded matrix parents drop out).
+priv fn act_finish_report(host: ActHost, opts: ActOptions, jobs: [ActJob], lv: [u64], done: [ActJobResult], mut rep: ActReport) needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0u64..jobs.len() {
+        let r = if lv[i] == 18446744073709551615u64 { act_cycle_result(jobs[i]) } else { done[i].clone() }
+        if r.status == "expanded" { continue }
+        if r.status == "fail" || r.status == "cancelled" { rep.ok = false }
+        append_line(rep.ledger, "{\"run_id\":\"${host.run_id}\",\"at_s\":${now_epoch_s()},\"sha\":\"${host.sha}\",\"event\":\"${opts.event}\",\"workflow\":${std.json.encode(r.workflow)},\"job\":${std.json.encode(r.label)},\"matrix\":${std.json.encode(r.matrix)},\"status\":\"${r.status}\",\"ms\":${r.ms},\"reason\":${std.json.encode(r.reason)},\"outputs\":${std.json.encode(r.outputs)}}")
+        rep.jobs.push(r)
+    }
+}
+
+// Workflow-level concurrency: "group\tworkflow\ttoken\tcancel" per workflow that has one, sorted by
+// group so two clot runs always take shared groups in the same order.
+pub fn act_wf_groups(host: ActHost, jobs: [ActJob]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for j in jobs {
+        if j.wf_concurrency.is_empty() || seen.contains(j.workflow) { continue }
+        seen.insert(j.workflow.clone())
+        let ctx = conc_ctx(host, j)
+        let g = ax_interp(j.wf_concurrency, ctx)
+        if !g.is_empty() { out.push("$g\t${j.workflow}\t${host.run_id}/${j.workflow}\t${ax_interp(j.wf_cancel, ctx)}") }
+    }
+    out.sort()
+    out
+}
+
+priv fn act_cancel_workflow(jobs: [ActJob], mut done: Vec<ActJobResult>, mut run_mask: Vec<bool>, wf: str, group: str) {
+    for i in 0u64..jobs.len() {
+        if jobs[i].workflow != wf { continue }
+        run_mask[i] = false
+        done[i] = ActJobResult { workflow: wf.clone(), job: jobs[i].key.clone(), label: jobs[i].label.clone(), matrix: jobs[i].matrix.clone(), status: "cancelled", reason: "a newer run is waiting in concurrency group '$group'" }
+    }
+}
+
+// run-name per workflow, evaluated like a concurrency group.
+pub fn act_run_names(host: ActHost, jobs: [ActJob]) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in jobs {
+        if j.run_name.is_empty() || kv_get(out, j.workflow) is .Some(_) { continue }
+        out.push("${j.workflow}=${ax_interp(j.run_name, conc_ctx(host, j))}")
+    }
+    out
 }
 
 // For --failed: marks jobs that passed last run as reused and returns which jobs still run.
@@ -165,7 +248,7 @@ priv fn act_prepare_failed(mut rep: ActReport, jobs: [ActJob], mut done: Vec<Act
     rep.reran_from = if prev.len() > 0u64 { prev[0].run_id.clone() } else { "" }
     let mask = act_rerun_mask(jobs, prev)
     for i in 0u64..jobs.len() {
-        if !mask[i] { done[i] = act_reused_result(jobs[i], rep.reran_from) }
+        if !mask[i] { done[i] = act_reused_result(jobs[i], rep.reran_from, prev) }
     }
     mask
 }
@@ -178,6 +261,7 @@ priv fn act_tag(s: str) -> str {
     if s == "ok" { return "ok   " }
     if s == "fail" { return "FAIL " }
     if s == "stand-in" { return "local" }
+    if s == "cancelled" { return "stop " }
     "skip "
 }
 
@@ -186,27 +270,42 @@ pub fn format_act_text(rep: ActReport) -> str {
     let ok = 0u64
     let failed = 0u64
     let skipped = 0u64
+    let cancelled = 0u64
     for j in rep.jobs {
-        if j.status == "ok" { ok = ok + 1u64 } else if j.status == "fail" { failed = failed + 1u64 } else { skipped = skipped + 1u64 }
+        if j.status == "ok" { ok = ok + 1u64 } else if j.status == "fail" { failed = failed + 1u64 } else if j.status == "cancelled" { cancelled = cancelled + 1u64 } else { skipped = skipped + 1u64 }
     }
-    out.push_line("act: ${rep.event}, ${rep.jobs.len()} job(s): $ok ok, $failed failed, $skipped skipped in ${rep.ms} ms")
+    let stopped = if cancelled > 0u64 { ", $cancelled cancelled" } else { "" }
+    out.push_line("act: ${rep.event}, ${rep.jobs.len()} job(s): $ok ok, $failed failed$stopped, $skipped skipped in ${rep.ms} ms")
+    for p in rep.run_names { out.push_line("run: ${kv_val(p)}  (${(std.path.file_name(kv_key(p)) ?? "")})") }
     if !rep.reran_from.is_empty() { out.push_line("re-ran failed jobs of run ${rep.reran_from} and the jobs that need them") }
-    for j in rep.jobs {
-        let why = if j.reason.is_empty() { "" } else { "  ${j.reason}" }
-        out.push_line("${act_tag(j.status)} ${(std.path.file_name(j.workflow) ?? "")}  ${j.label}  ${j.ms} ms$why")
-        for s in j.steps {
-            let d = if s.detail.is_empty() { "" } else { "  (${s.detail})" }
-            out.push_line("    ${act_tag(s.status)} ${s.name}$d")
-        }
-        for n in j.notes { out.push_line("    note: $n") }
-        if !j.tail.is_empty() {
-            for l in std.text.lines(j.tail) { out.push_line("      | $l") }
-            out.push_line("    full log: ${j.log}")
-        }
-    }
+    for j in rep.jobs { format_act_job(mut out, j) }
     if rep.jobs.len() == 0u64 { out.push_line("no workflow jobs run on '${rep.event}' (try -e or -W)") }
     out.push_line("ledger: ${rep.ledger}")
     out.finish()
+}
+
+priv fn format_act_job(mut out: std.text.Builder, j: ActJobResult) {
+    let why = if j.reason.is_empty() { "" } else { "  ${j.reason}" }
+    out.push_line("${act_tag(j.status)} ${(std.path.file_name(j.workflow) ?? "")}  ${j.label}  ${j.ms} ms$why")
+    for s in j.steps {
+        let d = if s.detail.is_empty() { "" } else { "  (${s.detail})" }
+        out.push_line("    ${act_tag(s.status)} ${s.name}$d")
+    }
+    if !j.environment.is_empty() { out.push_line("    environment: ${j.environment}") }
+    for n in j.notes { out.push_line("    note: $n") }
+    for a in j.annotations { out.push_line("    ${a.level} ${act_note_where(a)}${std.text.replace(a.message, "\n", "\n      ")}") }
+    if !j.summary.is_empty() { out.push_line("    summary: ${j.summary}") }
+    if !j.tail.is_empty() {
+        for l in std.text.lines(j.tail) { out.push_line("      | $l") }
+        out.push_line("    full log: ${j.log}")
+    }
+}
+
+priv fn act_note_where(a: ActAnnotation) -> str {
+    if a.file.is_empty() { return if a.title.is_empty() { "" } else { "${a.title}: " } }
+    let at = if a.line > 0u64 { ":${a.line}" } else { "" }
+    let col = if a.col > 0u64 { ":${a.col}" } else { "" }
+    "${a.file}$at$col: ${if a.title.is_empty() { "" } else { "${a.title}: " }}"
 }
 
 pub fn format_act_list(jobs: [ActJob]) -> str {

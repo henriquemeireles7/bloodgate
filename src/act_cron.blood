@@ -1,0 +1,295 @@
+namespace clot
+
+// Schedules and workflow chains for `clot act` and the CI watcher, as GitHub runs them:
+// - `on: schedule: - cron: "m h dom mon dow"` in UTC: lists, ranges, steps (*/5, 1-30/10), month
+//   and weekday names (JAN, MON), 7 as Sunday. When both day-of-month and day-of-week are
+//   restricted, a day matching either one fires (POSIX cron). Each field is a bitset, so the next
+//   fire time walks days, then hours and minutes, without trying every minute.
+// - `clot act schedule` lists every cron with its next fire time. With `"ci_workflows": true` in
+//   clot.json the CI watcher runs push workflows for each new tip and fires due schedules from the
+//   tip of the default branch with github.event.schedule set. A watcher that was down catches up
+//   at most the last 60 minutes, once per workflow and cron, like GitHub's delayed runs.
+// - `on: workflow_run` with `workflows:` names runs after those workflows finish, with
+//   github.event.workflow_run.conclusion/name/head_branch set, `types` (completed or requested) and
+//   `branches` filters, and at most 3 levels of chaining, as on GitHub.
+
+@derive(Eq, Show)
+pub struct Cron {
+    pub min: u64 = 0
+    pub hour: u64 = 0
+    pub dom: u64 = 0
+    pub mon: u64 = 0
+    pub dow: u64 = 0
+    pub dom_star: bool = false
+    pub dow_star: bool = false
+}
+
+priv fn cron_value(s: str, lo: u64, hi: u64, names: [str], name_base: u64) -> Option<u64> {
+    let up = s.upper()
+    for k in 0u64..names.len() { if names[k] == up { return .Some(name_base + k) } }
+    let v = std.text.parse_u64(s) ?? 999u64
+    if v < lo || v > hi { return .None }
+    .Some(v)
+}
+
+// One comma part: "*", "a", "a-b", each with an optional "/step".
+priv fn cron_part(part: str, lo: u64, hi: u64, names: [str], name_base: u64) -> Option<u64> {
+    let slash = text_find(part, "/")
+    let range = if slash is .Some(k) { std.text.from_utf8_lossy(std.bytes.of_str(part)[0..k]) } else { part.clone() }
+    let step = if slash is .Some(k) { std.text.parse_u64(glob.drop_bytes(part, k + 1u64)) ?? 0u64 } else { 1u64 }
+    if step == 0u64 { return .None }
+    let dash = text_find(range, "-")
+    let a = lo
+    let b = hi
+    if range != "*" {
+        let first = if dash is .Some(k) { std.text.from_utf8_lossy(std.bytes.of_str(range)[0..k]) } else { range.clone() }
+        a = cron_value(first, lo, hi, names, name_base) ?? 999u64
+        b = if dash is .Some(k) { cron_value(glob.drop_bytes(range, k + 1u64), lo, hi, names, name_base) ?? 999u64 } else if slash is .Some(_) { hi } else { a }
+    }
+    if a > hi || b > hi || a > b { return .None }
+    let bits = 0u64
+    let v = a
+    while v <= b {
+        bits = bits | (1u64 << v)
+        v = v + step
+    }
+    .Some(bits)
+}
+
+priv fn cron_field(f: str, lo: u64, hi: u64, names: [str], name_base: u64) -> Option<u64> {
+    let bits = 0u64
+    for part in std.text.split(f, ",") {
+        let got = cron_part(part, lo, hi, names, name_base)
+        if got is .Some(b) { bits = bits | b } else { return .None }
+    }
+    .Some(bits)
+}
+
+pub fn cron_parse(s: str) -> Option<Cron> {
+    let fs: Vec<str> = []
+    for w in std.text.split(std.text.replace(std.text.trim(s), "\t", " "), " ") { if !w.is_empty() { fs.push(w.clone()) } }
+    if fs.len() != 5u64 { return .None }
+    let months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+    let days = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
+    let min = cron_field(fs[0], 0u64, 59u64, [], 0u64)
+    let hour = cron_field(fs[1], 0u64, 23u64, [], 0u64)
+    let dom = cron_field(fs[2], 1u64, 31u64, [], 0u64)
+    let mon = cron_field(fs[3], 1u64, 12u64, months, 1u64)
+    let dow = cron_field(fs[4], 0u64, 7u64, days, 0u64)
+    if min is .None || hour is .None || dom is .None || mon is .None || dow is .None { return .None }
+    let w = dow ?? 0u64
+    if (w & 128u64) != 0u64 { w = (w | 1u64) & 127u64 }
+    .Some(Cron { min: min ?? 0u64, hour: hour ?? 0u64, dom: dom ?? 0u64, mon: mon ?? 0u64, dow: w, dom_star: fs[2].starts_with("*"), dow_star: fs[4].starts_with("*") })
+}
+
+priv fn bit(set: u64, v: u64) -> bool { (set & (1u64 << v)) != 0u64 }
+
+// Does the cron fire on this day (days since 1970-01-01, a Thursday)?
+pub fn cron_day_ok(c: Cron, day: u64) -> bool {
+    let d = std.time.civil_from_days(day.to_i64())
+    if !bit(c.mon, d.month.to_u64()) { return false }
+    let dom_ok = bit(c.dom, d.day.to_u64())
+    let dow_ok = bit(c.dow, (day + 4u64) % 7u64)
+    if c.dom_star || c.dow_star { dom_ok && dow_ok } else { dom_ok || dow_ok }
+}
+
+// The first matching minute of the day at or after minute-of-day `from`.
+priv fn cron_in_day(c: Cron, from: u64) -> Option<u64> {
+    let h = from / 60u64
+    while h < 24u64 {
+        if bit(c.hour, h) {
+            let m = if h == from / 60u64 { from % 60u64 } else { 0u64 }
+            while m < 60u64 {
+                if bit(c.min, m) { return .Some(h * 60u64 + m) }
+                m = m + 1u64
+            }
+        }
+        h = h + 1u64
+    }
+    .None
+}
+
+// The first fire time (minutes since the epoch, UTC) after `after`; none within 5 years (Feb 30).
+pub fn cron_next(c: Cron, after: u64) -> Option<u64> {
+    let t = after + 1u64
+    let day = t / 1440u64
+    for k in 0u64..1830u64 {
+        if !cron_day_ok(c, day + k) { continue }
+        let at = cron_in_day(c, if k == 0u64 { t % 1440u64 } else { 0u64 })
+        if at is .Some(m) { return .Some((day + k) * 1440u64 + m) }
+    }
+    .None
+}
+
+priv fn pad2(v: u64) -> str { if v < 10u64 { "0$v" } else { "$v" } }
+
+pub fn fmt_utc_min(m: u64) -> str {
+    let d = std.time.civil_from_days((m / 1440u64).to_i64())
+    let r = m % 1440u64
+    "${d.year}-${pad2(d.month.to_u64())}-${pad2(d.day.to_u64())} ${pad2(r / 60u64)}:${pad2(r % 60u64)} UTC"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ActSchedule {
+    pub workflow: str = ""
+    pub cron: str = ""
+    pub valid: bool = false
+    // Minutes since the epoch, UTC; 0 when it never fires.
+    pub next_min: u64 = 0
+    pub next: str = ""
+}
+
+pub fn act_schedules(root: str, now_min: u64) -> Vec<ActSchedule> needs { std.sys.Fs } {
+    let out: Vec<ActSchedule> = []
+    for f in wf_files(root, "") {
+        let doc = yml.parse(read_text_or_empty(std.path.join(root, f)))
+        for item in wf_on(doc).get("schedule").items() {
+            let s = ActSchedule { workflow: f.clone(), cron: item.get("cron").str_val() }
+            let c = cron_parse(s.cron)
+            if c is .Some(cr) {
+                s.valid = true
+                if cron_next(cr, now_min) is .Some(n) { s.next_min = n; s.next = fmt_utc_min(n) }
+            }
+            out.push(s)
+        }
+    }
+    out
+}
+
+pub fn format_act_schedules(ss: [ActSchedule]) -> str {
+    if ss.len() == 0u64 { return "act schedule: no workflow has on.schedule\n" }
+    let out = std.text.Builder.new()
+    for s in ss {
+        let when = if !s.valid { "invalid cron" } else if s.next.is_empty() { "never fires" } else { "next ${s.next}" }
+        out.push_line("${s.workflow}  '${s.cron}'  $when")
+    }
+    out.finish()
+}
+
+// Schedules that fire in (from, to], one entry per workflow and cron.
+pub fn act_due(ss: [ActSchedule], from: u64, to: u64) -> Vec<ActSchedule> {
+    let out: Vec<ActSchedule> = []
+    for s in ss {
+        let c = cron_parse(s.cron)
+        if c is .Some(cr) {
+            if (cron_next(cr, from) ?? 18446744073709551615u64) <= to { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+pub fn now_min() -> u64 needs { std.sys.Clock } { now_epoch_s() / 60u64 }
+
+// The tick window: (last, now], at most 60 minutes back; none on the first tick or a clock step back.
+pub fn act_tick_window(last: Option<u64>, now: u64) -> Option<(u64, u64)> {
+    if last is .Some(l) {
+        if l >= now { return .None }
+        return .Some((if now - l > 60u64 { now - 60u64 } else { l }, now))
+    }
+    .None
+}
+
+// ---- workflow_run chaining ----
+
+// The conclusion GitHub would give each workflow in a report: failure, cancelled or success.
+pub fn act_wf_conclusions(rep: ActReport) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in rep.jobs {
+        let c = if j.status == "fail" { "failure" } else if j.status == "cancelled" { "cancelled" } else { "success" }
+        let have = kv_get(out, j.workflow)
+        if have is .None { out.push("${j.workflow}=$c"); continue }
+        if have == .Some("success") || c == "failure" { kv_set(mut out, j.workflow, c) }
+    }
+    out
+}
+
+// Workflows that a finished workflow (its file and display name) triggers through workflow_run.
+pub fn act_run_targets(root: str, file: str, name: str, branch: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for f in wf_files(root, "") {
+        if f == file { continue }
+        let wr = wf_on(yml.parse(read_text_or_empty(std.path.join(root, f)))).get("workflow_run")
+        if !(wr is .Map(_)) { continue }
+        if !list_has(wr.get("workflows").str_list(), name) { continue }
+        if !branch.is_empty() && !act_run_branch_ok(wr, branch) { continue }
+        let types = wr.get("types").str_list()
+        let action = if types.len() == 0u64 || list_has(types, "completed") { "completed" } else if list_has(types, "requested") { "requested" } else { "" }
+        if !action.is_empty() { out.push((f.clone(), action)) }
+    }
+    out
+}
+
+priv fn act_run_branch_ok(wr: yml.Node, branch: str) -> bool {
+    if wr.has("branches") && !gh_filter(wr.get("branches").str_list(), branch) { return false }
+    let ign = wr.get("branches-ignore").str_list()
+    !(ign.len() > 0u64 && gh_filter(ign, branch))
+}
+
+priv fn act_wf_display(root: str, file: str) -> str needs { std.sys.Fs } {
+    yml.parse(read_text_or_empty(std.path.join(root, file))).get("name").str_or(file)
+}
+
+// Runs what `rep` triggers through workflow_run, up to 3 levels deep, and returns those reports.
+pub fn act_chain(root: str, opts: ActOptions, rep: ActReport) -> Vec<ActReport> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let out: Vec<ActReport> = []
+    let level: Vec<ActReport> = [rep.clone()]
+    let branch = if opts.git_ref.is_empty() { px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"]) } else { ref_short(opts.git_ref) }
+    for depth in 0u64..3u64 {
+        let next: Vec<ActReport> = []
+        for r in level {
+            for c in act_wf_conclusions(r) {
+                let file = kv_key(c)
+                let name = act_wf_display(root, file)
+                for t in act_run_targets(root, file, name, branch) {
+                    let o = ActOptions { workflow: t.0.clone(), event: "workflow_run", width: opts.width, isolate: opts.isolate, git_ref: opts.git_ref.clone(), base: opts.base.clone(), vars: opts.vars.clone(), secrets: opts.secrets.clone(), secret_file: opts.secret_file, services: opts.services }
+                    o.event_vars = ["github.event.action=${t.1}", "github.event.workflow_run.conclusion=${kv_val(c)}", "github.event.workflow_run.name=$name", "github.event.workflow_run.head_branch=$branch", "github.event.workflow_run.path=$file", "github.event.workflow.name=$name"]
+                    let got = run_act(root, o)
+                    next.push(got.clone())
+                    out.push(got)
+                }
+            }
+        }
+        if next.len() == 0u64 { break }
+        level = next
+        let _d = depth
+    }
+    out
+}
+
+// ---- the CI watcher ----
+
+// Push workflows for one CI commit (run in its checkout), then what they chain; failed jobs as act:<file>/<job>.
+pub fn ci_act_failures(dir: str, branch: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let opts = ActOptions { event: "push", git_ref: "refs/heads/$branch" }
+    let rep = run_act(dir, opts)
+    let all: Vec<ActReport> = [rep.clone()]
+    for r in act_chain(dir, opts, rep) { all.push(r.clone()) }
+    let out: Vec<str> = []
+    for r in all {
+        for j in r.jobs { if j.status == "fail" || j.status == "cancelled" { out.push("act:${j.workflow}/${j.label}") } }
+    }
+    out
+}
+
+pub fn ci_workflows_on(dir: str) -> bool needs { std.sys.Fs } {
+    if load_ext_config(dir) is .Ok(x) { return x.ci_workflows }
+    false
+}
+
+// Fires the schedules due since the last tick from `dir` (the default branch tip); one line each.
+pub fn act_schedule_tick(dir: str, state_dir: str, branch: str, now: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let path = std.path.join(std.path.join(state_dir, "act"), "schedule.tick")
+    let raw = std.text.trim(read_text_or_empty(path))
+    let last: Option<u64> = if raw.is_empty() { .None } else { try { Option.Some(std.text.parse_u64(raw)?) } catch { std.Overflow { .. } | std.Malformed { .. } => Option.None } }
+    let _m = try { std.sys.Fs.make_dir_all(std.path.parent(path) ?? state_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let _w = try { std.sys.write_text(path, "$now")?; true } catch { std.sys.IoError { .. } => false }
+    let out: Vec<str> = []
+    let win = act_tick_window(last, now)
+    if win is .Some((from, to)) {
+        for s in act_due(act_schedules(dir, from), from, to) {
+            let rep = run_act(dir, ActOptions { workflow: s.workflow.clone(), event: "schedule", git_ref: "refs/heads/$branch", event_vars: ["github.event.schedule=${s.cron}"] })
+            out.push("clot ci: schedule ${s.workflow} '${s.cron}': ${if rep.ok { "ok" } else { "FAIL" }} (${rep.jobs.len()} job(s))")
+        }
+    }
+    out
+}

@@ -1,0 +1,107 @@
+namespace clot
+
+// Concurrency and cancellation for `clot act`, as on GitHub, across every clot process on this repo:
+// - `concurrency: group` (workflow or job level): one holder per group at a time, held with an OS
+//   flock on <state>/act/concurrency/<hash>.lock. A waiter writes its token to `.pending`; a newer
+//   waiter overwrites it, so the older one stops waiting and ends as cancelled (one pending per group).
+// - `cancel-in-progress: true` writes the holder's token to `.cancel`; the holder sees it before its
+//   next step and ends as cancelled. Steps with `if: always()` or `cancelled()` still run.
+// - `strategy.fail-fast` (default true): a failed matrix job writes a marker for its run and job key;
+//   siblings that have not started end as cancelled, running ones stop before their next step.
+// - `strategy.max-parallel`: a wave runs a matrix in batches of at most that many jobs.
+
+pub enum ConcGot {
+    Held(std.sys.Fs.Lock)
+    Superseded
+    Unlocked
+}
+
+pub fn conc_base(state_dir: str, group: str) -> str {
+    let h = sha256_hex(group)
+    std.path.join(std.path.join(std.path.join(state_dir, "act"), "concurrency"), h[0u64..16u64].clone())
+}
+
+priv fn conc_write(path: str, text: str) needs { std.sys.Fs } {
+    let _w = try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// Waits for the group. Superseded when a newer waiter took the pending slot first.
+pub fn conc_acquire(state_dir: str, group: str, token: str, cancel_running: bool) -> ConcGot needs { std.sys.Fs, std.sys.Clock } {
+    let base = conc_base(state_dir, group)
+    let _d = try { std.sys.Fs.make_dir_all(std.path.parent(base) ?? state_dir)?; true } catch { std.sys.IoError { .. } => false }
+    conc_write("$base.pending", token)
+    if cancel_running {
+        let holder = read_text_or_empty("$base.holder")
+        if !holder.is_empty() && holder != token { conc_write("$base.cancel", holder) }
+    }
+    loop {
+        if read_text_or_empty("$base.pending") != token { return .Superseded }
+        let got = try { std.sys.Fs.try_lock_path("$base.lock")? } catch { std.sys.IoError { .. } => { return .Unlocked } }
+        match got {
+            .Some(l) => {
+                conc_write("$base.holder", token)
+                return .Held(move l)
+            }
+            .None => { std.sys.Clock.sleep(std.time.Duration { ns: 50000000i64 }) }
+        }
+    }
+}
+
+pub fn conc_release(state_dir: str, group: str, token: str, move lock: std.sys.Fs.Lock) needs { std.sys.Fs } {
+    let base = conc_base(state_dir, group)
+    if read_text_or_empty("$base.holder") == token { conc_write("$base.holder", "") }
+    if read_text_or_empty("$base.cancel") == token { conc_write("$base.cancel", "") }
+    lock.release()
+}
+
+// A cancel request for `token` in the group, or for a matrix sibling (fail-fast marker).
+pub fn conc_cancel_asked(state_dir: str, group: str, token: str) -> bool needs { std.sys.Fs } {
+    !group.is_empty() && read_text_or_empty("${conc_base(state_dir, group)}.cancel") == token
+}
+
+pub fn ff_marker(host: ActHost, j: ActJob) -> str {
+    std.path.join(std.path.join(std.path.join(host.state_dir, "act"), "cancel"), "${host.run_id}-${sha256_hex("${j.workflow}|${j.key}")[0u64..16u64]}")
+}
+
+// fail-fast applies to matrix jobs (more than one combination) that did not opt out.
+pub fn ff_applies(j: ActJob) -> bool { j.fail_fast && j.job_total > 1u64 }
+
+pub fn ff_tripped(host: ActHost, j: ActJob) -> bool needs { std.sys.Fs } {
+    ff_applies(j) && (try { std.sys.Fs.stat(ff_marker(host, j))?.kind is .File } catch { std.sys.IoError { .. } => false })
+}
+
+pub fn ff_trip(host: ActHost, j: ActJob) needs { std.sys.Fs } {
+    let m = ff_marker(host, j)
+    let _d = try { std.sys.Fs.make_dir_all(std.path.parent(m) ?? host.state_dir)?; true } catch { std.sys.IoError { .. } => false }
+    conc_write(m, j.label)
+}
+
+// The context a concurrency group sees: github.*, inputs.*, vars.* and the job's matrix.
+pub fn conc_ctx(host: ActHost, j: ActJob) -> AxCtx {
+    let ctx = AxCtx { vars: Map.new() }
+    for p in act_github_pairs(host, j, host.root, "") { ctx.vars.insert(kv_key(p), kv_val(p)) }
+    for p in j.input_defaults { ctx.vars.insert("inputs.${kv_key(p)}", kv_val(p)) }
+    for p in host.inputs { ctx.vars.insert("inputs.${kv_key(p)}", kv_val(p)) }
+    for p in host.vars { ctx.vars.insert("vars.${kv_key(p)}", kv_val(p)) }
+    for p in j.matrix { ctx.vars.insert("matrix.${kv_key(p)}", kv_val(p)) }
+    ctx
+}
+
+// Jobs of one wave in batches: a matrix with max-parallel N puts its k-th job in batch k / N.
+pub fn act_batches(jobs: [ActJob], idx: [u64]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[]]
+    let seen: Map<str, u64> = Map.new()
+    for i in idx {
+        let j = jobs[i]
+        let b = 0u64
+        if j.max_parallel > 0u64 {
+            let id = "${j.workflow}|${j.key}"
+            let k = seen.get_cloned(id) ?? 0u64
+            seen.insert(id, k + 1u64)
+            b = k / j.max_parallel
+        }
+        while out.len() <= b { out.push([]) }
+        out[b].push(i)
+    }
+    out
+}
