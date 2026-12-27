@@ -24,6 +24,8 @@ pub enum Ast {
     Eol
     WordB
     NotWordB
+    Ahead(Vec<Ast>)
+    NotAhead(Vec<Ast>)
     Cat(Vec<Ast>)
     Alt(Vec<Ast>)
     Rep(Vec<Ast>, u64, u64)
@@ -43,6 +45,7 @@ pub struct RxParser {
     pub classes: Vec<u64> = []
     pub verbose: bool = false
     pub icase: bool = false
+    pub allow_lookahead: bool = false
     pub error: str = ""
 }
 
@@ -56,6 +59,8 @@ const OP_BOL: u8 = 6u8
 const OP_EOL: u8 = 7u8
 const OP_WORDB: u8 = 8u8
 const OP_NOTWORDB: u8 = 9u8
+const OP_AHEAD: u8 = 10u8
+const OP_NOT_AHEAD: u8 = 11u8
 const UNBOUNDED: u64 = 18446744073709551615u64
 
 priv fn peek(p: RxParser) -> u8 {
@@ -194,10 +199,15 @@ priv fn parse_group_flags(mut p: RxParser) -> bool {
 }
 
 priv fn parse_group(mut p: RxParser) -> Ast {
+    let look: u8 = 0u8
     if peek_at(p, 1u64) == 63u8 {
         if parse_group_flags(mut p) { return .Empty }
         let k = peek_at(p, 2u64)
-        if k == 58u8 { p.pos = p.pos + 3u64 } else if k == 80u8 && peek_at(p, 3u64) == 60u8 {
+        if k == 58u8 { p.pos = p.pos + 3u64 }
+        else if p.allow_lookahead && (k == 61u8 || k == 33u8) {
+            look = if k == 61u8 { 1u8 } else { 2u8 }
+            p.pos = p.pos + 3u64
+        } else if k == 80u8 && peek_at(p, 3u64) == 60u8 {
             while !at_end(p) && peek(p) != 62u8 { p.pos = p.pos + 1u64 }
             p.pos = p.pos + 1u64
         } else {
@@ -210,6 +220,8 @@ priv fn parse_group(mut p: RxParser) -> Ast {
     let inner = parse_alt(mut p)
     if peek(p) != 41u8 { p.error = "missing )"; return inner }
     p.pos = p.pos + 1u64
+    if look == 1u8 { return .Ahead([inner]) }
+    if look == 2u8 { return .NotAhead([inner]) }
     inner
 }
 
@@ -325,6 +337,16 @@ priv fn emit_rep(mut prog: Vec<Inst>, x: Ast, lo: u64, hi: u64) {
     for s in splits { prog[s] = Inst { op: OP_SPLIT, a: s + 1u64, b: end } }
 }
 
+priv fn emit_lookahead(mut prog: Vec<Inst>, op: u8, inner: Ast) {
+    let hdr = prog.len()
+    emit_op(mut prog, op, 0u64)
+    let sub_start = prog.len()
+    emit(mut prog, inner)
+    emit_op(mut prog, OP_MATCH, 0u64)
+    let after = prog.len()
+    prog[hdr] = Inst { op, a: sub_start, b: after }
+}
+
 priv fn emit(mut prog: Vec<Inst>, a: Ast) {
     match a {
         .Empty => ()
@@ -335,6 +357,8 @@ priv fn emit(mut prog: Vec<Inst>, a: Ast) {
         .Eol => emit_op(mut prog, OP_EOL, 0u64)
         .WordB => emit_op(mut prog, OP_WORDB, 0u64)
         .NotWordB => emit_op(mut prog, OP_NOTWORDB, 0u64)
+        .Ahead(xs) => emit_lookahead(mut prog, OP_AHEAD, xs[0])
+        .NotAhead(xs) => emit_lookahead(mut prog, OP_NOT_AHEAD, xs[0])
         .Cat(xs) => { for x in xs { emit(mut prog, x) } }
         .Alt(xs) => emit_alt(mut prog, xs)
         .Rep(xs, lo, hi) => emit_rep(mut prog, xs[0], lo, hi)
@@ -354,8 +378,8 @@ priv fn fold_case_classes(mut classes: Vec<u64>) {
     }
 }
 
-pub fn compile(pattern: str) -> Regex {
-    let p = RxParser { src: pattern.clone() }
+priv fn compile_with(pattern: str, allow_lookahead: bool) -> Regex {
+    let p = RxParser { src: pattern.clone(), allow_lookahead }
     let ast = parse_alt(mut p)
     if p.error.is_empty() && !at_end(p) { p.error = "unbalanced )" }
     let prog: Vec<Inst> = []
@@ -364,6 +388,14 @@ pub fn compile(pattern: str) -> Regex {
     let classes = p.classes.clone()
     if p.icase { fold_case_classes(mut classes) }
     Regex { insts: prog, classes, icase: p.icase, ok: p.error.is_empty(), error: p.error.clone() }
+}
+
+pub fn compile(pattern: str) -> Regex {
+    compile_with(pattern, false)
+}
+
+pub fn compile_ext(pattern: str) -> Regex {
+    compile_with(pattern, true)
 }
 
 priv fn is_word(c: u8) -> bool {
@@ -400,15 +432,15 @@ priv fn assert_ok(op: u8, s: [u8], sp: u64) -> bool {
     !at_word_boundary(s, sp)
 }
 
-// End offset of the preferred match starting at `start`, or UNBOUNDED.
-priv fn run_from(r: Regex, s: [u8], start: u64, mut seen: Vec<u8>) -> u64 {
+// Shared memoised backtracking VM for both top-level matching and sub-program lookahead.
+priv fn run_vm(r: Regex, start_pc: u64, s: [u8], start: u64, mut seen: Vec<u8>) -> u64 {
     let width = s.len() + 1u64
-    let pcs: Vec<u64> = [0u64]
+    let pcs: Vec<u64> = [start_pc]
     let sps: Vec<u64> = [start]
     while pcs.len() > 0u64 {
-        let pc = pcs.pop() ?? 0u64
+        let pc = pcs.pop() ?? start_pc
         let sp = sps.pop() ?? 0u64
-        let key = pc * width + sp
+        let key = (pc - start_pc) * width + sp
         if seen[key] == 1u8 { continue }
         seen[key] = 1u8
         let ins = r.insts[pc]
@@ -421,6 +453,13 @@ priv fn run_from(r: Regex, s: [u8], start: u64, mut seen: Vec<u8>) -> u64 {
         } else if ins.op == OP_JMP {
             pcs.push(ins.a)
             sps.push(sp)
+        } else if ins.op == OP_AHEAD || ins.op == OP_NOT_AHEAD {
+            let sub_seen = std.Vec.zeroed_u8((ins.b - ins.a) * width)
+            let matched = run_vm(r, ins.a, s, sp, mut sub_seen) != UNBOUNDED
+            if (ins.op == OP_AHEAD && matched) || (ins.op == OP_NOT_AHEAD && !matched) {
+                pcs.push(ins.b)
+                sps.push(sp)
+            }
         } else if ins.op >= OP_BOL {
             if assert_ok(ins.op, s, sp) { pcs.push(pc + 1u64); sps.push(sp) }
         } else {
@@ -444,7 +483,7 @@ pub fn Regex.find(r: Regex, text: str) -> Option<(u64, u64)> {
     let anchored = r.insts.len() > 0u64 && r.insts[0].op == OP_BOL
     let last = if anchored { 0u64 } else { s.len() }
     for start in 0u64..(last + 1u64) {
-        let end = run_from(r, s, start, mut seen)
+        let end = run_vm(r, 0u64, s, start, mut seen)
         if end != UNBOUNDED { return .Some((start, end)) }
     }
     .None

@@ -164,6 +164,7 @@ priv fn sg_adhoc(a: ExtArgs) -> SgRuleSet {
 }
 
 pub fn cmd_rules(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
+    if !a.get("rules-json").is_empty() { return cmd_rules_spec(a, root) }
     let t0 = std.sys.Clock.now()
     let set = if a.get("pattern").is_empty() { sg_load_rules(root, ext) } else { sg_adhoc(a) }
     if a.word(0u64, "") == "list" {

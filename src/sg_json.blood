@@ -1,0 +1,505 @@
+namespace clot
+
+// Generic JSON pattern-rule runner (`clot rules --rules-json <spec.json> --files <list> --format json`).
+// Compiles standard regex rules with optional literal prefiltering, `unless` negation, path/ext/test filters,
+// and inline escape comments, running in parallel across CPU cores. Any rule using unsupported regex syntax
+// (lookaround or Unicode property classes) is reported in `skipped` so callers can handle it without drift.
+
+priv struct SpecRule {
+    id: str
+    severity: str = "error"
+    re: rx.Regex
+    unless_re: rx.Regex
+    has_unless: bool = false
+    icase: bool = false
+    escape: bool = true
+    tests: str = "skip"
+    exts: Vec<str> = []
+    names: Vec<str> = []
+    paths: Vec<str> = []
+    skip_paths: Vec<str> = []
+    skip_files: Vec<str> = []
+    violation: str = ""
+    has_lits: bool = false
+    lits: Vec<str> = []
+    has_lits2: bool = false
+    lits2: Vec<str> = []
+}
+
+priv fn spec_has_unsupported_rx(pat: str) -> bool {
+    if pat.is_empty() { return false }
+    pat.contains("(?<") || pat.contains("\\p{") || pat.contains("\\P{")
+}
+
+priv fn spec_is_test_path(path: str) -> bool {
+    // Matches `(^|/)(tests?|__tests__|fixtures?|cases)(/|$)|\.(test|spec)\.[a-z]+$|(^|/)test_[^/]+$`
+    let parts = std.text.split(path, "/")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p == "test" || p == "tests" || p == "__tests__" || p == "fixture" || p == "fixtures" || p == "case" || p == "cases" {
+            return true
+        }
+    }
+    let base = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { path.clone() }
+    if base.starts_with("test_") && base.len() > 5u64 { return true }
+    let b: [u8] = base
+    match std.bytes.rfind_byte(b, 46u8) {
+        .None => false
+        .Some(dot) => {
+            if dot + 1u64 >= b.len() { return false }
+            let all_low = true
+            for k in (dot + 1u64)..b.len() {
+                if !(b[k] >= 97u8 && b[k] <= 122u8) { all_low = false; break }
+            }
+            if !all_low { return false }
+            let stem = std.text.from_utf8_lossy(b[0u64..dot])
+            stem.ends_with(".test") || stem.ends_with(".spec")
+        }
+    }
+}
+
+priv fn spec_ext_dot(path: str) -> str {
+    let b: [u8] = path
+    let slash = match std.bytes.rfind_byte(b, 47u8) { .Some(i) => i.to_i64(), .None => -1i64 }
+    match std.bytes.rfind_byte(b, 46u8) {
+        .Some(dot) => if dot.to_i64() > slash { std.text.from_utf8_lossy(b[dot..b.len()]) } else { "" }
+        .None => ""
+    }
+}
+
+priv fn spec_under_prefix(path: str, prefix: str) -> bool {
+    if !prefix.contains("*") { return path.starts_with(prefix) }
+    // Single-segment wildcard `*` stands for `[^/]+` (e.g. `apps/products/*/server/`).
+    let segs = std.text.split(prefix, "*")
+    let pos = 0u64
+    let pb: [u8] = path
+    for i in 0u64..segs.len() {
+        let s = segs[i]
+        let sb: [u8] = s
+        if i == 0u64 {
+            if sb.len() > 0u64 {
+                if pos + sb.len() > pb.len() || !starts_at(pb, pos, sb) { return false }
+                pos = pos + sb.len()
+            }
+        } else {
+            let next_slash = std.bytes.find_byte(pb, pos, pb.len(), 47u8)
+            if sb.len() == 0u64 {
+                if pos >= next_slash { return false }
+                pos = next_slash
+            } else {
+                // Find `sb` inside the current path segment or immediately after `/` if `sb` starts with `/`.
+                if sb[0u64] == 47u8 {
+                    if pos >= next_slash || next_slash + sb.len() > pb.len() || !starts_at(pb, next_slash, sb) { return false }
+                    pos = next_slash + sb.len()
+                } else {
+                    let lim = if next_slash < pb.len() { next_slash } else { pb.len() }
+                    let found = std.bytes.find(pb, pos + 1u64, lim, sb)
+                    if found >= lim { return false }
+                    pos = found + sb.len()
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn spec_applies(r: SpecRule, path: str, is_t: bool, ext: str, base: str) -> bool {
+    if (r.tests == "skip" && is_t) || (r.tests == "only" && !is_t) { return false }
+    if r.exts.len() > 0u64 && !r.exts.contains(ext) { return false }
+    if r.names.len() > 0u64 && !r.names.contains(base) { return false }
+    if r.paths.len() > 0u64 {
+        let ok = false
+        for p in r.paths { if spec_under_prefix(path, p) { ok = true; break } }
+        if !ok { return false }
+    }
+    if r.skip_files.len() > 0u64 && r.skip_files.contains(path) { return false }
+    for sp in r.skip_paths { if path.starts_with(sp) { return false } }
+    true
+}
+
+priv fn spec_is_escaped(line: str) -> bool {
+    // Matches `/deslop-ok:\s*\S.{7,}/`
+    let b: [u8] = line
+    let needle = b"deslop-ok:"
+    let pos = std.bytes.find(b, 0u64, b.len(), needle)
+    if pos >= b.len() { return false }
+    let i = pos + needle.len()
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+    if i >= b.len() { return false }
+    // Count UTF-8 code points remaining on the line from `i` (need >= 8: `\S` + 7 chars).
+    let chars = 0u64
+    let j = i
+    while j < b.len() {
+        let c = b[j]
+        if c < 128u8 || c >= 192u8 { chars = chars + 1u64 }
+        j = j + 1u64
+        if chars >= 8u64 { return true }
+    }
+    false
+}
+
+priv fn spec_ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn spec_bytes_find_ci(hay: [u8], needle_low: [u8]) -> bool {
+    let n = hay.len()
+    let m = needle_low.len()
+    if m == 0u64 { return true }
+    if m > n { return false }
+    let first_lo = needle_low[0u64]
+    let first_hi = if first_lo >= 97u8 && first_lo <= 122u8 { first_lo - 32u8 } else { first_lo }
+    let lim = n - m + 1u64
+    let i = 0u64
+    while i < lim {
+        let c = hay[i]
+        if c == first_lo || c == first_hi {
+            let ok = true
+            for k in 1u64..m {
+                if spec_ascii_lower(hay[i + k]) != needle_low[k] { ok = false; break }
+            }
+            if ok { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn spec_has_any_lit(body: str, lits: [str], icase: bool) -> bool {
+    if !icase { return text_has_any(body, lits) }
+    let hb: [u8] = body
+    for l in lits {
+        let lb: [u8] = l
+        if spec_bytes_find_ci(hb, lb) { return true }
+    }
+    false
+}
+
+priv fn spec_strip_anchor_prefix(s: str) -> str {
+    let b: [u8] = s
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 94u8 { i = i + 1u64; continue }
+        if i + 1u64 < b.len() && b[i] == 92u8 && b[i + 1u64] == 98u8 { i = i + 2u64; continue }
+        if i + 2u64 < b.len() && b[i] == 92u8 && b[i + 1u64] == 115u8 && (b[i + 2u64] == 42u8 || b[i + 2u64] == 43u8 || b[i + 2u64] == 63u8) {
+            i = i + 3u64
+            continue
+        }
+        break
+    }
+    if i == 0u64 { s.clone() } else { std.text.from_utf8_lossy(b[i..b.len()]) }
+}
+
+priv fn spec_branch_best_lit(br: str) -> str {
+    // Longest contiguous unescaped literal run outside [...] and optional quantifiers in `br`.
+    let b: [u8] = br
+    let best = ""
+    let cur = std.text.Builder.new()
+    let in_cls = false
+    let depth = 0u64
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_cls {
+            if c == 92u8 { i = i + 2u64; continue }
+            if c == 93u8 { in_cls = false }
+            i = i + 1u64
+            continue
+        }
+        if c == 91u8 {
+            let cand = cur.finish(); if cand.len() > best.len() { best = cand }; cur = std.text.Builder.new()
+            in_cls = true; i = i + 1u64; continue
+        }
+        if c == 40u8 {
+            let cand = cur.finish(); if cand.len() > best.len() { best = cand }; cur = std.text.Builder.new()
+            depth = depth + 1u64; i = i + 1u64; continue
+        }
+        if c == 41u8 {
+            let cand = cur.finish(); if cand.len() > best.len() { best = cand }; cur = std.text.Builder.new()
+            if depth > 0u64 { depth = depth - 1u64 }; i = i + 1u64; continue
+        }
+        if depth > 0u64 { i = i + 1u64; continue }
+        if c == 92u8 && i + 1u64 < b.len() {
+            let e = b[i + 1u64]
+            let is_meta = e == 100u8 || e == 68u8 || e == 119u8 || e == 87u8 || e == 115u8 || e == 83u8 || e == 98u8 || e == 66u8
+            let next_opt = i + 2u64 < b.len() && (b[i + 2u64] == 63u8 || b[i + 2u64] == 42u8 || b[i + 2u64] == 123u8)
+            if is_meta || next_opt {
+                let cand = cur.finish(); if cand.len() > best.len() { best = cand }; cur = std.text.Builder.new()
+            } else {
+                cur.push_str(std.text.from_utf8_lossy(b[(i + 1u64)..(i + 2u64)]))
+            }
+            i = i + 2u64; continue
+        }
+        let is_op = c == 46u8 || c == 94u8 || c == 36u8 || c == 42u8 || c == 43u8 || c == 63u8 || c == 123u8 || c == 125u8 || c == 124u8
+        let next_opt = i + 1u64 < b.len() && (b[i + 1u64] == 63u8 || b[i + 1u64] == 42u8 || b[i + 1u64] == 123u8)
+        if is_op || next_opt {
+            let cand = cur.finish(); if cand.len() > best.len() { best = cand }; cur = std.text.Builder.new()
+            if c == 123u8 { while i < b.len() && b[i] != 125u8 { i = i + 1u64 } }
+            i = i + 1u64; continue
+        }
+        cur.push_str(std.text.from_utf8_lossy(b[i..(i + 1u64)]))
+        i = i + 1u64
+    }
+    let cand = cur.finish()
+    if cand.len() > best.len() { cand } else { best }
+}
+
+priv fn spec_split_top_alt(pat: str) -> Vec<str> {
+    let b: [u8] = pat
+    let out: Vec<str> = []
+    let start = 0u64
+    let depth = 0u64
+    let in_cls = false
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 { i = i + 2u64; continue }
+        if in_cls { if c == 93u8 { in_cls = false }; i = i + 1u64; continue }
+        if c == 91u8 { in_cls = true; i = i + 1u64; continue }
+        if c == 40u8 { depth = depth + 1u64 }
+        else if c == 41u8 && depth > 0u64 { depth = depth - 1u64 }
+        else if c == 124u8 && depth == 0u64 {
+            out.push(std.text.from_utf8_lossy(b[start..i]))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out.push(std.text.from_utf8_lossy(b[start..b.len()]))
+    out
+}
+
+priv fn spec_all_req_group_lits(br: str, icase: bool) -> Vec<Vec<str>> {
+    let groups: Vec<Vec<str>> = []
+    let b: [u8] = br
+    let i = 0u64
+    let in_cls = false
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 { i = i + 2u64; continue }
+        if in_cls { if c == 93u8 { in_cls = false }; i = i + 1u64; continue }
+        if c == 91u8 { in_cls = true; i = i + 1u64; continue }
+        if c == 40u8 {
+            let is_look = i + 2u64 < b.len() && b[i + 1u64] == 63u8 && (b[i + 2u64] == 33u8 || b[i + 2u64] == 61u8)
+            if rx_group_span(b, i) is .Some((start, j)) {
+                let next_opt = j < b.len() && (b[j] == 63u8 || b[j] == 42u8)
+                if !is_look && !next_opt {
+                    let inner = std.text.from_utf8_lossy(b[start..(j - 1u64)])
+                    let subs = spec_split_top_alt(inner)
+                    if subs.len() >= 2u64 {
+                        let out: Vec<str> = []
+                        let ok = true
+                        for s in subs {
+                            let lit = spec_branch_best_lit(spec_strip_anchor_prefix(s))
+                            if lit.len() < 2u64 { ok = false; break }
+                            out.push(if icase { std.text.lower(lit) } else { lit })
+                        }
+                        if ok { groups.push(out) }
+                    }
+                }
+                i = j
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    groups
+}
+
+priv fn spec_extract_lits(pat: str, icase: bool) -> (bool, Vec<str>) {
+    let lits: Vec<str> = []
+    for raw_br in spec_split_top_alt(pat) {
+        let br = spec_strip_anchor_prefix(raw_br)
+        let lit = spec_branch_best_lit(br)
+        if lit.len() >= 2u64 {
+            lits.push(if icase { std.text.lower(lit) } else { lit })
+        } else {
+            let gs = spec_all_req_group_lits(br, icase)
+            if gs.len() == 0u64 { return (false, []) }
+            for g in gs[0] { lits.push(g.clone()) }
+        }
+    }
+    if lits.len() == 0u64 { (false, []) } else { (true, lits) }
+}
+
+priv fn spec_extract_lits2(pat: str, icase: bool) -> (bool, Vec<str>, bool, Vec<str>) {
+    let brs = spec_split_top_alt(pat)
+    if brs.len() == 1u64 {
+        let br = spec_strip_anchor_prefix(brs[0])
+        let lit = spec_branch_best_lit(br)
+        let groups = spec_all_req_group_lits(br, icase)
+        // Prefer the tightest (fewest alternatives) required group first, and keep a second independent group if available.
+        let best_i = 0u64
+        for k in 1u64..groups.len() {
+            if groups[k].len() < groups[best_i].len() { best_i = k }
+        }
+        if lit.len() >= 2u64 {
+            let l1: Vec<str> = [if icase { std.text.lower(lit) } else { lit }]
+            if groups.len() > 0u64 { return (true, l1, true, groups[best_i].clone()) }
+            return (true, l1, false, [])
+        }
+        if groups.len() >= 2u64 {
+            let second_i = if best_i == 0u64 { 1u64 } else { 0u64 }
+            return (true, groups[best_i].clone(), true, groups[second_i].clone())
+        }
+        if groups.len() == 1u64 {
+            return (true, groups[0].clone(), false, [])
+        }
+        return (false, [], false, [])
+    }
+    let (h1, l1) = spec_extract_lits(pat, icase)
+    (h1, l1, false, [])
+}
+
+priv fn spec_load_rules(raw: str) -> (Vec<SpecRule>, Vec<str>) {
+    let doc = arch_parse_json(raw)
+    let items = if doc is .Seq(_) { doc.items() } else { doc.get("rules").items() }
+    let rules: Vec<SpecRule> = []
+    let skipped: Vec<str> = []
+    for item in items {
+        let id = item.get("id").str_val()
+        if id.is_empty() { continue }
+        let pat = item.get("pattern").str_val()
+        let unless_pat = item.get("unless").str_val()
+        if pat.is_empty() || spec_has_unsupported_rx(pat) || spec_has_unsupported_rx(unless_pat) {
+            skipped.push(id)
+            continue
+        }
+        let flags = item.get("flags").str_val()
+        let icase = flags.contains("i")
+        let full_pat = if icase { "(?i)$pat" } else { pat.clone() }
+        let full_unless = if !unless_pat.is_empty() && icase { "(?i)$unless_pat" } else { unless_pat.clone() }
+        let re = rx.compile_ext(full_pat)
+        if !re.ok { skipped.push(id); continue }
+        let has_unless = !unless_pat.is_empty()
+        let unless_re = if has_unless { rx.compile_ext(full_unless) } else { rx.compile("") }
+        if has_unless && !unless_re.ok { skipped.push(id); continue }
+        let esc_node = item.get("escape")
+        let escape = !(esc_node.str_val() == "false")
+        let tests = item.get("tests").str_or("skip")
+        let (has_lits, lits, has_lits2, lits2) = spec_extract_lits2(pat, icase)
+        rules.push(SpecRule {
+            id: id.clone()
+            severity: item.get("severity").str_or("error")
+            re
+            unless_re
+            has_unless
+            icase
+            escape
+            tests
+            exts: item.get("exts").str_list()
+            names: item.get("names").str_list()
+            paths: item.get("paths").str_list()
+            skip_paths: item.get("skip_paths").str_list()
+            skip_files: item.get("skip_files").str_list()
+            violation: item.get("violation").str_or("matches $id")
+            has_lits
+            lits
+            has_lits2
+            lits2
+        })
+    }
+    (rules, skipped)
+}
+
+pub fn spec_scan_text(rules: [SpecRule], rel: str, text: str) -> Vec<UFinding> {
+    let is_t = spec_is_test_path(rel)
+    let ext = spec_ext_dot(rel)
+    let base = std.path.file_name(rel) ?? rel.clone()
+    let live: Vec<u64> = []
+    for i in 0u64..rules.len() {
+        if spec_applies(rules[i], rel, is_t, ext, base) { live.push(i) }
+    }
+    if live.len() == 0u64 || text.is_empty() { return [] }
+    let out: Vec<UFinding> = []
+    let lines_ready = false
+    let lines: Vec<str> = []
+    for ri in live {
+        let r = rules[ri]
+        if r.has_lits && !spec_has_any_lit(text, r.lits, r.icase) { continue }
+        if r.has_lits2 && !spec_has_any_lit(text, r.lits2, r.icase) { continue }
+        if !lines_ready { lines = arch_py_splitlines(text); lines_ready = true }
+        for li in 0u64..lines.len() {
+            let line = lines[li]
+            if r.has_lits && !spec_has_any_lit(line, r.lits, r.icase) { continue }
+            if r.has_lits2 && !spec_has_any_lit(line, r.lits2, r.icase) { continue }
+            if r.re.find(line) is .Some((s, _e)) {
+                if r.escape && spec_is_escaped(line) { continue }
+                if r.has_unless && r.unless_re.find(line) is .Some(_) { continue }
+                out.push(UFinding {
+                    tool: "clot-rules"
+                    rule: r.id.clone()
+                    file: rel.clone()
+                    line: li + 1u64
+                    col: s + 1u64
+                    severity: r.severity.clone()
+                    message: r.violation.clone()
+                    fingerprint: "$rel:${r.id}:${li + 1u64}"
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn spec_scan_file(rules: [SpecRule], root: str, rel: str) -> Vec<UFinding> needs { std.sys.Fs } {
+    let is_t = spec_is_test_path(rel)
+    let ext = spec_ext_dot(rel)
+    let base = std.path.file_name(rel) ?? rel.clone()
+    let any_live = false
+    for i in 0u64..rules.len() {
+        if spec_applies(rules[i], rel, is_t, ext, base) { any_live = true; break }
+    }
+    if !any_live { return [] }
+    let bytes = std.sys.Fs.read(std.path.join(root, rel)) ?? []
+    if bytes.len() == 0u64 { return [] }
+    spec_scan_text(rules, rel, std.text.from_utf8_lossy(bytes))
+}
+
+priv fn spec_worker(rules: [SpecRule], root: str, files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<UFinding> needs { std.sys.Fs } {
+    let out: Vec<UFinding> = []
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= files.len() { break }
+        for f in spec_scan_file(rules, root, files[i]) { out.push(f.clone()) }
+    }
+    out
+}
+
+pub fn cmd_rules_spec(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let spec_path = a.get("rules-json")
+    let raw = read_text_or_empty(spec_path)
+    if raw.is_empty() {
+        emit_cli_error(ext_format(a), "missing_rules_json", "Could not read --rules-json file: $spec_path", "Pass a valid JSON rule array file.")
+        return 2u8
+    }
+    let (rules, skipped) = spec_load_rules(raw)
+    let files_arg = a.get("files")
+    let files = if !files_arg.is_empty() { px_nonempty_lines(read_text_or_empty(files_arg)) } else { [w.clone() for w in a.words] }
+    let width = a.num("jobs", std.tasks.Tasks.width())
+    let w = if files.len() < 16u64 { 1u64 } else if width > files.len() / 8u64 + 1u64 { files.len() / 8u64 + 1u64 } else { width }
+    let next_idx = std.sync.Atomic.new(0u64)
+    let found: Vec<UFinding> = if w <= 1u64 {
+        spec_worker(rules, root, files, next_idx)
+    } else {
+        let acc: Vec<UFinding> = []
+        scope {
+            let tasks: Vec<std.tasks.Task<Vec<UFinding>, std.tasks.NoError>> = []
+            for _wi in 0u64..w { tasks.push(fork { spec_worker(rules, root, files, next_idx) }) }
+            for t in move tasks {
+                for f in move std.tasks.Task.join_ok(move t) { acc.push(f.clone()) }
+            }
+        }
+        acc
+    }
+    found.sort_by { (x: UFinding, y: UFinding) -> std.Ordering =>
+        let cf = std.bytes.cmp(x.file, y.file)
+        if cf != std.Ordering.Equal { cf }
+        else if x.line < y.line { std.Ordering.Less }
+        else if x.line > y.line { std.Ordering.Greater }
+        else { std.bytes.cmp(x.rule, y.rule) }
+    }
+    let rep = RulesReport { ok: found.len() == 0u64, rules: rules.len(), skipped, scanned: files.len(), ms: ms_since(t0), findings: found }
+    ext_emit(a, std.json.encode(rep), format_rules_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}

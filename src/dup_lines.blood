@@ -1,9 +1,7 @@
 namespace clot
 
 // Exact line-block copy-paste detector (`clot dup --line-blocks`):
-// Finds contiguous blocks of at least `min_lines` non-trivial code lines whose every window
-// of `min_lines` lines has >= `min_chars` non-space characters and repeats elsewhere.
-// Blank lines, comments, imports and bare bracket lines are skipped, and generated/test/fixture files are excluded.
+// Zero-allocation byte-level line extraction + 16-shard parallel hash partitioning + sparse coverage.
 
 @derive(std.Json, Eq, Show)
 pub struct DupLineBlock {
@@ -14,44 +12,50 @@ pub struct DupLineBlock {
     pub copies: Vec<str> = []
 }
 
+@derive(Copy, Eq)
 priv struct DupCodeLine {
-    text: str
+    start: u64
+    end: u64
     line: u64
     chars: u64
     hash: u64
 }
 
-priv fn dl_non_space_len(s: str) -> u64 {
-    let b: [u8] = s
-    let n = 0u64
-    for c in b {
-        if c != 32u8 && !(c >= 9u8 && c <= 13u8) { n = n + 1u64 }
+priv fn dl_bytes_starts(b: [u8], s: u64, e: u64, pfx: [u8]) -> bool {
+    if e - s < pfx.len() { return false }
+    for i in 0u64..pfx.len() {
+        if b[s + i] != pfx[i] { return false }
     }
-    n
+    true
 }
 
-priv fn dl_fnv1a(s: str) -> u64 {
-    let h = 2166136261u64
-    let b: [u8] = s
-    for c in b { h = ((h ^ c.to_u64()) * 16777619u64) & 4294967295u64 }
-    h
+priv fn dl_bytes_eq(b: [u8], s: u64, e: u64, lit: [u8]) -> bool {
+    e - s == lit.len() && dl_bytes_starts(b, s, e, lit)
 }
 
-priv fn dl_only_brackets(t: str) -> bool {
-    let b: [u8] = t
-    if b.len() == 0u64 { return true }
-    for c in b {
+priv fn dl_bytes_contains(b: [u8], s: u64, e: u64, sub: [u8]) -> bool {
+    std.bytes.find(b, s, e, sub) < e
+}
+
+priv fn dl_only_brackets_bytes(b: [u8], s: u64, e: u64) -> bool {
+    if s >= e { return true }
+    for i in s..e {
+        let c = b[i]
         if !(c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 || c == 59u8 || c == 44u8) { return false }
     }
     true
 }
 
-priv fn dl_skip_line(t: str) -> bool {
-    if t.is_empty() || t.starts_with("//") || t.starts_with("/*") || t.starts_with("*") || t.starts_with("#") { return true }
-    if t.starts_with("import ") || t.starts_with("import\t") || t.starts_with("from ") && t.contains(" import ") { return true }
-    if t.starts_with("export ") && t.contains(" from ") && (t.starts_with("export *") || t.starts_with("export {")) { return true }
-    if t == "\"use strict\";" || t == "\"use strict\"" || t == "'use strict';" || t == "'use strict'" { return true }
-    dl_only_brackets(t)
+priv fn dl_skip_bytes(b: [u8], s: u64, e: u64) -> bool {
+    if s >= e { return true }
+    let c0 = b[s]
+    if c0 == 35u8 || c0 == 42u8 { return true }
+    if c0 == 47u8 && s + 1u64 < e && (b[s + 1u64] == 47u8 || b[s + 1u64] == 42u8) { return true }
+    if c0 == 105u8 && (dl_bytes_starts(b, s, e, b"import ") || dl_bytes_starts(b, s, e, b"import\t")) { return true }
+    if c0 == 102u8 && dl_bytes_starts(b, s, e, b"from ") && dl_bytes_contains(b, s, e, b" import ") { return true }
+    if c0 == 101u8 && dl_bytes_starts(b, s, e, b"export ") && dl_bytes_contains(b, s, e, b" from ") && (dl_bytes_starts(b, s, e, b"export *") || dl_bytes_starts(b, s, e, b"export {")) { return true }
+    if (c0 == 34u8 || c0 == 39u8) && (dl_bytes_eq(b, s, e, b"\"use strict\";") || dl_bytes_eq(b, s, e, b"\"use strict\"") || dl_bytes_eq(b, s, e, b"'use strict';") || dl_bytes_eq(b, s, e, b"'use strict'")) { return true }
+    dl_only_brackets_bytes(b, s, e)
 }
 
 pub fn dl_is_dup_path(path: str) -> bool {
@@ -64,64 +68,134 @@ pub fn dl_is_dup_path(path: str) -> bool {
     !(path.contains("/tests/") || path.contains("/test/") || path.contains("/__tests__/") || path.contains("/fixtures/") || path.contains("/__fixtures__/"))
 }
 
+// Zero-split, zero-alloc header check: only inspects lines starting with `//` or `#` in the first 3 lines.
 priv fn dl_is_generated_header(text: str) -> bool {
-    let lines = std.text.split(text, "\n")
-    let lim = if lines.len() < 3u64 { lines.len() } else { 3u64 }
-    for i in 0u64..lim {
-        let low = std.text.lower(std.text.trim(lines[i]))
-        if (low.starts_with("//") || low.starts_with("#")) && (low.contains("@generated") || low.contains("generated from") || low.contains("do not edit")) {
-            return true
+    let b: [u8] = text
+    let start = 0u64
+    for _ln in 0u64..3u64 {
+        if start >= b.len() { break }
+        let end = std.bytes.find_byte(b, start, b.len(), 10u8)
+        let s = start
+        while s < end && (b[s] == 32u8 || b[s] == 9u8 || b[s] == 13u8) { s = s + 1u64 }
+        let is_cmt = s < end && (b[s] == 35u8 || (b[s] == 47u8 && s + 1u64 < end && b[s + 1u64] == 47u8))
+        if is_cmt {
+            let low = std.text.lower(std.text.from_utf8_lossy(b[s..end]))
+            if low.contains("@generated") || low.contains("generated from") || low.contains("do not edit") {
+                return true
+            }
         }
+        if end >= b.len() { break }
+        start = end + 1u64
     }
     false
 }
 
+// Zero-allocation single-pass byte scanner: computes non-space count and FNV-1a hash directly on `[u8]`.
 priv fn dl_code_lines(text: str) -> Vec<DupCodeLine> {
     let out: Vec<DupCodeLine> = []
-    let raw = std.text.split(text, "\n")
-    for i in 0u64..raw.len() {
-        let t = std.text.trim(raw[i])
-        if !dl_skip_line(t) { out.push(DupCodeLine { text: t.clone(), line: i + 1u64, chars: dl_non_space_len(t), hash: dl_fnv1a(t) }) }
+    let b: [u8] = text
+    let start = 0u64
+    let ln = 0u64
+    while start <= b.len() {
+        let end = std.bytes.find_byte(b, start, b.len(), 10u8)
+        ln = ln + 1u64
+        let s = start
+        let e = end
+        while s < e && (b[s] == 32u8 || b[s] == 9u8 || b[s] == 13u8) { s = s + 1u64 }
+        while e > s && (b[e - 1u64] == 32u8 || b[e - 1u64] == 9u8 || b[e - 1u64] == 13u8) { e = e - 1u64 }
+        if e > s && !dl_skip_bytes(b, s, e) {
+            let chars = 0u64
+            let h = 2166136261u64
+            for i in s..e {
+                let c = b[i]
+                if c != 32u8 && !(c >= 9u8 && c <= 13u8) { chars = chars + 1u64 }
+                h = ((h ^ c.to_u64()) * 16777619u64) & 4294967295u64
+            }
+            out.push(DupCodeLine { start: s, end: e, line: ln, chars, hash: h })
+        }
+        if end >= b.len() { break }
+        start = end + 1u64
     }
     out
 }
 
+priv fn dl_win_equal(ba: [u8], a: [DupCodeLine], a_at: u64, bb: [u8], b: [DupCodeLine], b_at: u64, min_lines: u64) -> bool {
+    for k in 0u64..min_lines {
+        let la = a[a_at + k]
+        let lb = b[b_at + k]
+        if la.hash != lb.hash || (la.end - la.start) != (lb.end - lb.start) { return false }
+        let len = la.end - la.start
+        for off in 0u64..len {
+            if ba[la.start + off] != bb[lb.start + off] { return false }
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv struct DlWinRef {
+    hash: u64
+    raw_idx: u64
+    at: u64
+}
+
 priv struct DlLoaded {
     idx: u64
+    body: str = ""
     lines: Vec<DupCodeLine> = []
+    wins: Vec<DlWinRef> = []
     keep: bool = false
 }
 
-priv fn dl_load_worker(root: str, paths: [str], next_idx: std.sync.Atomic<u64>) -> Vec<DlLoaded> needs { std.sys.Fs } {
+// O(1) rolling polynomial 64-bit hash across a sliding `min_lines` window (wrapping u64 arithmetic via bitmask).
+priv fn dl_file_wins(raw_idx: u64, ls: [DupCodeLine], min_lines: u64, min_chars: u64) -> Vec<DlWinRef> {
+    let out: Vec<DlWinRef> = []
+    if ls.len() < min_lines { return out }
+    let base1 = 1000003u64
+    let base2 = 2654435761u64
+    let mask = 4294967295u64
+    let pow1 = 1u64
+    let pow2 = 1u64
+    for _k in 1u64..min_lines {
+        pow1 = (pow1 * base1) & mask
+        pow2 = (pow2 * base2) & mask
+    }
+    let csum = 0u64
+    let h1 = 0u64
+    let h2 = 0u64
+    for k in 0u64..min_lines {
+        let lh = ls[k].hash & mask
+        csum = csum + ls[k].chars
+        h1 = (h1 * base1 + lh) & mask
+        h2 = (h2 * base2 + lh) & mask
+    }
+    let last = ls.len() - min_lines
+    for at in 0u64..(last + 1u64) {
+        if at > 0u64 {
+            let old_h = ls[at - 1u64].hash & mask
+            let new_h = ls[at + min_lines - 1u64].hash & mask
+            csum = csum + ls[at + min_lines - 1u64].chars - ls[at - 1u64].chars
+            h1 = (((h1 + 4294967296u64 - ((old_h * pow1) & mask)) & mask) * base1 + new_h) & mask
+            h2 = (((h2 + 4294967296u64 - ((old_h * pow2) & mask)) & mask) * base2 + new_h) & mask
+        }
+        if csum < min_chars { continue }
+        out.push(DlWinRef { hash: (h1 << 32u64) | h2, raw_idx, at })
+    }
+    out
+}
+
+priv fn dl_load_worker(root: str, paths: [str], min_lines: u64, min_chars: u64, next_idx: std.sync.Atomic<u64>) -> Vec<DlLoaded> needs { std.sys.Fs } {
     let out: Vec<DlLoaded> = []
     loop {
         let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
         if i >= paths.len() { break }
         let text = read_text_or_empty(std.path.join(root, paths[i]))
         if text.is_empty() || dl_is_generated_header(text) { out.push(DlLoaded { idx: i }); continue }
-        out.push(DlLoaded { idx: i, lines: dl_code_lines(text), keep: true })
+        let lines = dl_code_lines(text)
+        let wins = dl_file_wins(i, lines, min_lines, min_chars)
+        out.push(DlLoaded { idx: i, body: text, lines, wins, keep: true })
     }
     out
-}
-
-priv fn dl_win_hash(lines: [DupCodeLine], at: u64, min_lines: u64) -> u64 {
-    let h1 = 2166136261u64
-    let h2 = 2654435761u64
-    for k in 0u64..min_lines {
-        let lh = lines[at + k].hash
-        h1 = ((h1 ^ lh) * 16777619u64) & 4294967295u64
-        h2 = (((h2 ^ lh) * 2246822507u64) + 3266489909u64) & 4294967295u64
-    }
-    (h1 << 32u64) | h2
-}
-
-priv fn dl_win_key(lines: [DupCodeLine], at: u64, min_lines: u64) -> str {
-    let b = std.text.Builder.new()
-    for k in 0u64..min_lines {
-        if k > 0u64 { b.push_str("\n") }
-        b.push_str(lines[at + k].text)
-    }
-    b.finish()
 }
 
 priv struct DlHit {
@@ -162,6 +236,69 @@ priv fn dl_collect_blocks(fi: u64, lines: [DupCodeLine], cov: [Vec<u64>], paths:
     out
 }
 
+priv fn dl_shard_worker(shards: [Vec<DlWinRef>], raw_to_fi: [u64], min_lines: u64, bodies: [str], code: [Vec<DupCodeLine>], next_shard: std.sync.Atomic<u64>) -> Vec<Vec<DlHit>> {
+    let out_groups: Vec<Vec<DlHit>> = []
+    loop {
+        let si = next_shard.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if si >= shards.len() { break }
+        let ws = shards[si]
+        if ws.len() < 2u64 { continue }
+        let first_seen: Map<u64, u64> = Map.new()
+        let dup_idx: Map<u64, u64> = Map.new()
+        let dup_buckets: Vec<Vec<u64>> = []
+        for k in 0u64..ws.len() {
+            let h = ws[k].hash
+            match first_seen.lookup(h) {
+                .None => { first_seen.insert(h, k) }
+                .Some(prev) => {
+                    match dup_idx.lookup(h) {
+                        .None => {
+                            let bi = dup_buckets.len()
+                            dup_buckets.push([prev, k])
+                            dup_idx.insert(h, bi)
+                        }
+                        .Some(bi) => { dup_buckets[bi].push(k) }
+                    }
+                }
+            }
+        }
+        for bucket in dup_buckets {
+            let m = bucket.len()
+            let used: Vec<bool> = [false for _ in 0u64..m]
+            for a in 0u64..m {
+                if used[a] { continue }
+                used[a] = true
+                let wa = ws[bucket[a]]
+                let fa = raw_to_fi[wa.raw_idx]
+                let ba: [u8] = bodies[fa]
+                let group: Vec<DlHit> = [DlHit { file: fa, at: wa.at }]
+                for b in (a + 1u64)..m {
+                    if used[b] { continue }
+                    let wb = ws[bucket[b]]
+                    let fb = raw_to_fi[wb.raw_idx]
+                    let bb: [u8] = bodies[fb]
+                    if dl_win_equal(ba, code[fa], wa.at, bb, code[fb], wb.at, min_lines) {
+                        used[b] = true
+                        group.push(DlHit { file: fb, at: wb.at })
+                    }
+                }
+                if group.len() >= 2u64 {
+                    group.sort_by { (x: DlHit, y: DlHit) -> std.Ordering =>
+                        if x.file < y.file { std.Ordering.Less }
+                        else if x.file > y.file { std.Ordering.Greater }
+                        else if x.at < y.at { std.Ordering.Less }
+                        else if x.at > y.at { std.Ordering.Greater }
+                        else { std.Ordering.Equal }
+                    }
+                    let copies = dl_distinct(group, min_lines)
+                    if copies.len() >= 2u64 { out_groups.push(copies) }
+                }
+            }
+        }
+    }
+    out_groups
+}
+
 pub fn run_dup_line_blocks(root: str, min_lines: u64, min_chars: u64) -> Vec<DupLineBlock> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let raw_paths: Vec<str> = []
     for p in px_nonempty_lines(px_git_out(root, ["ls-files"])) {
@@ -172,12 +309,12 @@ pub fn run_dup_line_blocks(root: str, min_lines: u64, min_chars: u64) -> Vec<Dup
     let w = std.tasks.Tasks.width()
     let w2 = if raw_paths.len() < 16u64 { 1u64 } else if w > raw_paths.len() / 16u64 + 1u64 { raw_paths.len() / 16u64 + 1u64 } else { w }
     let loaded: Vec<DlLoaded> = if w2 <= 1u64 {
-        dl_load_worker(root, raw_paths, next_idx)
+        dl_load_worker(root, raw_paths, min_lines, min_chars, next_idx)
     } else {
         let acc: Vec<DlLoaded> = []
         scope {
             let tasks: Vec<std.tasks.Task<Vec<DlLoaded>, std.tasks.NoError>> = []
-            for _wi in 0u64..w2 { tasks.push(fork { dl_load_worker(root, raw_paths, next_idx) }) }
+            for _wi in 0u64..w2 { tasks.push(fork { dl_load_worker(root, raw_paths, min_lines, min_chars, next_idx) }) }
             for t in move tasks {
                 for r in move std.tasks.Task.join_ok(move t) { acc.push(move r) }
             }
@@ -187,58 +324,54 @@ pub fn run_dup_line_blocks(root: str, min_lines: u64, min_chars: u64) -> Vec<Dup
     let ordered: Vec<DlLoaded> = [DlLoaded { idx: i } for i in 0u64..raw_paths.len()]
     for r in move loaded { let idx = r.idx; ordered[idx] = move r }
     let paths: Vec<str> = []
+    let bodies: Vec<str> = []
     let code: Vec<Vec<DupCodeLine>> = []
+    let raw_to_fi: Vec<u64> = [0u64 for _ in 0u64..raw_paths.len()]
+    let shards: Vec<Vec<DlWinRef>> = [[] for _ in 0u64..32u64]
     for r in move ordered {
         if !r.keep { continue }
+        let fi = paths.len()
+        raw_to_fi[r.idx] = fi
         paths.push(raw_paths[r.idx].clone())
+        bodies.push(move r.body)
         code.push(move r.lines)
+        for wr in move r.wins { shards[wr.hash & 31u64].push(wr) }
     }
-    let first_seen: Map<u64, u64> = Map.new()
-    let cands: Map<str, Vec<DlHit>> = Map.new()
-    for fi in 0u64..code.len() {
-        let ls = code[fi]
-        if ls.len() < min_lines { continue }
-        let csum = 0u64
-        for k in 0u64..min_lines { csum = csum + ls[k].chars }
-        for at in 0u64..(ls.len() - min_lines + 1u64) {
-            if at > 0u64 { csum = csum + ls[at + min_lines - 1u64].chars - ls[at - 1u64].chars }
-            if csum < min_chars { continue }
-            let h = dl_win_hash(ls, at, min_lines)
-            match first_seen.lookup(h) {
-                .None => { first_seen.insert(h, (fi << 32u64) | at) }
-                .Some(prev) => {
-                    if prev != 18446744073709551615u64 {
-                        let pf = prev >> 32u64
-                        let pa = prev & 4294967295u64
-                        let pk = dl_win_key(code[pf], pa, min_lines)
-                        let xs = cands.lookup(pk) ?? []
-                        xs.push(DlHit { file: pf, at: pa })
-                        cands.insert(pk, xs)
-                        first_seen.insert(h, 18446744073709551615u64)
-                    }
-                    let k = dl_win_key(ls, at, min_lines)
-                    let xs = cands.lookup(k) ?? []
-                    xs.push(DlHit { file: fi, at })
-                    cands.insert(k, xs)
-                }
+    let next_shard = std.sync.Atomic.new(0u64)
+    let sw = if w > 32u64 { 32u64 } else { w }
+    let groups: Vec<Vec<DlHit>> = if sw <= 1u64 {
+        dl_shard_worker(shards, raw_to_fi, min_lines, bodies, code, next_shard)
+    } else {
+        let acc: Vec<Vec<DlHit>> = []
+        scope {
+            let tasks: Vec<std.tasks.Task<Vec<Vec<DlHit>>, std.tasks.NoError>> = []
+            for _wi in 0u64..sw { tasks.push(fork { dl_shard_worker(shards, raw_to_fi, min_lines, bodies, code, next_shard) }) }
+            for t in move tasks {
+                for g in move std.tasks.Task.join_ok(move t) { acc.push(move g) }
             }
         }
+        acc
     }
-    let cov: Vec<Vec<Vec<u64>>> = [[[] for _ in ls] for ls in code]
-    for k in cands.keys_view() {
-        let copies = dl_distinct(cands.lookup(k) ?? [], min_lines)
-        if copies.len() < 2u64 { continue }
+    let sparse_cov: Map<u64, Vec<Vec<u64>>> = Map.new()
+    for copies in groups {
         for h in copies {
+            let file_cov = match sparse_cov.lookup(h.file) {
+                .Some(fc) => fc
+                .None => [[] for _ in code[h.file]]
+            }
             for j in h.at..(h.at + min_lines) {
                 for o in copies {
-                    if o.file != h.file || o.at != h.at { cov[h.file][j].push(o.file) }
+                    if o.file != h.file || o.at != h.at { file_cov[j].push(o.file) }
                 }
             }
+            sparse_cov.insert(h.file, file_cov)
         }
     }
     let blocks: Vec<DupLineBlock> = []
     for fi in 0u64..code.len() {
-        for bl in dl_collect_blocks(fi, code[fi], cov[fi], paths) { blocks.push(bl.clone()) }
+        if sparse_cov.lookup(fi) is .Some(fc) {
+            for bl in dl_collect_blocks(fi, code[fi], fc, paths) { blocks.push(bl.clone()) }
+        }
     }
     blocks
 }

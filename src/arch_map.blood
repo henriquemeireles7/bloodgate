@@ -21,6 +21,7 @@ priv struct MapRaw {
 
 priv struct MapGraph {
     root: str
+    full_repo: bool = false
     known: Map<str, Vec<ArchEdge>> = Map.new()
     exists: Map<str, bool> = Map.new()
     resolved: Map<str, Vec<MapEdge>> = Map.new()
@@ -126,6 +127,7 @@ priv fn map_join_rel(dir: str, spec: str) -> Option<str> {
 
 priv fn map_is_file(mut g: MapGraph, path: str) -> bool needs { std.sys.Fs } {
     if g.known.contains(path) { return true }
+    if g.full_repo { return false }
     if g.exists.lookup(path) is .Some(v) { return v }
     let ok = arch_map_listed(path) && (std.sys.Fs.exists(std.path.join(g.root, path)) ?? false)
     g.exists.insert(path.clone(), ok)
@@ -418,6 +420,19 @@ priv fn rx_split_top(pat: str) -> Vec<str> {
     branches
 }
 
+pub fn rx_group_span(b: [u8], open: u64) -> Option<(u64, u64)> {
+    let start = if open + 2u64 < b.len() && b[open + 1u64] == 63u8 && b[open + 2u64] == 58u8 { open + 3u64 } else { open + 1u64 }
+    let d = 1u64
+    let j = open + 1u64
+    while j < b.len() && d > 0u64 {
+        if b[j] == 92u8 { j = j + 2u64; continue }
+        if b[j] == 40u8 { d = d + 1u64 }
+        else if b[j] == 41u8 { d = d - 1u64 }
+        j = j + 1u64
+    }
+    if d == 0u64 && j <= b.len() { .Some((start, j)) } else { .None }
+}
+
 priv fn rx_branch_group_lits(branch: str) -> Option<Vec<str>> {
     // If branch contains a required `(...)` alternation group with no `?`/`*` after `)`, extract its inner literals.
     let b: [u8] = branch
@@ -429,16 +444,7 @@ priv fn rx_branch_group_lits(branch: str) -> Option<Vec<str>> {
         if in_cls { if c == 93u8 { in_cls = false }; i = i + 1u64; continue }
         if c == 91u8 { in_cls = true; i = i + 1u64; continue }
         if c == 40u8 {
-            let start = if i + 2u64 < b.len() && b[i + 1u64] == 63u8 && b[i + 2u64] == 58u8 { i + 3u64 } else { i + 1u64 }
-            let d = 1u64
-            let j = i + 1u64
-            while j < b.len() && d > 0u64 {
-                if b[j] == 92u8 { j = j + 2u64; continue }
-                if b[j] == 40u8 { d = d + 1u64 }
-                else if b[j] == 41u8 { d = d - 1u64 }
-                j = j + 1u64
-            }
-            if d == 0u64 && j <= b.len() {
+            if rx_group_span(b, i) is .Some((start, j)) {
                 let next_opt = j < b.len() && (b[j] == 63u8 || b[j] == 42u8)
                 if !next_opt {
                     let inner = std.text.from_utf8_lossy(b[start..(j - 1u64)])
@@ -454,16 +460,16 @@ priv fn rx_branch_group_lits(branch: str) -> Option<Vec<str>> {
                         if ok { return .Some(out) }
                     }
                 }
+                i = j
+                continue
             }
-            i = j
-            continue
         }
         i = i + 1u64
     }
     .None
 }
 
-priv fn rx_prefilter_lits(pat: str) -> Option<Vec<str>> {
+pub fn rx_prefilter_lits(pat: str) -> Option<Vec<str>> {
     if pat.contains("(?i") { return .None }
     let lits: Vec<str> = []
     for br in rx_split_top(pat) {
@@ -479,14 +485,44 @@ priv fn rx_prefilter_lits(pat: str) -> Option<Vec<str>> {
     .Some(lits)
 }
 
-priv fn text_has_any(body: str, lits: [str]) -> bool {
+pub fn text_has_any(body: str, lits: [str]) -> bool {
     for l in lits {
         if text_find(body, l) is .Some(_) { return true }
     }
     false
 }
 
-priv fn map_rule_text(chk: yml.Node, root: str, targets: [str], bodies: Map<str, str>) -> Vec<MapRaw> needs { std.sys.Fs } {
+priv fn map_text_scan_one(t: str, body: str, re: rx.Regex, has_lits: bool, lits: [str], what: str, only_note: str) -> Option<MapRaw> {
+    if has_lits && !text_has_any(body, lits) { return .None }
+    let b: [u8] = body
+    let start = 0u64
+    let ln = 0u64
+    while start <= b.len() {
+        let end = std.bytes.find_byte(b, start, b.len(), 10u8)
+        ln = ln + 1u64
+        let line = std.text.from_utf8_lossy(b[start..end])
+        if (!has_lits || text_has_any(line, lits)) && re.find(line) is .Some(_) {
+            return .Some(MapRaw { key: t.clone(), file: t.clone(), line: ln, violation: "$t $what$only_note." })
+        }
+        if end >= b.len() { break }
+        start = end + 1u64
+    }
+    .None
+}
+
+priv fn map_text_worker(root: str, cands: [str], bodies: Map<str, str>, re: rx.Regex, has_lits: bool, lits: [str], what: str, only_note: str, next_idx: std.sync.Atomic<u64>) -> Vec<MapRaw> needs { std.sys.Fs } {
+    let out: Vec<MapRaw> = []
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= cands.len() { break }
+        let t = cands[i]
+        let body = bodies.lookup(t) ?? read_text_or_empty(std.path.join(root, t))
+        if map_text_scan_one(t, body, re, has_lits, lits, what, only_note) is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+priv fn map_rule_text(chk: yml.Node, root: str, targets: [str], bodies: Map<str, str>) -> Vec<MapRaw> needs { std.sys.Fs, std.tasks.Tasks } {
     let out: Vec<MapRaw> = []
     let scope_node = chk.get("scope")
     let scope: Vec<str> = if scope_node is .Str(s) { [s.clone()] } else { scope_node.str_list() }
@@ -495,9 +531,12 @@ priv fn map_rule_text(chk: yml.Node, root: str, targets: [str], bodies: Map<str,
     let pat = chk.get("pattern").str_val()
     let re = rx.compile(pat)
     if !re.ok { return out }
-    let lits_opt = rx_prefilter_lits(pat)
+    let has_lits = false
+    let lits: Vec<str> = []
+    if rx_prefilter_lits(pat) is .Some(ls) { has_lits = true; lits = ls }
     let what = chk.get("what").str_or("talks to a service")
     let only_note = if only.len() == 0u64 { "" } else { ", which only ${std.text.join(only, ", ")} may do" }
+    let cands: Vec<str> = []
     for t in targets {
         if t.ends_with(".json") { continue }
         let in_sc = false
@@ -508,17 +547,17 @@ priv fn map_rule_text(chk: yml.Node, root: str, targets: [str], bodies: Map<str,
         if is_only { continue }
         let is_skip = false
         for sk in skip { if t.contains(sk) { is_skip = true; break } }
-        if is_skip { continue }
-        let body = bodies.lookup(t) ?? read_text_or_empty(std.path.join(root, t))
-        if lits_opt is .Some(lits) && !text_has_any(body, lits) { continue }
-        let ln = 0u64
-        for line in std.text.split(body, "\n") {
-            ln = ln + 1u64
-            if lits_opt is .Some(lits2) && !text_has_any(line, lits2) { continue }
-            if re.find(line) is .Some(_) {
-                out.push(MapRaw { key: t.clone(), file: t.clone(), line: ln, violation: "$t $what$only_note." })
-                break
-            }
+        if !is_skip { cands.push(t.clone()) }
+    }
+    let next_idx = std.sync.Atomic.new(0u64)
+    let w = std.tasks.Tasks.width()
+    let w2 = if cands.len() < 64u64 { 1u64 } else if w > cands.len() / 32u64 + 1u64 { cands.len() / 32u64 + 1u64 } else { w }
+    if w2 <= 1u64 { return map_text_worker(root, cands, bodies, re, has_lits, lits, what, only_note, next_idx) }
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<MapRaw>, std.tasks.NoError>> = []
+        for _wi in 0u64..w2 { tasks.push(fork { map_text_worker(root, cands, bodies, re, has_lits, lits, what, only_note, next_idx) }) }
+        for tk in move tasks {
+            for r in move std.tasks.Task.join_ok(move tk) { out.push(r) }
         }
     }
     out
@@ -642,13 +681,10 @@ priv fn map_count_external(root: str, source: str, rule_id: str) -> Result<(u64,
     .Ok((written, written - unchecked.len(), unchecked))
 }
 
-pub fn arch_eval_map_full(root: str, map_rel: str, targets: [str], known: Map<str, Vec<ArchEdge>>, bodies: Map<str, str>, count_external: bool) -> Result<ArchFullResult, str> needs { std.sys.Fs } {
-    let raw = read_text_or_empty(std.path.join(root, map_rel))
-    if raw.is_empty() { return .Err("$map_rel: file not found or empty") }
-    let doc = arch_parse_json(raw)
+pub fn arch_eval_map_doc(root: str, doc: yml.Node, targets: [str], known: Map<str, Vec<ArchEdge>>, bodies: Map<str, str>, count_external: bool, full_repo: bool) -> Result<ArchFullResult, str> needs { std.sys.Fs, std.tasks.Tasks } {
     let rules = doc.get("rules").items()
-    if rules.len() == 0u64 { return .Err("$map_rel: no rules") }
-    let g = MapGraph { root: root.clone(), known: known.clone() }
+    if rules.len() == 0u64 { return .Err("architecture map has no rules") }
+    let g = MapGraph { root: root.clone(), full_repo, known: known.clone() }
     let findings: Vec<ArchFinding> = []
     let summaries: Vec<ArchRuleSummary> = []
     let written = 0u64
@@ -727,11 +763,4 @@ pub fn arch_eval_map_full(root: str, map_rel: str, targets: [str], known: Map<st
         rules: summaries,
         findings
     })
-}
-
-pub fn arch_eval_map(root: str, map_rel: str, targets: [str], known: Map<str, Vec<ArchEdge>>, bodies: Map<str, str>) -> Result<Vec<ArchFinding>, str> needs { std.sys.Fs } {
-    match arch_eval_map_full(root, map_rel, targets, known, bodies, false) {
-        .Ok(res) => .Ok(res.findings)
-        .Err(e) => .Err(e)
-    }
 }

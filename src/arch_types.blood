@@ -46,6 +46,7 @@ pub struct ArchRuleText {
 pub struct ArchCfg {
     pub root: str = ""
     pub nodes: Vec<ArchNode> = []
+    pub nodes_by_root: Map<str, str> = Map.new()
     pub stdlib: Set<str> = Set.new()
     pub project_prefix: Map<str, str> = Map.new()
     pub env_prefixes: Vec<str> = []
@@ -71,6 +72,7 @@ pub struct ArchCfg {
     pub app_prefixes: Vec<str> = []
     pub product_prefixes: Vec<str> = []
     pub map_file: str = "packages/architecture/map.json"
+    pub check_credential_assignments: bool = false
 }
 
 pub struct ArchEntry {
@@ -263,9 +265,13 @@ pub fn parse_arch_cfg(c: yml.Node, root: str) -> ArchCfg {
     }
     let fs_node = c.get("file_swift")
     let pkg_node = c.get("project_packages")
+    let parsed_nodes = parse_arch_nodes(c.get("nodes"))
+    let nodes_by_root: Map<str, str> = Map.new()
+    for n in parsed_nodes { nodes_by_root.insert(n.root.clone(), n.id.clone()) }
     ArchCfg {
         root: root.clone()
-        nodes: parse_arch_nodes(c.get("nodes"))
+        nodes: parsed_nodes
+        nodes_by_root
         stdlib: node_str_set(c.get("stdlib"))
         project_prefix: pp
         env_prefixes
@@ -291,6 +297,7 @@ pub fn parse_arch_cfg(c: yml.Node, root: str) -> ArchCfg {
         app_prefixes: default_or_list(c.get("app_prefixes"), ["apps/", "packages/"])
         product_prefixes: default_or_list(c.get("product_prefixes"), ["apps/products/"])
         map_file: c.get("map_file").str_or("packages/architecture/map.json")
+        check_credential_assignments: c.get("check_credential_assignments").str_val() == "true"
     }
 }
 

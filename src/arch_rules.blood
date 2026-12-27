@@ -115,6 +115,85 @@ priv fn match_pem_header(b: [u8]) -> bool {
     false
 }
 
+priv fn is_cred_val_byte(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == 95u8 || c == 43u8 || c == 47u8 || c == 61u8 || c == 45u8
+}
+
+priv fn is_random_shaped_24(b: [u8], start: u64, end: u64) -> bool {
+    if end < start + 24u64 { return false }
+    let has_up = false
+    let has_lo = false
+    let has_di = false
+    for k in start..end {
+        let c = b[k]
+        if !is_cred_val_byte(c) { return false }
+        if c >= 65u8 && c <= 90u8 { has_up = true }
+        else if c >= 97u8 && c <= 122u8 { has_lo = true }
+        else if c >= 48u8 && c <= 57u8 { has_di = true }
+    }
+    has_up && has_lo && has_di
+}
+
+priv fn match_credential_assignment(b: [u8]) -> bool {
+    let n = b.len()
+    let has_marker = std.bytes.find(b, 0u64, n, b"_API_KEY") < n || std.bytes.find(b, 0u64, n, b"_SECRET_KEY") < n || std.bytes.find(b, 0u64, n, b"_TOKEN") < n
+    if !has_marker { return false }
+    let i = 0u64
+    while i < n {
+        if !(b[i] >= 65u8 && b[i] <= 90u8) || (i > 0u64 && arch_is_word_byte(b[i - 1u64])) { i = i + 1u64; continue }
+        let name_start = i
+        let j = i
+        while j < n && ((b[j] >= 65u8 && b[j] <= 90u8) || (b[j] >= 48u8 && b[j] <= 57u8) || b[j] == 95u8) { j = j + 1u64 }
+        let name_len = j - name_start
+        let name_ok = (name_len >= 9u64 && name_len <= 89u64 && starts_at(b, j - 8u64, b"_API_KEY"))
+            || (name_len >= 12u64 && name_len <= 92u64 && starts_at(b, j - 11u64, b"_SECRET_KEY"))
+            || (name_len >= 7u64 && name_len <= 87u64 && starts_at(b, j - 6u64, b"_TOKEN"))
+        if !name_ok { i = j; continue }
+        let p = j
+        // Form 1: NAME["']?[ \t]*[:=][ \t]*("lit"|'lit')
+        let q_after = p
+        if q_after < n && (b[q_after] == 34u8 || b[q_after] == 39u8) { q_after = q_after + 1u64 }
+        while q_after < n && (b[q_after] == 32u8 || b[q_after] == 9u8) { q_after = q_after + 1u64 }
+        if q_after < n && (b[q_after] == 58u8 || b[q_after] == 61u8) {
+            let v = q_after + 1u64
+            while v < n && (b[v] == 32u8 || b[v] == 9u8) { v = v + 1u64 }
+            if v < n && (b[v] == 34u8 || b[v] == 39u8) {
+                let qch = b[v]
+                let vs = v + 1u64
+                let ve = vs
+                while ve < n && is_cred_val_byte(b[ve]) { ve = ve + 1u64 }
+                if ve < n && b[ve] == qch && is_random_shaped_24(b, vs, ve) { return true }
+            }
+        }
+        // Form 2: ^[ \t]*(export[ \t]+)?NAME[ \t]*=[ \t]*lit[ \t]*(#.*)?$
+        let lead = 0u64
+        while lead < name_start && (b[lead] == 32u8 || b[lead] == 9u8) { lead = lead + 1u64 }
+        let line_prefix_ok = lead == name_start
+        if !line_prefix_ok && lead + 7u64 <= name_start && starts_at(b, lead, b"export") && (b[lead + 6u64] == 32u8 || b[lead + 6u64] == 9u8) {
+            let k = lead + 6u64
+            while k < name_start && (b[k] == 32u8 || b[k] == 9u8) { k = k + 1u64 }
+            line_prefix_ok = k == name_start
+        }
+        if line_prefix_ok {
+            let eq = p
+            while eq < n && (b[eq] == 32u8 || b[eq] == 9u8) { eq = eq + 1u64 }
+            if eq < n && b[eq] == 61u8 {
+                let vs = eq + 1u64
+                while vs < n && (b[vs] == 32u8 || b[vs] == 9u8) { vs = vs + 1u64 }
+                let ve = vs
+                while ve < n && is_cred_val_byte(b[ve]) { ve = ve + 1u64 }
+                if is_random_shaped_24(b, vs, ve) {
+                    let tail = ve
+                    while tail < n && (b[tail] == 32u8 || b[tail] == 9u8 || b[tail] == 13u8) { tail = tail + 1u64 }
+                    if tail == n || b[tail] == 35u8 { return true }
+                }
+            }
+        }
+        i = j
+    }
+    false
+}
+
 pub fn arch_line_is_secret(line: str) -> bool {
     let b: [u8] = line
     if match_pem_header(b) { return true }
@@ -127,12 +206,15 @@ pub fn arch_line_is_secret(line: str) -> bool {
     false
 }
 
-priv fn body_may_have_secret(b: [u8]) -> bool {
+priv fn body_may_have_secret(b: [u8], check_assign: bool) -> bool {
     let n = b.len()
     if std.bytes.find(b, 0u64, n, b"-----BEGIN ") < n { return true }
     if std.bytes.find(b, 0u64, n, b"sk-") < n { return true }
     if std.bytes.find(b, 0u64, n, b"AKIA") < n { return true }
     if std.bytes.find(b, 0u64, n, b"gh") < n { return true }
+    if check_assign && (std.bytes.find(b, 0u64, n, b"_API_KEY") < n || std.bytes.find(b, 0u64, n, b"_SECRET_KEY") < n || std.bytes.find(b, 0u64, n, b"_TOKEN") < n) {
+        return true
+    }
     // Quick SSN candidate scan: `-dd-` (only 4 bytes check when `-` seen).
     let pos = 3u64
     while pos + 7u64 < n {
@@ -148,7 +230,7 @@ priv fn body_may_have_secret(b: [u8]) -> bool {
 
 pub fn arch_secret_lines(cfg: ArchCfg, path: str, body: str) -> Vec<u64> {
     let b: [u8] = body
-    if !body_may_have_secret(b) { return [] }
+    if !body_may_have_secret(b, cfg.check_credential_assignments) { return [] }
     let out: Vec<u64> = []
     let has_allow = false
     let allowed: Set<u64> = Set.new()
@@ -159,23 +241,49 @@ pub fn arch_secret_lines(cfg: ArchCfg, path: str, body: str) -> Vec<u64> {
     let lines = arch_py_splitlines(body)
     for i in 0u64..lines.len() {
         let ln = i + 1u64
-        if arch_line_is_secret(lines[i]) && !(has_allow && allowed.contains(ln)) { out.push(ln) }
+        let hit = arch_line_is_secret(lines[i]) || (cfg.check_credential_assignments && match_credential_assignment(lines[i]))
+        if hit && !(has_allow && allowed.contains(ln)) { out.push(ln) }
     }
     out
+}
+
+priv fn arch_ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn arch_bytes_find_ci(b: [u8], from: u64, needle_low: [u8]) -> u64 {
+    let n = b.len()
+    let m = needle_low.len()
+    if m == 0u64 || from + m > n { return n }
+    let f_lo = needle_low[0u64]
+    let f_hi = if f_lo >= 97u8 && f_lo <= 122u8 { f_lo - 32u8 } else { f_lo }
+    let lim = n - m + 1u64
+    let i = from
+    while i < lim {
+        let c = b[i]
+        if c == f_lo || c == f_hi {
+            let ok = true
+            for k in 1u64..m {
+                if arch_ascii_lower(b[i + k]) != needle_low[k] { ok = false; break }
+            }
+            if ok { return i }
+        }
+        i = i + 1u64
+    }
+    n
 }
 
 pub fn arch_shared_db_lines(body: str, names: [str]) -> Vec<u64> {
     let out: Vec<u64> = []
     if names.len() == 0u64 { return out }
-    let low = std.text.lower(body)
-    let b: [u8] = low
+    let b: [u8] = body
     for raw_name in names {
         let needle = std.text.lower(raw_name)
         let nb: [u8] = needle
         if nb.len() == 0u64 { continue }
         let at = 0u64
         while at < b.len() {
-            let k = std.bytes.find(b, at, b.len(), nb)
+            let k = arch_bytes_find_ci(b, at, nb)
             if k >= b.len() { break }
             if arch_word_boundary(b, k) && arch_word_boundary(b, k + nb.len()) {
                 out.push(arch_nl_line(b, k))
@@ -190,7 +298,20 @@ pub fn arch_shared_db_lines(body: str, names: [str]) -> Vec<u64> {
 
 // --- Owner & JS/TS import edge checks ---
 
+// O(depth) owner lookup via pre-indexed `nodes_by_root` map (typically 2-3 lookups vs 126 linear scans).
 pub fn arch_owner(cfg: ArchCfg, path: str) -> Option<str> {
+    if cfg.nodes_by_root.len() > 0u64 {
+        let b: [u8] = path
+        let pos = 0u64
+        while pos < b.len() {
+            let sl = std.bytes.find_byte(b, pos, b.len(), 47u8)
+            if sl >= b.len() { break }
+            let pfx = std.text.from_utf8_lossy(b[0u64..sl])
+            if cfg.nodes_by_root.lookup(pfx) is .Some(id) { return .Some(id.clone()) }
+            pos = sl + 1u64
+        }
+        return .None
+    }
     for n in cfg.nodes {
         if path.len() > n.root.len() && path.starts_with(n.root) && path.byte(n.root.len()) == 47u8 {
             return .Some(n.id.clone())
