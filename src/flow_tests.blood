@@ -128,6 +128,31 @@ test "land rebases onto a moved main, gates, and fast-forwards origin" {
     }
 }
 
+test "the land slot catches up from this clone's own refs and leaves other clones to the push" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-land-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        assert land_fixture(base)
+        let alice = std.path.join(base, "alice")
+        let bob = std.path.join(base, "bob")
+        let seed = origin_main(base)
+        let steps = [step("test", "true", [])]
+        assert commit_file(alice, "c.txt", "alice")
+        assert commit_file(bob, "b.txt", "bob")
+        assert sh_ok(bob, "git push -q origin HEAD:main")
+        let raced = land_in_slot(alice, steps, LandOptions {}, seed, 0.0, std.sys.Clock.now())
+        assert raced.status == "raced" && git_rev(alice, "refs/remotes/origin/main") == seed
+        assert sh_ok(alice, "git fetch -q origin && git reset -q --hard origin/main && git worktree add -q ../alice2 HEAD")
+        let alice2 = std.path.join(base, "alice2")
+        let tip = origin_main(base)
+        assert commit_file(alice, "c.txt", "alice") && commit_file(alice2, "d.txt", "alice2")
+        assert run_land(alice2, steps, LandOptions {}).status == "landed"
+        let caught = land_in_slot(alice, [step("test", "test -f d.txt", [])], LandOptions {}, tip, 0.0, std.sys.Clock.now())
+        assert caught.status == "landed" && origin_main(base) == git_rev(alice, "HEAD") && git_rev(alice, "HEAD~1") == git_rev(alice2, "HEAD")
+    }
+}
+
 test "land refuses a failing gate, a dirty tree and a red main without touching origin" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("bg-land-")?

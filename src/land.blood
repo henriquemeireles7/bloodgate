@@ -3,9 +3,11 @@ namespace clot
 // `clot land`: put the current commit on the remote main without a hosted merge queue.
 // 1. fetch main, refuse when CI recorded the tip red (unless --allow-red, for the fix-forward),
 // 2. rebase onto it and run the gate outside the slot, so many agents pre-flight in parallel,
-// 3. take one OS flock slot per clone, refetch, and when main moved, rebase and re-gate in the slot
-//    (receipts make an unaffected step free), then push fast-forward only.
-// A rejected push means another clone won the race: go round again. Every attempt is one ledger line.
+// 3. take one OS flock slot per clone; when a land from another worktree of this clone moved main (its push
+//    updated our remote-tracking ref), rebase and re-gate in the slot (receipts make an unaffected step
+//    free), then push fast-forward only. The slot makes no fetch: the remote refuses a stale push anyway.
+// A rejected push means another clone won the race: go round again from a fresh fetch.
+// Every attempt is one ledger line.
 
 @derive(std.Json, Eq, Show)
 pub struct LandReport {
@@ -115,10 +117,8 @@ priv fn land_in_slot(root: str, steps: [StepConfig], opts: LandOptions, prefligh
     let a = attempt("raced", preflight_base, "")
     a.gate_s = gate_s
     a.wait_s = secs_since(t_wait)
-    let base = match fetch_base(root, opts) {
-        .Ok(b) => b
-        .Err(m) => { return attempt("fetch_fail", preflight_base, m) }
-    }
+    let local = git_rev(root, "refs/remotes/${opts.remote}/${opts.branch}")
+    let base = if local.is_empty() { preflight_base.clone() } else { local }
     if base != preflight_base {
         if rebase_onto(root, base) is .Err(files) {
             a.status = "rebase_conflict"
