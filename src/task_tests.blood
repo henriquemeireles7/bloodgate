@@ -101,3 +101,27 @@ test "task cache: hit, output restore, explain and failure blocking" {
         assert !none.ok && none.errors.len() == 1u64
     }
 }
+
+test "task index: a cache hit on an older key still moves the manifest, and a torn index only costs rewrites" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-task-ix-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        assert sh_ok(dir, "mkdir -p a/src && git init -q -b main . && git config user.name t && git config user.email t@example.invalid && printf '{\"name\":\"r\",\"workspaces\":[\"a\"]}' > package.json && printf '{\"name\":\"a\"}' > a/package.json && echo 1 > a/src/x && echo 1 > a/src/y && git add -A && git commit -qm init")
+        let ext = ExtConfig { tasks: [TaskCfg { name: "build", cmd: "cat src/x src/y" }] }
+        let opts = TaskOpts { tasks: ["build"] }
+        assert tt_status(run_tasks(dir, ext, opts)) == "passed"
+        assert sh_ok(dir, "echo 2 > a/src/x")
+        assert tt_status(run_tasks(dir, ext, opts)) == "passed"
+        assert sh_ok(dir, "echo 1 > a/src/x")
+        assert tt_status(run_tasks(dir, ext, opts)) == "cached"
+        assert sh_ok(dir, "echo 2 > a/src/y")
+        let dry = run_tasks(dir, ext, TaskOpts { tasks: ["build"], dry_run: true })
+        assert dry.nodes[0].reason == "changed a/src/y"
+        assert sh_ok(dir, "printf 'a#build' > .git/clot/tasks/index && echo 1 > a/src/y")
+        let warm = run_tasks(dir, ext, opts)
+        assert tt_status(warm) == "cached" && warm.nodes[0].output == "1\n1"
+        assert sh_ok(dir, "grep -q '^a#build	' .git/clot/tasks/index")
+    }
+}

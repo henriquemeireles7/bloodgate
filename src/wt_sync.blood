@@ -77,12 +77,18 @@ pub fn wt_sync(root: str, base_ref: str, dry_run: bool, fetch: bool) -> WtSyncRe
     let t0 = std.sys.Clock.now()
     let base = if base_ref.is_empty() { wt_default_base_ref(root) } else { base_ref.clone() }
     let rep = WtSyncReport { base: base.clone(), fetch: "skipped" }
+    // git would read a leading '-' as an option (`--exec=...` on rebase).
+    if base.starts_with("-") {
+        rep.ok = false
+        rep.fetch = "base $base cannot start with '-'"
+        return rep
+    }
     let remote = if base.contains("/") { std.text.split(base, "/")[0].clone() } else { "" }
     if fetch && !remote.is_empty() && px_git(root, ["remote", "get-url", remote.clone()]).ok {
         let f = px_git(root, ["fetch", "--quiet", remote.clone()])
         rep.fetch = if f.ok { "fetched $remote" } else { "fetch failed, using local refs: ${std.text.trim(f.err)}" }
     }
-    if !px_git(root, ["rev-parse", "-q", "--verify", "${base}^{commit}"]).ok {
+    if !px_git(root, ["rev-parse", "-q", "--verify", "--end-of-options", "${base}^{commit}"]).ok {
         rep.ok = false
         rep.fetch = "${rep.fetch}; base $base does not exist"
         return rep

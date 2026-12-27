@@ -245,6 +245,28 @@ pub fn task_manifest_path(state_dir: str, id: str) -> str {
     std.path.join(std.path.join(state_dir, "tasks"), "${sha256_hex(id)}.json")
 }
 
+// tasks/index: one `id TAB key TAB p|f` line per task. A warm run reads this one file to decide which
+// manifests to rewrite; the manifests stay the record `--explain` diffs against and only misses read them.
+priv fn task_index_path(state_dir: str) -> str { std.path.join(std.path.join(state_dir, "tasks"), "index") }
+
+pub fn task_index_parse(raw: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for line in std.text.split(raw, "\n") {
+        let at = text_find(line, "\t") ?? line.len()
+        if at > 0u64 && at < line.len() { m.insert(line[0u64..at].clone(), line[(at + 1u64)..line.len()].clone()) }
+    }
+    m
+}
+
+priv fn task_index_save(state_dir: str, idx: Map<str, str>) needs { std.sys.Fs } {
+    let ids: Vec<str> = [k.clone() for k in idx.keys()]
+    ids.sort()
+    let lines: Vec<str> = ["$k\t${idx.get_cloned(k) ?? ""}" for k in ids]
+    let path = task_index_path(state_dir)
+    let tmp = "${path}.tmp"
+    let _ = try { std.sys.write_text(tmp, "${std.text.join(lines, "\n")}\n")?; std.sys.Fs.rename(tmp, path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
 priv fn task_manifest_load(state_dir: str, id: str) -> Option<TaskManifest> needs { std.sys.Fs } {
     let raw = read_text_or_empty(task_manifest_path(state_dir, id))
     if raw.is_empty() { return .None }
@@ -297,21 +319,25 @@ priv fn task_dep_state(nodes: [TaskNode], k: u64, cont: ContinueMode) -> DepStat
     st
 }
 
-priv fn task_cache_ready(state_dir: str, n: TaskNode) -> bool needs { std.sys.Fs } {
+// The log of a cache hit, or .None when the entry or one of its outputs is gone. Reading the log is
+// the existence check, so a hit costs no extra stat.
+priv fn task_cached_log(state_dir: str, n: TaskNode) -> Option<str> needs { std.sys.Fs } {
     let dir = sc_dir(state_dir, n.key)
-    if !(std.sys.Fs.exists(std.path.join(dir, "log")) ?? false) { return false }
+    let got: Option<str> = try { .Some(std.sys.Fs.read_text(std.path.join(dir, "log"))?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .Some("") }
+    let .Some(log) = got else { return .None }
     for o in n.outputs {
-        if !(std.sys.Fs.exists(std.path.join(std.path.join(dir, "out"), o)) ?? false) { return false }
+        if !(std.sys.Fs.exists(std.path.join(std.path.join(dir, "out"), o)) ?? false) { return .None }
     }
-    true
+    .Some(log)
 }
 
 priv fn task_try_hit(root: str, state_dir: str, mut n: TaskNode, opts: TaskOpts) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
-    if opts.no_cache || !n.cache || !task_cache_ready(state_dir, n) { return false }
+    if opts.no_cache || !n.cache { return false }
+    let .Some(log) = task_cached_log(state_dir, n) else { return false }
     if !opts.dry_run && n.outputs.len() > 0u64 && !sc_restore(root, state_dir, n.key, n.outputs) { return false }
     n.status = "cached"
     n.reason = if n.outputs.len() > 0u64 { "same inputs; outputs restored, log replayed" } else { "same inputs; log replayed" }
-    n.output = sc_log(state_dir, n.key)
+    n.output = log
     true
 }
 
@@ -347,7 +373,7 @@ priv fn task_finish(root: str, state_dir: str, pack: SecretPack, mut n: TaskNode
 }
 
 // One wave: settles cached and blocked nodes, runs the ready rest in parallel. False when stuck.
-priv fn task_wave(root: str, state_dir: str, mut nodes: Vec<TaskNode>, opts: TaskOpts) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+priv fn task_wave(root: str, state_dir: str, mut nodes: Vec<TaskNode>, mans: [TaskManifest], opts: TaskOpts) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let jobs: Vec<PxJob> = []
     let idx: Vec<u64> = []
     let moved = false
@@ -358,6 +384,8 @@ priv fn task_wave(root: str, state_dir: str, mut nodes: Vec<TaskNode>, opts: Tas
         moved = true
         if st == .Blocked { nodes[k].status = "blocked"; nodes[k].reason = "a task it depends on failed"; continue }
         if task_try_hit(root, state_dir, mut nodes[k], opts) { continue }
+        // Only a miss reads its last manifest, for the reason it runs.
+        nodes[k].reason = task_miss_reason(task_manifest_load(state_dir, nodes[k].id), mans[k])
         if opts.dry_run { nodes[k].status = "would-run"; continue }
         jobs.push(task_job(root, nodes[k]))
         idx.push(k)
@@ -414,15 +442,16 @@ pub fn run_tasks(root: str, ext: ExtConfig, opts: TaskOpts) -> TaskReport needs 
     }
     let state = resolve_state_dir(root)
     let mans = task_keys(root, w, mut plan, opts.width)
-    let prev: Vec<Option<TaskManifest>> = [task_manifest_load(state, n.id) for n in plan.nodes]
-    for k in 0u64..plan.nodes.len() { plan.nodes[k].reason = task_miss_reason(prev[k], mans[k]) }
     if opts.only {
         for k in 0u64..plan.nodes.len() {
             if !plan.roots.contains(k) { plan.nodes[k].status = "skipped"; plan.nodes[k].reason = "--only: not run; its outputs are used as they are" }
         }
     }
-    while task_wave(root, state, mut plan.nodes, opts) {}
-    if !opts.dry_run { task_save_manifests(state, plan.nodes, mans, prev) }
+    while task_wave(root, state, mut plan.nodes, mans, opts) {}
+    if !opts.dry_run {
+        let idx = task_index_parse(read_text_or_empty(task_index_path(state)))
+        task_save_manifests(state, plan.nodes, mans, mut idx)
+    }
     rep.nodes = plan.nodes
     rep.ok = !rep.nodes.any({ n: TaskNode => n.status == "failed" || n.status == "blocked" })
     rep.ms = ms_since(t0)
@@ -458,21 +487,31 @@ pub fn format_task_graph(plan: TaskPlan, mermaid: bool) -> str {
     out.finish()
 }
 
-// A manifest is rewritten only when it would read differently: a new key, or a new pass/fail outcome
-// (the only part of the status `--explain` reads). A warm run of cached tasks writes nothing.
-pub fn task_manifest_stale(prev: Option<TaskManifest>, key: str, status: str) -> bool {
-    let .Some(p) = prev else { return true }
-    p.key != key || (p.status == "failed") != (status == "failed")
+// The index value for a task: its key and whether it failed (the only part of the status `--explain` reads).
+pub fn task_index_val(key: str, status: str) -> str {
+    let mark = if status == "failed" { "f" } else { "p" }
+    "$key\t$mark"
 }
 
-priv fn task_save_manifests(state_dir: str, nodes: [TaskNode], mans: [TaskManifest], prev: [Option<TaskManifest>]) needs { std.sys.Fs } {
+// A manifest is rewritten only when it would read differently: a new key, or a new pass/fail outcome.
+// A warm run of cached tasks writes nothing.
+pub fn task_manifest_stale(idx: Map<str, str>, id: str, val: str) -> bool {
+    match idx.get_cloned(id) { .Some(v) => v != val, .None => true }
+}
+
+priv fn task_save_manifests(state_dir: str, nodes: [TaskNode], mans: [TaskManifest], mut idx: Map<str, str>) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.make_dir_all(std.path.join(state_dir, "tasks"))?; true } catch { std.sys.IoError { .. } => false }
+    let changed = false
     for k in 0u64..nodes.len() {
-        if nodes[k].status == "skipped" || !task_manifest_stale(prev[k], mans[k].key, nodes[k].status) { continue }
+        let val = task_index_val(mans[k].key, nodes[k].status)
+        if nodes[k].status == "skipped" || !task_manifest_stale(idx, mans[k].id, val) { continue }
         let m = mans[k].clone()
         m.status = nodes[k].status.clone()
         let _ = try { std.sys.write_text(task_manifest_path(state_dir, m.id), std.json.encode(m))?; true } catch { std.sys.IoError { .. } => false }
+        // An id with a tab or newline cannot be a line key; its manifest is just rewritten every run.
+        if !std.text.contains(m.id, "\t") && !std.text.contains(m.id, "\n") { idx.insert(m.id.clone(), val); changed = true }
     }
+    if changed { task_index_save(state_dir, idx) }
 }
 
 priv fn task_count(rep: TaskReport, status: str) -> u64 {

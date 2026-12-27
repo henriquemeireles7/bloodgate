@@ -44,7 +44,7 @@ priv fn short_subject(msg: str) -> str {
 // The log of `range` as (short sha, full message) records, oldest first, merges left out.
 priv fn commit_records(root: str, range: str) -> Vec<std.text.Pair> needs { std.sys.Process, std.sys.Env } {
     let out: Vec<std.text.Pair> = []
-    let (ok, raw) = run_git_ok(root, ["log", "--reverse", "--no-merges", "--format=%h%n%B%n--bloodgate-commit--", range.clone()])
+    let (ok, raw) = run_git_ok(root, ["log", "--reverse", "--no-merges", "--format=%h%n%B%n--bloodgate-commit--", "--end-of-options", range.clone(), "--"])
     if !ok { return out }
     for rec in std.text.split(raw, COMMIT_SEP) {
         let t = std.text.trim(rec)

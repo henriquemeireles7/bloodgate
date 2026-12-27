@@ -162,6 +162,12 @@ pub fn wt_conflicts(root: str, base_ref: str, all: bool) -> WtConflictReport nee
     let t0 = std.sys.Clock.now()
     let base = if base_ref.is_empty() { wt_default_base_ref(root) } else { base_ref.clone() }
     let rep = WtConflictReport { base: base.clone() }
+    // git would read a leading '-' as an option (`--output=...` writes a file).
+    if base.starts_with("-") {
+        rep.ok = false
+        rep.errors.push("base $base cannot start with '-'")
+        return rep
+    }
     let live: Vec<WtInfo> = []
     for w in wt_list_all_light(root) {
         if w.action != "prunable" && (std.sys.Fs.exists(w.path) ?? false) { live.push(w.clone()) }

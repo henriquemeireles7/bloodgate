@@ -155,7 +155,7 @@ pub fn ci_status_of(state_dir: str, sha: str) -> str needs { std.sys.Fs, std.sys
 // Walk first-parent history from `rev` and return the newest commit CI passed.
 pub fn ci_latest_green(root: str, state_dir: str, rev: str, depth: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let results = load_ci_results(state_dir)
-    let (ok, out) = run_git_ok(root, ["rev-list", "--first-parent", "-n", "$depth", rev.clone()])
+    let (ok, out) = run_git_ok(root, ["rev-list", "--first-parent", "-n", "$depth", "--end-of-options", rev.clone(), "--"])
     if !ok { return "" }
     for sha in move out.lines() {
         if ci_status_in(results, sha) == "pass" { return sha.clone() }

@@ -246,6 +246,25 @@ test "--base last-green measures changes from the newest commit local CI passed"
     }
 }
 
+test "hostile refs: a lone '!', glob-shaped ranges and option-shaped changelog ranges select and write nothing" {
+    let none: Map<str, Vec<str>> = Map.new()
+    let lone = filter_pick(tp_pkgs(), [filter_parse("!...")], none)
+    assert lone.errors.len() == 1u64 && !lone.picked.any({ b: bool => b })
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-hostile-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && echo 1 > a && git add -A && git commit -qm 'feat: one' && echo 2 > a")
+        let ch = filter_changed(dir, ["HEAD]...[HEAD~1", "HEAD"], [])
+        let head = ch.get_cloned("HEAD") ?? []
+        assert !ch.contains("HEAD]...[HEAD~1") && head == ["a"]
+        let out = std.path.join(dir, "pw")
+        assert changelog_entries(dir, "--output=$out").len() == 0u64 && !(std.sys.Fs.exists(out) ?? false)
+        assert changelog_entries(dir, "HEAD").len() == 1u64
+    }
+}
+
 test "wt lease: folders and globs cover files, foreign holders refuse, force shares, release frees" {
     assert lease_covers("src/api", "src/api/x.ts") && lease_covers("./src/api/", "src/api/x.ts") && !lease_covers("src/api", "src/apix/y.ts")
     assert lease_covers("src/**/*.sql", "src/db/m/1.sql") && !lease_covers("src/**/*.sql", "src/db/m/1.ts") && lease_covers(".", "a")
@@ -362,6 +381,8 @@ test "wt sync rebases clean worktrees that are behind, skips dirty ones and abor
         assert git_rev(a, "HEAD~1") == git_rev(repo, "main") && git_rev(c, "HEAD") == c_head && wt_busy(c) == "" && wt_dirty_count(c) == 0u64
         assert read_text_or_empty(std.path.join(b, "wip.txt")) == "wip\n" && wt_sync_skip(WtInfo { path: "/x", branch: "f" }, 0u64, "merge") == "skipped: a merge is in progress"
         assert !wt_sync(repo, "nope/main", true, false).ok
+        let inj = std.path.join(repo, "pwned")
+        assert !wt_sync(repo, "--exec=touch $inj", false, false).ok && !(std.sys.Fs.exists(inj) ?? false)
     }
 }
 
@@ -424,12 +445,12 @@ test "act runs reusable local workflows in place of the calling job, with inputs
 }
 
 test "a warm task run rewrites a manifest only for a new key or a new pass/fail outcome" {
-    let m = TaskManifest { id: "web#build", key: "k1", status: "passed" }
-    assert task_manifest_stale(.None, "k1", "cached")
-    assert !task_manifest_stale(.Some(m.clone()), "k1", "cached")
-    assert !task_manifest_stale(.Some(m.clone()), "k1", "blocked")
-    assert task_manifest_stale(.Some(m.clone()), "k2", "cached")
-    assert task_manifest_stale(.Some(m.clone()), "k1", "failed")
-    let f = TaskManifest { id: "web#build", key: "k1", status: "failed" }
-    assert task_manifest_stale(.Some(f), "k1", "passed")
+    let idx = task_index_parse("web#build\tk1\tp\nweb#test\tk1\tf\n\tbad\nno-tab\n")
+    assert idx.len() == 2u64
+    assert task_manifest_stale(idx, "api#build", task_index_val("k1", "cached"))
+    assert !task_manifest_stale(idx, "web#build", task_index_val("k1", "cached"))
+    assert !task_manifest_stale(idx, "web#build", task_index_val("k1", "blocked"))
+    assert task_manifest_stale(idx, "web#build", task_index_val("k2", "cached"))
+    assert task_manifest_stale(idx, "web#build", task_index_val("k1", "failed"))
+    assert task_manifest_stale(idx, "web#test", task_index_val("k1", "passed"))
 }

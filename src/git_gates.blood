@@ -167,7 +167,7 @@ priv fn parse_numstat_total(text: str) -> u64 {
 }
 
 priv fn git_changed_lines_count(root: str, git_ref: str) -> u64 needs { std.sys.Process, std.sys.Env } {
-    parse_numstat_total(px_git_out(root, ["diff", "--numstat", git_ref.clone()]))
+    parse_numstat_total(px_git_out(root, ["diff", "--numstat", "--end-of-options", git_ref.clone(), "--"]))
 }
 
 pub fn check_diff_scope(root: str, git_ref: str, changed_files: [str], cfg: Config, allow_protected: bool, max_files_ov: Option<u64>, max_lines_ov: Option<u64>) -> Vec<Finding> needs { std.sys.Process, std.sys.Env } {

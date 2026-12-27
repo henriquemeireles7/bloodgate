@@ -187,7 +187,8 @@ pub fn filter_pick(pkgs: [WsPackage], sels: [FilterSel], changed: Map<str, Vec<s
         if fs_unknown_name(pkgs, s) { r.errors.push("--filter ${s.raw}: no package named ${s.name}") }
         if s.neg { fs_or(mut exc, set) } else { any_pos = true; fs_or(mut inc, set) }
     }
-    r.picked = [(inc[i] || !any_pos) && !exc[i] for i in 0u64..pkgs.len()]
+    // A selector in error picks nothing, so `!` alone or a bad range never falls back to every package.
+    r.picked = [r.errors.len() == 0u64 && (inc[i] || !any_pos) && !exc[i] for i in 0u64..pkgs.len()]
     r
 }
 
@@ -196,7 +197,8 @@ pub fn filter_pick(pkgs: [WsPackage], sels: [FilterSel], changed: Map<str, Vec<s
 pub fn filter_changed(root: str, ranges: [str], untracked: [str]) -> Map<str, Vec<str>> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let out: Map<str, Vec<str>> = Map.new()
     for r in ranges {
-        let (ok, listing) = run_git_ok(root, ["diff", "--name-only", "-z", "--end-of-options", r.clone()])
+        // The `--` keeps git from reading a range with glob characters (`[a]...[b]`) as a pathspec.
+        let (ok, listing) = run_git_ok(root, ["diff", "--name-only", "-z", "--end-of-options", r.clone(), "--"])
         // A range git cannot diff stays out of the map; the selection then names it as an error.
         if !ok { continue }
         let files = px_nul_paths(listing)

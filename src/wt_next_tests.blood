@@ -66,6 +66,8 @@ test "wt conflicts and isolate-db on real worktrees" {
         assert [c.kind.clone() for c in rep.conflicts] == ["same-lines", "same-file"]
         assert rep.conflicts[0].lines == "10-11"
         let everyone = wt_conflicts(wa, "main", true)
+        let inj = wt_conflicts(wa, "--output=${std.path.join(dir, "x.out")}", false)
+        assert !inj.ok && inj.errors.len() == 1u64 && !(std.sys.Fs.exists(std.path.join(dir, "x.out")) ?? false)
         assert everyone.conflicts.len() == 4u64
         let env = wt_env(wa, "agent", "t1", ExtConfig {}, true)
         assert env.ok && env.copied_env == [".env"]
