@@ -464,7 +464,9 @@ priv fn drop_slot_from_store(store_path: str, lock_path: str, repo_root: str, wt
 // detached one, or recycling either (`reset --hard`), drops them where only `git fsck` finds them.
 priv fn commits_finish_would_lose(wt: str, recycle: bool) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let (attached, _) = run_git_ok(wt, ["symbolic-ref", "-q", "HEAD"])
-    if attached && !recycle { 0u64 } else { wt_unpushed(wt) }
+    if attached && !recycle { return 0u64 }
+    let n = wt_unpushed(wt)
+    if n > 0u64 && submit_landed_head(wt, git_rev(wt, "HEAD")) { 0u64 } else { n }
 }
 
 pub fn wt_finish(wt_path: str, pool_override: str, recycle: bool, force: bool, dry_run: bool) -> Result<WtFinishReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {

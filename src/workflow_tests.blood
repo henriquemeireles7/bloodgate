@@ -164,9 +164,14 @@ test "submit takes a detached worktree commit as detached-<sha> and the drain la
         let state = resolve_state_dir(alice)
         let q = load_submits(state)
         assert q.items.len() == 1u64 && q.items[0].branch == "detached-${short_sha(head)}" && q.items[0].head == head
+        assert commits_finish_would_lose(alice, false) == 1u64
+        // main moves on meanwhile, so the train must land a rebased copy, not this very commit.
+        assert sh_ok(alice, "git push -q origin $$(git commit-tree -p origin/main -m 'chore: other' -m 'Task: j_abcdef' 'origin/main^{tree}'):refs/heads/main")
         assert drain_submits(alice, state, TrainOptions {}) == 1u64
         let done = load_submits(state)
         let origin = git_rev(std.path.join(std.test.TempDir.path(tmp), "origin.git"), "refs/heads/main")
         assert done.items[0].status == "landed" && done.items[0].landed_sha == origin
+        // The queue landed a rebased copy; finishing the worktree loses nothing, so it is not refused.
+        assert done.items[0].landed_sha != head && commits_finish_would_lose(alice, false) == 0u64
     }
 }

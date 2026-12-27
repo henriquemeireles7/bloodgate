@@ -36,6 +36,14 @@ priv fn submit_lock_path(state_dir: str) -> str { std.path.join(state_dir, "subm
 
 priv fn pin_ref(branch: str) -> str { "refs/bloodgate/submit/$branch" }
 
+// True when the merge queue landed `head`. It lands a rebased copy, so a detached worktree's own commit
+// stays off every branch even though its change is on main.
+pub fn submit_landed_head(root: str, head: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if head.is_empty() { return false }
+    for it in load_submits(resolve_state_dir(root)).items { if it.head == head && it.status == "landed" { return true } }
+    false
+}
+
 pub fn load_submits(state_dir: str) -> SubmitQueue needs { std.sys.Fs } {
     let raw = read_text_or_empty(submit_queue_path(state_dir))
     if raw.is_empty() { return SubmitQueue {} }
