@@ -620,7 +620,14 @@ priv fn mq_retry(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, slot: MqSlot, mut b
     false
 }
 
-// The first red slot that was not cleared: a group is halved for the next window; a lone car is retried, then failed.
+// Into how many parts a red group of n cars is cut: one per parallel slot (at least halves), so a wide window
+// finds the bad car in one round where halving takes log2(n).
+pub fn mq_split_parts(n: u64, parallel: u64) -> u64 {
+    let k = if parallel < 2u64 { 2u64 } else { parallel }
+    if k > n { n } else { k }
+}
+
+// The first red slot that was not cleared: a group is cut into parts for the next window; a lone car is retried, then failed.
 priv fn mq_red(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, slot: MqSlot, mut back: Vec<MqGroup>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let n = slot.applied.len()
     if n == 0u64 { return }
@@ -628,9 +635,11 @@ priv fn mq_red(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, slot: MqSlot, mut bac
         if !mq_retry(mut ctx, mut cars, slot, mut back) { tr_mark(mut cars, slot.applied, "failed", slot.gate.why) }
         return
     }
-    let mid = n / 2u64
-    mq_requeue(mut cars, MqGroup { cars: [slot.applied[k] for k in 0u64..mid], chain: slot.group.chain }, mut back)
-    mq_requeue(mut cars, MqGroup { cars: [slot.applied[k] for k in mid..n], chain: slot.group.chain }, mut back)
+    let parts = mq_split_parts(n, ctx.parallel)
+    for p in 0u64..parts {
+        let (a, b) = (n * p / parts, n * (p + 1u64) / parts)
+        mq_requeue(mut cars, MqGroup { cars: [slot.applied[k] for k in a..b], chain: slot.group.chain }, mut back)
+    }
 }
 
 priv fn mq_chain_ids(slots: [MqSlot]) -> Vec<u64> {

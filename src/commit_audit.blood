@@ -24,6 +24,11 @@ pub struct CommitPolicy {
 // The commit rules written on `rev` itself; off when `rev` has no clot.json or does not ask for land checks.
 pub fn commit_policy_at(root: str, rev: str) -> CommitPolicy needs { std.sys.Process, std.sys.Env } {
     let (ok, raw) = git_show_config(root, rev)
+    commit_policy_of(ok, raw)
+}
+
+// The same policy from a git_show_config result the caller already holds.
+pub fn commit_policy_of(ok: bool, raw: str) -> CommitPolicy {
     if !ok { return CommitPolicy { cfg: default_config() } }
     let cfg = try { std.json.decode<Config>(raw)? } catch { std.json.Bad { .. } => default_config() }
     let ext = try { std.json.decode<ExtConfig>(raw)? } catch { std.json.Bad { .. } => ExtConfig {} }

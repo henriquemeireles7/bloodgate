@@ -72,6 +72,10 @@ priv fn tr_fetch(root: str, opts: TrainOptions) -> Result<str, str> needs { std.
 // The parity config as written on `rev` (the target branch), defaults when it has none.
 pub fn tr_ext_at(root: str, rev: str) -> ExtConfig needs { std.sys.Process, std.sys.Env } {
     let (ok, raw) = git_show_config(root, rev)
+    tr_ext_of(ok, raw)
+}
+
+priv fn tr_ext_of(ok: bool, raw: str) -> ExtConfig {
     if !ok { return ExtConfig {} }
     try { std.json.decode<ExtConfig>(raw)? } catch { std.json.Bad { .. } => ExtConfig {} }
 }
@@ -199,9 +203,8 @@ priv fn tr_car_head(root: str, tips: Map<str, str>, b: str) -> str needs { std.s
     git_rev(root, b)
 }
 
-priv fn tr_load_cars(root: str, state_dir: str, pol: BranchPolicyCfg, base: str, branches: [str]) -> Vec<TrainCar> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn tr_load_cars(root: str, state_dir: str, pol: BranchPolicyCfg, audit: CommitPolicy, base: str, branches: [str]) -> Vec<TrainCar> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let cars: Vec<TrainCar> = []
-    let audit = commit_policy_at(root, base)
     let tips = tr_branch_tips(root, branches)
     for b in branches {
         let car = TrainCar { branch: b.clone(), head: tr_car_head(root, tips, b) }
@@ -260,9 +263,11 @@ priv fn tr_run_locked(root: str, state_dir: str, branches: [str], opts: TrainOpt
         }
     }
     rep.base = base.clone()
-    let ext = tr_ext_at(root, base)
+    // The target's clot.json, read once for the queue settings and the commit audit.
+    let (cok, raw) = git_show_config(root, base)
+    let ext = tr_ext_of(cok, raw)
     let pol = tr_policy_of(ext, opts.target)
-    let cars = tr_load_cars(root, state_dir, pol, base, branches)
+    let cars = tr_load_cars(root, state_dir, pol, commit_policy_of(cok, raw), base, branches)
     tr_set_methods(mut cars, opts, pol, ext.merge_queue)
     let order = tr_predict(root, mut cars, opts.reorder)
     if opts.predict {

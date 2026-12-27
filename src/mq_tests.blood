@@ -67,6 +67,13 @@ test "a car's commits come off the up-front lists less every prior car's, else f
     assert !is_object_id("ref: refs/heads/main") && !is_object_id(std.text.repeat("A", 40u64))
 }
 
+test "a red group is cut into one part per parallel slot, at least halves, at most one car each" {
+    assert mq_split_parts(8u64, 1u64) == 2u64
+    assert mq_split_parts(8u64, 4u64) == 4u64
+    assert mq_split_parts(3u64, 4u64) == 3u64
+    assert mq_split_parts(2u64, 0u64) == 2u64
+}
+
 test "a window takes up to parallel groups from each of the first four chains" {
     let pending: Vec<MqGroup> = [MqGroup { cars: [0u64], chain: 0u64 }, MqGroup { cars: [1u64], chain: 0u64 }, MqGroup { cars: [2u64], chain: 1u64 }, MqGroup { cars: [3u64], chain: 0u64 }]
     let (win, rest) = mq_take_window(pending, 2u64)
