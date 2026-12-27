@@ -228,14 +228,14 @@ Every release's `SHA256SUMS` is signed twice on the maintainer's own machine, wh
 
 ### How bloodgate tests and releases itself
 
-bloodgate runs no GitHub Actions. Its own `bloodgate.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 122 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download or a bad signature is refused.
+bloodgate runs no GitHub Actions. Its own `bloodgate.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 123 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download or a bad signature is refused.
 
 - **Landing:** `bloodgate land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
 - **The green check on GitHub:** `ci_on_result` runs [`scripts/ci-status.sh`](scripts/ci-status.sh), which posts each verdict as a `bloodgate/ci` commit status. It uses `gh`'s login, or a token file named by `git config bloodgate.statusTokenFile` (fine-grained, "Commit statuses: write" on this repo only).
 - **Releases:** [`scripts/release.sh`](scripts/release.sh) builds a tag only when our CI passed it. It builds Linux x86-64 natively and cross-builds macOS arm64 with zig ([`scripts/zig-cc-macos.sh`](scripts/zig-cc-macos.sh)), stops for `SHA256SUMS` to be signed on the maintainer machine, checks both signatures with the tag's own binary, uploads a signed draft, and installs it through `install.sh` with signatures required. After a smoke test on a real Mac, `--publish` makes it the latest release.
 - **Forks:** pull requests from forks get no automatic CI, so the server never runs untrusted code. A maintainer runs `bloodgate ci run --sha <commit>` after reading the change.
 
-On bloodgate itself, a cold `bloodgate gate .` (check, 122 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 30 ms.
+On bloodgate itself, a cold `bloodgate gate .` (check, 123 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 30 ms.
 
 ## Merge Queue & Affected Suites
 

@@ -20,8 +20,6 @@ pub struct CiResult {
     // HMAC-SHA-256 of this line with `mac` empty, under the machine key (trust.blood). Lines without a valid
     // tag are ignored, so a hand-appended "pass" never turns main green or unlocks a release.
     pub mac: str = ""
-    // For "bisect": the first red commit, "" when none was found.
-    pub culprit: str = ""
 }
 
 pub fn ci_ledger_path(state_dir: str) -> str { std.path.join(state_dir, "ci.jsonl") }
@@ -32,12 +30,14 @@ pub fn ci_watch_log_path(state_dir: str) -> str { std.path.join(state_dir, "ci-w
 
 // Start the repo's `ci_on_result` hook for one verdict in the background, so land and the watcher never
 // wait on it (a GitHub status post takes ~0.4 s). It gets 60 s; a failing or missing hook never changes the verdict.
+// `culprit` ($7) is only for "bisect" and stays out of CiResult: a new ledger field would change the signed
+// bytes and void every line an older binary signed.
 priv const NOTIFY: str = "T=; command -v timeout >/dev/null 2>&1 && T=\"timeout 60\"; ($$T sh -c \"$$1\" bloodgate-ci \"$$2\" \"$$3\" \"$$4\" \"$$5\" \"$$6\" \"$$7\" >/dev/null 2>&1 </dev/null &)"
 
-pub fn ci_notify(root: str, hook: str, r: CiResult) needs { std.sys.Process } {
+pub fn ci_notify(root: str, hook: str, r: CiResult, culprit: str) needs { std.sys.Process } {
     if hook.is_empty() { return }
     let cmd = std.sys.command("sh")
-    cmd.args = ["-c", NOTIFY, "bloodgate-notify", hook.clone(), r.sha.clone(), r.status.clone(), std.text.fmt_f64_fixed(r.seconds, 1u64), std.text.join(r.failed_steps, ","), r.source.clone(), r.culprit.clone()]
+    cmd.args = ["-c", NOTIFY, "bloodgate-notify", hook.clone(), r.sha.clone(), r.status.clone(), std.text.fmt_f64_fixed(r.seconds, 1u64), std.text.join(r.failed_steps, ","), r.source.clone(), culprit.clone()]
     cmd.cwd = root.clone()
     cmd.timeout_ns = 10000000000u64
     let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
@@ -61,7 +61,7 @@ pub fn append_ci_result(state_dir: str, r: CiResult) needs { std.sys.Fs, std.sys
 // One CI verdict: a signed ledger line, then the hook.
 pub fn record_ci_result(root: str, state_dir: str, hook: str, r: CiResult) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     append_ci_result(state_dir, r)
-    ci_notify(root, hook, r)
+    ci_notify(root, hook, r, "")
 }
 
 // A watcher holds `ci-watch.lock` for as long as it runs, so the lock answers "is CI alive" with no pid files.

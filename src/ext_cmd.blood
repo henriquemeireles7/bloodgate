@@ -268,6 +268,15 @@ priv fn cmd_workflow(first: str, a: ExtArgs, root: str) -> u8 needs { std.sys.Fs
     cmd_prepare_commit_msg(a, root)
 }
 
+priv fn cmd_verify_release(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let rep = verify_release_dir(a.word(0u64, "."), RELEASE_SLH_PK, RELEASE_ED25519_PK)
+    ext_emit(a, std.json.encode(rep), format_release_check(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+// Task and branch names are not paths, even when a directory has the same name.
+priv fn takes_plain_words(first: str) -> bool { first == "task" || first == "branch-check" || first == "stack" || is_workflow_cmd(first) }
+
 pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let first = args[0]
     let sub = if args.len() > 1u64 { args[1].clone() } else { "" }
@@ -276,13 +285,8 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
         emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `bloodgate --help` to see valid commands and flags.")
         return 2u8
     }
-    if first == "verify-release" {
-        let rep = verify_release_dir(a.word(0u64, "."), RELEASE_SLH_PK, RELEASE_ED25519_PK)
-        ext_emit(a, std.json.encode(rep), format_release_check(rep))
-        return if rep.ok { 0u8 } else { 1u8 }
-    }
-    // Task and branch names are not paths, even when a directory has the same name.
-    let root = if first == "task" || first == "branch-check" || first == "stack" || is_workflow_cmd(first) { ext_root_plain(a) } else { ext_root(mut a) }
+    if first == "verify-release" { return cmd_verify_release(a) }
+    let root = if takes_plain_words(first) { ext_root_plain(a) } else { ext_root(mut a) }
     let ext = match load_ext_config(root) {
         .Ok(c) => c
         .Err(msg) => {

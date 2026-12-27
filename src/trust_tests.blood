@@ -141,3 +141,16 @@ test "the CI ledger ignores unsigned and edited verdicts" {
         assert ci_status_of(state, "aaa") == "pass" && load_ci_results(state).len() == 2u64
     }
 }
+
+test "a CI ledger line signed by an older binary still verifies" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-trust-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = std.test.TempDir.path(tmp)
+        // The v1 line as v0.5 and later write it; adding a CiResult field breaks this on purpose.
+        let body = "{\"sha\":\"bbb\",\"status\":\"pass\",\"seconds\":1.5,\"at_s\":3,\"ran\":0,\"cached\":0,\"failed_steps\":[],\"source\":\"land\""
+        let mac = trust_mac(trust_key(), std.bytes.of_str("bloodgate-ci-v1\n${body},\"mac\":\"\"}"))
+        append_line(ci_ledger_path(state), "${body},\"mac\":\"${mac}\"}")
+        assert ci_status_of(state, "bbb") == "pass"
+    }
+}
