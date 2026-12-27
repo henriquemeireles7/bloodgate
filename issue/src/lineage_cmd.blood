@@ -1,0 +1,311 @@
+namespace clot
+
+// CLI commands and output formatters for `clot lineage index|query|audit|export|import`.
+
+pub fn cmd_lineage_entry(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    if lineage_wants_help(args) {
+        write_stdout(lineage_help())
+        return 0u8
+    }
+    let sub = if args.len() > 1u64 { args[1].clone() } else { "" }
+    if sub.is_empty() || sub.starts_with("-") {
+        write_stdout(lineage_help())
+        return 0u8
+    }
+    let flags = ext_bool_flags()
+    flags.push("jsonl")
+    let a = parse_ext_args(args, 2u64, flags)
+    if !a.error.is_empty() {
+        emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `clot lineage --help` to see lineage commands and flags.")
+        return 2u8
+    }
+    if sub == "index" { return cmd_lineage_index(a) }
+    if sub == "query" { return cmd_lineage_query(a) }
+    if sub == "audit" { return cmd_lineage_audit(a) }
+    if sub == "export" { return cmd_lineage_export(a) }
+    if sub == "import" { return cmd_lineage_import(a) }
+    emit_cli_error(ext_format(a), "unknown lineage command '$sub'", "Known: index, query, audit, export, import.", "Run `clot lineage --help`.")
+    2u8
+}
+
+priv fn lineage_wants_help(args: [str]) -> bool {
+    if args.len() > 1u64 && args[1] == "help" { return true }
+    for w in args {
+        if w == "--" { return false }
+        if w == "--help" || w == "-h" { return true }
+    }
+    false
+}
+
+priv fn resolve_lineage_root(a: ExtArgs, allow_word_dir: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let given = a.get("root")
+    if !given.is_empty() { return verify_dir_exists(given) }
+    if allow_word_dir && !a.words.is_empty() {
+        return verify_dir_exists(a.words[0u64])
+    }
+    .Ok(ext_root_plain(a))
+}
+
+priv fn verify_dir_exists(dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !lineage_is_safe_path_arg(dir) { return .Err("unsafe directory path '$dir'") }
+    let ok = try { std.sys.Fs.stat(dir)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    if !ok { return .Err("directory does not exist: '$dir'") }
+    let resolved = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => dir.clone() }
+    .Ok(resolved)
+}
+
+priv fn resolve_lineage_db_path(a: ExtArgs, root: str) -> Result<str, str> {
+    let given = a.get("db")
+    if given.is_empty() { return .Ok(lineage_default_db_path(root)) }
+    if !lineage_is_safe_path_arg(given) { return .Err("unsafe --db path '$given'") }
+    .Ok(given)
+}
+
+priv fn resolve_cmd_root_and_db(a: ExtArgs, allow_word_dir: bool) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let root = match resolve_lineage_root(a, allow_word_dir) {
+        .Ok(r) => r
+        .Err(msg) => { emit_cli_error(ext_format(a), msg, "Could not resolve target directory.", "Pass an existing repo directory."); return .None }
+    }
+    let db_path = match resolve_lineage_db_path(a, root) {
+        .Ok(p) => p
+        .Err(msg) => { emit_cli_error(ext_format(a), msg, "Invalid database path.", "Pass a safe path to --db."); return .None }
+    }
+    .Some((root, db_path))
+}
+
+priv fn open_existing_lineage_cmd(a: ExtArgs, allow_word_dir: bool) -> Option<(str, bsqlite.Database)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let .Some((_, db_path)) = resolve_cmd_root_and_db(a, allow_word_dir) else { return .None }
+    let .Some(db) = lineage_open_existing(db_path) else {
+        emit_cli_error(ext_format(a), "no_lineage_db", "No lineage index found at $db_path.", "Run `clot lineage index` first.")
+        return .None
+    }
+    .Some((db_path, move db))
+}
+
+priv fn cmd_lineage_index(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let t0 = issue_now_ms()
+    let .Some((root, db_path)) = resolve_cmd_root_and_db(a, true) else { return 2u8 }
+    let since = a.get("since")
+    if !since.is_empty() && !lineage_is_safe_git_ref(since) {
+        emit_cli_error(ext_format(a), "unsafe --since ref '$since'", "Git refs cannot start with '-' or contain special characters.", "Pass a commit SHA, tag, or range.")
+        return 2u8
+    }
+    let jsonl_val = a.get("jsonl")
+    let write_jsonl = a.has("jsonl")
+    let jsonl_path = if !write_jsonl { "" } else if jsonl_val == "true" || jsonl_val.is_empty() { lineage_default_jsonl_path(db_path) } else { jsonl_val }
+    let opts = LineageIndexOpts {
+        root, db_path: db_path.clone(), since: since.clone(), limit: a.num("limit", 500u64),
+        write_jsonl, jsonl_path: jsonl_path.clone(), briefs_dirs: a.all("briefs"), experiments_dirs: a.all("experiments")
+    }
+    run_lineage_index_cmd(a, opts, t0)
+}
+
+priv fn run_lineage_index_cmd(a: ExtArgs, opts: LineageIndexOpts, t0: i64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let scan = lineage_scan_repo(opts)
+    let counts = lineage_count_nodes(scan.nodes, scan.edges)
+    let work_board = scan.work_board
+    let db = match move try lineage_open(opts.db_path) {
+        .Ok(d) => move d
+        .Err(e) => { emit_cli_error(ext_format(a), issue_err_text(e), "Could not open ${opts.db_path}.", "Check permissions or pass --db PATH."); return 1u8 }
+    }
+    defer { bsqlite.Database.close(move db) }
+    let replace_all = opts.since.is_empty()
+    let wrote = try { lineage_write_scan(mut db, scan, replace_all)?; true } catch { e => { emit_cli_error(ext_format(a), issue_err_text(e), "Failed writing lineage index.", "Retry indexing."); false } }
+    if !wrote { return 1u8 }
+    if opts.write_jsonl {
+        let ok_jsonl = if replace_all {
+            write_lineage_jsonl_text(opts.jsonl_path, lineage_format_jsonl_rows(scan.nodes, scan.edges), a)
+        } else {
+            write_lineage_jsonl_file(mut db, opts.jsonl_path, a)
+        }
+        if !ok_jsonl { return 1u8 }
+    }
+    let rep = LineageIndexReport {
+        ok: true, db_path: opts.db_path.clone(), jsonl_path: opts.jsonl_path.clone(),
+        counts, work_board, elapsed_ms: std.num.max(0, issue_now_ms() - t0)
+    }
+    ext_emit(a, std.json.encode(rep), format_lineage_index_text(rep))
+    0u8
+}
+
+priv fn write_lineage_jsonl_file(mut db: bsqlite.Database, path: str, a: ExtArgs) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let text = match try lineage_export_jsonl(mut db) {
+        .Ok(s) => s
+        .Err(e) => { emit_cli_error(ext_format(a), issue_err_text(e), "Failed exporting lineage JSONL.", "Retry indexing."); return false }
+    }
+    write_lineage_jsonl_text(path, text, a)
+}
+
+priv fn write_lineage_jsonl_text(path: str, text: str, a: ExtArgs) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !lineage_is_safe_path_arg(path) {
+        emit_cli_error(ext_format(a), "unsafe --jsonl path '$path'", "Path cannot contain traversal segments or NUL bytes.", "Pass a safe JSONL output path.")
+        return false
+    }
+    let parent = std.path.parent(path) ?? "."
+    let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => () }
+    try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => { emit_cli_error(ext_format(a), "write_failed", "Could not write $path.", "Check directory permissions."); false } }
+}
+
+priv fn cmd_lineage_query(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let term = a.word(0u64, "")
+    if term.is_empty() {
+        emit_cli_error(ext_format(a), "missing query term", "Pass an ID or search term.", "Run `clot lineage query <ID_OR_TERM>`.")
+        return 2u8
+    }
+    let kind = a.get("kind")
+    if !lineage_valid_kind(kind) {
+        emit_cli_error(ext_format(a), "invalid --kind '$kind'", "Expected task, commit, brief, or experiment.", "Run `clot lineage query <term> --kind task`.")
+        return 2u8
+    }
+    let .Some((_, db)) = open_existing_lineage_cmd(a, false) else { return 2u8 }
+    defer { bsqlite.Database.close(move db) }
+    let depth = a.num("depth", 2u64)
+    let rep = match try lineage_query(mut db, term, kind, depth) {
+        .Ok(r) => r
+        .Err(e) => { emit_cli_error(ext_format(a), issue_err_text(e), "Lineage query failed.", "Re-run `clot lineage index`."); return 1u8 }
+    }
+    ext_emit(a, std.json.encode(rep), format_lineage_query_text(rep))
+    0u8
+}
+
+priv fn cmd_lineage_audit(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let .Some((db_path, db)) = open_existing_lineage_cmd(a, true) else { return 2u8 }
+    defer { bsqlite.Database.close(move db) }
+    let rep = match try lineage_audit(mut db, db_path) {
+        .Ok(r) => r
+        .Err(e) => { emit_cli_error(ext_format(a), issue_err_text(e), "Lineage audit failed.", "Re-run `clot lineage index`."); return 1u8 }
+    }
+    ext_emit(a, std.json.encode(rep), format_lineage_audit_text(rep))
+    if a.has("strict") && rep.counts.total > 0u64 { 1u8 } else { 0u8 }
+}
+
+priv fn cmd_lineage_export(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let .Some((_, db)) = open_existing_lineage_cmd(a, true) else { return 2u8 }
+    defer { bsqlite.Database.close(move db) }
+    let text = match try lineage_export_jsonl(mut db) {
+        .Ok(s) => s
+        .Err(e) => { emit_cli_error(ext_format(a), issue_err_text(e), "Lineage export failed.", "Retry export."); return 1u8 }
+    }
+    write_stdout(text)
+    0u8
+}
+
+priv fn cmd_lineage_import(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let file = a.word(0u64, "")
+    if file.is_empty() || !lineage_is_safe_path_arg(file) {
+        emit_cli_error(ext_format(a), "missing or unsafe JSONL file", "Pass a lineage.jsonl file path.", "Run `clot lineage import .clot/lineage.jsonl`.")
+        return 2u8
+    }
+    let text = read_text_or_empty(file)
+    if text.is_empty() {
+        emit_cli_error(ext_format(a), "empty_or_missing_file", "Could not read $file.", "Check that the file exists and is non-empty.")
+        return 2u8
+    }
+    let .Some((_, db_path)) = resolve_cmd_root_and_db(a, false) else { return 2u8 }
+    let db = match move try lineage_open(db_path) {
+        .Ok(d) => move d
+        .Err(e) => { emit_cli_error(ext_format(a), issue_err_text(e), "Could not open $db_path.", "Check permissions."); return 1u8 }
+    }
+    defer { bsqlite.Database.close(move db) }
+    let (nc, ec) = match try lineage_import_jsonl(mut db, text) {
+        .Ok(pair) => pair
+        .Err(e) => { emit_cli_error(ext_format(a), issue_err_text(e), "Lineage import failed.", "Check JSONL format."); return 1u8 }
+    }
+    write_stdout("Imported ${nc} nodes and ${ec} edges into ${db_path}.\n")
+    0u8
+}
+
+// --- Text formatters ---
+
+priv fn format_lineage_index_text(rep: LineageIndexReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("Lineage indexed into ${rep.db_path} (${rep.elapsed_ms} ms)")
+    b.push_line("  tasks:       ${rep.counts.tasks}")
+    b.push_line("  commits:     ${rep.counts.commits}")
+    b.push_line("  briefs:      ${rep.counts.briefs}")
+    b.push_line("  experiments: ${rep.counts.experiments}")
+    b.push_line("  edges:       ${rep.counts.edges}")
+    if !rep.jsonl_path.is_empty() { b.push_line("  jsonl:       ${rep.jsonl_path}") }
+    b.finish()
+}
+
+pub fn format_lineage_query_text(rep: LineageQueryReport) -> str {
+    if rep.matched_ids.is_empty() {
+        return "No lineage matches for '${rep.query}'.\n"
+    }
+    let by_id: Map<str, LineageNode> = Map.new()
+    for n in rep.nodes { by_id.insert(n.id.clone(), n.clone()) }
+    let b = std.text.Builder.new()
+    b.push_line("Lineage query '${rep.query}' (matches: ${rep.matched_ids.len()}, nodes: ${rep.nodes.len()}, edges: ${rep.edges.len()}, depth: ${rep.depth})")
+    for seed in rep.matched_ids {
+        let seen: Set<str> = Set.new()
+        let _ = seen.insert(seed.clone())
+        b.push_line(format_node_label(seed, by_id))
+        render_query_tree(seed, "", 1u64, rep.depth, rep.edges, by_id, mut seen, mut b)
+    }
+    b.finish()
+}
+
+priv fn format_node_label(id: str, by_id: Map<str, LineageNode>) -> str {
+    match try by_id.get(id) {
+        .Ok(n) => {
+            let short = if n.kind == "commit" && !n.path_or_ref.is_empty() { n.path_or_ref.clone() } else { n.id.clone() }
+            let st = if n.status.is_empty() { "" } else { " (${n.status})" }
+            if n.title.is_empty() { "[${n.kind}] ${short}${st}" } else { "[${n.kind}] ${short} — ${n.title}${st}" }
+        }
+        .Err(_) => "[ref] ${id}"
+    }
+}
+
+priv fn render_query_tree(
+    cur: str, parent_id: str, level: u64, max_depth: u64, edges: [LineageEdge], by_id: Map<str, LineageNode>,
+    mut seen: Set<str>, mut b: std.text.Builder
+) {
+    if level > max_depth { return }
+    let pad = indent_pad(level)
+    for e in edges {
+        if e.from_id == cur && e.to_id != parent_id {
+            b.push_line("${pad}--${e.relation}--> ${format_node_label(e.to_id, by_id)}")
+            if seen.insert(e.to_id.clone()) { render_query_tree(e.to_id, cur, level + 1u64, max_depth, edges, by_id, mut seen, mut b) }
+        } else if e.to_id == cur && e.from_id != parent_id {
+            b.push_line("${pad}<--${e.relation}-- ${format_node_label(e.from_id, by_id)}")
+            if seen.insert(e.from_id.clone()) { render_query_tree(e.from_id, cur, level + 1u64, max_depth, edges, by_id, mut seen, mut b) }
+        }
+    }
+}
+
+priv fn indent_pad(level: u64) -> str {
+    let b = std.text.Builder.new()
+    for _ in 0u64..level { b.push_str("  ") }
+    b.finish()
+}
+
+priv fn format_lineage_audit_text(rep: LineageAuditReport) -> str {
+    let b = std.text.Builder.new()
+    let verdict = if rep.ok { "CLEAN" } else { "FINDINGS (${rep.counts.total})" }
+    b.push_line("Lineage audit: ${verdict}")
+    b.push_line("  orphan_commit:     ${rep.counts.orphan_commit}")
+    b.push_line("  unproven_task:     ${rep.counts.unproven_task}")
+    b.push_line("  dangling_task_ref: ${rep.counts.dangling_task_ref}")
+    b.push_line("  orphan_brief:      ${rep.counts.orphan_brief}")
+    b.push_line("  orphan_experiment: ${rep.counts.orphan_experiment}")
+    for f in rep.findings {
+        let tgt = if f.target_id.is_empty() { "" } else { " -> ${f.target_id}" }
+        let ttl = if f.title.is_empty() { "" } else { " (${f.title})" }
+        b.push_line("  [${f.rule}] ${f.id}${tgt}${ttl}: ${f.message}")
+    }
+    b.finish()
+}
+
+priv fn lineage_help() -> str {
+    """
+clot lineage — local SQLite + JSONL lineage index (tasks, commits, briefs, experiments)
+
+Usage:
+  clot lineage index [DIR] [--since REF] [--limit N] [--jsonl] [--db PATH] [--briefs DIR] [--experiments DIR] [--json]
+  clot lineage query <ID_OR_TERM> [--kind task|commit|brief|experiment] [--depth N] [--db PATH] [--json]
+  clot lineage audit [DIR] [--strict] [--db PATH] [--json]
+  clot lineage export [DIR] [--db PATH]
+  clot lineage import <JSONL_FILE> [--db PATH]
+"""
+}

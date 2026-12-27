@@ -1,0 +1,592 @@
+namespace clot
+
+// Source scanners for `clot lineage index`: git commits, work board (issues.db + JSONL), briefs, and experiments.
+
+priv const LINEAGE_LOG_FMT: str = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ct%x1f%s%x1f%b%x1e"
+priv const LINEAGE_MAX_FILE_BYTES: u64 = 1048576
+
+@derive(std.Json, Eq, Show)
+priv struct CommitMeta {
+    pub short_sha: str = ""
+    pub author: str = ""
+    pub why: str = ""
+    pub verified: str = ""
+    pub unchecked: str = ""
+    pub is_merge: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+priv struct TaskMeta {
+    pub priority: i64 = 2
+    pub labels: Vec<str> = []
+    pub assignee: str = ""
+    pub issue_type: str = "task"
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ExpMeta {
+    pub outcome: str = ""
+    pub metric: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct TaskJsonlRow {
+    pub id: str = ""
+    pub title: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub body: str = ""
+    pub status: str = "open"
+    pub priority: i64 = 2
+    pub labels: Vec<str> = []
+    pub issue_type: str = "task"
+    pub assignee: str = ""
+    pub updated_at: str = ""
+    pub created_at: str = ""
+    pub ts_s: i64 = 0
+    pub brief: str = ""
+    pub experiment: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ExpJsonRow {
+    pub experiment_id: str = ""
+    pub id: str = ""
+    pub title: str = ""
+    pub name: str = ""
+    pub status: str = ""
+    pub outcome: str = ""
+    pub metric: str = ""
+    pub task: str = ""
+    pub task_id: str = ""
+    pub tasks: Vec<str> = []
+    pub brief: str = ""
+    pub brief_id: str = ""
+    pub briefs: Vec<str> = []
+    pub ts_s: i64 = 0
+    pub created_at: str = ""
+}
+
+pub fn lineage_scan_repo(opts: LineageIndexOpts) -> LineageScanResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let res = LineageScanResult {}
+    scan_git_commits(opts, mut res)
+    scan_work_board(opts.root, mut res)
+    scan_briefs(opts, mut res)
+    scan_experiments(opts, mut res)
+    resolve_lineage_graph(mut res)
+    res
+}
+
+// --- 1. Git commits ---
+
+priv fn scan_git_commits(opts: LineageIndexOpts, mut res: LineageScanResult) needs { std.sys.Process, std.sys.Env } {
+    let limit = if opts.limit == 0u64 { 500u64 } else { std.num.min(opts.limit, 100000u64) }
+    let args: Vec<str> = ["log", "-n", std.text.show(limit), LINEAGE_LOG_FMT.clone()]
+    if !opts.since.is_empty() {
+        if !lineage_is_safe_git_ref(opts.since) { return }
+        let range = if opts.since.contains("..") { opts.since.clone() } else { "${opts.since}..HEAD" }
+        args.push(range)
+    }
+    let (ok, raw) = run_git_ok(opts.root, move args)
+    if !ok || raw.is_empty() { return }
+    for rec in std.text.split(raw, "\u{1e}") {
+        parse_commit_rec(rec, mut res)
+    }
+}
+
+priv fn parse_commit_rec(rec: str, mut res: LineageScanResult) {
+    let trimmed = std.text.trim(rec)
+    if trimmed.is_empty() { return }
+    let f = std.text.split(trimmed, "\u{1f}")
+    if f.len() < 7u64 || f[0u64].len() < 7u64 { return }
+    let sha = std.text.trim(f[0u64])
+    let short_sha = std.text.trim(f[1u64])
+    let parents = std.text.trim(f[2u64])
+    let is_merge = parents.contains(" ")
+    let author = f[3u64].clone()
+    let ts_s = try { std.num.parse_u64(std.text.trim(f[4u64]))?.to_i64() } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+    let subject = f[5u64].clone()
+    let body = join_tail_fields(f, 6u64)
+    let meta = CommitMeta { short_sha: short_sha.clone(), author, is_merge }
+    parse_commit_trailers(sha, body, mut meta, mut res)
+    res.nodes.push(LineageNode {
+        id: sha, kind: "commit", title: subject,
+        status: if is_merge { "merge" } else { "commit" },
+        path_or_ref: short_sha, ts_s, meta_json: std.json.encode(meta)
+    })
+}
+
+priv fn join_tail_fields(fields: [str], from: u64) -> str {
+    if fields.len() == from + 1u64 { return fields[from].clone() }
+    let b = std.text.Builder.new()
+    for i in from..fields.len() {
+        if i > from { b.push_str("\u{1f}") }
+        b.push_str(fields[i])
+    }
+    b.finish()
+}
+
+priv fn find_trailer_colon(line: str) -> u64 {
+    let b: [u8] = line
+    let n = b.len()
+    let i = 0u64
+    while i < n && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+    if i >= n { return n }
+    let c0 = to_lower(b[i])
+    if c0 != 116u8 && c0 != 99u8 && c0 != 102u8 && c0 != 98u8 && c0 != 101u8 && c0 != 119u8 && c0 != 118u8 && c0 != 117u8 { return n }
+    let limit = std.num.min(n, i + 12u64)
+    let j = i + 1u64
+    while j < limit {
+        if b[j] == 58u8 { return j }
+        if !is_lower_alpha(to_lower(b[j])) { return n }
+        j = j + 1u64
+    }
+    n
+}
+
+priv fn parse_commit_trailers(sha: str, body: str, mut meta: CommitMeta, mut res: LineageScanResult) {
+    if body.is_empty() { return }
+    for line in std.text.lines(body) {
+        let colon = find_trailer_colon(line)
+        if colon >= line.len() { continue }
+        let key = std.text.lower(std.text.trim(line[0u64..colon]))
+        let val = std.text.trim(line[(colon + 1u64)..line.len()])
+        if val.is_empty() { continue }
+        apply_commit_trailer(sha, key, val, mut meta, mut res)
+    }
+}
+
+priv fn apply_commit_trailer(sha: str, key: str, val: str, mut meta: CommitMeta, mut res: LineageScanResult) {
+    if key == "task" {
+        for id in lineage_split_refs(val) {
+            res.edges.push(LineageEdge { from_id: sha.clone(), to_id: id.clone(), relation: "implements", source: "git:task" })
+        }
+    } else if key == "closes" || key == "fixes" {
+        for id in lineage_split_refs(val) {
+            if lineage_is_issue_token(id) {
+                res.edges.push(LineageEdge { from_id: sha.clone(), to_id: id.clone(), relation: "implements", source: "git:task" })
+            }
+        }
+    } else if key == "brief" {
+        for id in lineage_split_refs(val) {
+            res.edges.push(LineageEdge { from_id: sha.clone(), to_id: id.clone(), relation: "documents", source: "git:brief" })
+        }
+    } else if key == "experiment" {
+        for id in lineage_split_refs(val) {
+            res.edges.push(LineageEdge { from_id: sha.clone(), to_id: id.clone(), relation: "validates", source: "git:experiment" })
+        }
+    } else if key == "why" && meta.why.is_empty() { meta.why = val.clone() }
+    else if key == "verified" && meta.verified.is_empty() { meta.verified = val.clone() }
+    else if key == "unchecked" && meta.unchecked.is_empty() { meta.unchecked = val.clone() }
+}
+
+// --- 2. Work board tasks ---
+
+priv fn scan_work_board(root: str, mut res: LineageScanResult) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let seen_paths: Set<str> = Set.new()
+    let local_db = std.path.join(std.path.join(root, ".clot"), "issues.db")
+    scan_issues_db_if_exists(local_db, ".clot/issues.db", "", mut seen_paths, mut res)
+    let git_db = issue_db_path(root)
+    if file_exists_regular(git_db) {
+        let repo_name = issue_repo_name(root)
+        scan_issues_db_if_exists(git_db, git_db.clone(), repo_name, mut seen_paths, mut res)
+    }
+    scan_tasks_jsonl_if_exists(std.path.join(std.path.join(root, ".clot"), "issues.jsonl"), ".clot/issues.jsonl", mut res)
+    scan_tasks_jsonl_if_exists(std.path.join(std.path.join(root, ".clot"), "tasks.jsonl"), ".clot/tasks.jsonl", mut res)
+    scan_tasks_jsonl_if_exists(std.path.join(root, "tasks.jsonl"), "tasks.jsonl", mut res)
+}
+
+priv fn scan_issues_db_if_exists(path: str, label: str, repo_filter: str, mut seen: Set<str>, mut res: LineageScanResult) needs { std.sys.Fs, std.sys.Clock } {
+    if !file_exists_regular(path) { return }
+    let resolved = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+    if !seen.insert(resolved) { return }
+    res.work_board = true
+    let .Some(db) = issue_open_existing(path) else { return }
+    defer { bsqlite.Database.close(move db) }
+    let _ = try { read_issues_db_rows(mut db, label, repo_filter, mut res)?; true } catch { _ => false }
+}
+
+priv fn read_issues_db_rows(mut db: bsqlite.Database, label: str, repo_filter: str, mut res: LineageScanResult) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if repo_filter.is_empty() {
+        let empty: Vec<bsqlite.OwnedVal> = []
+        db.query_params("SELECT id, title, body, status, priority, labels, updated_ms, created_ms, kind, assignee FROM issues", empty.view_of())?
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [iq_text(repo_filter)]
+        db.query_params("SELECT id, title, body, status, priority, labels, updated_ms, created_ms, kind, assignee FROM issues WHERE repo = ? OR repo = ''", p.view_of())?
+    }
+    for r in rs.rows {
+        let id = iq_str(r, 0u64)
+        if id.is_empty() { continue }
+        let title = iq_str(r, 1u64)
+        let body = iq_str(r, 2u64)
+        let status = iq_str(r, 3u64)
+        let prio = iq_int(r, 4u64)
+        let labels = split_csv_labels(iq_str(r, 5u64))
+        let ts_ms = std.num.max(iq_int(r, 6u64), iq_int(r, 7u64))
+        let meta = TaskMeta { priority: prio, labels, assignee: iq_str(r, 9u64), issue_type: iq_str(r, 8u64) }
+        res.nodes.push(LineageNode {
+            id: id.clone(), kind: "task", title, status, path_or_ref: label.clone(),
+            ts_s: ts_ms / 1000, meta_json: std.json.encode(meta)
+        })
+        extract_task_body_links(id, body, mut res)
+    }
+}
+
+priv fn split_csv_labels(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in std.text.split(raw, ",") {
+        let t = std.text.trim(s)
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn scan_tasks_jsonl_if_exists(path: str, label: str, mut res: LineageScanResult) needs { std.sys.Fs } {
+    if !file_exists_regular(path) { return }
+    res.work_board = true
+    let raw = read_file_capped(path)
+    if raw.is_empty() { return }
+    for line in std.text.lines(raw) {
+        let t = std.text.trim(line)
+        if t.is_empty() { continue }
+        let row = try { std.json.decode<TaskJsonlRow>(t)? } catch { _ => { continue } }
+        if row.id.is_empty() { continue }
+        let title = if !row.title.is_empty() { row.title.clone() } else { row.name.clone() }
+        let body = if !row.description.is_empty() { row.description.clone() } else { row.body.clone() }
+        let ts_s = task_row_ts(row)
+        let meta = TaskMeta { priority: row.priority, labels: row.labels.clone(), assignee: row.assignee.clone(), issue_type: row.issue_type.clone() }
+        res.nodes.push(LineageNode {
+            id: row.id.clone(), kind: "task", title, status: row.status.clone(),
+            path_or_ref: label.clone(), ts_s, meta_json: std.json.encode(meta)
+        })
+        if !row.brief.is_empty() {
+            res.edges.push(LineageEdge { from_id: row.id.clone(), to_id: row.brief.clone(), relation: "mentions", source: "task:brief" })
+        }
+        if !row.experiment.is_empty() {
+            res.edges.push(LineageEdge { from_id: row.id.clone(), to_id: row.experiment.clone(), relation: "mentions", source: "task:experiment" })
+        }
+        extract_task_body_links(row.id, body, mut res)
+    }
+}
+
+priv fn task_row_ts(row: TaskJsonlRow) -> i64 {
+    if row.ts_s > 0 { return row.ts_s }
+    let ms = std.num.max(issue_parse_time(row.updated_at), issue_parse_time(row.created_at))
+    ms / 1000
+}
+
+priv fn extract_task_body_links(task_id: str, body: str, mut res: LineageScanResult) {
+    if body.is_empty() { return }
+    for line in std.text.lines(body) {
+        let t = std.text.trim(line)
+        let kv = try { std.text.split_once(t, ":")? } catch { std.NotFound { .. } => { extract_inline_path_refs(task_id, t, mut res); continue } }
+        let key = std.text.lower(std.text.trim(kv.before))
+        let val = std.text.trim(kv.after)
+        if key == "brief" && !val.is_empty() {
+            for r in lineage_split_refs(val) {
+                res.edges.push(LineageEdge { from_id: task_id.clone(), to_id: r.clone(), relation: "mentions", source: "task:brief" })
+            }
+        } else if key == "experiment" && !val.is_empty() {
+            for r in lineage_split_refs(val) {
+                res.edges.push(LineageEdge { from_id: task_id.clone(), to_id: r.clone(), relation: "mentions", source: "task:experiment" })
+            }
+        } else {
+            extract_inline_path_refs(task_id, t, mut res)
+        }
+    }
+}
+
+priv fn extract_inline_path_refs(task_id: str, line: str, mut res: LineageScanResult) {
+    for tok in std.text.split(line, " ") {
+        let c = lineage_clean_token(tok)
+        if c.starts_with("docs/briefs/") || c.starts_with("briefs/") {
+            res.edges.push(LineageEdge { from_id: task_id.clone(), to_id: c, relation: "mentions", source: "task:brief" })
+        } else if c.starts_with("experiments/") || c.starts_with("docs/experiments/") {
+            res.edges.push(LineageEdge { from_id: task_id.clone(), to_id: c, relation: "mentions", source: "task:experiment" })
+        }
+    }
+}
+
+// --- 3. Briefs ---
+
+priv fn scan_briefs(opts: LineageIndexOpts, mut res: LineageScanResult) needs { std.sys.Fs } {
+    if !opts.briefs_dirs.is_empty() {
+        for dir in opts.briefs_dirs {
+            scan_brief_dir(opts.root, dir, true, [], mut res)
+        }
+        return
+    }
+    scan_brief_dir(opts.root, "docs/briefs", true, [], mut res)
+    scan_brief_dir(opts.root, "briefs", true, [], mut res)
+    scan_brief_dir(opts.root, "docs", false, ["briefs", "experiments"], mut res)
+}
+
+priv fn scan_brief_dir(root: str, dir_arg: str, always_include: bool, skip_subdirs: [str], mut res: LineageScanResult) needs { std.sys.Fs } {
+    if !lineage_is_safe_path_arg(dir_arg) { return }
+    let abs = if dir_arg.starts_with("/") { dir_arg.clone() } else { std.path.join(root, dir_arg) }
+    let prefix = if dir_arg.starts_with("/") { "" } else { dir_arg.clone() }
+    let files: Vec<str> = []
+    walk_lineage_files(abs, prefix, skip_subdirs, [".md"], mut files)
+    for rel in files {
+        let full = if dir_arg.starts_with("/") { std.path.join(abs, rel) } else { std.path.join(root, rel) }
+        parse_brief_file(full, rel, always_include, mut res)
+    }
+}
+
+priv fn parse_brief_file(full: str, rel: str, always_include: bool, mut res: LineageScanResult) needs { std.sys.Fs } {
+    let text = read_file_capped(full)
+    if text.is_empty() && !always_include { return }
+    let brief_id = ""
+    let title = ""
+    let status = "active"
+    let tasks: Vec<str> = []
+    let exps: Vec<str> = []
+    let has_marker = false
+    scan_md_fields(text, mut brief_id, mut title, mut status, mut tasks, mut exps, mut has_marker)
+    if !always_include && !has_marker && tasks.is_empty() { return }
+    let id = if !brief_id.is_empty() { brief_id } else { rel.clone() }
+    let final_title = if !title.is_empty() { title } else { file_stem(rel) }
+    res.nodes.push(LineageNode {
+        id: id.clone(), kind: "brief", title: final_title, status, path_or_ref: rel.clone(),
+        ts_s: file_mtime_s(full), meta_json: "{}"
+    })
+    for t in tasks { res.edges.push(LineageEdge { from_id: id.clone(), to_id: t.clone(), relation: "documents", source: "brief:task" }) }
+    for e in exps { res.edges.push(LineageEdge { from_id: id.clone(), to_id: e.clone(), relation: "documents", source: "brief:experiment" }) }
+}
+
+priv fn scan_md_fields(
+    text: str, mut item_id: str, mut title: str, mut status: str,
+    mut tasks: Vec<str>, mut exps: Vec<str>, mut has_marker: bool
+) {
+    for line in std.text.lines(text) {
+        let t = std.text.trim(line)
+        if t.starts_with("# ") && title.is_empty() {
+            title = std.text.trim(t[2u64..t.len()])
+        }
+        scan_md_kv_line(t, mut item_id, mut title, mut status, mut tasks, mut exps, mut has_marker)
+        for inline_id in lineage_extract_inline_task_ids(t) {
+            if !tasks.contains(inline_id) { tasks.push(inline_id.clone()) }
+        }
+    }
+}
+
+priv fn scan_md_kv_line(
+    t: str, mut item_id: str, mut title: str, mut status: str,
+    mut tasks: Vec<str>, mut exps: Vec<str>, mut has_marker: bool
+) {
+    let kv = try { std.text.split_once(t, ":")? } catch { std.NotFound { .. } => { return } }
+    let key = std.text.lower(std.text.trim(kv.before))
+    let val = std.text.trim(kv.after)
+    if val.is_empty() { return }
+    if (key == "brief" || key == "brief_id" || key == "id") && item_id.is_empty() {
+        item_id = lineage_clean_token(val)
+        if key == "brief" || key == "brief_id" { has_marker = true }
+    } else if key == "title" && title.is_empty() { title = lineage_clean_token(val) }
+    else if key == "status" { status = lineage_clean_token(val) }
+    else if key == "task" || key == "tasks" || key == "task_id" {
+        has_marker = true
+        for id in lineage_split_refs(val) { if !tasks.contains(id) { tasks.push(id.clone()) } }
+    } else if key == "experiment" || key == "experiments" || key == "experiment_id" {
+        for id in lineage_split_refs(val) { if !exps.contains(id) { exps.push(id.clone()) } }
+    }
+}
+
+// --- 4. Experiments ---
+
+priv fn scan_experiments(opts: LineageIndexOpts, mut res: LineageScanResult) needs { std.sys.Fs } {
+    if !opts.experiments_dirs.is_empty() {
+        for p in opts.experiments_dirs { scan_exp_target(opts.root, p, mut res) }
+        return
+    }
+    scan_exp_file_if_exists(std.path.join(std.path.join(opts.root, ".clot"), "experiments.jsonl"), ".clot/experiments.jsonl", mut res)
+    scan_exp_target(opts.root, "experiments", mut res)
+    scan_exp_target(opts.root, "docs/experiments", mut res)
+}
+
+priv fn scan_exp_target(root: str, target: str, mut res: LineageScanResult) needs { std.sys.Fs } {
+    if !lineage_is_safe_path_arg(target) { return }
+    let abs = if target.starts_with("/") { target.clone() } else { std.path.join(root, target) }
+    if file_exists_regular(abs) {
+        scan_exp_file_if_exists(abs, target, mut res)
+        return
+    }
+    let prefix = if target.starts_with("/") { "" } else { target.clone() }
+    let files: Vec<str> = []
+    walk_lineage_files(abs, prefix, [], [".json", ".jsonl", ".md"], mut files)
+    for rel in files {
+        let full = if target.starts_with("/") { std.path.join(abs, rel) } else { std.path.join(root, rel) }
+        scan_exp_file_if_exists(full, rel, mut res)
+    }
+}
+
+priv fn scan_exp_file_if_exists(full: str, rel: str, mut res: LineageScanResult) needs { std.sys.Fs } {
+    if !file_exists_regular(full) { return }
+    let text = read_file_capped(full)
+    if text.is_empty() { return }
+    let mtime = file_mtime_s(full)
+    if rel.ends_with(".jsonl") { parse_exp_jsonl(rel, text, mtime, mut res) }
+    else if rel.ends_with(".json") { parse_exp_json_obj(rel, text, 0u64, mtime, mut res) }
+    else if rel.ends_with(".md") { parse_exp_md(rel, text, mtime, mut res) }
+}
+
+priv fn parse_exp_jsonl(rel: str, text: str, mtime: i64, mut res: LineageScanResult) {
+    let line_no = 0u64
+    for line in std.text.lines(text) {
+        line_no = line_no + 1u64
+        let t = std.text.trim(line)
+        if t.is_empty() { continue }
+        parse_exp_json_obj(rel, t, line_no, mtime, mut res)
+    }
+}
+
+priv fn parse_exp_json_obj(rel: str, raw: str, line_no: u64, mtime: i64, mut res: LineageScanResult) {
+    let row = try { std.json.decode<ExpJsonRow>(raw)? } catch { _ => { return } }
+    let pref = if line_no > 0u64 { "${rel}#${line_no}" } else { rel.clone() }
+    let id = if !row.experiment_id.is_empty() { row.experiment_id.clone() } else if !row.id.is_empty() { row.id.clone() } else { pref.clone() }
+    let title = if !row.title.is_empty() { row.title.clone() } else if !row.name.is_empty() { row.name.clone() } else { id.clone() }
+    let status = if !row.status.is_empty() { row.status.clone() } else if !row.outcome.is_empty() { row.outcome.clone() } else { "recorded" }
+    let ts_s = if row.ts_s > 0 { row.ts_s } else if !row.created_at.is_empty() { issue_parse_time(row.created_at) / 1000 } else { mtime }
+    let meta = ExpMeta { outcome: row.outcome.clone(), metric: row.metric.clone() }
+    res.nodes.push(LineageNode {
+        id: id.clone(), kind: "experiment", title, status, path_or_ref: pref, ts_s, meta_json: std.json.encode(meta)
+    })
+    add_exp_row_edges(id, row, mut res)
+}
+
+priv fn add_exp_row_edges(exp_id: str, row: ExpJsonRow, mut res: LineageScanResult) {
+    let tasks: Vec<str> = row.tasks.clone()
+    if !row.task.is_empty() { for x in lineage_split_refs(row.task) { tasks.push(x.clone()) } }
+    if !row.task_id.is_empty() { for x in lineage_split_refs(row.task_id) { tasks.push(x.clone()) } }
+    for t in tasks {
+        if !t.is_empty() { res.edges.push(LineageEdge { from_id: exp_id.clone(), to_id: t.clone(), relation: "validates", source: "exp:task" }) }
+    }
+    let briefs: Vec<str> = row.briefs.clone()
+    if !row.brief.is_empty() { for x in lineage_split_refs(row.brief) { briefs.push(x.clone()) } }
+    if !row.brief_id.is_empty() { for x in lineage_split_refs(row.brief_id) { briefs.push(x.clone()) } }
+    for b in briefs {
+        if !b.is_empty() { res.edges.push(LineageEdge { from_id: exp_id.clone(), to_id: b.clone(), relation: "validates", source: "exp:brief" }) }
+    }
+}
+
+priv fn parse_exp_md(rel: str, text: str, mtime: i64, mut res: LineageScanResult) {
+    let exp_id = ""
+    let title = ""
+    let status = "recorded"
+    let outcome = ""
+    let tasks: Vec<str> = []
+    let briefs: Vec<str> = []
+    for line in std.text.lines(text) {
+        let t = std.text.trim(line)
+        if t.starts_with("# ") && title.is_empty() { title = std.text.trim(t[2u64..t.len()]) }
+        parse_exp_md_kv(t, mut exp_id, mut title, mut status, mut outcome, mut tasks, mut briefs)
+        for tid in lineage_extract_inline_task_ids(t) { if !tasks.contains(tid) { tasks.push(tid.clone()) } }
+    }
+    let id = if !exp_id.is_empty() { exp_id } else { rel.clone() }
+    let final_title = if !title.is_empty() { title } else { file_stem(rel) }
+    let meta = ExpMeta { outcome }
+    res.nodes.push(LineageNode {
+        id: id.clone(), kind: "experiment", title: final_title, status, path_or_ref: rel.clone(), ts_s: mtime, meta_json: std.json.encode(meta)
+    })
+    for t in tasks { res.edges.push(LineageEdge { from_id: id.clone(), to_id: t.clone(), relation: "validates", source: "exp:task" }) }
+    for b in briefs { res.edges.push(LineageEdge { from_id: id.clone(), to_id: b.clone(), relation: "validates", source: "exp:brief" }) }
+}
+
+priv fn parse_exp_md_kv(
+    t: str, mut exp_id: str, mut title: str, mut status: str, mut outcome: str,
+    mut tasks: Vec<str>, mut briefs: Vec<str>
+) {
+    let kv = try { std.text.split_once(t, ":")? } catch { std.NotFound { .. } => { return } }
+    let key = std.text.lower(std.text.trim(kv.before))
+    let val = std.text.trim(kv.after)
+    if val.is_empty() { return }
+    if (key == "experiment_id" || key == "id") && exp_id.is_empty() { exp_id = lineage_clean_token(val) }
+    else if key == "title" && title.is_empty() { title = lineage_clean_token(val) }
+    else if key == "status" { status = lineage_clean_token(val) }
+    else if key == "outcome" { outcome = lineage_clean_token(val) }
+    else if key == "task" || key == "tasks" || key == "task_id" {
+        for id in lineage_split_refs(val) { if !tasks.contains(id) { tasks.push(id.clone()) } }
+    } else if key == "brief" || key == "briefs" || key == "brief_id" {
+        for id in lineage_split_refs(val) { if !briefs.contains(id) { briefs.push(id.clone()) } }
+    }
+}
+
+// --- Graph normalization & file helpers ---
+
+priv fn strip_dot_slash(s: str) -> str {
+    if s.starts_with("./") && s.len() > 2u64 { s[2u64..s.len()].clone() } else { s.clone() }
+}
+
+priv fn resolve_lineage_graph(mut res: LineageScanResult) {
+    let ref_to_id: Map<str, str> = Map.new()
+    let seen_nodes: Map<str, u64> = Map.new()
+    let dedup_nodes: Vec<LineageNode> = []
+    for n in res.nodes {
+        if n.kind != "task" && !n.path_or_ref.is_empty() && n.path_or_ref != n.id {
+            ref_to_id.insert(n.path_or_ref.clone(), n.id.clone())
+        }
+        match try seen_nodes.get(n.id) {
+            .Ok(idx) => { dedup_nodes[idx] = n.clone() }
+            .Err(_) => {
+                seen_nodes.insert(n.id.clone(), dedup_nodes.len())
+                dedup_nodes.push(n.clone())
+            }
+        }
+    }
+    let seen_edges: Set<str> = Set.new()
+    let dedup_edges: Vec<LineageEdge> = []
+    for e in res.edges {
+        let raw_from = strip_dot_slash(e.from_id)
+        let raw_to = strip_dot_slash(e.to_id)
+        let from_id = ref_to_id.get(raw_from) ?? raw_from.clone()
+        let to_id = ref_to_id.get(raw_to) ?? raw_to.clone()
+        if from_id.is_empty() || to_id.is_empty() || from_id == to_id { continue }
+        let key = "${from_id}\u{1f}${to_id}\u{1f}${e.relation}"
+        if seen_edges.insert(key) {
+            dedup_edges.push(LineageEdge { from_id, to_id, relation: e.relation.clone(), source: e.source.clone() })
+        }
+    }
+    res.nodes = dedup_nodes
+    res.edges = dedup_edges
+}
+
+priv fn walk_lineage_files(abs_dir: str, rel_prefix: str, skip_subdirs: [str], exts: [str], mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(abs_dir)? } catch { std.sys.IoError { .. } => { return } }
+    for ent in entries {
+        if ent.kind == .Symlink || ent.kind == .Other { continue }
+        let next_rel = if rel_prefix.is_empty() { ent.name.clone() } else { "${rel_prefix}/${ent.name}" }
+        if ent.kind == .Dir {
+            if ent.name.starts_with(".") || list_has(skip_subdirs, ent.name) { continue }
+            walk_lineage_files(std.path.join(abs_dir, ent.name), next_rel, [], exts, mut out)
+        } else if ent.kind == .File && has_any_suffix(ent.name, exts) {
+            out.push(next_rel)
+        }
+    }
+}
+
+priv fn has_any_suffix(name: str, exts: [str]) -> bool {
+    for e in exts { if name.ends_with(e) { return true } }
+    false
+}
+
+priv fn file_exists_regular(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return false } }
+    st.kind == .File
+}
+
+priv fn file_mtime_s(path: str) -> i64 needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return 0 } }
+    if st.modified.ns > 0i64 { st.modified.ns / 1000000000i64 } else { 0 }
+}
+
+priv fn read_file_capped(path: str) -> str needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return "" } }
+    if st.kind != .File || st.len > LINEAGE_MAX_FILE_BYTES { return "" }
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+priv fn file_stem(rel: str) -> str {
+    let name = std.path.file_name(rel) ?? rel.clone()
+    if name.ends_with(".md") && name.len() > 3u64 { return name[0u64..(name.len() - 3u64)].clone() }
+    name
+}

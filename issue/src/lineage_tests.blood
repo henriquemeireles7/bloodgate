@@ -1,0 +1,232 @@
+namespace clot
+
+// Comprehensive tests for `clot lineage`: full repo scan (git + issues.db + JSONL + briefs + experiments),
+// BFS query traversal, all 5 audit rules, canonical JSONL export/import, and SQL/path/git-ref hostile inputs.
+
+priv fn lt_sh_ok(cwd: str, script: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("sh", cwd)
+    cmd.args = ["-c", script.clone()]
+    try { std.sys.Process.run_status(cmd)?.status is .Code(0) } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn lt_git_init(dir: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    lt_sh_ok(dir, "git init -q -b main . && git config user.name tester && git config user.email t@example.invalid && git config commit.gpgsign false")
+}
+
+priv fn lt_write(root: str, rel: str, body: str) -> bool needs { std.sys.Fs } {
+    let full = std.path.join(root, rel)
+    let parent = std.path.parent(full) ?? root.clone()
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.write_text(full, body)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn lt_seed_repo(repo: str) -> (str, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    assert lt_git_init(repo)
+    // Create local .clot/issues.db with 1 closed proven task, 1 closed unproven task, and 1 open task
+    let idb_path = std.path.join(std.path.join(repo, ".clot"), "issues.db")
+    let ctx = IssueCtx { db_path: idb_path.clone(), repo: "app", actor: "ann", worktree: repo.clone(), now_ms: 1700000000000 }
+    let idb = issue_open(idb_path)?
+    defer { bsqlite.Database.close(move idb) }
+    let t_proven = issue_create(mut idb, ctx, NewIssue { title: "Ship auth flow", body: "Brief: docs/briefs/auth.md\nExperiment: exp-auth-01", priority: 1, labels: ["core", "auth"] })?
+    let _ = issue_close(mut idb, ctx, t_proven, "done", "")?
+    let t_unproven = issue_create(mut idb, ctx, NewIssue { title: "Unproven closed task", priority: 2 })?
+    let _ = issue_close(mut idb, ctx, t_unproven, "done", "")?
+    let t_open = issue_create(mut idb, ctx, NewIssue { title: "Still in progress", priority: 2 })?
+    // Add JSONL task too
+    assert lt_write(repo, ".clot/tasks.jsonl", "{\"id\":\"j_abcdef01\",\"title\":\"JSONL task\",\"status\":\"open\",\"priority\":1,\"labels\":[\"jsonl\"]}\n")
+    // Briefs: 1 linked in docs/briefs, 1 orphan in docs/briefs, 1 linked in docs/, 1 plain doc in docs/ (ignored)
+    assert lt_write(repo, "docs/briefs/auth.md", "---\nbrief: brief-auth\nstatus: approved\n---\n# Auth Architecture Brief\nTask: $t_proven\nExperiment: exp-auth-01\n")
+    assert lt_write(repo, "docs/briefs/orphan.md", "# Unlinked Idea Brief\nJust notes without any task.\n")
+    assert lt_write(repo, "docs/design.md", "# Design Spec\nCovers task j_abcdef01.\n")
+    assert lt_write(repo, "docs/readme.md", "# Generic Docs\nNo lineage markers here.\n")
+    // Experiments: 1 JSONL linked, 1 JSON orphan, 1 MD linked
+    assert lt_write(repo, ".clot/experiments.jsonl", "{\"experiment_id\":\"exp-auth-01\",\"title\":\"Auth latency bench\",\"status\":\"passed\",\"outcome\":\"-40% p99\",\"task_id\":\"$t_proven\",\"brief_id\":\"brief-auth\"}\n")
+    assert lt_write(repo, "experiments/orphan.json", "{\"id\":\"exp-orphan\",\"title\":\"Stray experiment\",\"status\":\"draft\"}\n")
+    assert lt_write(repo, "docs/experiments/jsonl_exp.md", "experiment_id: exp-jsonl-02\nstatus: passed\noutcome: ok\nTask: j_abcdef01\n# JSONL Experiment\n")
+    // Git commits: 1 linked commit, 1 dangling task commit, 1 orphan commit, 1 merge commit (excluded from orphan)
+    assert lt_sh_ok(repo, "echo v1 > app.txt && git add app.txt && git commit -qm 'feat: auth' -m 'Task: $t_proven' -m 'Brief: docs/briefs/auth.md' -m 'Experiment: exp-auth-01' -m 'Why: ship auth' -m 'Verified: unit tests' -m 'Unchecked: none'")
+    assert lt_sh_ok(repo, "echo v2 > app.txt && git add app.txt && git commit -qm 'fix: missing task ref' -m 'Task: cl-9999'")
+    assert lt_sh_ok(repo, "echo v3 > app.txt && git add app.txt && git commit -qm 'chore: forgot trailer'")
+    assert lt_sh_ok(repo, "git checkout -q -b feat && echo f > feat.txt && git add feat.txt && git commit -qm 'feat: side' -m 'Task: $t_open' && git checkout -q main && git merge -q --no-ff feat -m 'Merge branch feat'")
+    (t_proven, t_unproven, t_open)
+}
+
+test "lineage indexes git, issues.db, tasks.jsonl, briefs, experiments and supports BFS query and audit" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-lineage-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        assert lt_sh_ok(std.test.TempDir.path(tmp), "mkdir repo")
+        let (t_proven, t_unproven, t_open) = lt_seed_repo(repo)?
+        let db_path = lineage_default_db_path(repo)
+        let opts = LineageIndexOpts { root: repo.clone(), db_path: db_path.clone(), limit: 500u64 }
+        let scan = lineage_scan_repo(opts)
+        let counts = lineage_count_nodes(scan.nodes, scan.edges)
+        assert scan.work_board
+        assert counts.tasks == 4u64
+        assert counts.commits == 5u64
+        assert counts.briefs == 3u64
+        assert counts.experiments == 3u64
+        assert counts.edges >= 8u64
+
+        let db = lineage_open(db_path)?
+        defer { bsqlite.Database.close(move db) }
+        lineage_write_scan(mut db, scan, true)?
+
+        // Query by exact task ID -> BFS depth 2 finds task, commit, brief, experiment
+        let q1 = lineage_query(mut db, t_proven, "", 2u64)?
+        assert q1.matched_ids == [t_proven.clone()]
+        let kinds = [n.kind.clone() for n in q1.nodes]
+        assert kinds.contains("task") && kinds.contains("commit") && kinds.contains("brief") && kinds.contains("experiment")
+        assert format_lineage_query_text(q1).contains("--implements-->") || format_lineage_query_text(q1).contains("<--implements--")
+
+        // Query depth 0 returns only matched seed
+        let q0 = lineage_query(mut db, t_proven, "task", 0u64)?
+        assert q0.nodes.len() == 1u64 && q0.edges.is_empty()
+
+        // Case-insensitive substring query across title + kind filter
+        let qsub = lineage_query(mut db, "ARCHITECTURE", "brief", 1u64)?
+        assert qsub.matched_ids == ["brief-auth"]
+        assert [n.id.clone() for n in qsub.nodes].contains(t_proven)
+
+        // Audit catches all 5 violation types and excludes merge commits from orphan_commit
+        let aud = lineage_audit(mut db, db_path)?
+        assert !aud.ok && aud.work_board
+        assert aud.counts.orphan_commit == 1u64
+        assert aud.counts.unproven_task == 1u64
+        assert aud.counts.dangling_task_ref == 1u64
+        assert aud.counts.orphan_brief == 1u64
+        assert aud.counts.orphan_experiment == 1u64
+        assert aud.counts.total == 5u64
+        let rules = [f.rule.clone() for f in aud.findings]
+        assert rules.contains("orphan_commit") && rules.contains("unproven_task") && rules.contains("dangling_task_ref") && rules.contains("orphan_brief") && rules.contains("orphan_experiment")
+        let unproven_ids = [f.id.clone() for f in aud.findings if f.rule == "unproven_task"]
+        assert unproven_ids == [t_unproven.clone()] && !unproven_ids.contains(t_open)
+    }
+}
+
+test "lineage JSONL export and import round-trip deterministically" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-lin-jsonl-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db1_path = std.test.TempDir.join(tmp, "a.db")?
+        let db2_path = std.test.TempDir.join(tmp, "b.db")?
+        let scan = LineageScanResult {
+            nodes: [
+                LineageNode { id: "j_11223344", kind: "task", title: "Alpha", status: "closed", path_or_ref: "tasks.jsonl", ts_s: 100 },
+                LineageNode { id: "aaaa111122223333", kind: "commit", title: "feat: alpha", status: "commit", path_or_ref: "aaaa111", ts_s: 101 }
+            ],
+            edges: [LineageEdge { from_id: "aaaa111122223333", to_id: "j_11223344", relation: "implements", source: "git:task" }],
+            work_board: true
+        }
+        let db1 = lineage_open(db1_path)?
+        defer { bsqlite.Database.close(move db1) }
+        lineage_write_scan(mut db1, scan, true)?
+        let jsonl1 = lineage_export_jsonl(mut db1)?
+        let db2 = lineage_open(db2_path)?
+        defer { bsqlite.Database.close(move db2) }
+        let (nc, ec) = lineage_import_jsonl(mut db2, jsonl1)?
+        assert nc == 2u64 && ec == 1u64
+        let jsonl2 = lineage_export_jsonl(mut db2)?
+        assert jsonl1 == jsonl2
+        let aud = lineage_audit(mut db2, db2_path)?
+        assert aud.ok && aud.counts.total == 0u64
+    }
+}
+
+test "lineage resists SQL injection, LIKE wildcards, control chars, and unsafe git refs or paths" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-lin-sec-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        assert lt_sh_ok(std.test.TempDir.path(tmp), "mkdir repo") && lt_git_init(repo)
+        // Hostile commit message with SQLi, quotes, percent/underscore, and unit separator
+        assert lt_sh_ok(repo, "echo x > x.txt && git add x.txt && git commit -qm \"fix: '; DROP TABLE lineage_nodes; -- 100%_ok\" -m \"Task: j_a1b2c3d4\" -m \"Why: ' OR '1'='1\"")
+        let db_path = lineage_default_db_path(repo)
+        let scan = lineage_scan_repo(LineageIndexOpts { root: repo.clone(), db_path: db_path.clone() })
+        let db = lineage_open(db_path)?
+        defer { bsqlite.Database.close(move db) }
+        lineage_write_scan(mut db, scan, true)?
+        // Query with SQLi payload and LIKE wildcards does not fail or match everything
+        let q_sqli = lineage_query(mut db, "'; DROP TABLE lineage_nodes; --", "", 2u64)?
+        assert q_sqli.nodes.len() == 1u64
+        let q_pct = lineage_query(mut db, "%", "", 2u64)?
+        assert q_pct.nodes.len() == 1u64
+        let q_miss = lineage_query(mut db, "___nope___", "", 2u64)?
+        assert q_miss.nodes.is_empty()
+        // Query virtual task ID when no work board exists still finds the commit
+        let q_task = lineage_query(mut db, "j_a1b2c3d4", "", 1u64)?
+        assert q_task.matched_ids == ["j_a1b2c3d4"] && q_task.nodes.len() == 1u64 && q_task.edges.len() == 1u64
+        // Audit without work board does not emit dangling_task_ref
+        let aud = lineage_audit(mut db, db_path)?
+        assert !aud.work_board && aud.counts.dangling_task_ref == 0u64 && aud.counts.orphan_commit == 0u64
+        // Security helpers reject flag injection and path traversal
+        assert !lineage_is_safe_git_ref("--exec=evil") && !lineage_is_safe_git_ref("HEAD;rm") && lineage_is_safe_git_ref("v0.8.0..HEAD")
+        assert !lineage_is_safe_path_arg("../etc/passwd") && !lineage_is_safe_path_arg("a/../../b") && lineage_is_safe_path_arg("docs/briefs") && lineage_is_safe_path_arg("/tmp/lineage.db")
+    }
+}
+
+test "lineage CLI index, query, audit --strict, and --since incremental indexing work end to end" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-lin-cli-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        assert lt_sh_ok(std.test.TempDir.path(tmp), "mkdir repo") && lt_git_init(repo)
+        assert lt_sh_ok(repo, "echo 1 > a.txt && git add a.txt && git commit -qm 'chore: first' -m 'Task: j_11111111'")
+        let base_sha = git_rev(repo, "HEAD")
+        assert lt_sh_ok(repo, "echo 2 > b.txt && git add b.txt && git commit -qm 'chore: second orphan'")
+        let db_path = std.test.TempDir.join(tmp, "out/lineage.db")?
+        let jsonl_path = std.test.TempDir.join(tmp, "out/lineage.jsonl")?
+
+        assert cmd_lineage_entry(["lineage", "index", repo.clone(), "--db", db_path.clone(), "--jsonl", "--json"]) == 0u8
+        assert (try { std.sys.Fs.exists(jsonl_path)? } catch { std.sys.IoError { .. } => false })
+        assert cmd_lineage_entry(["lineage", "query", "j_11111111", "--db", db_path.clone(), "--json"]) == 0u8
+        assert cmd_lineage_entry(["lineage", "audit", repo.clone(), "--db", db_path.clone(), "--json"]) == 0u8
+        assert cmd_lineage_entry(["lineage", "audit", repo.clone(), "--db", db_path.clone(), "--strict", "--json"]) == 1u8
+        // Incremental --since indexes only commits after base_sha
+        let inc_db = std.test.TempDir.join(tmp, "out/inc.db")?
+        assert cmd_lineage_entry(["lineage", "index", repo.clone(), "--since", base_sha, "--db", inc_db.clone(), "--json"]) == 0u8
+        let db = lineage_open(inc_db)?
+        defer { bsqlite.Database.close(move db) }
+        let rs = db.query("SELECT count(*) FROM lineage_nodes WHERE kind = 'commit'")?
+        assert iq_int(rs.rows[0u64], 0u64) == 1
+        // Unsafe --since rejected with exit 2
+        assert cmd_lineage_entry(["lineage", "index", repo.clone(), "--since", "--exec=evil", "--db", inc_db.clone()]) == 2u8
+        // Missing DB returns exit 2 on query/audit
+        let missing_db = std.test.TempDir.join(tmp, "out/nope.db")?
+        assert cmd_lineage_entry(["lineage", "query", "abc", "--db", missing_db.clone()]) == 2u8
+        assert cmd_lineage_entry(["lineage", "audit", repo.clone(), "--db", missing_db]) == 2u8
+    }
+}
+
+test "lineage supports custom --briefs/--experiments dirs, ./ path normalization, and rejects self-loops on import" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-lin-custom-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        assert lt_sh_ok(std.test.TempDir.path(tmp), "mkdir repo") && lt_git_init(repo)
+        assert lt_write(repo, "custom_briefs/b1.md", "brief: br-custom\n# Custom Brief\nTask: j_cafebabe\n")
+        assert lt_write(repo, "custom_exps/e1.json", "{\"experiment_id\":\"exp-custom\",\"title\":\"Custom Exp\",\"status\":\"passed\",\"task\":\"j_cafebabe\",\"brief\":\"./custom_briefs/b1.md\"}\n")
+        assert lt_write(repo, "tasks.jsonl", "{\"id\":\"j_cafebabe\",\"title\":\"Custom task\",\"status\":\"closed\"}\n")
+        assert lt_sh_ok(repo, "echo ok > f.txt && git add f.txt && git commit -qm 'feat: custom' -m 'Task: j_cafebabe' -m 'Brief: ./custom_briefs/b1.md'")
+        let db_path = lineage_default_db_path(repo)
+        let opts = LineageIndexOpts {
+            root: repo.clone(), db_path: db_path.clone(),
+            briefs_dirs: ["custom_briefs"], experiments_dirs: ["custom_exps"]
+        }
+        let scan = lineage_scan_repo(opts)
+        let db = lineage_open(db_path)?
+        defer { bsqlite.Database.close(move db) }
+        lineage_write_scan(mut db, scan, true)?
+        let aud = lineage_audit(mut db, db_path)?
+        assert aud.ok && aud.counts.total == 0u64
+        let q = lineage_query(mut db, "br-custom", "brief", 1u64)?
+        assert q.matched_ids == ["br-custom"] && [n.kind.clone() for n in q.nodes].contains("experiment")
+        // Import ignores malformed lines and self-loops
+        let (nc, ec) = lineage_import_jsonl(mut db, "not json\n{\"record\":\"edge\",\"from_id\":\"x\",\"to_id\":\"x\",\"relation\":\"mentions\",\"source\":\"test\"}\n")?
+        assert nc == 0u64 && ec == 0u64
+    }
+}

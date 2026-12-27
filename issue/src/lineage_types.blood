@@ -1,0 +1,251 @@
+namespace clot
+
+// Data types and pure parsing helpers for `clot lineage` (local SQLite + JSONL lineage index).
+
+@derive(std.Json, Eq, Show)
+pub struct LineageNode {
+    pub id: str = ""
+    pub kind: str = ""
+    pub title: str = ""
+    pub status: str = ""
+    pub path_or_ref: str = ""
+    pub ts_s: i64 = 0
+    pub meta_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LineageEdge {
+    pub from_id: str = ""
+    pub to_id: str = ""
+    pub relation: str = ""
+    pub source: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LineageJsonlRow {
+    pub record: str = ""
+    pub id: str = ""
+    pub kind: str = ""
+    pub title: str = ""
+    pub status: str = ""
+    pub path_or_ref: str = ""
+    pub ts_s: i64 = 0
+    pub meta_json: str = ""
+    pub from_id: str = ""
+    pub to_id: str = ""
+    pub relation: str = ""
+    pub source: str = ""
+}
+
+@derive(Eq, Show)
+pub struct LineageIndexOpts {
+    pub root: str = "."
+    pub db_path: str = ""
+    pub since: str = ""
+    pub limit: u64 = 500
+    pub write_jsonl: bool = false
+    pub jsonl_path: str = ""
+    pub briefs_dirs: Vec<str> = []
+    pub experiments_dirs: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LineageCounts {
+    pub tasks: u64 = 0
+    pub commits: u64 = 0
+    pub briefs: u64 = 0
+    pub experiments: u64 = 0
+    pub edges: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LineageIndexReport {
+    pub ok: bool = true
+    pub db_path: str = ""
+    pub jsonl_path: str = ""
+    pub counts: LineageCounts = LineageCounts {}
+    pub work_board: bool = false
+    pub elapsed_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LineageQueryReport {
+    pub query: str = ""
+    pub kind: str = ""
+    pub depth: u64 = 2
+    pub matched_ids: Vec<str> = []
+    pub nodes: Vec<LineageNode> = []
+    pub edges: Vec<LineageEdge> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LineageFinding {
+    pub rule: str = ""
+    pub severity: str = "warn"
+    pub id: str = ""
+    pub target_id: str = ""
+    pub title: str = ""
+    pub message: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LineageAuditCounts {
+    pub orphan_commit: u64 = 0
+    pub unproven_task: u64 = 0
+    pub dangling_task_ref: u64 = 0
+    pub orphan_brief: u64 = 0
+    pub orphan_experiment: u64 = 0
+    pub total: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LineageAuditReport {
+    pub ok: bool = true
+    pub db_path: str = ""
+    pub work_board: bool = false
+    pub counts: LineageAuditCounts = LineageAuditCounts {}
+    pub findings: Vec<LineageFinding> = []
+}
+
+@derive(Eq, Show)
+pub struct LineageScanResult {
+    pub nodes: Vec<LineageNode> = []
+    pub edges: Vec<LineageEdge> = []
+    pub work_board: bool = false
+}
+
+pub fn lineage_default_db_path(root: str) -> str {
+    std.path.join(std.path.join(root, ".clot"), "lineage.db")
+}
+
+pub fn lineage_default_jsonl_path(db_path: str) -> str {
+    let dir = std.path.parent(db_path) ?? "."
+    std.path.join(dir, "lineage.jsonl")
+}
+
+pub fn lineage_valid_kind(kind: str) -> bool {
+    kind.is_empty() || kind == "task" || kind == "commit" || kind == "brief" || kind == "experiment"
+}
+
+pub fn lineage_is_closed_status(status: str) -> bool {
+    let s = std.text.lower(std.text.trim(status))
+    s == "closed" || s == "done" || s == "completed" || s == "resolved"
+}
+
+// Reject git option injection and non-ref characters in `--since REF`.
+pub fn lineage_is_safe_git_ref(ref_s: str) -> bool {
+    if ref_s.is_empty() || ref_s.starts_with("-") { return false }
+    let b: [u8] = ref_s
+    for ch in b {
+        let ok = is_alnum(ch) || ch == 46u8 || ch == 95u8 || ch == 45u8 || ch == 47u8 || ch == 126u8 || ch == 94u8 || ch == 64u8 || ch == 123u8 || ch == 125u8
+        if !ok { return false }
+    }
+    true
+}
+
+// Reject NUL bytes in any path, and `..` segments in relative paths.
+pub fn lineage_is_safe_path_arg(p: str) -> bool {
+    if p.is_empty() { return false }
+    let b: [u8] = p
+    if std.bytes.find_byte(b, 0u64, b.len(), 0u8) < b.len() { return false }
+    if p.starts_with("/") { return true }
+    is_safe_rel_path(p)
+}
+
+pub fn lineage_clean_token(raw: str) -> str {
+    let s = std.text.trim(raw)
+    let lo = 0u64
+    let hi = s.len()
+    let b: [u8] = s
+    while lo < hi && is_lead_punct(b[lo]) { lo = lo + 1u64 }
+    while hi > lo && (is_lead_punct(b[hi - 1u64]) || b[hi - 1u64] == 46u8) { hi = hi - 1u64 }
+    if lo >= hi { "" } else { s[lo..hi].clone() }
+}
+
+priv fn is_lead_punct(ch: u8) -> bool {
+    ch == 44u8 || ch == 59u8 || ch == 34u8 || ch == 39u8 || ch == 96u8 || ch == 40u8 || ch == 41u8 || ch == 91u8 || ch == 93u8
+}
+
+// Split a trailer or frontmatter value like `j_123456, cl-abcd` into clean non-empty IDs.
+pub fn lineage_split_refs(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let norm = std.text.replace(std.text.replace(raw, ",", " "), "\t", " ")
+    for part in std.text.split(norm, " ") {
+        let t = std.text.trim(part)
+        if t.is_empty() { continue }
+        if t.starts_with("(") || t.starts_with("#") { break }
+        let clean = lineage_clean_token(t)
+        if !clean.is_empty() && !out.contains(clean) { out.push(clean) }
+    }
+    out
+}
+
+pub fn lineage_is_issue_token(tok: str) -> bool {
+    if tok.starts_with("cl-") && tok.len() >= 7u64 { return is_hex_tail(tok, 3u64) }
+    if tok.starts_with("j_") && tok.len() >= 8u64 { return is_hex_tail(tok, 2u64) }
+    false
+}
+
+priv fn is_hex_tail(s: str, from: u64) -> bool {
+    let b: [u8] = s
+    if from >= b.len() { return false }
+    for i in from..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+// Extract inline `j_<hex>` or `cl-<hex>` issue IDs from arbitrary markdown/text lines.
+pub fn lineage_extract_inline_task_ids(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        if !is_id_char(b[i]) { i = i + 1u64; continue }
+        let start = i
+        while i < n && is_id_char(b[i]) { i = i + 1u64 }
+        let tok = text[start..i].clone()
+        if lineage_is_issue_token(tok) && !out.contains(tok) { out.push(tok) }
+    }
+    out
+}
+
+priv fn is_id_char(c: u8) -> bool {
+    is_alnum(c) || c == 95u8 || c == 45u8
+}
+
+pub fn lineage_count_nodes(nodes: [LineageNode], edges: [LineageEdge]) -> LineageCounts {
+    let c = LineageCounts { edges: edges.len() }
+    for n in nodes {
+        if n.kind == "task" { c.tasks = c.tasks + 1u64 }
+        else if n.kind == "commit" { c.commits = c.commits + 1u64 }
+        else if n.kind == "brief" { c.briefs = c.briefs + 1u64 }
+        else if n.kind == "experiment" { c.experiments = c.experiments + 1u64 }
+    }
+    c
+}
+
+pub fn lineage_cmp_node(a: LineageNode, b: LineageNode) -> std.Ordering {
+    let k = std.text.cmp(a.kind, b.kind)
+    if k != .Equal { return k }
+    std.text.cmp(a.id, b.id)
+}
+
+pub fn lineage_cmp_edge(a: LineageEdge, b: LineageEdge) -> std.Ordering {
+    let f = std.text.cmp(a.from_id, b.from_id)
+    if f != .Equal { return f }
+    let t = std.text.cmp(a.to_id, b.to_id)
+    if t != .Equal { return t }
+    std.text.cmp(a.relation, b.relation)
+}
+
+pub fn lineage_cmp_finding(a: LineageFinding, b: LineageFinding) -> std.Ordering {
+    let r = std.text.cmp(a.rule, b.rule)
+    if r != .Equal { return r }
+    let i = std.text.cmp(a.id, b.id)
+    if i != .Equal { return i }
+    std.text.cmp(a.target_id, b.target_id)
+}
