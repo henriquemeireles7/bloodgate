@@ -23,6 +23,25 @@ test "regex: classes, counts, case folding and boundaries" {
     assert !compile("(?=x)").ok
 }
 
+test "regex: RE2 forms used by gitleaks configs" {
+    assert compile("[\\x60'\"\\s;]").search("a`b")
+    assert compile("\\x41BC").search("xABC")
+    assert compile("[\\x20-\\x7e]{3}").search("a~b")
+    assert compile("(?i:token)=").search("TOKEN=")
+    assert compile("(?-i:[Aa]pi)").search("Api")
+    assert compile("\\Aab\\z").search("ab")
+    assert !compile("\\Aab\\z").search("cab")
+    assert compile("[[:alnum:]]{4}").search("a1B2")
+    assert !compile("^[[:digit:]]+$$").search("12a")
+    let r = compile("(key|tok)=([a-z0-9]{4})")
+    let c = r.captures_from("x key=ab12 tok=cd34", 0u64) ?? []
+    assert c.len() == 6u64 && c[0] == 2u64 && c[1] == 10u64 && c[4] == 6u64 && c[5] == 10u64
+    let d = r.captures_from("x key=ab12 tok=cd34", 10u64) ?? []
+    assert d.len() == 6u64 && d[0] == 11u64 && d[2] == 11u64 && d[3] == 14u64
+    assert (r.find_from("x key=ab12 tok=cd34", 3u64) ?? (0u64, 0u64)).0 == 11u64
+    assert r.find_from("key=ab12", 9u64).is_none()
+}
+
 test "regex: pathological patterns stay linear" {
     let input = std.text.repeat("a", 2000u64)
     assert !compile("(a*)*b").search(input)
@@ -41,4 +60,19 @@ test "regex: named groups return what each one matched" {
     assert compile("(?P<w>b+)").named("aabbbc") is .Some(_)
     assert (compile("(?P<w>b+)").named("aabbbc") ?? Map.new()).get_cloned("w") == .Some("bbb")
     assert compile("(a)(?=b)").ok == false
+}
+
+// The first-byte set lets a search skip starts that cannot match; it must never skip a real one.
+test "regex: first-byte skipping keeps every match" {
+    assert (compile("(?i)abc").find("xxABcd") ?? (9u64, 9u64)) == (2u64, 5u64)
+    assert (compile("[0-9]+x").find("ab12x") ?? (9u64, 9u64)) == (2u64, 5u64)
+    assert (compile("(?:)q+$$").find("aqq") ?? (9u64, 9u64)) == (1u64, 3u64)
+    assert (compile("a*").find("bbb") ?? (9u64, 9u64)) == (0u64, 0u64)
+    assert (compile("\\bfoo").find("xfoo foo") ?? (9u64, 9u64)) == (5u64, 8u64)
+    assert (compile("(x|[Yy]z)w").find("..yzw") ?? (9u64, 9u64)) == (2u64, 5u64)
+    assert (compile(".b").find("éb") ?? (9u64, 9u64)).1 == 3u64
+    assert compile("(?i)[a-c]q").search("--Bq") && !compile("[a-c]q").search("--Bq")
+    let r = compile("(?:k|z)=(\\d+)")
+    let c = r.captures_from("aa z=12 k=7", 4u64) ?? []
+    assert c.len() == 4u64 && c[0] == 8u64 && c[2] == 10u64
 }

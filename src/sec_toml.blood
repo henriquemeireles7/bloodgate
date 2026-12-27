@@ -1,0 +1,283 @@
+namespace clot
+
+// A small TOML reader for gitleaks configs: tables, arrays of tables, and key = value pairs
+// whose values are strings (all four kinds), numbers, booleans and arrays of those. Inline tables
+// are skipped. Every value keeps a string form, so a reader can ask for any key as text.
+
+pub struct TomlVal {
+    // 0 string, 1 number, 2 bool, 3 array, 4 skipped (inline table).
+    pub kind: u8 = 0u8
+    pub s: str = ""
+    pub n: f64 = 0.0
+    pub b: bool = false
+    pub arr: Vec<str> = []
+}
+
+pub struct TomlTable {
+    pub name: str = ""
+    pub array: bool = false
+    pub keys: Vec<str> = []
+    pub vals: Vec<TomlVal> = []
+}
+
+pub struct TomlCur {
+    pub b: Vec<u8>
+    pub i: u64 = 0
+    pub err: str = ""
+}
+
+priv fn tq_peek(c: TomlCur) -> u8 { if c.i < c.b.len() { c.b[c.i] } else { 0u8 } }
+
+priv fn tq_at(c: TomlCur, k: u64) -> u8 { if c.i + k < c.b.len() { c.b[c.i + k] } else { 0u8 } }
+
+priv fn tq_fail(mut c: TomlCur, msg: str) {
+    if !c.err.is_empty() { return }
+    let line = 1u64 + std.bytes.count_byte(c.b.view_range(0u64, if c.i < c.b.len() { c.i } else { c.b.len() }), 10u8)
+    c.err = "line $line: $msg"
+    c.i = c.b.len()
+}
+
+// Spaces and tabs; with `nl`, also newlines and comments.
+priv fn tq_ws(mut c: TomlCur, nl: bool) {
+    while c.i < c.b.len() {
+        let ch = c.b[c.i]
+        if ch == 32u8 || ch == 9u8 || (nl && (ch == 10u8 || ch == 13u8)) { c.i = c.i + 1u64; continue }
+        if nl && ch == 35u8 { c.i = std.bytes.find_byte(c.b.view_of(), c.i, c.b.len(), 10u8); continue }
+        return
+    }
+}
+
+priv fn tq_bare(ch: u8) -> bool { std.text.is_ascii_alnum(ch) || ch == 95u8 || ch == 45u8 }
+
+priv fn tq_hex(mut c: TomlCur, n: u64) -> u32 {
+    let v = 0u32
+    for _k in 0u64..n {
+        let d = std.enc.hex_nibble(tq_peek(c)) ?? 255u8
+        if d == 255u8 { tq_fail(mut c, "bad unicode escape"); return 0u32 }
+        v = v * 16u32 + d.to_u32()
+        c.i = c.i + 1u64
+    }
+    v
+}
+
+priv fn tq_simple_escape(e: u8) -> u8 {
+    if e == 110u8 { return 10u8 }
+    if e == 116u8 { return 9u8 }
+    if e == 114u8 { return 13u8 }
+    if e == 98u8 { return 8u8 }
+    if e == 102u8 { return 12u8 }
+    if e == 101u8 { return 27u8 }
+    e
+}
+
+priv fn tq_escape(mut c: TomlCur, mut out: std.bytes.Bytes) {
+    let e = tq_peek(c)
+    c.i = c.i + 1u64
+    if e != 117u8 && e != 85u8 { out.push_byte(tq_simple_escape(e)); return }
+    let cp = tq_hex(mut c, if e == 117u8 { 4u64 } else { 8u64 })
+    let t = ""
+    if cp < 1114112u32 && (cp < 55296u32 || cp > 57343u32) {
+        let ch = std.text.Char(cp)
+        std.text.push_char(mut t, ch)
+    } else { t = "?" }
+    let tb: [u8] = t
+    for x in tb { out.push_byte(x) }
+}
+
+// Body of a string whose opening quote(s) were consumed; `q` is the quote, `multi` a triple quote.
+priv fn tq_str_body(mut c: TomlCur, q: u8, multi: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let basic = q == 34u8
+    if multi && tq_peek(c) == 13u8 { c.i = c.i + 1u64 }
+    if multi && tq_peek(c) == 10u8 { c.i = c.i + 1u64 }
+    while c.i < c.b.len() {
+        let ch = c.b[c.i]
+        if ch == q && (!multi || (tq_at(c, 1u64) == q && tq_at(c, 2u64) == q && tq_at(c, 3u64) != q)) {
+            c.i = c.i + if multi { 3u64 } else { 1u64 }
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        if !multi && ch == 10u8 { break }
+        c.i = c.i + 1u64
+        if basic && ch == 92u8 && multi && (tq_peek(c) == 10u8 || tq_peek(c) == 13u8 || tq_peek(c) == 32u8) {
+            tq_ws(mut c, true)
+            continue
+        }
+        if basic && ch == 92u8 { tq_escape(mut c, mut out); continue }
+        out.push_byte(ch)
+    }
+    tq_fail(mut c, "unterminated string")
+    ""
+}
+
+priv fn tq_string(mut c: TomlCur) -> str {
+    let q = tq_peek(c)
+    let multi = tq_at(c, 1u64) == q && tq_at(c, 2u64) == q
+    c.i = c.i + if multi { 3u64 } else { 1u64 }
+    tq_str_body(mut c, q, multi)
+}
+
+priv fn tq_key_part(mut c: TomlCur) -> str {
+    tq_ws(mut c, false)
+    let ch = tq_peek(c)
+    if ch == 34u8 || ch == 39u8 { return tq_string(mut c) }
+    let from = c.i
+    while c.i < c.b.len() && tq_bare(c.b[c.i]) { c.i = c.i + 1u64 }
+    if c.i == from { tq_fail(mut c, "expected a key") }
+    std.text.from_utf8_lossy(c.b.view_range(from, c.i))
+}
+
+// A dotted key (`a.b."c d"`) joined with dots.
+priv fn tq_key(mut c: TomlCur) -> str {
+    let parts: Vec<str> = [tq_key_part(mut c)]
+    tq_ws(mut c, false)
+    while tq_peek(c) == 46u8 && c.err.is_empty() {
+        c.i = c.i + 1u64
+        parts.push(tq_key_part(mut c))
+        tq_ws(mut c, false)
+    }
+    std.text.join(parts, ".")
+}
+
+// A bare value: number, bool, date or time, kept as its text.
+priv fn tq_scalar(mut c: TomlCur) -> TomlVal {
+    let from = c.i
+    while c.i < c.b.len() {
+        let ch = c.b[c.i]
+        if ch == 44u8 || ch == 93u8 || ch == 125u8 || ch == 35u8 || ch == 10u8 || ch == 13u8 || ch == 32u8 || ch == 9u8 { break }
+        c.i = c.i + 1u64
+    }
+    let s = std.text.from_utf8_lossy(c.b.view_range(from, c.i))
+    if s.is_empty() { tq_fail(mut c, "expected a value"); return TomlVal {} }
+    if s == "true" || s == "false" { return TomlVal { kind: 2u8, s: s.clone(), b: s == "true" } }
+    TomlVal { kind: 1u8, s: s.clone(), n: toml_f64(s) }
+}
+
+// Decimal numbers (`3`, `-2`, `3.5`, `1_000`); anything else reads as 0.
+pub fn toml_f64(s: str) -> f64 {
+    let b: [u8] = s
+    let i = if b.len() > 0u64 && (b[0] == 45u8 || b[0] == 43u8) { 1u64 } else { 0u64 }
+    let v: f64 = 0.0
+    let scale: f64 = 0.0
+    for k in i..b.len() {
+        let ch = b[k]
+        if ch == 95u8 { continue }
+        if ch == 46u8 && scale == 0.0 { scale = 1.0; continue }
+        if !std.text.is_ascii_digit(ch) { return 0.0 }
+        v = v * 10.0 + (ch - 48u8).to_f64()
+        if scale > 0.0 { scale = scale * 10.0 }
+    }
+    let r = if scale > 0.0 { v / scale } else { v }
+    if i == 1u64 && b[0] == 45u8 { 0.0 - r } else { r }
+}
+
+priv fn tq_array(mut c: TomlCur) -> TomlVal {
+    c.i = c.i + 1u64
+    let out = TomlVal { kind: 3u8 }
+    loop {
+        tq_ws(mut c, true)
+        if tq_peek(c) == 93u8 { c.i = c.i + 1u64; break }
+        if c.i >= c.b.len() || !c.err.is_empty() { tq_fail(mut c, "unterminated array"); break }
+        let v = tq_value(mut c)
+        out.arr.push(v.s.clone())
+        tq_ws(mut c, true)
+        if tq_peek(c) == 44u8 { c.i = c.i + 1u64 } else if tq_peek(c) != 93u8 { tq_fail(mut c, "expected , or ] in an array") }
+    }
+    out
+}
+
+priv fn tq_skip_inline(mut c: TomlCur) -> TomlVal {
+    let depth = 0u64
+    while c.i < c.b.len() {
+        let ch = c.b[c.i]
+        if ch == 34u8 || ch == 39u8 { let _s = tq_string(mut c); continue }
+        c.i = c.i + 1u64
+        if ch == 123u8 { depth = depth + 1u64 }
+        if ch == 125u8 {
+            depth = depth - 1u64
+            if depth == 0u64 { return TomlVal { kind: 4u8 } }
+        }
+    }
+    tq_fail(mut c, "unterminated inline table")
+    TomlVal { kind: 4u8 }
+}
+
+priv fn tq_value(mut c: TomlCur) -> TomlVal {
+    let ch = tq_peek(c)
+    if ch == 34u8 || ch == 39u8 { return TomlVal { s: tq_string(mut c) } }
+    if ch == 91u8 { return tq_array(mut c) }
+    if ch == 123u8 { return tq_skip_inline(mut c) }
+    tq_scalar(mut c)
+}
+
+priv fn tq_header(mut c: TomlCur, mut out: Vec<TomlTable>) {
+    let arr = tq_at(c, 1u64) == 91u8
+    c.i = c.i + if arr { 2u64 } else { 1u64 }
+    let name = tq_key(mut c)
+    tq_ws(mut c, false)
+    if tq_peek(c) != 93u8 || (arr && tq_at(c, 1u64) != 93u8) { tq_fail(mut c, "unterminated table header"); return }
+    c.i = c.i + if arr { 2u64 } else { 1u64 }
+    out.push(TomlTable { name, array: arr })
+}
+
+priv fn tq_end_line(mut c: TomlCur) {
+    tq_ws(mut c, false)
+    let ch = tq_peek(c)
+    if ch == 35u8 || ch == 10u8 || ch == 13u8 || ch == 0u8 { return }
+    tq_fail(mut c, "expected the end of the line")
+}
+
+// Every table in document order; the first one (name "") holds the top-level keys.
+pub fn toml_tables(text: str) -> Result<Vec<TomlTable>, str> {
+    let bytes: [u8] = text
+    let c = TomlCur { b: [x for x in bytes] }
+    let out: Vec<TomlTable> = [TomlTable {}]
+    loop {
+        tq_ws(mut c, true)
+        if c.i >= c.b.len() { break }
+        if tq_peek(c) == 91u8 { tq_header(mut c, mut out) } else {
+            let key = tq_key(mut c)
+            tq_ws(mut c, false)
+            if tq_peek(c) != 61u8 { tq_fail(mut c, "expected = after $key"); break }
+            c.i = c.i + 1u64
+            tq_ws(mut c, false)
+            let v = tq_value(mut c)
+            let last = out.len() - 1u64
+            out[last].keys.push(key)
+            out[last].vals.push(v)
+        }
+        tq_end_line(mut c)
+        if !c.err.is_empty() { break }
+    }
+    if !c.err.is_empty() { return .Err(c.err.clone()) }
+    .Ok(out)
+}
+
+pub fn toml_get(t: TomlTable, key: str) -> Option<TomlVal> {
+    for i in 0u64..t.keys.len() {
+        if t.keys[i] == key { return .Some(t.vals[i].clone()) }
+    }
+    .None
+}
+
+pub fn toml_str(t: TomlTable, key: str) -> str {
+    if toml_get(t, key) is .Some(v) { return v.s.clone() }
+    ""
+}
+
+pub fn toml_arr(t: TomlTable, key: str) -> Vec<str> {
+    if toml_get(t, key) is .Some(v) {
+        if v.kind == 3u8 { return v.arr.clone() }
+        if v.kind == 0u8 { return [v.s.clone()] }
+    }
+    []
+}
+
+pub fn toml_num(t: TomlTable, key: str, dflt: f64) -> f64 {
+    if toml_get(t, key) is .Some(v) { if v.kind == 1u8 { return v.n } }
+    dflt
+}
+
+pub fn toml_bool(t: TomlTable, key: str) -> bool {
+    if toml_get(t, key) is .Some(v) { return v.kind == 2u8 && v.b }
+    false
+}

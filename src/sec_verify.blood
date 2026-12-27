@@ -1,0 +1,55 @@
+namespace clot
+
+// `clot secrets --verify`: clot itself never goes online. It runs the command you configured
+// (`secrets.verify`, or a rule's own `verify`) once per distinct secret, with the secret in
+// $CLOT_SECRET and its rule, file and line in $CLOT_SECRET_RULE / _FILE / _LINE. Exit 0 = the
+// secret is live, exit 1 = inactive, anything else = could not tell. Severity is unchanged.
+
+pub const SEC_VERIFY_NONE: u8 = 0u8
+pub const SEC_VERIFY_LIVE: u8 = 1u8
+pub const SEC_VERIFY_INACTIVE: u8 = 2u8
+pub const SEC_VERIFY_ERROR: u8 = 3u8
+
+priv fn sec_rule_verify(pack: SecretPack, rule: str, dflt: str) -> str {
+    for r in pack.rules { if r.id == rule && !r.verify.is_empty() { return r.verify.clone() } }
+    dflt.clone()
+}
+
+priv fn sec_verify_job(root: str, h: SecHit, cmd: str, n: u64) -> PxJob needs { std.sys.Env } {
+    let env: Vec<str> = ["CLOT_SECRET=${h.secret}", "CLOT_SECRET_RULE=${h.f.rule}", "CLOT_SECRET_FILE=${h.f.file}", "CLOT_SECRET_LINE=${h.f.line}"]
+    PxJob { id: "secret-verify-$n", cwd: root.clone(), script: cmd.clone(), env: .Some(px_env_with(env)), timeout_ms: 10000u64 }
+}
+
+priv fn sec_verify_state(r: PxResult) -> (u8, str) {
+    if r.timed_out { return (SEC_VERIFY_ERROR, " [verify error: timed out]") }
+    if !r.spawned { return (SEC_VERIFY_ERROR, " [verify error: could not run]") }
+    if r.code == 0u64 { return (SEC_VERIFY_LIVE, " [verified: live]") }
+    if r.code == 1u64 { return (SEC_VERIFY_INACTIVE, " [verified: inactive]") }
+    (SEC_VERIFY_ERROR, " [verify error: exit ${r.code}]")
+}
+
+// Tags each hit's message and returns one state per hit (SEC_VERIFY_NONE when no command applies).
+pub fn sec_verify_hits(root: str, pack: SecretPack, dflt: str, mut hits: Vec<SecHit>, width: u64) -> Vec<u8> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.sys.Env } {
+    let jobs: Vec<PxJob> = []
+    let keys: Vec<str> = []
+    let job_of: Vec<u64> = []
+    for h in hits {
+        let cmd = sec_rule_verify(pack, h.f.rule, dflt)
+        if cmd.is_empty() { job_of.push(18446744073709551615u64); continue }
+        let key = "${h.f.rule} ${sec_hash(h.secret)} ${sha256_hex(cmd)}"
+        let at = keys.len()
+        for k in 0u64..keys.len() { if keys[k] == key { at = k; break } }
+        if at == keys.len() { keys.push(key); jobs.push(sec_verify_job(root, h, cmd, at)) }
+        job_of.push(at)
+    }
+    let states: Vec<u8> = [SEC_VERIFY_NONE for _h in hits]
+    if jobs.len() == 0u64 { return states }
+    let res = px_run_all(jobs, width)
+    for i in 0u64..hits.len() {
+        if job_of[i] >= res.len() { continue }
+        let (st, tag) = sec_verify_state(res[job_of[i]])
+        states[i] = st
+        hits[i].f.message = "${hits[i].f.message}$tag"
+    }
+    states
+}

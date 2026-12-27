@@ -1,0 +1,175 @@
+namespace clot
+
+// Archive members for `clot secrets`: zip (stored and deflate entries, read through the central
+// directory), ustar/GNU tar, and gzip (a tar inside, or one file). Bounded: archives up to 64 MB,
+// members up to 4 MB, at most 64 MB unpacked per archive. Encrypted and zip64 entries are skipped.
+
+pub const SEC_ARCHIVE_MAX: u64 = 64000000u64
+const SEC_MEMBER_MAX: u64 = 4000000u64
+
+pub struct SecMember {
+    pub name: str = ""
+    pub data: Vec<u8> = []
+}
+
+priv struct SecZipEnt {
+    name: str = ""
+    flags: u64 = 0
+    method: u64 = 0
+    csize: u64 = 0
+    usize: u64 = 0
+    loff: u64 = 0
+}
+
+pub fn sec_archive_name(rel: str) -> bool {
+    let l = std.text.lower(rel)
+    let exts: Vec<str> = [".zip", ".jar", ".war", ".ear", ".apk", ".aar", ".whl", ".egg", ".nupkg", ".xpi", ".vsix", ".ipa", ".tar", ".tgz", ".gz", ".docx", ".xlsx", ".pptx", ".odt"]
+    for e in exts { if l.ends_with(e) { return true } }
+    false
+}
+
+priv fn sec_le16(b: [u8], i: u64) -> u64 {
+    if i + 2u64 > b.len() { return 0u64 }
+    b[i].to_u64() | (b[i + 1u64].to_u64() << 8u64)
+}
+
+priv fn sec_le32(b: [u8], i: u64) -> u64 {
+    if i + 4u64 > b.len() { return 0u64 }
+    sec_le16(b, i) | (sec_le16(b, i + 2u64) << 16u64)
+}
+
+priv fn sec_is_tar(b: [u8]) -> bool {
+    b.len() >= 512u64 && b[257] == 117u8 && b[258] == 115u8 && b[259] == 116u8 && b[260] == 97u8 && b[261] == 114u8
+}
+
+// 0 = not an archive, 1 = zip, 2 = tar, 3 = gzip.
+pub fn sec_archive_kind(b: [u8]) -> u8 {
+    if b.len() >= 4u64 && b[0] == 80u8 && b[1] == 75u8 && b[2] == 3u8 && b[3] == 4u8 { return 1u8 }
+    if b.len() >= 3u64 && b[0] == 31u8 && b[1] == 139u8 && b[2] == 8u8 { return 3u8 }
+    if sec_is_tar(b) { return 2u8 }
+    0u8
+}
+
+pub fn sec_archive_members(kind: u8, file: str, b: [u8]) -> Vec<SecMember> {
+    let budget = SEC_ARCHIVE_MAX
+    if kind == 1u8 { return sec_zip_members(b, mut budget) }
+    if kind == 2u8 { return sec_tar_members(b, mut budget) }
+    sec_gz_members(file, b, mut budget)
+}
+
+priv fn sec_copy(raw: [u8]) -> Vec<u8> {
+    let bb = std.bytes.Bytes.with_capacity(raw.len())
+    bb.push_bytes(raw)
+    bb.into_vec()
+}
+
+// End-of-central-directory record: the last 22+ bytes, searched back over a possible comment.
+priv fn sec_zip_eocd(b: [u8]) -> u64 {
+    if b.len() < 22u64 { return b.len() }
+    let lo = if b.len() > 65557u64 { b.len() - 65557u64 } else { 0u64 }
+    let i = b.len() - 22u64
+    loop {
+        if sec_le32(b, i) == 101010256u64 { return i }
+        if i <= lo { break }
+        i = i - 1u64
+    }
+    b.len()
+}
+
+priv fn sec_zip_members(b: [u8], mut budget: u64) -> Vec<SecMember> {
+    let out: Vec<SecMember> = []
+    let e = sec_zip_eocd(b)
+    if e >= b.len() { return out }
+    let count = sec_le16(b, e + 10u64)
+    let p = sec_le32(b, e + 16u64)
+    // 0xFFFF / 0xFFFFFFFF mean zip64 records, which are not read.
+    if count == 65535u64 || p == 4294967295u64 { return out }
+    for _k in 0u64..count {
+        if sec_le32(b, p) != 33639248u64 || p + 46u64 > b.len() { break }
+        let nlen = sec_le16(b, p + 28u64)
+        if p + 46u64 + nlen > b.len() { break }
+        let ent = SecZipEnt {
+            name: std.text.from_utf8_lossy(b[(p + 46u64)..(p + 46u64 + nlen)]), flags: sec_le16(b, p + 8u64), method: sec_le16(b, p + 10u64),
+            csize: sec_le32(b, p + 20u64), usize: sec_le32(b, p + 24u64), loff: sec_le32(b, p + 42u64)
+        }
+        p = p + 46u64 + nlen + sec_le16(b, p + 30u64) + sec_le16(b, p + 32u64)
+        if ent.usize > budget { break }
+        if sec_zip_data(b, ent) is .Some(d) { budget = budget - d.len(); out.push(SecMember { name: ent.name.clone(), data: d }) }
+    }
+    out
+}
+
+priv fn sec_zip_data(b: [u8], e: SecZipEnt) -> Option<Vec<u8>> {
+    if (e.flags & 1u64) != 0u64 || e.name.ends_with("/") || e.usize > SEC_MEMBER_MAX || sec_le32(b, e.loff) != 67324752u64 { return .None }
+    let start = e.loff + 30u64 + sec_le16(b, e.loff + 26u64) + sec_le16(b, e.loff + 28u64)
+    if start + e.csize > b.len() { return .None }
+    let raw = b[start..(start + e.csize)]
+    if e.method == 0u64 { return .Some(sec_copy(raw)) }
+    if e.method != 8u64 { return .None }
+    let empty: Vec<u8> = []
+    let d = std.compress.deflate.inflate_raw(raw, SEC_MEMBER_MAX) ?? empty
+    if d.len() == 0u64 { .None } else { .Some(d) }
+}
+
+// A NUL-terminated field of a tar header.
+priv fn sec_cstr(b: [u8], from: u64, max: u64) -> str {
+    let end = if from + max > b.len() { b.len() } else { from + max }
+    let z = std.bytes.find_byte(b, from, end, 0u8)
+    std.text.from_utf8_lossy(b[from..z])
+}
+
+priv fn sec_octal(b: [u8], from: u64, max: u64) -> u64 {
+    let v = 0u64
+    let i = from
+    while i < from + max && i < b.len() && b[i] == 32u8 { i = i + 1u64 }
+    while i < from + max && i < b.len() && b[i] >= 48u8 && b[i] <= 55u8 {
+        v = v * 8u64 + (b[i] - 48u8).to_u64()
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn sec_tar_name(b: [u8], off: u64) -> str {
+    let name = sec_cstr(b, off, 100u64)
+    let prefix = sec_cstr(b, off + 345u64, 155u64)
+    if prefix.is_empty() { name } else { "$prefix/$name" }
+}
+
+priv fn sec_tar_members(b: [u8], mut budget: u64) -> Vec<SecMember> {
+    let out: Vec<SecMember> = []
+    let off = 0u64
+    let long = ""
+    while off + 512u64 <= b.len() && b[off] != 0u8 {
+        let size = sec_octal(b, off + 124u64, 12u64)
+        let flag = b[off + 156u64]
+        let data = off + 512u64
+        if size > b.len() || data + size > b.len() { break }
+        let name = if long.is_empty() { sec_tar_name(b, off) } else { long.clone() }
+        long = ""
+        // GNU 'L': the next entry's long name; '0' or NUL: a regular file; others are skipped.
+        if flag == 76u8 { long = sec_cstr(b, data, size) }
+        else if (flag == 48u8 || flag == 0u8) && size > 0u64 && size <= SEC_MEMBER_MAX && size <= budget {
+            budget = budget - size
+            out.push(SecMember { name, data: sec_copy(b[data..(data + size)]) })
+        }
+        off = data + (size + 511u64) / 512u64 * 512u64
+    }
+    out
+}
+
+priv fn sec_gz_inner_name(file: str) -> str {
+    let base = std.path.file_name(file) ?? file
+    if base.ends_with(".tgz") { return std.text.replace(base, ".tgz", ".tar") }
+    if base.ends_with(".gz") { let b: [u8] = base; return std.text.from_utf8_lossy(b[0..(b.len() - 3u64)]) }
+    base
+}
+
+priv fn sec_gz_members(file: str, b: [u8], mut budget: u64) -> Vec<SecMember> {
+    let empty: Vec<u8> = []
+    let data = std.compress.gzip.decompress(b, budget) ?? empty
+    if data.len() == 0u64 { return [] }
+    let view = data.view_of()
+    if sec_is_tar(view) { return sec_tar_members(view, mut budget) }
+    if data.len() > SEC_MEMBER_MAX { return [] }
+    [SecMember { name: sec_gz_inner_name(file), data }]
+}

@@ -1,0 +1,191 @@
+namespace clot
+
+// The compiled rule pack: every rule's regex, its keywords in two one-pass matchers, path
+// filters, allowlists and required parts. Built once per run; bad user regexes land in `errors`.
+
+pub struct SecretPack {
+    pub rules: Vec<SecretRule>
+    pub rx: Vec<rx.Regex>
+    pub cs: SecKeywords
+    pub ci: SecKeywords
+    pub path_rx: Vec<Option<rx.Regex>> = []
+    pub allows: Vec<Vec<SecAllowRx>> = []
+    pub global: Vec<SecAllowRx> = []
+    pub reqs: Vec<Vec<SecReqRx>> = []
+    // Regex rules without a usable keyword: they run on every line.
+    pub always: Vec<u64> = []
+    // Rules with a path and no regex: the file itself is the finding.
+    pub path_only: Vec<u64> = []
+    pub decode_depth: u64 = 0
+    pub archive_depth: u64 = 0
+    pub errors: Vec<str> = []
+}
+
+// Every keyword of the case-sensitive (or the case-insensitive) rules, matched in one pass;
+// `rule[e]` owns keyword `e`, and `on_fixture` drops the rules that test fixtures trip.
+pub struct SecKeywords {
+    pub lits: MultiLit
+    pub rule: Vec<u64>
+    pub on: Vec<bool>
+    pub on_fixture: Vec<bool>
+}
+
+// One compiled allowlist. `target`: 0 = the secret, 1 = the whole match, 2 = the line.
+pub struct SecAllowRx {
+    pub rx: Vec<rx.Regex> = []
+    pub target: u8 = 0u8
+    pub paths: Vec<rx.Regex> = []
+    pub stop: Vec<str> = []
+    pub commits: Vec<str> = []
+    pub all: bool = false
+    pub rules: Vec<str> = []
+}
+
+pub struct SecReqRx {
+    pub idx: u64 = 0
+    pub lines: i64 = -1
+    pub cols: i64 = -1
+}
+
+// The built-in rules alone, no decoding or archives: what step-output scrubbing uses.
+pub fn secrets_pack() -> SecretPack {
+    sec_pack_from(secrets_rules(), [], 0u64, 0u64)
+}
+
+priv fn sec_rx(pat: str, what: str, mut errs: Vec<str>) -> rx.Regex {
+    let r = rx.compile(pat)
+    if !r.ok { errs.push("secrets: $what: bad regex ${std.json.encode(pat)}: ${r.error}") }
+    r
+}
+
+priv fn sec_allow_rx(a: SecretAllowCfg, what: str, mut errs: Vec<str>) -> SecAllowRx {
+    let out = SecAllowRx {
+        target: if a.regex_target == "match" { 1u8 } else if a.regex_target == "line" { 2u8 } else { 0u8 },
+        stop: [std.text.lower(s) for s in a.stopwords], commits: a.commits.clone(),
+        all: std.text.upper(a.condition) == "AND", rules: a.target_rules.clone()
+    }
+    for p in a.regexes { out.rx.push(sec_rx(p, what, mut errs)) }
+    for p in a.paths { out.paths.push(sec_rx(p, what, mut errs)) }
+    out
+}
+
+priv fn sec_rule_index(rules: [SecretRule], id: str) -> Option<u64> {
+    for i in 0u64..rules.len() { if rules[i].id == id || (!rules[i].alias.is_empty() && rules[i].alias == id) { return .Some(i) } }
+    .None
+}
+
+priv fn sec_short_keyword(r: SecretRule) -> bool {
+    for k in r.keywords { if k.len() < 3u64 { return true } }
+    false
+}
+
+priv fn sec_pack_rule(rules: [SecretRule], i: u64, mut pack: SecretPack) {
+    let r = rules[i]
+    let errs = pack.errors.clone()
+    pack.rx.push(if r.pattern.is_empty() { rx.compile("") } else { sec_rx(r.pattern, r.id, mut errs) })
+    let pr: Option<rx.Regex> = if r.path.is_empty() { .None } else { .Some(sec_rx(r.path, r.id, mut errs)) }
+    pack.path_rx.push(pr)
+    let allows: Vec<SecAllowRx> = []
+    for a in r.allows { allows.push(sec_allow_rx(a, r.id, mut errs)) }
+    pack.allows.push(allows)
+    let reqs: Vec<SecReqRx> = []
+    for q in r.required {
+        if sec_rule_index(rules, q.id) is .Some(j) { reqs.push(SecReqRx { idx: j, lines: q.within_lines, cols: q.within_columns }) }
+        else { errs.push("secrets: ${r.id}: required rule ${q.id} does not exist") }
+    }
+    pack.reqs.push(reqs)
+    if !r.builtin && r.pattern.is_empty() && r.path.is_empty() { errs.push("secrets: ${r.id}: a rule needs a regex or a path") }
+    if r.pattern.is_empty() && !r.path.is_empty() { pack.path_only.push(i) }
+    else if !r.pattern.is_empty() && (r.keywords.len() == 0u64 || sec_short_keyword(r)) { pack.always.push(i) }
+    pack.errors = errs
+}
+
+pub fn sec_pack_from(rules: [SecretRule], global: [SecretAllowCfg], decode_depth: u64, archive_depth: u64) -> SecretPack {
+    let pack = SecretPack { rules: [r.clone() for r in rules], rx: [], cs: sec_keywords(rules, false), ci: sec_keywords(rules, true), decode_depth, archive_depth }
+    for i in 0u64..rules.len() { sec_pack_rule(rules, i, mut pack) }
+    let errs = pack.errors.clone()
+    for a in global { pack.global.push(sec_allow_rx(a, "allowlist", mut errs)) }
+    pack.errors = errs
+    pack
+}
+
+// Rules quiet in test and fixture files, where made-up values of these shapes are normal: any
+// high-entropy string, sample JWTs, and Stripe test-mode keys (which cannot move money).
+priv fn sec_fixture_quiet() -> Vec<str> { ["generic-high-entropy", "jwt", "stripe-test-key"] }
+
+priv fn sec_keywords(rules: [SecretRule], icase: bool) -> SecKeywords {
+    let kws: Vec<str> = []
+    let k = SecKeywords { lits: multi_lit([]), rule: [], on: [], on_fixture: [] }
+    let quiet = sec_fixture_quiet()
+    for i in 0u64..rules.len() {
+        let r = rules[i]
+        if r.icase != icase || r.pattern.is_empty() && !r.path.is_empty() { continue }
+        for kw in r.keywords {
+            if kw.len() < 3u64 { continue }
+            kws.push(if icase { std.text.lower(kw) } else { kw.clone() })
+            k.rule.push(i)
+            k.on.push(true)
+            k.on_fixture.push(!list_has(quiet, r.id))
+        }
+    }
+    k.lits = multi_lit(kws)
+    k
+}
+
+priv fn sec_any_rx(rs: [rx.Regex], s: str) -> bool {
+    for r in rs { if r.search(s) { return true } }
+    false
+}
+
+priv fn sec_commit_in(cs: [str], commit: str) -> bool {
+    if commit.is_empty() { return false }
+    for c in cs { if !c.is_empty() && (c == commit || c.len() >= 7u64 && commit.starts_with(c)) { return true } }
+    false
+}
+
+priv fn sec_has_stop(stop: [str], secret: str) -> bool {
+    let l = std.text.lower(secret)
+    for s in stop { if !s.is_empty() && std.text.contains(l, s) { return true } }
+    false
+}
+
+// gitleaks allowlist semantics: OR = any listed check allows, AND = every listed check holds.
+pub fn sec_allow_hit(a: SecAllowRx, file: str, commit: str, secret: str, mtch: str, line: str) -> bool {
+    let checks = 0u64
+    let ok = 0u64
+    if a.commits.len() > 0u64 { checks = checks + 1u64; if sec_commit_in(a.commits, commit) { ok = ok + 1u64 } }
+    if a.paths.len() > 0u64 { checks = checks + 1u64; if sec_any_rx(a.paths, file) { ok = ok + 1u64 } }
+    if a.rx.len() > 0u64 {
+        checks = checks + 1u64
+        let tgt = if a.target == 1u8 { mtch } else if a.target == 2u8 { line } else { secret }
+        if sec_any_rx(a.rx, tgt) { ok = ok + 1u64 }
+    }
+    if a.stop.len() > 0u64 { checks = checks + 1u64; if sec_has_stop(a.stop, secret) { ok = ok + 1u64 } }
+    if checks == 0u64 { return false }
+    if a.all { ok == checks } else { ok > 0u64 }
+}
+
+// A global allowlist that lists only paths skips matching files before any rule runs.
+pub fn sec_file_allowed(pack: SecretPack, file: str) -> bool {
+    for g in pack.global {
+        if g.rules.len() == 0u64 && g.rx.len() == 0u64 && g.stop.len() == 0u64 && g.commits.len() == 0u64 && sec_any_rx(g.paths, file) { return true }
+    }
+    false
+}
+
+priv fn sec_global_applies(g: SecAllowRx, r: SecretRule) -> bool {
+    g.rules.len() == 0u64 || list_has(g.rules, r.id) || !r.alias.is_empty() && list_has(g.rules, r.alias)
+}
+
+// Whether any allowlist (the rule's own or a global one aimed at it) allows this match.
+pub fn sec_allowed_hit(pack: SecretPack, idx: u64, file: str, commit: str, secret: str, mtch: str, line: str) -> bool {
+    for a in pack.allows[idx] { if sec_allow_hit(a, file, commit, secret, mtch, line) { return true } }
+    let r = pack.rules[idx]
+    for g in pack.global { if sec_global_applies(g, r) && sec_allow_hit(g, file, commit, secret, mtch, line) { return true } }
+    false
+}
+
+pub fn sec_rule_on_path(pack: SecretPack, idx: u64, file: str) -> bool {
+    if pack.path_rx[idx] is .Some(p) { return p.search(file) }
+    true
+}

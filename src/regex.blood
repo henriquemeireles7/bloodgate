@@ -41,6 +41,10 @@ pub struct Regex {
     pub error: str = ""
     // Capturing group names by index ("" for an unnamed group).
     pub names: Vec<str> = []
+    // Bytes a match can start with (256 bits); `first_all` when any start must be tried (the
+    // pattern can match empty, or begins with `.`). Start offsets outside the set are skipped.
+    pub first: Vec<u64> = []
+    pub first_all: bool = true
 }
 
 pub struct RxParser {
@@ -150,6 +154,18 @@ priv fn named_class_ast(mut p: RxParser, c: u8) -> Ast {
     .Class(idx)
 }
 
+// `\xNN` (two hex digits) after the `x` has been read; .None leaves the position alone.
+priv fn parse_hex_escape(mut p: RxParser) -> Option<u8> {
+    let (h, l) = (std.enc.hex_nibble(peek(p)), std.enc.hex_nibble(peek_at(p, 1u64)))
+    if h is .Some(hi) {
+        if l is .Some(lo) {
+            p.pos = p.pos + 2u64
+            return .Some(hi * 16u8 + lo)
+        }
+    }
+    .None
+}
+
 priv fn parse_escape(mut p: RxParser) -> Ast {
     p.pos = p.pos + 1u64
     let c = peek(p)
@@ -157,6 +173,10 @@ priv fn parse_escape(mut p: RxParser) -> Ast {
     if is_named_class(std.text.ascii_lower(c)) { return named_class_ast(mut p, c) }
     if c == 98u8 { return .WordB }
     if c == 66u8 { return .NotWordB }
+    if c == 120u8 { return .Byte(parse_hex_escape(mut p) ?? 120u8) }
+    // RE2 text anchors; clot matches one line at a time, so they are the line's ends.
+    if c == 65u8 { return .Bol }
+    if c == 122u8 || c == 90u8 { return .Eol }
     if std.text.is_ascii_digit(c) && c != 48u8 { p.error = "backreferences are not supported"; return .Empty }
     .Byte(escape_byte(c))
 }
@@ -167,9 +187,16 @@ priv fn class_item(mut p: RxParser, idx: u64) {
         let e = peek_at(p, 1u64)
         p.pos = p.pos + 2u64
         if is_named_class(e) { add_named(mut p, idx, e); return }
-        set_bit(mut p, idx, escape_byte(e))
+        let v = if e == 120u8 { parse_hex_escape(mut p) ?? 120u8 } else { escape_byte(e) }
+        if peek(p) == 45u8 && peek_at(p, 1u64) != 93u8 && peek_at(p, 1u64) != 0u8 {
+            p.pos = p.pos + 1u64
+            add_range(mut p, idx, v, class_end_byte(mut p))
+            return
+        }
+        set_bit(mut p, idx, v)
         return
     }
+    if c == 91u8 && peek_at(p, 1u64) == 58u8 && class_posix(mut p, idx) { return }
     if peek_at(p, 1u64) == 45u8 && peek_at(p, 2u64) != 93u8 && peek_at(p, 2u64) != 0u8 {
         add_range(mut p, idx, c, peek_at(p, 2u64))
         p.pos = p.pos + 3u64
@@ -177,6 +204,35 @@ priv fn class_item(mut p: RxParser, idx: u64) {
     }
     set_bit(mut p, idx, c)
     p.pos = p.pos + 1u64
+}
+
+// The upper end of a range: a plain byte or an escaped one (`\x7e`, `\-`).
+priv fn class_end_byte(mut p: RxParser) -> u8 {
+    let c = peek(p)
+    p.pos = p.pos + 1u64
+    if c != 92u8 { return c }
+    let e = peek(p)
+    p.pos = p.pos + 1u64
+    if e == 120u8 { parse_hex_escape(mut p) ?? 120u8 } else { escape_byte(e) }
+}
+
+// POSIX classes inside brackets (`[[:alnum:]]`); false leaves `[` to be read as a byte.
+priv fn class_posix(mut p: RxParser, idx: u64) -> bool {
+    let b: [u8] = p.src
+    let end = std.bytes.find(b, p.pos + 2u64, b.len(), b":]")
+    if end >= b.len() || end > p.pos + 9u64 { return false }
+    let name = std.text.from_utf8_lossy(b[(p.pos + 2u64)..end])
+    let ranges: Vec<str> = if name == "alnum" { ["09", "AZ", "az"] } else if name == "alpha" { ["AZ", "az"] }
+        else if name == "digit" { ["09"] } else if name == "upper" { ["AZ"] } else if name == "lower" { ["az"] }
+        else if name == "xdigit" { ["09", "AF", "af"] } else if name == "word" { ["09", "AZ", "az", "__"] }
+        else if name == "space" { ["  ", "\t\r"] } else if name == "punct" { ["!/", ":@", "[`", "{~"] } else { [] }
+    if ranges.len() == 0u64 { return false }
+    for r in ranges {
+        let rb: [u8] = r
+        add_range(mut p, idx, rb[0], rb[1])
+    }
+    p.pos = end + 2u64
+    true
 }
 
 priv fn parse_class(mut p: RxParser) -> Ast {
@@ -191,17 +247,23 @@ priv fn parse_class(mut p: RxParser) -> Ast {
     .Class(idx)
 }
 
-priv fn parse_group_flags(mut p: RxParser) -> bool {
+// `(?flags)` and the scoped `(?flags:...)` / `(?-flags:...)` (RE2). Case folding is per pattern, so
+// an `i` anywhere turns it on for the whole pattern and `-i` is ignored: it can only match more.
+// Returns 1 for `(?flags)` (consumed), 2 for `(?flags:` (consumed, the group body follows), 0 otherwise.
+priv fn parse_group_flags(mut p: RxParser) -> u8 {
     let j = 2u64
-    while std.text.is_ascii_alpha(peek_at(p, j)) { j = j + 1u64 }
-    if j == 2u64 || peek_at(p, j) != 41u8 { return false }
+    while std.text.is_ascii_alpha(peek_at(p, j)) || peek_at(p, j) == 45u8 { j = j + 1u64 }
+    let end = peek_at(p, j)
+    if j == 2u64 || (end != 41u8 && end != 58u8) { return 0u8 }
+    let on = true
     for k in 2u64..j {
         let f = peek_at(p, k)
-        if f == 105u8 { p.icase = true }
-        if f == 120u8 { p.verbose = true }
+        if f == 45u8 { on = false }
+        if f == 105u8 && on { p.icase = true }
+        if f == 120u8 && on { p.verbose = true }
     }
     p.pos = p.pos + j + 1u64
-    true
+    if end == 41u8 { 1u8 } else { 2u8 }
 }
 
 priv fn parse_group(mut p: RxParser) -> Ast {
@@ -210,9 +272,11 @@ priv fn parse_group(mut p: RxParser) -> Ast {
     let capture = true
     if peek_at(p, 1u64) == 63u8 {
         capture = false
-        if parse_group_flags(mut p) { return .Empty }
+        let flags = parse_group_flags(mut p)
+        if flags == 1u8 { return .Empty }
         let k = peek_at(p, 2u64)
-        if k == 58u8 { p.pos = p.pos + 3u64 }
+        if flags == 2u8 { }
+        else if k == 58u8 { p.pos = p.pos + 3u64 }
         else if p.allow_lookahead && (k == 61u8 || k == 33u8) {
             look = if k == 61u8 { 1u8 } else { 2u8 }
             p.pos = p.pos + 3u64
@@ -408,7 +472,60 @@ priv fn compile_with(pattern: str, allow_lookahead: bool) -> Regex {
     emit_op(mut prog, OP_MATCH, 0u64)
     let classes = p.classes.clone()
     if p.icase { fold_case_classes(mut classes) }
-    Regex { insts: prog, classes, icase: p.icase, ok: p.error.is_empty(), error: p.error.clone(), names: p.names.clone() }
+    let r = Regex { insts: prog, classes, icase: p.icase, ok: p.error.is_empty(), error: p.error.clone(), names: p.names.clone() }
+    rx_first_set(mut r)
+    r
+}
+
+// Walks the zero-width steps from pc 0 (splits, jumps, saves, assertions, lookaheads) to every
+// first consuming instruction and records the bytes it accepts.
+priv fn rx_first_set(mut r: Regex) {
+    let set: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let seen: Vec<bool> = [false for _i in r.insts]
+    let todo: Vec<u64> = [0u64]
+    let all = false
+    while todo.len() > 0u64 && !all {
+        let pc = todo.pop() ?? 0u64
+        if pc >= r.insts.len() || seen[pc] { continue }
+        seen[pc] = true
+        let ins = r.insts[pc]
+        if ins.op == OP_MATCH || ins.op == OP_ANY { all = true }
+        else if ins.op == OP_SPLIT { todo.push(ins.a); todo.push(ins.b) }
+        else if ins.op == OP_JMP { todo.push(ins.a) }
+        else if ins.op == OP_AHEAD || ins.op == OP_NOT_AHEAD { todo.push(ins.b) }
+        else if ins.op >= OP_BOL { todo.push(pc + 1u64) }
+        else { rx_first_add(r, ins, mut set) }
+    }
+    r.first = set
+    r.first_all = all
+}
+
+priv fn rx_first_add(r: Regex, ins: Inst, mut set: Vec<u64>) {
+    if ins.op == OP_CLASS {
+        for w in 0u64..4u64 { set[w] = set[w] | r.classes[ins.a * 4u64 + w] }
+        return
+    }
+    let c = ins.a.to_u8()
+    rx_set_bit(mut set, c)
+    if r.icase { rx_set_bit(mut set, std.text.ascii_lower(c)); rx_set_bit(mut set, std.text.ascii_upper(c)) }
+}
+
+priv fn rx_set_bit(mut set: Vec<u64>, c: u8) {
+    let i = c.to_u64()
+    set[i / 64u64] = set[i / 64u64] | (1u64 << (i % 64u64))
+}
+
+// The first start offset in from..=last worth trying, or UNBOUNDED.
+priv fn rx_next_start(r: Regex, s: [u8], from: u64, last: u64) -> u64 {
+    if r.first_all { return if from <= last { from } else { UNBOUNDED } }
+    let i = from
+    let end = if last < s.len() { last + 1u64 } else { s.len() }
+    while i < end {
+        let c = s[i].to_u64()
+        if ((r.first[c / 64u64] >> (c % 64u64)) & 1u64) == 1u64 { return i }
+        i = i + 1u64
+    }
+    UNBOUNDED
 }
 
 pub fn compile(pattern: str) -> Regex {
@@ -506,16 +623,50 @@ priv fn last_start(r: Regex, n: u64) -> u64 {
 
 // Leftmost match as (start, end) byte offsets; the end follows the pattern's greedy/lazy preference.
 pub fn Regex.find(r: Regex, text: str) -> Option<(u64, u64)> {
-    if !r.ok { return .None }
-    let s: [u8] = text
-    let seen = std.Vec.zeroed_u8(r.insts.len() * (s.len() + 1u64))
+    r.find_from(text, 0u64)
+}
+
+// (last start worth trying, first candidate start); the start is UNBOUNDED when none can match.
+priv fn rx_begin(r: Regex, s: [u8], from: u64) -> (u64, u64) {
+    if !r.ok || from > s.len() { return (0u64, UNBOUNDED) }
     let last = last_start(r, s.len())
-    for start in 0u64..(last + 1u64) {
+    (last, rx_next_start(r, s, from, last))
+}
+
+// The leftmost match starting at or after `from` (a `\b` still sees the byte before `from`).
+pub fn Regex.find_from(r: Regex, text: str, from: u64) -> Option<(u64, u64)> {
+    let s: [u8] = text
+    let (last, start) = rx_begin(r, s, from)
+    if start == UNBOUNDED { return .None }
+    let seen = std.Vec.zeroed_u8(r.insts.len() * (s.len() + 1u64))
+    while start != UNBOUNDED {
         let end = run_vm(r, 0u64, s, start, mut seen)
         if end != UNBOUNDED { return .Some((start, end)) }
+        start = rx_next_start(r, s, start + 1u64, last)
     }
     .None
 }
+
+// The leftmost match at or after `from` with its group bounds: [start, end, g1 start, g1 end, ...];
+// a group that did not take part has UNBOUNDED bounds.
+pub fn Regex.captures_from(r: Regex, text: str, from: u64) -> Option<Vec<u64>> {
+    let s: [u8] = text
+    let (last, start) = rx_begin(r, s, from)
+    if start == UNBOUNDED { return .None }
+    let seen = std.Vec.zeroed_u8(r.insts.len() * (s.len() + 1u64))
+    while start != UNBOUNDED {
+        let at = start
+        start = rx_next_start(r, s, start + 1u64, last)
+        let .Some(caps) = run_vm_caps(r, s, at, mut seen) else { continue }
+        // run_vm_caps appends the end of the match after the group bounds.
+        let out: Vec<u64> = [at, caps[caps.len() - 1u64]]
+        for i in 0u64..(caps.len() - 1u64) { out.push(caps[i]) }
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn rx_unset() -> u64 { UNBOUNDED }
 
 // One thread of the capturing search: where it is and the group bounds it has saved.
 priv struct RxThread {
@@ -534,7 +685,11 @@ priv fn run_vm_caps(r: Regex, s: [u8], start: u64, mut seen: Vec<u8>) -> Option<
         if seen[key] == 1u8 { continue }
         seen[key] = 1u8
         let ins = r.insts[t.pc]
-        if ins.op == OP_MATCH { return .Some(t.caps) }
+        if ins.op == OP_MATCH {
+            let done = t.caps
+            done.push(t.sp)
+            return .Some(done)
+        }
         if ins.op == OP_SPLIT {
             stack.push(RxThread { pc: ins.b, sp: t.sp, caps: t.caps.clone() })
             stack.push(RxThread { pc: ins.a, sp: t.sp, caps: t.caps })

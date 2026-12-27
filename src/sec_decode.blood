@@ -1,0 +1,229 @@
+namespace clot
+
+// Encoded secrets (a base64 Kubernetes value, a hex blob, a %-escaped URL): each layer decodes
+// base64, hex and percent runs that turn into printable text, keeps the line count, and is
+// scanned again, up to `max_decode_depth` layers. A secret already visible undecoded is not
+// reported twice.
+
+priv fn sec_b64_byte(c: u8) -> bool {
+    let l = c | 32u8
+    l >= 97u8 && l <= 122u8 || c >= 48u8 && c <= 57u8 || c == 43u8 || c == 47u8 || c == 95u8 || c == 45u8
+}
+
+priv fn sec_printable(d: [u8]) -> bool {
+    for c in d {
+        if !(c >= 32u8 && c < 127u8 || c == 9u8 || c == 10u8 || c == 13u8) { return false }
+    }
+    true
+}
+
+// Base64 of ASCII text starts every 4-char group with A-Z or a-f (the byte's top bit is 0):
+// a cheap test that turns away nearly every identifier and path before any decode.
+priv fn sec_b64_plausible(run: [u8]) -> bool {
+    let up = false
+    let low = false
+    for c in run {
+        if c >= 65u8 && c <= 90u8 { up = true }
+        if c >= 97u8 && c <= 122u8 { low = true }
+    }
+    if !up || !low { return false }
+    let i = 0u64
+    while i < run.len() {
+        let c = run[i]
+        if c == 61u8 { break }
+        if !(c >= 65u8 && c <= 90u8 || c >= 97u8 && c <= 102u8) { return false }
+        i = i + 4u64
+    }
+    true
+}
+
+priv fn sec_all_hex(run: [u8]) -> bool {
+    for c in run { if std.enc.hex_nibble(c) is .None { return false } }
+    true
+}
+
+// Printable decoded text with newlines turned into spaces, or "" when the run is not encoded text.
+priv fn sec_decode_bytes(run: [u8]) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    if run.len() >= 32u64 && run.len() % 2u64 == 0u64 && sec_all_hex(run) { return std.enc.hex_decode_vec(std.text.from_utf8_lossy(run)) ?? empty }
+    if run.len() < 16u64 || !sec_b64_plausible(run) { return empty }
+    let url = std.bytes.find_byte(run, 0u64, run.len(), 45u8) < run.len() || std.bytes.find_byte(run, 0u64, run.len(), 95u8) < run.len()
+    std.enc.base64_decode_vec_with(run, if url { std.enc.Base64.Url } else { std.enc.Base64.Standard }, std.enc.Base64Mode.Lenient) ?? empty
+}
+
+priv fn sec_decode_run(run: [u8]) -> str {
+    let d = sec_decode_bytes(run)
+    if d.len() == 0u64 || !sec_printable(d.view_of()) { return "" }
+    std.text.replace(std.text.replace(std.text.from_utf8_lossy(d.view_of()), "\n", " "), "\r", " ")
+}
+
+priv fn sec_pct_at(lb: [u8], i: u64) -> bool {
+    i + 2u64 < lb.len() && lb[i] == 37u8 && !(std.enc.hex_nibble(lb[i + 1u64]) is .None) && !(std.enc.hex_nibble(lb[i + 2u64]) is .None)
+}
+
+// Decodes every %XX in the run of non-space bytes at `i`; returns (decoded, end).
+priv fn sec_pct_run(lb: [u8], i: u64) -> (str, u64) {
+    let out = std.bytes.Bytes.new()
+    let j = i
+    while j < lb.len() && lb[j] != 32u8 && lb[j] != 34u8 && lb[j] != 39u8 && lb[j] != 9u8 {
+        if sec_pct_at(lb, j) {
+            let hi = std.enc.hex_nibble(lb[j + 1u64]) ?? 0u8
+            let lo = std.enc.hex_nibble(lb[j + 2u64]) ?? 0u8
+            out.push_byte(hi * 16u8 + lo)
+            j = j + 3u64
+        } else { out.push_byte(lb[j]); j = j + 1u64 }
+    }
+    let v = out.view_of()
+    if !sec_printable(v) { return ("", j) }
+    (std.text.replace(std.text.from_utf8_lossy(v), "\n", " "), j)
+}
+
+// Byte classes for the decode scan: 1 = base64/hex run byte, 2 = `%`, 0 = anything else. A table
+// lookup per byte is several times cheaper than the comparisons.
+priv fn sec_dec_tab() -> Vec<u8> {
+    let t = std.Vec.zeroed_u8(256u64)
+    for c in 0u64..256u64 { if sec_b64_byte(c.to_u8()) { t[c] = 1u8 } }
+    t[37u64] = 2u8
+    t
+}
+
+priv fn sec_run_end(tv: [u8], lb: [u8], i: u64) -> u64 {
+    let j = i
+    let n = lb.len()
+    while j < n && tv[lb[j].to_u64()] == 1u8 { j = j + 1u64 }
+    let pad = 0u64
+    while j < lb.len() && lb[j] == 61u8 && pad < 2u64 { j = j + 1u64; pad = pad + 1u64 }
+    j
+}
+
+// Puts decoded `s` in place of lb[i..j] (after the unchanged bytes since `kept`); the new `kept`.
+priv fn sec_put(mut out: std.bytes.Bytes, lb: [u8], kept: u64, i: u64, s: str, j: u64) -> u64 {
+    if s.is_empty() { return kept }
+    out.push_bytes(lb[kept..i])
+    out.push_str(s)
+    j
+}
+
+// One line with its encoded runs replaced, or "" when nothing on it decoded. The unchanged
+// bytes are copied only once a run has decoded; runs under 16 bytes are neither base64 (16+)
+// nor hex (32+), the common case, and are passed over without a decode.
+priv fn sec_decode_line(tv: [u8], lb: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let kept = 0u64
+    let i = 0u64
+    let n = lb.len()
+    while i < n {
+        let k = tv[lb[i].to_u64()]
+        if k != 1u8 {
+            if k == 2u8 && sec_pct_at(lb, i) {
+                let (s, j) = sec_pct_run(lb, i)
+                kept = sec_put(mut out, lb, kept, i, s, j)
+                i = j
+            } else { i = i + 1u64 }
+            continue
+        }
+        let j = sec_run_end(tv, lb, i)
+        if j - i >= 16u64 { kept = sec_put(mut out, lb, kept, i, sec_decode_run(lb[i..j]), j) }
+        i = j
+    }
+    if kept == 0u64 { return "" }
+    out.push_bytes(lb[kept..lb.len()])
+    out.into_str_lossy()
+}
+
+// A run worth decoding, by the same tests sec_decode_bytes applies: 32+ even hex, or base64
+// that passes sec_b64_plausible.
+priv fn sec_run_ok(run: [u8]) -> bool {
+    run.len() >= 32u64 && run.len() % 2u64 == 0u64 && sec_all_hex(run) || run.len() >= 16u64 && sec_b64_plausible(run)
+}
+
+priv fn sec_run_back(tv: [u8], b: [u8], from: u64, p: u64) -> u64 {
+    let s = p
+    while s > from && tv[b[s - 1u64].to_u64()] == 1u8 { s = s - 1u64 }
+    s
+}
+
+// A 16-byte run through `p` holds four of the bytes 4 apart around it ({p-12..p}, {p-8..p+4},
+// {p-4..p+8} or {p..p+12}), so it holds p-4 or p+4 and p-8 or p+8: a cheap no for the short
+// words that most probes land in.
+priv fn sec_run_room(tv: [u8], b: [u8], p: u64) -> bool {
+    if p < 8u64 || p + 8u64 >= b.len() { return true }
+    let near = tv[b[p - 4u64].to_u64()] | tv[b[p + 4u64].to_u64()]
+    let far = tv[b[p - 8u64].to_u64()] | tv[b[p + 8u64].to_u64()]
+    near & far & 1u8 == 1u8
+}
+
+// Start of the next decodable run at or after the line start `from`, else `b.len()`. A run of
+// 16+ bytes covers a multiple of 16, so only those offsets are probed; a probe that lands in a
+// run walks to both of its ends, and the scan resumes past it.
+priv fn sec_run_next(tv: [u8], b: [u8], from: u64) -> u64 {
+    let n = b.len()
+    let p = (from + 15u64) / 16u64 * 16u64
+    while p < n {
+        if tv[b[p].to_u64()] != 1u8 || !sec_run_room(tv, b, p) { p = p + 16u64; continue }
+        let s = sec_run_back(tv, b, from, p)
+        let j = sec_run_end(tv, b, p)
+        if j - s >= 16u64 && sec_run_ok(b[s..j]) { return s }
+        p = (j + 16u64) / 16u64 * 16u64
+    }
+    n
+}
+
+// The next `%XX` escape at or after `from`, else `b.len()`.
+priv fn sec_pct_next(b: [u8], from: u64) -> u64 {
+    let i = std.bytes.find_byte(b, from, b.len(), 37u8)
+    while i < b.len() && !sec_pct_at(b, i) { i = std.bytes.find_byte(b, i + 1u64, b.len(), 37u8) }
+    i
+}
+
+// The next decoded layer: same line numbers, lines that did not change left empty; "" if none did.
+pub fn sec_decode_once(text: str) -> str {
+    let b: [u8] = text
+    let tab = sec_dec_tab()
+    let tv: [u8] = tab.view_of()
+    let out = std.bytes.Bytes.new()
+    let line = 0u64
+    let put = 0u64
+    let pos = 0u64
+    let rn = sec_run_next(tv, b, 0u64)
+    let pn = sec_pct_next(b, 0u64)
+    while pos < b.len() {
+        if rn < pos { rn = sec_run_next(tv, b, pos) }
+        if pn < pos { pn = sec_pct_next(b, pos) }
+        let c = if rn < pn { rn } else { pn }
+        if c >= b.len() { break }
+        let ls = match std.bytes.rfind_byte(b[pos..c], 10u8) { .Some(k) => pos + k + 1u64, .None => pos }
+        line = line + std.bytes.count_byte(b[pos..c], 10u8)
+        let e = std.bytes.find_byte(b, c, b.len(), 10u8)
+        if e - ls >= 16u64 && e - ls <= 4096u64 {
+            let d = sec_decode_line(tv, b[ls..e])
+            if !d.is_empty() {
+                while put < line { out.push_byte(10u8); put = put + 1u64 }
+                out.push_str(d)
+            }
+        }
+        line = line + 1u64
+        pos = e + 1u64
+    }
+    if out.len() == 0u64 { "" } else { out.into_str_lossy() }
+}
+
+priv fn sec_seen_hit(out: [SecHit], h: SecHit) -> bool {
+    for o in out { if o.f.rule == h.f.rule && o.f.line == h.f.line && o.secret == h.secret { return true } }
+    false
+}
+
+// Findings that only appear after decoding, tagged with the layer they came from.
+pub fn sec_decoded_hits(pack: SecretPack, file: str, text: str, commit: str, mut out: Vec<SecHit>) {
+    let cur = sec_decode_once(text)
+    let depth = 1u64
+    while !cur.is_empty() && depth <= pack.decode_depth {
+        let found: Vec<SecHit> = []
+        sec_finish(pack, sec_raws(pack, file, cur, commit), file, commit, depth, mut found)
+        for h in found {
+            if !std.text.contains(text, h.secret) && !sec_seen_hit(out, h) { out.push(h.clone()) }
+        }
+        cur = sec_decode_once(cur)
+        depth = depth + 1u64
+    }
+}

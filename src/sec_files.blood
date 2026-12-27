@@ -1,0 +1,158 @@
+namespace clot
+
+// Where `clot secrets` reads from: work-tree files (in parallel, archives opened), the staged
+// index, or `git log -p` history; plus .gitleaksignore / baseline fingerprints.
+
+priv fn sec_is_binary(b: [u8]) -> bool {
+    let n = if b.len() > 8000u64 { 8000u64 } else { b.len() }
+    std.bytes.find_byte(b, 0u64, n, 0u8) < n
+}
+
+const SEC_TEXT_MAX: u64 = 4000000u64
+
+// One blob: an archive is opened (members named `outer!inner`, down to `adepth` levels), a
+// binary is checked by path only, anything else is scanned as text.
+pub fn sec_scan_bytes(pack: SecretPack, file: str, bytes: [u8], commit: str, adepth: u64, mut out: Vec<SecHit>) {
+    if bytes.len() == 0u64 || sec_file_skipped(pack, file) { return }
+    let kind = if adepth > 0u64 && bytes.len() <= SEC_ARCHIVE_MAX { sec_archive_kind(bytes) } else { 0u8 }
+    if kind != 0u8 {
+        sec_path_hits(pack, file, commit, mut out)
+        for m in sec_archive_members(kind, file, bytes) { sec_scan_bytes(pack, "$file!${m.name}", m.data.view_of(), commit, adepth - 1u64, mut out) }
+        return
+    }
+    if bytes.len() > SEC_TEXT_MAX || sec_is_binary(bytes) { sec_path_hits(pack, file, commit, mut out); return }
+    for h in sec_scan_hits(pack, file, std.text.from_utf8_lossy(bytes), commit) { out.push(h.clone()) }
+}
+
+priv fn sec_scan_file(pack: SecretPack, root: str, rel: str) -> Vec<SecHit> needs { std.sys.Fs } {
+    let out: Vec<SecHit> = []
+    let path = std.path.join(root, rel)
+    // Only archive-named files are sized first (they may be up to 64 MB); a plain file is read
+    // and dropped by sec_scan_bytes when it is over 4 MB, as before archives existed.
+    if pack.archive_depth > 0u64 && sec_archive_name(rel) {
+        let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+        if size > SEC_ARCHIVE_MAX { return out }
+    }
+    let bytes = std.sys.Fs.read(path) ?? []
+    sec_scan_bytes(pack, rel, bytes, "", pack.archive_depth, mut out)
+    out
+}
+
+priv fn sec_worker(pack: SecretPack, root: str, files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<(u64, Vec<SecHit>)> needs { std.sys.Fs } {
+    let out: Vec<(u64, Vec<SecHit>)> = []
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= files.len() { break }
+        let found = sec_scan_file(pack, root, files[i])
+        if !found.is_empty() { out.push((i, found)) }
+    }
+    out
+}
+
+// Findings in file order, then line order, however the workers interleave.
+pub fn sec_scan_file_hits(pack: SecretPack, root: str, files: [str], width: u64) -> Vec<SecHit> needs { std.sys.Fs, std.tasks.Tasks } {
+    let w = if width > files.len() / 64u64 + 1u64 { files.len() / 64u64 + 1u64 } else { width }
+    let next_idx = std.sync.Atomic.new(0u64)
+    let slots: Vec<Vec<SecHit>> = [[] for _f in files]
+    if w <= 1u64 {
+        for pair in sec_worker(pack, root, files, next_idx) { slots[pair.0] = pair.1.clone() }
+    } else {
+        scope {
+            let tasks: Vec<std.tasks.Task<Vec<(u64, Vec<SecHit>)>, std.tasks.NoError>> = []
+            for _wi in 0u64..w { tasks.push(fork { sec_worker(pack, root, files, next_idx) }) }
+            for t in move tasks {
+                for pair in move std.tasks.Task.join_ok(move t) { slots[pair.0] = pair.1.clone() }
+            }
+        }
+    }
+    let out: Vec<SecHit> = []
+    for s in slots { for f in s { out.push(f.clone()) } }
+    out
+}
+
+pub fn sec_scan_staged(pack: SecretPack, root: str, files: [str]) -> Vec<SecHit> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out: Vec<SecHit> = []
+    for f in files {
+        let r = px_git(root, ["show", ":$f"])
+        let raw: [u8] = r.out
+        if !r.ok || sec_is_binary(raw) { continue }
+        for x in sec_scan_hits(pack, f, r.out, "") { out.push(x.clone()) }
+    }
+    out
+}
+
+// Added lines in `git log -p -U0` output whose commits are marked `@@bloodgate-commit <sha>`.
+// Returns the findings and the number of commits seen.
+pub fn sec_scan_log_hits(pack: SecretPack, log: str) -> (Vec<SecHit>, u64) {
+    let out: Vec<SecHit> = []
+    let commit = ""
+    let file = ""
+    let line_no = 0u64
+    let commits = 0u64
+    for l in std.text.lines(log) {
+        if l.starts_with("@@bloodgate-commit ") {
+            commit = std.text.trim(std.text.replace(l, "@@bloodgate-commit ", ""))
+            commits = commits + 1u64
+            continue
+        }
+        if l.starts_with("+++ ") {
+            file = if l.starts_with("+++ b/") { std.text.replace(l, "+++ b/", "") } else { "" }
+            continue
+        }
+        if l.starts_with("@@ ") { line_no = sec_hunk_start(l); continue }
+        if l.starts_with("+") && !file.is_empty() {
+            let b: [u8] = l
+            for x in sec_scan_hits(pack, file, std.text.from_utf8_lossy(b[1..b.len()]), commit) {
+                let y = x.clone()
+                y.f.line = line_no
+                y.f.fingerprint = "$commit:$file:${x.f.rule}:$line_no"
+                out.push(y)
+            }
+            line_no = line_no + 1u64
+        }
+    }
+    (out, commits)
+}
+
+// New-file start line from a `@@ -a,b +c,d @@` hunk header.
+pub fn sec_hunk_start(h: str) -> u64 {
+    let plus = text_find(h, " +") ?? 0u64
+    let b: [u8] = h
+    let i = plus + 2u64
+    let v = 0u64
+    while i < b.len() && std.text.is_ascii_digit(b[i]) {
+        v = v * 10u64 + (b[i] - 48u8).to_u64()
+        i = i + 1u64
+    }
+    v
+}
+
+// Fingerprints from .gitleaksignore lines and from any `"fingerprint": "..."` in a baseline file
+// (ours or a gitleaks JSON report, whose key is `Fingerprint`).
+pub fn sec_ignore_set(ignore_text: str, baseline_text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for l in std.text.lines(ignore_text) {
+        let t = std.text.trim(l)
+        if !t.is_empty() && !t.starts_with("#") { out.insert(t) }
+    }
+    let b: [u8] = baseline_text
+    let i = 0u64
+    while i < b.len() {
+        let k = std.bytes.find(b, i, b.len(), b"ingerprint\"")
+        if k >= b.len() { break }
+        let q1 = std.bytes.find_byte(b, std.bytes.find_byte(b, k + 11u64, b.len(), 58u8) + 1u64, b.len(), 34u8)
+        let q2 = std.bytes.find_byte(b, q1 + 1u64, b.len(), 34u8)
+        if q2 >= b.len() { break }
+        out.insert(std.text.from_utf8_lossy(b[(q1 + 1u64)..q2]))
+        i = q2 + 1u64
+    }
+    out
+}
+
+// Line-independent fingerprint used by baselines: file, rule and a hash of the secret.
+pub fn sec_stable_fp(f: UFinding) -> str {
+    let h = text_find(f.message, "[hash ") ?? 0u64
+    let b: [u8] = f.message
+    let hash = if h + 18u64 <= b.len() { std.text.from_utf8_lossy(b[(h + 6u64)..(h + 18u64)]) } else { "" }
+    "${f.file}:${f.rule}:$hash"
+}
