@@ -27,10 +27,24 @@ pub fn ext_root(mut a: ExtArgs) -> str needs { std.sys.Fs, std.sys.Process, std.
     let given = a.get("root")
     let at = if given.is_empty() { ext_dir_word(a.words) } else { a.words.len() }
     let start = if !given.is_empty() { given } else if at < a.words.len() { a.words[at].clone() } else { "." }
+    // Found from the files themselves when nothing unusual is set; git is asked only otherwise.
+    let top = git_toplevel_native(start)
+    if !top.is_empty() {
+        if at < a.words.len() { a.words[at] = ext_prefix_native(top, start) }
+        return top
+    }
     let out = px_nonempty_lines(px_git_out(start, ["rev-parse", "--show-toplevel", "--show-prefix"]))
     if out.len() == 0u64 { return start }
     if at < a.words.len() { a.words[at] = if out.len() > 1u64 { out[1].clone() } else { "." } }
     out[0].clone()
+}
+
+// What `git rev-parse --show-prefix` prints for `start` under `top` ("src/"), or "." at the top itself.
+pub fn ext_prefix_native(top: str, start: str) -> str needs { std.sys.Fs } {
+    let dir = try { std.sys.Fs.resolve(start)? } catch { std.sys.IoError { .. } => { return "." } }
+    let base = if top.ends_with("/") { top.clone() } else { "${top}/" }
+    if dir.len() <= base.len() || !dir.starts_with(base) { return "." }
+    "${dir[base.len()..dir.len()]}/"
 }
 
 pub fn ext_root_plain(a: ExtArgs) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {

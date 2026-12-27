@@ -149,8 +149,8 @@ priv fn hk_result(j: HkJob, r: PxResult, nfiles: u64) -> HkJobResult {
     HkJobResult { id: j.id.clone(), source: j.source.clone(), status: if r.ok { "passed" } else { "failed" }, ms: r.ms, files: nfiles, output: px_tail(std.text.trim("${r.out}\n${r.err}"), 40u64) }
 }
 
-priv fn hk_exec_one(root: str, j: HkJob, files: [str], all_files: bool) -> PxResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
-    if j.builtin == "clot-check" || j.builtin == "bloodgate-check" { return hk_run_gate(root, all_files, []) }
+priv fn hk_exec_one(root: str, j: HkJob, files: [str], all_files: bool, known: bool, staged: [str]) -> PxResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
+    if j.builtin == "clot-check" || j.builtin == "bloodgate-check" { return hk_run_gate(root, all_files, known, staged) }
     if j.builtin == "branch-name" { return hk_run_branch_name(root) }
     if !j.builtin.is_empty() { return hk_run_builtin(root, j, files) }
     let cwd = if j.root.is_empty() { root.clone() } else { std.path.join(root, j.root) }
@@ -159,7 +159,7 @@ priv fn hk_exec_one(root: str, j: HkJob, files: [str], all_files: bool) -> PxRes
 
 priv fn hk_run_fixer(root: str, j: HkJob, files: [str], restage: bool) -> HkJobResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let before = hk_worktree_changes(root)
-    let r = hk_exec_one(root, j, files, false)
+    let r = hk_exec_one(root, j, files, false, false, [])
     let res = hk_result(j, r, files.len())
     res.modified = hk_new_changes(before, hk_worktree_changes(root))
     if res.modified.len() == 0u64 { return res }
@@ -176,6 +176,18 @@ priv fn hk_run_fixer(root: str, j: HkJob, files: [str], restage: bool) -> HkJobR
     res
 }
 
+priv fn hk_plain_pre_commit(opts: HkOpts) -> bool {
+    opts.hook == "pre-commit" && opts.files.len() == 0u64 && !opts.all_files
+}
+
+// Whether a fixer edited (and maybe re-staged) files, so an earlier staged listing may be stale.
+priv fn hk_any_modified(jobs: [HkJobResult]) -> bool {
+    for r in jobs {
+        if r.modified.len() > 0u64 { return true }
+    }
+    false
+}
+
 priv fn hk_skip(j: HkJob, reason: str) -> HkJobResult {
     HkJobResult { id: j.id.clone(), source: j.source.clone(), status: "skipped", output: reason.clone() }
 }
@@ -183,7 +195,9 @@ priv fn hk_skip(j: HkJob, reason: str) -> HkJobResult {
 pub fn hk_run(root: str, opts: HkOpts, ext: ExtConfig) -> HkReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let t0 = std.sys.Clock.now()
     let plan = hk_load_plan(root, opts.hook, ext)
-    let files = hk_input_files(root, opts)
+    // A plain pre-commit lists the staged paths once; the in-process check reuses them unless a fixer re-staged.
+    let listed: Option<Vec<str>> = if hk_plain_pre_commit(opts) { try { .Some(discover_staged_paths(root)?) } catch { std.sys.IoError { .. } => .None } } else { .None }
+    let files = if listed is .Some(l) { l.clone() } else { hk_input_files(root, opts) }
     let rep = HkReport { hook: opts.hook.clone(), files: files.len(), sources: plan.sources.clone() }
     if opts.hook == "pre-commit" { rep.warnings = lease_warnings_for(root, files) }
     if opts.hook == "pre-commit" && !opts.all_files && !opts.no_stash && opts.files.len() == 0u64 { hk_stash_unstaged(root, mut rep) }
@@ -203,7 +217,8 @@ pub fn hk_run(root: str, opts: HkOpts, ext: ExtConfig) -> HkReport needs { std.s
     }
     // Only checker jobs are blamed for edits, so with none there is nothing to diff before or after.
     let before: Vec<str> = if parallel_jobs.len() == 0u64 { [] } else { hk_worktree_changes(root) }
-    for pair in inproc { rep.jobs.push(hk_result(pair.0, hk_exec_one(root, pair.0, pair.1, opts.all_files), pair.1.len())) }
+    let known = listed.is_some() && !hk_any_modified(rep.jobs)
+    for pair in inproc { rep.jobs.push(hk_result(pair.0, hk_exec_one(root, pair.0, pair.1, opts.all_files, known, files), pair.1.len())) }
     let tpath = hk_timings_path(resolve_state_dir(root))
     let timings = hk_timings_load(tpath)
     let width = if !plan.parallel { 1u64 } else if opts.auto { hk_auto_width(parallel_jobs.len(), opts.width) } else { opts.width }

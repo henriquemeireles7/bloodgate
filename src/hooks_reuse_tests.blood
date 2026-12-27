@@ -1,0 +1,54 @@
+namespace clot
+
+// A plain pre-commit lists the staged paths once and its in-process check reuses them. After a fixer
+// re-stages a file the listing may be stale, so the check asks git again and still scans that file.
+
+priv fn hkre_job(rep: HkReport, id: str) -> HkJobResult {
+    for j in rep.jobs {
+        if j.id == id { return j.clone() }
+    }
+    HkJobResult { id: "", source: "", status: "missing" }
+}
+
+test "a pre-commit check reuses the hook's staged listing until a fixer re-stages a file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-hkre-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "src/y.ts", "export const y = 1\n")
+        let ext = ExtConfig { hooks_gate: true, hooks_import: true }
+        std.sys.write_text(std.path.join(repo, "src/a.ts"), "try { a() } catch (e) {}\n")?
+        assert sh_ok(repo, "git add src/a.ts")
+        let bad = hk_run(repo, HkOpts { hook: "pre-commit" }, ext)
+        assert !bad.ok && bad.files == 1u64 && hkre_job(bad, "clot-check").output.contains("src/a.ts")
+        std.sys.write_text(std.path.join(repo, "src/a.ts"), "export const a = 1\n")?
+        assert sh_ok(repo, "git add src/a.ts")
+        assert hk_run(repo, HkOpts { hook: "pre-commit" }, ext).ok
+        // The fixer writes a finding into a tracked file that was not staged and re-stages it.
+        std.sys.write_text(std.path.join(repo, "fix.txt"), "try { a() } catch (e) {}\n")?
+        std.sys.write_text(std.path.join(repo, "lefthook.yml"), "pre-commit:\n  commands:\n    fix:\n      run: cp fix.txt src/y.ts\n      stage_fixed: true\n")?
+        let fixed = hk_run(repo, HkOpts { hook: "pre-commit" }, ext)
+        assert hkre_job(fixed, "fix").status == "fixed"
+        assert !fixed.ok && hkre_job(fixed, "clot-check").output.contains("src/y.ts")
+    }
+}
+
+test "a directory word becomes git's own prefix for it, found without a git process" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-pfx-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "a/b"))?
+        assert git_init_repo(repo)
+        assert sh_ok(std.test.TempDir.path(tmp), "ln -s repo/a/b link")
+        let top = git_toplevel_native(repo)
+        assert !top.is_empty()
+        for start in [repo.clone(), std.path.join(repo, "a"), std.path.join(repo, "a/b"), std.path.join(std.test.TempDir.path(tmp), "link")] {
+            let git = px_nonempty_lines(px_git_out(start, ["rev-parse", "--show-toplevel", "--show-prefix"]))
+            assert git.len() >= 1u64 && git_toplevel_native(start) == git[0]
+            assert ext_prefix_native(git[0], start) == (if git.len() > 1u64 { git[1].clone() } else { "." })
+        }
+    }
+}

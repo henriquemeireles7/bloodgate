@@ -17,6 +17,7 @@ priv fn append_extra_findings(p: ParsedArgs, cfg: Config, listed: [str], mut sta
 
 // The staged or changed paths a check needs for both its file list and its diff-scope rules.
 priv fn listed_paths(p: ParsedArgs) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    if p.staged && p.staged_known { return p.staged_paths.clone() }
     if p.staged { return discover_staged_paths(p.root)? }
     if !p.changed_ref.is_empty() { return discover_all_changed_paths(p.root, p.changed_ref)? }
     []

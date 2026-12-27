@@ -94,10 +94,11 @@ pub fn hk_run_builtin(root: str, j: HkJob, files: [str]) -> PxResult needs { std
     PxResult { id: j.id.clone(), ok: msgs.len() == 0u64, code: if msgs.len() == 0u64 { 0u64 } else { 1u64 }, out: std.text.join(msgs, "\n"), ms }
 }
 
-// Runs `clot check` in-process on the staged snapshot (or the whole tree for --all-files).
-pub fn hk_run_gate(root: str, all_files: bool, files: [str]) -> PxResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
+// Runs `clot check` in-process on the staged snapshot (or the whole tree for --all-files). `known`: `staged`
+// is the hook's own staged listing, still current, so the check reuses it.
+pub fn hk_run_gate(root: str, all_files: bool, known: bool, staged: [str]) -> PxResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let t0 = std.sys.Clock.now()
-    let p = ParsedArgs { cmd: .Check, root: root.clone(), staged: !all_files && files.len() == 0u64 }
+    let p = ParsedArgs { cmd: .Check, root: root.clone(), staged: !all_files, staged_known: known && !all_files, staged_paths: if known && !all_files { [s.clone() for s in staged] } else { [] } }
     let fail = PxResult { id: "clot-check", ok: false, code: 2u64 }
     let .Some(cfg) = resolve_config_or_emit(p) else { fail.out = "clot.json could not be read"; return fail }
     let base_path = std.path.join(root, ".clot-baseline.json")
