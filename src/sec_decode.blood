@@ -143,28 +143,67 @@ priv fn sec_run_back(tv: [u8], b: [u8], from: u64, p: u64) -> u64 {
     s
 }
 
-// A 16-byte run through `p` holds four of the bytes 4 apart around it ({p-12..p}, {p-8..p+4},
-// {p-4..p+8} or {p..p+12}), so it holds p-4 or p+4 and p-8 or p+8: a cheap no for the short
-// words that most probes land in.
-priv fn sec_run_room(tv: [u8], b: [u8], p: u64) -> bool {
-    if p < 8u64 || p + 8u64 >= b.len() { return true }
-    let near = tv[b[p - 4u64].to_u64()] | tv[b[p + 4u64].to_u64()]
-    let far = tv[b[p - 8u64].to_u64()] | tv[b[p + 8u64].to_u64()]
-    near & far & 1u8 == 1u8
+// Bit i of the 32 bytes at `at`: a base64/hex byte or `=` (bytes past the end are not).
+priv fn sec_wide_mask(b: [u8], at: u64) -> u64 {
+    if at >= b.len() { return 0u64 }
+    let v = if at + 32u64 <= b.len() { std.simd.u8x32.load(b, at) } else { std.simd.u8x32.load_tail(b, at, 0u8) }
+    let l = v | std.simd.u8x32.splat(32u8)
+    let m = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(l, 97u8, 122u8)) | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 48u8, 57u8))
+        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(43u8)) | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(47u8))
+        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(95u8)) | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(45u8))
+        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(61u8))
+    m.to_u64()
 }
 
-// Start of the next decodable run at or after the line start `from`, else `b.len()`. A run of
-// 16+ bytes covers a multiple of 16, so only those offsets are probed; a probe that lands in a
-// run walks to both of its ends, and the scan resumes past it.
+// The first offset at or after `from` that starts 16 run-or-`=` bytes, else `b.len()`: 32
+// bytes per step, with bit i of the shifted-and mask set when bits i..i+15 all are.
+priv fn sec_wide_at(b: [u8], from: u64) -> u64 {
+    let at = from
+    let prev = sec_wide_mask(b, at)
+    while at < b.len() {
+        let cur = sec_wide_mask(b, at + 32u64)
+        let x = prev | (cur << 32u64)
+        x = x & (x >> 1u64)
+        x = x & (x >> 2u64)
+        x = x & (x >> 4u64)
+        x = x & (x >> 8u64)
+        x = x & 4294967295u64
+        if x != 0u64 { return at + std.u64.trailing_zeros(x) }
+        prev = cur
+        at = at + 32u64
+    }
+    b.len()
+}
+
+priv fn sec_wide_byte(tv: [u8], c: u8) -> bool { tv[c.to_u64()] == 1u8 || c == 61u8 }
+
+// The first decodable run (by sec_run_ok) among the runs in b[q..e], else `e`.
+priv fn sec_run_in(tv: [u8], b: [u8], from: u64, q: u64, e: u64) -> u64 {
+    let i = q
+    while i < e {
+        if tv[b[i].to_u64()] != 1u8 { i = i + 1u64; continue }
+        let s = sec_run_back(tv, b, from, i)
+        let j = sec_run_end(tv, b, i)
+        if j - s >= 16u64 && sec_run_ok(b[s..j]) { return s }
+        i = j
+    }
+    e
+}
+
+// Start of the next decodable run at or after the line start `from`, else `b.len()`. A run
+// of 16+ bytes (with its `=` padding) sits inside 16 run-or-`=` bytes in a row, which a vector
+// pass finds; only those stretches are walked byte by byte.
 priv fn sec_run_next(tv: [u8], b: [u8], from: u64) -> u64 {
     let n = b.len()
-    let p = (from + 15u64) / 16u64 * 16u64
+    let p = from
     while p < n {
-        if tv[b[p].to_u64()] != 1u8 || !sec_run_room(tv, b, p) { p = p + 16u64; continue }
-        let s = sec_run_back(tv, b, from, p)
-        let j = sec_run_end(tv, b, p)
-        if j - s >= 16u64 && sec_run_ok(b[s..j]) { return s }
-        p = (j + 16u64) / 16u64 * 16u64
+        let q = sec_wide_at(b, p)
+        if q >= n { return n }
+        let e = q
+        while e < n && sec_wide_byte(tv, b[e]) { e = e + 1u64 }
+        let s = sec_run_in(tv, b, from, q, e)
+        if s < e { return s }
+        p = e
     }
     n
 }
