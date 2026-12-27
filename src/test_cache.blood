@@ -1,0 +1,489 @@
+namespace clot
+
+// `clot test`: test files run one by one, each passing file leaves a signed receipt, and a file whose
+// receipt still holds is not run again. A receipt lists every path the run touched (traced with strace)
+// and the state each was in: a file's content hash, a directory's listing, a missing path, a symlink's
+// target. It holds while every one of those is unchanged, so a change anywhere the test looked runs it
+// again, and a change it never looked at does not. Only passes are kept; a run that writes inside the
+// repository, or whose trace has a path that cannot be pinned down, is never cached.
+//
+// Out of reach of a trace, so on the caller: environment variables (name them with --key-env), the
+// network, and the clock. Paths under node_modules are not traced; name the lockfile with --key.
+// `--shadow` runs every file anyway and reports a cached pass that failed for real.
+
+priv const TC_RECEIPT_V1: str = "clot-test-receipt-v1"
+priv const TC_COOL_RUNS: u64 = 10u64
+
+pub struct TcOpts {
+    pub root: str = "."
+    pub run: str = ""
+    pub files: Vec<str> = []
+    pub junit_out: str = ""
+    pub workers: u64 = 8u64
+    pub timeout_ms: u64 = 0u64
+    pub shadow: bool = false
+    pub trace: str = "auto"
+    pub no_cache: bool = false
+    pub key_files: Vec<str> = []
+    pub key_cmds: Vec<str> = []
+    pub key_envs: Vec<str> = []
+    pub ignore: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TcResult {
+    pub file: str = ""
+    // cached | pass | fail
+    pub status: str = ""
+    pub traced: bool = false
+    pub recorded: bool = false
+    pub why: str = ""
+    pub ms: u64 = 0u64
+    pub tests: u64 = 0u64
+    pub unsound: bool = false
+    // Its receipt held (in --shadow it ran anyway).
+    pub hit: bool = false
+    pub log: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TcReport {
+    pub files: u64 = 0u64
+    pub cached: u64 = 0u64
+    pub ran: u64 = 0u64
+    pub traced: u64 = 0u64
+    pub failed: u64 = 0u64
+    pub recorded: u64 = 0u64
+    pub unsound: u64 = 0u64
+    pub shadow: bool = false
+    pub ms: u64 = 0u64
+    pub results: Vec<TcResult> = []
+}
+
+// One dependency: a repo-relative or absolute path, and the state the receipt saw it in.
+@derive(Eq, Show)
+pub struct TcDep {
+    pub path: str
+    pub state: str
+}
+
+pub struct TcReceipt {
+    pub tests: u64 = 0u64
+    pub xml_sha: str = ""
+    pub deps: Vec<TcDep> = []
+}
+
+// ---- receipts ----
+
+priv fn tc_body(k: str, at: u64, tests: u64, xml_sha: str, deps: [TcDep]) -> str {
+    let b = std.text.Builder.with_capacity(deps.len() * 96u64 + 256u64)
+    b.push_line(TC_RECEIPT_V1)
+    b.push_line("key=$k")
+    b.push_line("at=$at")
+    b.push_line("tests=$tests")
+    b.push_line("xml=$xml_sha")
+    for d in deps { b.push_line("${d.path}\t${d.state}") }
+    b.finish()
+}
+
+pub fn tc_encode(tk: [u8], k: str, at: u64, tests: u64, xml_sha: str, deps: [TcDep]) -> str {
+    let body = tc_body(k, at, tests, xml_sha, deps)
+    "${body}mac=${trust_mac(tk, std.bytes.of_str(body))}\n"
+}
+
+priv fn tc_field(line: str, name: str) -> Option<str> {
+    if !line.starts_with("$name=") { return .None }
+    .Some(line[(name.len() + 1u64)..line.len()].clone())
+}
+
+// A receipt that parses and carries a valid tag for key `k`; anything else is none.
+pub fn tc_decode(tk: [u8], k: str, text: str) -> Option<TcReceipt> {
+    let lines = std.text.lines(text)
+    if lines.len() < 6u64 || lines[0] != TC_RECEIPT_V1 || lines[1] != "key=$k" { return .None }
+    let at = std.num.parse_u64(tc_field(lines[2], "at") ?? "") ?? 0u64
+    let tests = std.num.parse_u64(tc_field(lines[3], "tests") ?? "") ?? 0u64
+    let xml_sha = tc_field(lines[4], "xml") ?? ""
+    let .Some(mac) = tc_field(lines[lines.len() - 1u64], "mac") else { return .None }
+    let deps: Vec<TcDep> = []
+    for i in 5u64..(lines.len() - 1u64) {
+        let parts = std.text.split(lines[i], "\t")
+        if parts.len() != 2u64 { return .None }
+        deps.push(TcDep { path: parts[0].clone(), state: parts[1].clone() })
+    }
+    if at == 0u64 || xml_sha.is_empty() { return .None }
+    if !trust_ok(tk, std.bytes.of_str(tc_body(k, at, tests, xml_sha, deps)), mac) { return .None }
+    .Some(TcReceipt { tests, xml_sha, deps })
+}
+
+// ---- dependency states ----
+
+priv fn tc_abs(root_slash: str, p: str) -> str { if p.starts_with("/") { p.clone() } else { "${root_slash}${p}" } }
+
+priv fn tc_listing(abs: str) -> str needs { std.sys.Fs } {
+    let names = try { [e.name.clone() for e in std.sys.Fs.list(abs)?] } catch { std.sys.IoError { .. } => return "m" }
+    names.sort_by { (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) }
+    "l:${sha256_hex(std.bytes.of_str(std.text.join(names, "\n")))}"
+}
+
+priv fn tc_read_sha(abs: str) -> str needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(abs)? } catch { std.sys.IoError { .. } => return "u" }
+    "f:${sha256_hex(data)}"
+}
+
+// The state of `abs` now. `hashes` holds content hashes already computed for regular files.
+priv fn tc_state(abs: str, list: bool, hashes: Map<str, str>, depth: u64) -> str needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(abs)? } catch { std.sys.IoError { .. } => return "m" }
+    if st.kind == .Dir { return if list { tc_listing(abs) } else { "d" } }
+    if st.kind == .File { return if hashes.lookup_str(abs) is .Some(h) { "f:$h" } else { tc_read_sha(abs) } }
+    if st.kind != .Symlink { return "o" }
+    let target = try { std.sys.Fs.read_link(abs)? } catch { std.sys.IoError { .. } => return "u" }
+    if depth >= 8u64 { return "u" }
+    let next = if target.starts_with("/") { target.clone() } else { std.path.join(std.path.parent(abs) ?? "/", target) }
+    "s:${target}|${tc_state(std.path.normalize(next), list, hashes, depth + 1u64)}"
+}
+
+// Content hashes of every regular file among `paths`, through the signed stat cache (unchanged files are not read).
+priv fn tc_hash_files(root: str, paths: [str], workers: u64, tk: [u8]) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let rels: Vec<str> = []
+    for p in paths {
+        let file = try { std.sys.Fs.stat(p)?.kind is .File } catch { std.sys.IoError { .. } => false }
+        if file && p.len() > 1u64 { rels.push(p[1u64..p.len()].clone()) }
+    }
+    let out: Map<str, str> = Map.new()
+    for e in hash_files_cached("/", rels, workers, tk, hash_cache_path(root, "test")) { out.insert("/${e.file}", e.sha256.clone()) }
+    out
+}
+
+// key "<l|f><abs>" -> state now, for every dependency of every receipt (each path is looked at once).
+priv fn tc_states_now(root: str, want: [TcDep], workers: u64, tk: [u8]) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let root_slash = "${std.path.normalize(root)}/"
+    let abs: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for d in want {
+        let a = tc_abs(root_slash, d.path)
+        if !seen.contains_str(a) { seen.insert(a.clone(), true); abs.push(a) }
+    }
+    let hashes = tc_hash_files(root, abs, workers, tk)
+    let out: Map<str, str> = Map.new()
+    for d in want {
+        let list = d.state.starts_with("l:") || d.state.contains("|l:")
+        let mk = "${if list { "l" } else { "f" }}${d.path}"
+        if !out.contains_str(mk) { out.insert(mk, tc_state(tc_abs(root_slash, d.path), list, hashes, 0u64)) }
+    }
+    out
+}
+
+priv fn tc_holds(r: TcReceipt, now: Map<str, str>) -> bool {
+    for d in r.deps {
+        let list = d.state.starts_with("l:") || d.state.contains("|l:")
+        let got = now.lookup_str("${if list { "l" } else { "f" }}${d.path}") ?? ""
+        if got != d.state { return false }
+    }
+    true
+}
+
+// ---- keys and run setup ----
+
+// Everything every receipt is keyed by: the run template, the --key files, --key-cmd outputs and --key-env values.
+priv fn tc_key_base(o: TcOpts) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let b = std.text.Builder.new()
+    b.push_line("run=${o.run}")
+    for f in o.key_files { b.push_line("key=$f:${sha256_hex(std.sys.Fs.read(std.path.join(o.root, f)) ?? [])}") }
+    for c in o.key_cmds {
+        let r = px_run(PxJob { id: c.clone(), cwd: o.root.clone(), script: c.clone(), timeout_ms: 30000u64 })
+        b.push_line("cmd=$c:${r.code}:${sha256_hex(std.bytes.of_str("${r.out}${r.err}"))}")
+    }
+    for e in o.key_envs {
+        let v = std.sys.Env.var(e)
+        b.push_line(if v is .Some(x) { "env=$e=$x" } else { "env-unset=$e" })
+    }
+    b.finish()
+}
+
+pub fn tc_key(base: str, file: str) -> str { sha256_hex(std.bytes.of_str("clot-test-v1\n${base}file=$file\n")) }
+
+priv fn tc_slot(file: str, run: str) -> str { sha256_hex(std.bytes.of_str("clot-test-slot\n$run\n$file")) }
+
+priv fn tc_cool(dir: str, slot: str) -> u64 needs { std.sys.Fs } {
+    std.num.parse_u64(std.text.trim(read_text_or_empty(std.path.join(dir, "$slot.cool")))) ?? 0u64
+}
+
+priv fn tc_set_cool(dir: str, slot: str, n: u64) needs { std.sys.Fs } {
+    let p = std.path.join(dir, "$slot.cool")
+    let _ = try { if n == 0u64 { std.sys.Fs.remove(p)? } else { std.sys.write_text(p, "$n\n")? }; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn tc_default_ignore() -> Vec<str> { ["/proc", "/sys", "/dev", "/tmp", "/var/tmp", "/run", "/usr", "/lib", "/lib32", "/lib64", "/bin", "/sbin", "/etc"] }
+
+priv fn tc_ignored(p: str, ignore: [str]) -> bool {
+    if p == "/" || p.contains("/node_modules/") || p.ends_with("/node_modules") { return true }
+    for pre in ignore {
+        if p == pre || p.starts_with("${pre}/") { return true }
+    }
+    false
+}
+
+// ---- one run ----
+
+pub struct TcJunit {
+    pub ok: bool = false
+    pub inner: str = ""
+    pub failures: u64 = 0u64
+}
+
+priv fn tc_attr(tag: str, name: str) -> u64 {
+    let at = try { std.text.find(tag, " $name=\"")? } catch { NotFound { .. } => return 0u64 }
+    let from = at + name.len() + 3u64
+    let end = try { std.text.find_from(tag, "\"", from)? } catch { NotFound { .. } => return 0u64 }
+    std.num.parse_u64(tag[from..end].clone()) ?? 0u64
+}
+
+// The children of a JUnit report's root <testsuites>, and its failure count.
+pub fn tc_parse_junit(text: str) -> TcJunit {
+    let start = try { std.text.find(text, "<testsuites")? } catch { NotFound { .. } => return TcJunit {} }
+    let tag_end = try { std.text.find_from(text, ">", start)? } catch { NotFound { .. } => return TcJunit {} }
+    let close = try { std.text.rfind(text, "</testsuites>")? } catch { NotFound { .. } => return TcJunit {} }
+    if close < tag_end { return TcJunit {} }
+    let tag = text[start..tag_end].clone()
+    TcJunit { ok: true, inner: text[(tag_end + 1u64)..close].clone(), failures: tc_attr(tag, "failures") + tc_attr(tag, "errors") }
+}
+
+priv fn tc_script(o: TcOpts, file: str, junit: str, trace_dir: str) -> str {
+    // A bare relative path is a name filter to some runners (bun test matches it anywhere); ./ pins it to this file.
+    let pinned = if file.starts_with("/") || file.starts_with("./") || file.starts_with("../") { file.clone() } else { "./$file" }
+    let cmd = std.text.replace(std.text.replace(o.run, "{file}", sh_quote(pinned)), "{junit}", sh_quote(junit))
+    // stdin is closed: a runner that finds a terminal there can wait on it forever.
+    if trace_dir.is_empty() { return "($cmd) </dev/null" }
+    // The start stamp narrows the racy window to this job; it is written before strace starts, so it is not traced.
+    "date +%s%N >${sh_quote(std.path.join(trace_dir, "start"))} 2>/dev/null; exec strace -f -ff -qq -y --seccomp-bpf -e trace=%file,chdir,fchdir,getdents,getdents64 -e signal=none -o ${sh_quote(std.path.join(trace_dir, "t"))} -- sh -c ${sh_quote(cmd)} </dev/null"
+}
+
+// The receipt dependencies of a traced pass, or why there can be none.
+priv fn tc_deps_of(root: str, tr: TtTrace, ignore: [str]) -> (Vec<TcDep>, str) {
+    if !tr.opaque.is_empty() { return ([], tr.opaque.clone()) }
+    let root_n = std.path.normalize(root)
+    let root_slash = "${root_n}/"
+    let deps: Vec<TcDep> = []
+    for t in tr.touches {
+        let inside = t.path == root_n || t.path.starts_with(root_slash)
+        let rel = if t.path == root_n { "." } else if inside { t.path[root_slash.len()..t.path.len()].clone() } else { t.path.clone() }
+        // The ignore list is for system and scratch paths outside the repository; a repository under /tmp is still traced.
+        if (!inside && tc_ignored(t.path, ignore)) || t.path.contains("/node_modules/") || t.path.ends_with("/node_modules") { continue }
+        if t.write {
+            if inside { return ([], "writes $rel inside the repository") }
+            continue
+        }
+        if rel.contains("\t") || rel.contains("\n") { return ([], "a path with a tab or newline") }
+        deps.push(TcDep { path: rel, state: if t.list { "l:" } else { "" } })
+    }
+    (deps, "")
+}
+
+// ---- the command ----
+
+pub fn tc_run(o: TcOpts) -> TcReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let dir = std.path.join(resolve_state_dir(o.root), "test")
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    let tk = trust_key()
+    let base = tc_key_base(o)
+    let can_trace = !o.no_cache && o.trace != "never" && px_run(PxJob { id: "strace", script: "strace -V >/dev/null 2>&1" }).ok
+    let rep = TcReport { files: o.files.len(), shadow: o.shadow }
+    let keys = [tc_key(base, f) for f in o.files]
+    let receipts: Vec<Option<TcReceipt>> = [if o.no_cache { .None } else { tc_decode(tk, k, read_text_or_empty(std.path.join(dir, "$k.r"))) } for k in keys]
+    let want: Vec<TcDep> = []
+    for r in receipts {
+        if r is .Some(x) { for d in x.deps { want.push(d.clone()) } }
+    }
+    let now = tc_states_now(o.root, want, o.workers, tk)
+    let frags: Vec<str> = ["" for _f in o.files]
+    let results: Vec<TcResult> = [TcResult { file: f.clone() } for f in o.files]
+    let hit: Vec<bool> = [false for _f in o.files]
+    for i in 0u64..o.files.len() {
+        let .Some(r) = receipts[i] else { results[i].why = "no receipt"; continue }
+        if !tc_holds(r, now) { results[i].why = "a dependency changed"; continue }
+        let xml = read_text_or_empty(std.path.join(dir, "${keys[i]}.xml"))
+        if sha256_hex(std.bytes.of_str(xml)) != r.xml_sha { results[i].why = "stored report does not match"; continue }
+        hit[i] = true
+        results[i].hit = true
+        frags[i] = xml
+        results[i].status = "cached"
+        results[i].tests = r.tests
+    }
+    tc_run_misses(o, dir, tk, keys, hit, can_trace, mut results, mut frags)
+    for r in results {
+        if r.hit { rep.cached = rep.cached + 1u64 }
+        if r.status != "cached" { rep.ran = rep.ran + 1u64 }
+        if r.traced { rep.traced = rep.traced + 1u64 }
+        if r.status == "fail" { rep.failed = rep.failed + 1u64 }
+        if r.recorded { rep.recorded = rep.recorded + 1u64 }
+        if r.unsound { rep.unsound = rep.unsound + 1u64 }
+    }
+    if !o.junit_out.is_empty() { tc_write_junit(o.junit_out, frags, results) }
+    rep.results = move results
+    rep.ms = ms_since(t0)
+    rep
+}
+
+priv fn tc_tmp_base() -> str needs { std.sys.Fs, std.sys.Env } {
+    let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let salt = std.enc.hex_str(os_random(8u64))
+    std.path.join(tmp, "clot-test-$salt")
+}
+
+// Runs every file that missed (in --shadow, every file), traced when it may become cached, and records receipts.
+priv fn tc_run_misses(o: TcOpts, dir: str, tk: [u8], keys: [str], hit: [bool], can_trace: bool, mut results: Vec<TcResult>, mut frags: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let tmp = tc_tmp_base()
+    let ignore = tc_default_ignore()
+    for p in o.ignore { ignore.push(std.path.normalize(p)) }
+    ignore.push(std.path.normalize(tmp))
+    if std.sys.Env.var_non_empty("TMPDIR") is .Some(t) { ignore.push(std.path.normalize(t)) }
+    let jobs: Vec<PxJob> = []
+    let idx: Vec<u64> = []
+    let traced: Vec<bool> = []
+    for i in 0u64..o.files.len() {
+        if hit[i] && !o.shadow { continue }
+        let slot = tc_slot(o.files[i], o.run)
+        let cool = tc_cool(dir, slot)
+        let tr = can_trace && !hit[i] && (o.trace == "always" || cool == 0u64)
+        if !hit[i] && can_trace && !tr { tc_set_cool(dir, slot, cool - 1u64) }
+        let jd = std.path.join(tmp, "$i")
+        let td = if tr { std.path.join(jd, "tr") } else { "" }
+        let _ = try { std.sys.Fs.make_dir_all(if tr { td } else { jd })?; true } catch { std.sys.IoError { .. } => false }
+        jobs.push(PxJob { id: o.files[i].clone(), cwd: o.root.clone(), script: tc_script(o, o.files[i], std.path.join(jd, "junit.xml"), td), timeout_ms: o.timeout_ms, log_path: std.path.join(jd, "log") })
+        idx.push(i)
+        traced.push(tr)
+    }
+    let started = std.sys.Clock.wall().ns - 2000000000
+    let ran = px_run_all(jobs, o.workers)
+    for j in 0u64..ran.len() {
+        let i = idx[j]
+        tc_settle(o, dir, tk, keys[i], std.path.join(tmp, "$i"), ran[j], traced[j], hit[i], started, ignore, mut results[i], mut frags[i])
+    }
+    let _ = try { std.sys.Fs.remove_tree(tmp)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// One finished run: its verdict, its report fragment and (for a traced pass) its receipt.
+priv fn tc_settle(o: TcOpts, dir: str, tk: [u8], k: str, jd: str, r: PxResult, traced: bool, was_hit: bool, start_ns: i64, ignore: [str], mut res: TcResult, mut frag: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let wants_junit = o.run.contains("{junit}")
+    let j = if wants_junit { tc_parse_junit(read_text_or_empty(std.path.join(jd, "junit.xml"))) } else { TcJunit { ok: true } }
+    let pass = r.ok && j.ok && j.failures == 0u64
+    res.ms = r.ms
+    res.traced = traced
+    res.tests = std.text.count(j.inner, "<testcase ")
+    res.unsound = was_hit && !pass
+    res.status = if pass { "pass" } else { "fail" }
+    frag = j.inner.clone()
+    if !pass {
+        res.why = if !r.ok { if r.timed_out { "timed out" } else { "exit ${r.code}" } } else if !j.ok { "no JUnit report at {junit}" } else { "${j.failures} failing" }
+        res.log = px_tail("${r.out}${r.err}", 40u64)
+        return
+    }
+    if !traced { return }
+    let slot = tc_slot(res.file, o.run)
+    let stamp = std.num.parse_u64(std.text.trim(read_text_or_empty(std.path.join(jd, "tr/start")))) ?? 0u64
+    let since = if stamp > 2000000000u64 { stamp.to_i64() - 2000000000 } else { start_ns }
+    let (deps, why) = tc_deps_of(o.root, tt_collect(std.path.join(jd, "tr"), o.root), ignore)
+    if wants_junit && res.tests == 0u64 && why.is_empty() { tc_cool_off(dir, slot, mut res, "no tests ran"); return }
+    if !why.is_empty() { tc_cool_off(dir, slot, mut res, why); return }
+    let now = tc_states_now(o.root, deps, o.workers, tk)
+    let fixed: Vec<TcDep> = []
+    let root_slash = "${std.path.normalize(o.root)}/"
+    for d in deps {
+        let list = d.state == "l:"
+        let state = now.lookup_str("${if list { "l" } else { "f" }}${d.path}") ?? "u"
+        if state == "u" || tc_changed_since(tc_abs(root_slash, d.path), since) { tc_cool_off(dir, slot, mut res, "${d.path} changed while the test ran"); return }
+        fixed.push(TcDep { path: d.path.clone(), state })
+    }
+    let xml_sha = sha256_hex(std.bytes.of_str(frag))
+    let ok = try {
+        std.sys.Fs.write_atomic(std.path.join(dir, "$k.xml"), std.bytes.of_str(frag))?
+        std.sys.Fs.write_atomic(std.path.join(dir, "$k.r"), std.bytes.of_str(tc_encode(tk, k, std.sys.Clock.wall().ns.to_u64() / 1000000000u64, res.tests, xml_sha, fixed)))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    res.recorded = ok
+    tc_set_cool(dir, slot, 0u64)
+}
+
+priv fn tc_cool_off(dir: str, slot: str, mut res: TcResult, why: str) needs { std.sys.Fs } {
+    res.why = why.clone()
+    tc_set_cool(dir, slot, TC_COOL_RUNS)
+}
+
+priv fn tc_changed_since(abs: str, start_ns: i64) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(abs)? } catch { std.sys.IoError { .. } => return false }
+    st.kind == .File && (st.modified.ns >= start_ns || st.changed.ns >= start_ns)
+}
+
+// One JUnit report for the whole run: every file's suites under a root whose counts match its cases.
+priv fn tc_write_junit(path: str, frags: [str], results: [TcResult]) needs { std.sys.Fs } {
+    let body = std.text.Builder.new()
+    let failures = 0u64
+    let ms = 0u64
+    for i in 0u64..frags.len() {
+        body.push_str(frags[i])
+        if results[i].status == "fail" { failures = failures + std.text.count(frags[i], "<failure") }
+        ms = ms + results[i].ms
+    }
+    let inner = body.finish()
+    let tests = std.text.count(inner, "<testcase ")
+    let skipped = std.text.count(inner, "<skipped")
+    let secs = std.text.fmt_f64_fixed(ms.to_f64() / 1000.0, 3u64)
+    let doc = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"clot test\" tests=\"$tests\" failures=\"$failures\" errors=\"0\" skipped=\"$skipped\" time=\"$secs\">${inner}</testsuites>\n"
+    let _ = try { std.sys.write_text(path, doc)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn format_tc_text(rep: TcReport) -> str {
+    let out = std.text.Builder.new()
+    for r in rep.results {
+        if r.status != "fail" { continue }
+        out.push_line("FAIL ${r.file} (${r.why})")
+        if !r.log.is_empty() { out.push_line(r.log) }
+    }
+    for r in rep.results {
+        if r.unsound { out.push_line("UNSOUND ${r.file}: cached as a pass, failed for real") }
+    }
+    let mode = if rep.shadow { " (shadow: every file ran)" } else { "" }
+    out.push_line("clot test: ${rep.files} files, ${rep.cached} cached, ${rep.ran} ran (${rep.traced} traced, ${rep.recorded} recorded), ${rep.failed} failed in ${rep.ms} ms$mode")
+    out.finish()
+}
+
+priv const TC_DEFAULT_RUN: str = "bun test {file} --reporter=junit --reporter-outfile={junit}"
+
+pub fn cmd_test(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let files: Vec<str> = []
+    for w in a.words { files.push(w.clone()) }
+    let from = a.get("files-from")
+    if !from.is_empty() {
+        for l in std.text.lines(read_text_or_empty(from)) {
+            let t = std.text.trim(l)
+            if !t.is_empty() { files.push(t) }
+        }
+    }
+    let trace = a.get("trace")
+    if files.len() == 0u64 || (!trace.is_empty() && trace != "auto" && trace != "always" && trace != "never") {
+        emit_cli_error(ext_format(a), "clot test needs test files", "Nothing to run.", "Usage: clot test [--run 'CMD {file} {junit}'] [--junit OUT] [--shadow] [--trace auto|always|never] FILE...")
+        return 2u8
+    }
+    let run = a.get("run")
+    let o = TcOpts {
+        root: root.clone(),
+        run: if run.is_empty() { TC_DEFAULT_RUN } else { run },
+        files,
+        junit_out: a.get("junit"),
+        workers: a.num("workers", 8u64),
+        timeout_ms: a.num("timeout-ms", 0u64),
+        shadow: a.has("shadow"),
+        trace: if trace.is_empty() { "auto" } else { trace },
+        no_cache: a.has("no-cache"),
+        key_files: a.all("key"),
+        key_cmds: a.all("key-cmd"),
+        key_envs: a.all("key-env"),
+        ignore: a.all("ignore"),
+    }
+    let rep = tc_run(o)
+    ext_emit(a, std.json.encode(rep), format_tc_text(rep))
+    if rep.failed > 0u64 { 1u8 } else { 0u8 }
+}

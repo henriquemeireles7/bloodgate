@@ -259,6 +259,27 @@ clot queue run .
 clot queue status . --json
 ```
 
+### Test files cached by what they actually read (`clot test`)
+
+`clot test` runs each test file on its own and, on Linux, under `strace`. The trace says which files the run read,
+which directories it listed and which paths it probed and found missing. A pass becomes a signed receipt with those paths
+and their states. Next time, if every one still holds, the file's JUnit result is replayed in about a millisecond.
+
+```sh
+clot test --files-from suite.txt --junit report.xml                  # bun test by default, 8 workers
+clot test tests/a.test.ts --run 'vitest run {file} --reporter=junit --outputFile={junit}'
+clot test --files-from suite.txt --shadow                             # run everything anyway; flags any hit that would have lied
+```
+
+What keeps a hit honest:
+- Only passes are cached. A run that writes inside the repository, or whose trace cannot be resolved, is never cached.
+- A dependency changed in the 2 seconds before its run started is not trusted (the racy-clean rule git uses).
+- `--key FILE`, `--key-cmd CMD` and `--key-env NAME` add inputs a trace cannot see, such as a toolchain version.
+- System paths (/usr, /etc, /proc, temp dirs) and `node_modules` are left out; `--ignore PATH` adds more, `--trace never` turns caching off.
+- A file that fails to cache is not traced again for its next 10 misses, so a test that can never be cached stops paying for the trace.
+
+A test runner that sends work to another machine hides those reads from the trace, so trace the local run.
+
 ## Parity Toolkit
 
 The jobs teams usually spread over `act`, pre-commit/lefthook, Turborepo/Nx, gitleaks, Semgrep, a lint runner and a merge queue, in the same binary and with the same zero-network rule. Each command takes `--json`, and the finding commands also take `--sarif`.

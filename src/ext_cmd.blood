@@ -10,11 +10,11 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" }
     if a == "queue" { return b == "approve" || b == "train" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" }
-    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release"
+    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test"
 }
 
 priv fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow"]
 }
 
 priv fn ext_sub_start(first: str) -> u64 {
@@ -269,7 +269,7 @@ priv fn cmd_verify_release(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio }
 }
 
 // Task and branch names are not paths, even when a directory has the same name.
-priv fn takes_plain_words(first: str) -> bool { first == "task" || first == "branch-check" || first == "stack" || is_workflow_cmd(first) }
+priv fn takes_plain_words(first: str) -> bool { first == "test" || first == "task" || first == "branch-check" || first == "stack" || is_workflow_cmd(first) }
 
 pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let first = args[0]
@@ -309,6 +309,7 @@ priv fn cmd_ext_tools(first: str, sub: str, a: ExtArgs, root: str, ext: ExtConfi
     if first == "lint" { return cmd_lint(a, root, ext) }
     if first == "dup" { return cmd_dup(a, root) }
     if first == "flaky" { return cmd_flaky(a, root) }
+    if first == "test" { return cmd_test(a, root) }
     if first == "stack" { return cmd_stack(a, sub, root) }
     emit_cli_error(ext_format(a), "unknown command '$first $sub'", "This command is not available.", "Run `clot --help`.")
     2u8

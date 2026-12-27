@@ -1,0 +1,116 @@
+namespace clot
+
+// `clot test`: the strace parser (paths, fds, cwds, writes, listings, opaque cases) and, where strace
+// exists, a full cycle: a pass is cached, a change to a file it read or a directory it listed reruns it,
+// and a run that writes inside the repository is never cached.
+
+test "a call line splits into name, arguments and result; signal and exit lines do not" {
+    let c = tt_split_call("openat(AT_FDCWD, \"/a/b\", O_RDONLY|O_CLOEXEC) = 3</a/b>") ?? ("", "", "")
+    assert c.0 == "openat" && c.1 == "AT_FDCWD, \"/a/b\", O_RDONLY|O_CLOEXEC" && c.2 == "3</a/b>"
+    assert tt_split_call("--- SIGCHLD {si_signo=SIGCHLD} ---") is .None
+    assert tt_split_call("+++ exited with 0 +++") is .None
+    let args = tt_args("8</x, y>, \"a,\\\"b\", {st_mode=S_IFREG, st_size=1}, 0")
+    assert args.len() == 4u64 && args[0] == "8</x, y>" && args[1] == "\"a,\\\"b\""
+}
+
+test "strings and fd paths decode, and anything uncertain is refused" {
+    assert (tt_unquote("\"/a\\x62\\143\\n\"") ?? "") == "/abc\n"
+    assert tt_unquote("\"/very/long\"...") is .None
+    assert tt_unquote("\"\\377\"") is .None
+    assert tt_fd_path("AT_FDCWD") == "." && tt_fd_path("7</home/u/app>") == "/home/u/app"
+    assert tt_fd_path("5<pipe:[123]>") == "" && tt_fd_path("5") == ""
+}
+
+test "a trace folds into paths with their listing and write marks" {
+    let acc: Map<str, TtTouch> = Map.new()
+    let text = std.text.join([
+        "openat(AT_FDCWD, \"src/a.ts\", O_RDONLY|O_CLOEXEC) = 3</r/src/a.ts>",
+        "openat(7</r/src>, \"b.ts\", O_RDONLY) = -1 ENOENT (No such file or directory)",
+        "newfstatat(AT_FDCWD, \"/r/c.json\", {st_mode=S_IFREG}, 0) = 0",
+        "getdents64(9</r/fixtures>, 0x1234 /* 3 entries */, 32768) = 80",
+        "openat(AT_FDCWD, \"/r/out.txt\", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 4</r/out.txt>",
+        "mkdir(\"/r/exists\", 0777) = -1 EEXIST (File exists)",
+        "renameat2(AT_FDCWD, \"/tmp/x\", AT_FDCWD, \"/r/y\", 0) = 0",
+        "chdir(\"/r/sub\") = 0",
+        "access(\"rel\", R_OK) = 0",
+    ], "\n")
+    assert tt_fold(text, ["/r"], mut acc) == ""
+    assert tt_t_get(acc, "/r/src/a.ts").path == "/r/src/a.ts" && !tt_t_get(acc, "/r/src/a.ts").write
+    assert tt_t_get(acc, "/r/src/b.ts").path == "/r/src/b.ts"
+    assert tt_t_get(acc, "/r/fixtures").list
+    assert tt_t_get(acc, "/r/out.txt").write && tt_t_get(acc, "/r/y").write && tt_t_get(acc, "/tmp/x").write
+    assert tt_t_get(acc, "/r/exists").path == "/r/exists" && !tt_t_get(acc, "/r/exists").write
+    assert tt_t_get(acc, "/r/sub/rel").path == "/r/sub/rel" && tt_t_get(acc, "/r/rel").path == ""
+}
+
+test "an fd that is not a path, a relative chdir or a split call makes the trace opaque" {
+    let acc: Map<str, TtTouch> = Map.new()
+    assert !tt_fold("openat(5<pipe:[1]>, \"x\", O_RDONLY) = 3", ["/r"], mut acc).is_empty()
+    assert !tt_fold("chdir(\"sub\") = 0", ["/r"], mut acc).is_empty()
+    assert !tt_fold("openat(AT_FDCWD, \"/a\", O_RDONLY <unfinished ...>", ["/r"], mut acc).is_empty()
+    assert !tt_fold("open(\"/very/long\"..., O_RDONLY) = 3", ["/r"], mut acc).is_empty()
+}
+
+test "a relative path in a process that never chdir'ed resolves against every cwd any process used" {
+    let acc: Map<str, TtTouch> = Map.new()
+    assert tt_chdir_targets("chdir(\"/r/pkg\") = 0\nchdir(\"/nope\") = -1 ENOENT (x)") == ["/r/pkg"]
+    assert tt_fold("stat(\"f.json\", {st_mode=S_IFREG}) = 0", ["/r", "/r/pkg"], mut acc) == ""
+    assert acc.contains_str("/r/f.json") && acc.contains_str("/r/pkg/f.json")
+}
+
+test "a receipt verifies only under its own key and unedited" {
+    let tk = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    let deps = [TcDep { path: "src/a.ts", state: "f:aa" }, TcDep { path: "/abs/b", state: "m" }]
+    let text = tc_encode(tk, "k1", 5u64, 3u64, "xx", deps)
+    let r = tc_decode(tk, "k1", text) ?? TcReceipt {}
+    assert r.tests == 3u64 && r.deps.len() == 2u64 && r.deps[1].state == "m"
+    assert tc_decode(tk, "k2", text) is .None
+    assert tc_decode(tk, "k1", std.text.replace(text, "f:aa", "f:ab")) is .None
+}
+
+test "a JUnit report yields its root's children and failure count" {
+    let j = tc_parse_junit("<?xml?>\n<testsuites name=\"bun test\" tests=\"2\" failures=\"1\" errors=\"1\"><testsuite><testcase name=\"a\" /></testsuite></testsuites>\n")
+    assert j.ok && j.failures == 2u64 && j.inner == "<testsuite><testcase name=\"a\" /></testsuite>"
+    assert !tc_parse_junit("not xml").ok
+}
+
+priv fn tc_t_report(root: str, junit: str) -> TcReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let run = "sh ./run.sh {file} {junit}"
+    tc_run(TcOpts { root: root.clone(), run, files: ["t/a.sh", "t/w.sh"], junit_out: junit.clone(), workers: 2u64, trace: "always" })
+}
+
+test "a traced pass is cached until a file it read or a directory it listed changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !px_run(PxJob { id: "strace", script: "strace -V >/dev/null 2>&1" }).ok { return }
+        let tmp = std.test.TempDir.with_prefix("clot-test-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let _ = px_git(root, ["init", "-q"])
+        std.sys.Fs.make_dir_all(std.path.join(root, "t"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "fx"))?
+        std.sys.write_text(std.path.join(root, "run.sh"), "sh \"$$1\" && printf '<testsuites tests=\"1\" failures=\"0\"><testsuite><testcase name=\"%s\" /></testsuite></testsuites>' \"$$1\" > \"$$2\"\n")?
+        std.sys.write_text(std.path.join(root, "t/a.sh"), "cat data.txt >/dev/null && ls fx >/dev/null\n")?
+        std.sys.write_text(std.path.join(root, "t/w.sh"), "echo x > written.txt\n")?
+        std.sys.write_text(std.path.join(root, "data.txt"), "one\n")?
+        // Files changed in the 2 s before a run are never cached (the racy-clean rule), so let them age.
+        let _ = px_run(PxJob { id: "age", script: "sleep 2.1" })
+        let junit = std.path.join(root, "out.xml")
+        let r1 = tc_t_report(root, junit)
+        assert r1.failed == 0u64 && r1.recorded == 1u64 && r1.cached == 0u64
+        assert r1.results[1].why.contains("writes written.txt")
+        let doc = read_text_or_empty(junit)
+        assert doc.contains("tests=\"2\"") && doc.contains("name=\"./t/a.sh\"") && doc.contains("name=\"./t/w.sh\"")
+        let r2 = tc_t_report(root, junit)
+        assert r2.cached == 1u64 && r2.results[0].status == "cached" && r2.results[1].status == "pass"
+        assert read_text_or_empty(junit).contains("tests=\"2\"")
+        std.sys.write_text(std.path.join(root, "data.txt"), "two\n")?
+        let _ = px_run(PxJob { id: "age", script: "sleep 2.1" })
+        let r3 = tc_t_report(root, junit)
+        assert r3.cached == 0u64 && r3.recorded == 1u64
+        assert tc_t_report(root, junit).cached == 1u64
+        std.sys.write_text(std.path.join(root, "fx/new.txt"), "n\n")?
+        assert tc_t_report(root, junit).cached == 0u64
+    }
+}
+
+priv fn tt_t_get(acc: Map<str, TtTouch>, p: str) -> TtTouch { acc.lookup_str(p) ?? TtTouch { path: "" } }

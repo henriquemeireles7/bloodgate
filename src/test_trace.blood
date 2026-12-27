@@ -1,0 +1,281 @@
+namespace clot
+
+// Reading strace output: which paths one test run touched, and how. `clot test` runs a test file under
+// `strace -f -ff -y` (one trace file per process, open fds printed as `N</path>`), then turns the traces
+// into the dependency list its receipt is checked against. Every path that cannot be pinned down for sure
+// (a truncated or non-UTF-8 string, an fd that is not a path, a cwd that cannot be known) makes the run
+// opaque, so it is never cached: a missed dependency would be a test that passes from cache but fails for real.
+
+// One path a run touched. `list`: a directory whose entries the run read, `write`: changed by the run.
+@derive(Eq, Show)
+pub struct TtTouch {
+    pub path: str
+    pub list: bool = false
+    pub write: bool = false
+}
+
+// What a set of trace files says. `opaque` is the first reason the run cannot be cached, or "".
+pub struct TtTrace {
+    pub touches: Vec<TtTouch> = []
+    pub opaque: str = ""
+}
+
+// How a call uses its arguments: kind, then the dirfd and path argument indexes (NONE = absent).
+// Kinds: 1 stat, 2 open (flags follow the path), 3 exec, 4 write, 5 chdir, 6 fchdir, 7 two-path write
+// (rename), 8 link (first path read, second written), 9 directory listing (getdents on an fd).
+priv struct TtSpec {
+    kind: u8 = 0u8
+    fd: u64 = 99u64
+    p: u64 = 99u64
+    fd2: u64 = 99u64
+    p2: u64 = 99u64
+}
+
+priv const NONE: u64 = 99u64
+
+priv fn tt_spec(name: str) -> TtSpec {
+    if name == "openat" || name == "openat2" { return TtSpec { kind: 2u8, fd: 0u64, p: 1u64 } }
+    if name == "open" { return TtSpec { kind: 2u8, p: 0u64 } }
+    if name == "creat" || name == "unlink" || name == "rmdir" || name == "mkdir" || name == "truncate" || name == "chmod" || name == "chown" || name == "lchown" || name == "utime" || name == "utimes" || name == "mknod" || name == "setxattr" || name == "lsetxattr" || name == "removexattr" || name == "lremovexattr" { return TtSpec { kind: 4u8, p: 0u64 } }
+    if name == "unlinkat" || name == "mkdirat" || name == "fchmodat" || name == "fchmodat2" || name == "fchownat" || name == "futimesat" || name == "utimensat" || name == "mknodat" { return TtSpec { kind: 4u8, fd: 0u64, p: 1u64 } }
+    if name == "rename" { return TtSpec { kind: 7u8, p: 0u64, p2: 1u64 } }
+    if name == "renameat" || name == "renameat2" { return TtSpec { kind: 7u8, fd: 0u64, p: 1u64, fd2: 2u64, p2: 3u64 } }
+    if name == "link" { return TtSpec { kind: 8u8, p: 0u64, p2: 1u64 } }
+    if name == "linkat" { return TtSpec { kind: 8u8, fd: 0u64, p: 1u64, fd2: 2u64, p2: 3u64 } }
+    if name == "symlink" { return TtSpec { kind: 4u8, p: 1u64 } }
+    if name == "symlinkat" { return TtSpec { kind: 4u8, fd: 1u64, p: 2u64 } }
+    if name == "stat" || name == "lstat" || name == "stat64" || name == "lstat64" || name == "access" || name == "readlink" || name == "getxattr" || name == "lgetxattr" || name == "listxattr" || name == "llistxattr" || name == "statfs" || name == "inotify_add_watch" { return TtSpec { kind: 1u8, p: if name == "inotify_add_watch" { 1u64 } else { 0u64 } } }
+    if name == "newfstatat" || name == "fstatat64" || name == "statx" || name == "faccessat" || name == "faccessat2" || name == "readlinkat" || name == "name_to_handle_at" { return TtSpec { kind: 1u8, fd: 0u64, p: 1u64 } }
+    if name == "execve" { return TtSpec { kind: 3u8, p: 0u64 } }
+    if name == "execveat" { return TtSpec { kind: 3u8, fd: 0u64, p: 1u64 } }
+    if name == "chdir" { return TtSpec { kind: 5u8, p: 0u64 } }
+    if name == "fchdir" { return TtSpec { kind: 6u8, fd: 0u64 } }
+    if name == "getdents64" || name == "getdents" { return TtSpec { kind: 9u8, fd: 0u64 } }
+    TtSpec {}
+}
+
+priv fn tt_is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 95u8 }
+
+// The call name, its argument text and its result text; .None for signal, exit and partial lines.
+pub fn tt_split_call(line: str) -> Option<(str, str, str)> {
+    let open = try { std.text.find(line, "(")? } catch { NotFound { .. } => return .None }
+    if open == 0u64 { return .None }
+    for i in 0u64..open {
+        if !tt_is_name_byte(std.text.byte(line, i)) { return .None }
+    }
+    let close = try { std.text.rfind(line, ") = ")? } catch { NotFound { .. } => return .None }
+    if close < open { return .None }
+    .Some((line[0u64..open].clone(), line[(open + 1u64)..close].clone(), line[(close + 4u64)..line.len()].clone()))
+}
+
+// Top-level arguments: commas inside strings, braces, brackets and `<fd paths>` do not split.
+pub fn tt_args(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth = 0u64
+    let in_str = false
+    let start = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if in_str {
+            if b == 92u8 { i = i + 1u64 } else if b == 34u8 { in_str = false }
+        } else if b == 34u8 {
+            in_str = true
+        } else if b == 123u8 || b == 91u8 || b == 60u8 {
+            depth = depth + 1u64
+        } else if (b == 125u8 || b == 93u8 || b == 62u8) && depth > 0u64 {
+            depth = depth - 1u64
+        } else if b == 44u8 && depth == 0u64 {
+            out.push(std.text.trim(s[start..i].clone()))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < s.len() { out.push(std.text.trim(s[start..s.len()].clone())) }
+    out
+}
+
+priv fn tt_octal(b: u8) -> bool { b >= 48u8 && b <= 55u8 }
+
+priv fn tt_hexval(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 97u8 && b <= 102u8 { return b - 87u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 55u8 }
+    0u8
+}
+
+priv fn tt_simple_escape(c: u8) -> u8 {
+    if c == 110u8 { return 10u8 }
+    if c == 116u8 { return 9u8 }
+    if c == 114u8 { return 13u8 }
+    if c == 118u8 { return 11u8 }
+    if c == 102u8 { return 12u8 }
+    c
+}
+
+// Decodes strace's C escapes in s[from..to]; .None on a malformed escape or non-UTF-8 result.
+priv fn tt_unescape(s: str, from: u64, to: u64) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        let c = std.text.byte(s, i)
+        if c != 92u8 { b.push_byte(c); i = i + 1u64; continue }
+        if i + 1u64 >= to { return .None }
+        let n = std.text.byte(s, i + 1u64)
+        if n == 120u8 {
+            if i + 3u64 >= to { return .None }
+            if !std.text.is_ascii_hexdigit(std.text.byte(s, i + 2u64)) || !std.text.is_ascii_hexdigit(std.text.byte(s, i + 3u64)) { return .None }
+            b.push_byte(tt_hexval(std.text.byte(s, i + 2u64)) * 16u8 + tt_hexval(std.text.byte(s, i + 3u64)))
+            i = i + 4u64
+        } else if tt_octal(n) {
+            let v = 0u64
+            let j = i + 1u64
+            while j < to && j < i + 4u64 && tt_octal(std.text.byte(s, j)) {
+                v = v * 8u64 + (std.text.byte(s, j) - 48u8).to_u64()
+                j = j + 1u64
+            }
+            if v > 255u64 { return .None }
+            b.push_byte(v.to_u8())
+            i = j
+        } else {
+            b.push_byte(tt_simple_escape(n))
+            i = i + 2u64
+        }
+    }
+    try { .Some(std.text.from_utf8_slice(b.view_of())?) } catch { std.Malformed { .. } => .None }
+}
+
+// A quoted string argument; .None if it is not one, was truncated (`"..."...`) or is not UTF-8.
+pub fn tt_unquote(tok: str) -> Option<str> {
+    if tok.len() < 2u64 || std.text.byte(tok, 0u64) != 34u8 || std.text.byte(tok, tok.len() - 1u64) != 34u8 { return .None }
+    tt_unescape(tok, 1u64, tok.len() - 1u64)
+}
+
+// The directory an fd argument names: "." for AT_FDCWD, the path of `N</path>`, "" for anything else.
+pub fn tt_fd_path(tok: str) -> str {
+    if tok == "AT_FDCWD" { return "." }
+    let lt = try { std.text.find(tok, "<")? } catch { NotFound { .. } => return "" }
+    if !tok.ends_with(">") || lt + 2u64 > tok.len() { return "" }
+    let p = tt_unescape(tok, lt + 1u64, tok.len() - 1u64) ?? ""
+    if p.starts_with("/") { p } else { "" }
+}
+
+// Absolute paths a (dirfd, path) pair can mean. Relative to the cwd: every candidate cwd. Empty with an fd:
+// the fd's own path. An unknown dirfd yields nothing and sets `bad`.
+priv fn tt_resolve(fd_tok: str, p: str, cwds: [str], mut bad: bool) -> Vec<str> {
+    if p.starts_with("/") { return [std.path.normalize(p)] }
+    let base = if fd_tok.is_empty() { "." } else { tt_fd_path(fd_tok) }
+    if base.is_empty() { bad = true; return [] }
+    if base != "." { return [std.path.normalize(if p.is_empty() { base } else { std.path.join(base, p) })] }
+    if p.is_empty() { return [] }
+    if cwds.len() == 0u64 { bad = true; return [] }
+    [std.path.normalize(std.path.join(c, p)) for c in cwds]
+}
+
+priv fn tt_open_writes(flags: str) -> bool {
+    flags.contains("O_WRONLY") || flags.contains("O_RDWR") || flags.contains("O_CREAT") || flags.contains("O_TRUNC") || flags.contains("O_APPEND")
+}
+
+priv fn tt_add(mut acc: Map<str, TtTouch>, path: str, list: bool, write: bool) {
+    let t = acc.lookup_str(path) ?? TtTouch { path: path.clone() }
+    t.list = t.list || list
+    t.write = t.write || write
+    acc.insert(path.clone(), t)
+}
+
+// The path argument at index `i` (with its dirfd at `fi`), resolved; marks `bad` when it cannot be.
+priv fn tt_paths_at(args: [str], fi: u64, i: u64, cwds: [str], mut bad: bool) -> Vec<str> {
+    if i >= args.len() { return [] }
+    if args[i] == "NULL" { return [] }
+    let .Some(p) = tt_unquote(args[i]) else { bad = true; return [] }
+    let fd_tok = if fi != NONE && fi < args.len() { args[fi].clone() } else { "" }
+    tt_resolve(fd_tok, p, cwds, mut bad)
+}
+
+// Folds one call into `acc`; returns the new cwd list (unchanged unless it was a successful chdir).
+priv fn tt_call(name: str, argtext: str, ret: str, cwds: [str], mut acc: Map<str, TtTouch>, mut bad: bool) -> Vec<str> {
+    let sp = tt_spec(name)
+    if sp.kind == 0u8 { return tt_vec(cwds) }
+    let args = tt_args(argtext)
+    let ok = !ret.starts_with("-1")
+    if sp.kind == 9u8 {
+        let d = if args.len() > 0u64 { tt_fd_path(args[0]) } else { "" }
+        if d.is_empty() || d == "." { bad = true; return tt_vec(cwds) }
+        tt_add(mut acc, std.path.normalize(d), true, false)
+        return tt_vec(cwds)
+    }
+    if sp.kind == 6u8 {
+        if !ok { return tt_vec(cwds) }
+        let d = if args.len() > 0u64 { tt_fd_path(args[0]) } else { "" }
+        if d.is_empty() || d == "." { bad = true; return tt_vec(cwds) }
+        return [d]
+    }
+    let ps = tt_paths_at(args, sp.fd, sp.p, cwds, mut bad)
+    if sp.kind == 5u8 {
+        // A relative chdir that worked: another process may inherit a cwd no candidate list names.
+        if ok && args.len() > 0u64 && !(tt_unquote(args[0]) ?? "/").starts_with("/") { bad = true; return tt_vec(cwds) }
+        for p in ps { tt_add(mut acc, p, false, false) }
+        return if ok && ps.len() > 0u64 { ps } else { tt_vec(cwds) }
+    }
+    let flags = if sp.kind == 2u8 && sp.p + 1u64 < args.len() { args[sp.p + 1u64].clone() } else { "" }
+    let first_writes = ok && (sp.kind == 4u8 || sp.kind == 7u8 || (sp.kind == 2u8 && tt_open_writes(flags)))
+    for p in ps { tt_add(mut acc, p, false, first_writes) }
+    if sp.p2 != NONE {
+        for p in tt_paths_at(args, sp.fd2, sp.p2, cwds, mut bad) { tt_add(mut acc, p, false, ok) }
+    }
+    tt_vec(cwds)
+}
+
+// Every successful absolute chdir in a trace: the cwds a process that never chdir'ed itself may have inherited.
+pub fn tt_chdir_targets(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.lines_views(text) {
+        if !line.starts_with("chdir(\"/") && !line.starts_with("fchdir(") { continue }
+        let .Some(call) = tt_split_call(line) else { continue }
+        if call.2.starts_with("-1") { continue }
+        let args = tt_args(call.1)
+        if args.len() == 0u64 { continue }
+        let d = if call.0 == "chdir" { tt_unquote(args[0]) ?? "" } else { tt_fd_path(args[0]) }
+        if d.starts_with("/") { out.push(std.path.normalize(d)) }
+    }
+    out
+}
+
+// Folds one process's trace into `acc`. `cwds` are the candidates for the cwd it started in.
+pub fn tt_fold(text: str, cwds: [str], mut acc: Map<str, TtTouch>) -> str {
+    let bad = false
+    let cur: Vec<str> = tt_vec(cwds)
+    for line in std.text.lines_views(text) {
+        if line.contains("<unfinished ...>") || line.contains(" resumed>") { return "a call was split across lines" }
+        let .Some(call) = tt_split_call(line) else { continue }
+        cur = tt_call(call.0, call.1, call.2, cur, mut acc, mut bad)
+        if bad { return "cannot resolve a path in: ${line}" }
+    }
+    ""
+}
+
+// Reads every `t.<pid>` file in `dir`. A process starts in `root` or any directory some process chdir'ed to.
+pub fn tt_collect(dir: str, root: str) -> TtTrace needs { std.sys.Fs } {
+    let names = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return TtTrace { opaque: "no trace was written" } }
+    let texts: Vec<str> = []
+    for e in names {
+        if e.name.starts_with("t.") { texts.push(read_text_or_empty(std.path.join(dir, e.name))) }
+    }
+    if texts.len() == 0u64 { return TtTrace { opaque: "no trace was written" } }
+    let cwds: Vec<str> = [std.path.normalize(root)]
+    for t in texts {
+        for d in tt_chdir_targets(t) {
+            if !cwds.contains(d) { cwds.push(d.clone()) }
+        }
+    }
+    let acc: Map<str, TtTouch> = Map.new()
+    for t in texts {
+        let why = tt_fold(t, cwds, mut acc)
+        if !why.is_empty() { return TtTrace { opaque: why } }
+    }
+    let touches = acc.values()
+    touches.sort_by { (a: TtTouch, b: TtTouch) -> std.Ordering => std.bytes.cmp(a.path, b.path) }
+    TtTrace { touches }
+}
+
+priv fn tt_vec(xs: [str]) -> Vec<str> { [x.clone() for x in xs] }
