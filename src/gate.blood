@@ -49,6 +49,9 @@ pub struct GateOptions {
     pub explain: bool = false
     // Set by run_gate: why no step can use a receipt this run (dirty tree, --no-receipts).
     pub off_why: str = ""
+    // Load-aware backoff (1m load average) and optional remote offload runner prefix.
+    pub max_load: f64 = 0.0
+    pub offload_cmd: str = ""
 }
 
 pub struct StepRun {
@@ -222,9 +225,10 @@ pub fn tail_lines(text: str, n: u64) -> str {
     std.text.join(out, "\n")
 }
 
-pub fn exec_step(root: str, step: StepConfig, env: Option<Vec<str>>) -> StepRun needs { std.sys.Process } {
+priv fn exec_step_with(root: str, step: StepConfig, env: Option<Vec<str>>, offload_cmd: str) -> StepRun needs { std.sys.Process } {
+    let full_cmd = if offload_cmd.is_empty() { step.cmd.clone() } else { "$offload_cmd ${sh_quote(step.cmd)}" }
     let cmd = px_command_env("sh", root, env)
-    cmd.args = ["-c", step.cmd.clone()]
+    cmd.args = ["-c", full_cmd]
     cmd.timeout_ns = step.timeout_s * 1000000000u64
     try {
         let res = std.sys.Process.run_status(cmd)?
@@ -235,16 +239,21 @@ pub fn exec_step(root: str, step: StepConfig, env: Option<Vec<str>>) -> StepRun 
     }
 }
 
-priv fn exec_parallel(root: str, steps: [StepConfig], jobs: u64) -> Vec<StepRun> needs { std.sys.Process, std.tasks.Tasks, std.sys.Env } {
+pub fn exec_step(root: str, step: StepConfig, env: Option<Vec<str>>) -> StepRun needs { std.sys.Process } {
+    exec_step_with(root, step, env, "")
+}
+
+priv fn exec_parallel(root: str, steps: [StepConfig], jobs: u64, max_load: f64, offload_cmd: str) -> Vec<StepRun> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.sys.Env } {
     let out: Vec<StepRun> = []
     let width = if jobs == 0u64 { 1u64 } else { jobs }
     let i: u64 = 0
     let env = px_child_env()
     while i < steps.len() {
+        wait_for_load_below(max_load)
         let end = if i + width > steps.len() { steps.len() } else { i + width }
         scope {
             let tasks: Vec<std.tasks.Task<StepRun, std.tasks.NoError>> = []
-            for j in i..end { tasks.push(fork { exec_step(root, steps[j], env) }) }
+            for j in i..end { tasks.push(fork { exec_step_with(root, steps[j], env, offload_cmd) }) }
             for t in move tasks { out.push(std.tasks.Task.join_ok(move t)) }
         }
         i = end
@@ -267,11 +276,14 @@ priv fn audit_failed(state_dir: str, step: StepConfig, key: str, now_s: u64) nee
 priv fn finish_step(root: str, state_dir: str, tk: [u8], pack: SecretPack, step: StepConfig, run: StepRun, key: str, now_s: u64, audited: bool) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let tests = parse_test_count(run.output)
     let floor_breached = run.ok && step.min_tests > 0u64 && tests < step.min_tests
+    let inv_err = if run.ok { verify_inventory_floor(root, step) } else { Option<str>.None }
     let outdig = if run.ok { outputs_digest(root, step.outputs) } else { "" }
     let missing_outputs = run.ok && outdig.is_empty()
-    let passed = run.ok && !floor_breached && !missing_outputs
+    let passed = run.ok && !floor_breached && !(inv_err is .Some(_)) && !missing_outputs
     let detail = if floor_breached {
         "test-count floor breached: ran $tests < floor ${step.min_tests}"
+    } else if inv_err is .Some(msg) {
+        msg.clone()
     } else if missing_outputs {
         "exited 0 but a declared output is missing"
     } else if passed {
@@ -365,7 +377,7 @@ priv fn run_ready(root: str, state_dir: str, tk: [u8], idx: InputIndex, ready: [
         keys.push(move key)
         whys.push(move why)
     }
-    let runs = exec_parallel(root, to_run, opts.jobs)
+    let runs = exec_parallel(root, to_run, opts.jobs, opts.max_load, opts.offload_cmd)
     if to_run.len() == 0u64 { return out }
     let head = git_rev(root, "HEAD")
     let pack = secrets_pack()

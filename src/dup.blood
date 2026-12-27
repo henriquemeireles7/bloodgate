@@ -34,6 +34,7 @@ pub struct DupOpts {
     pub min_tokens: u64 = 50
     pub min_lines: u64 = 5
     pub renamed: bool = false
+    pub skip_tests: bool = false
     pub threshold: f64 = -1.0  // percent; below 0 means any copy fails
 }
 
@@ -332,11 +333,18 @@ priv fn dup_load(root: str, files: [str], renamed: bool) -> Vec<DupFile> needs {
     out
 }
 
+pub fn dup_is_test_path(f: str) -> bool {
+    let lower = std.text.lower(f)
+    if lower.starts_with("tests/") || lower.starts_with("test/") || lower.contains("/tests/") || lower.contains("/test/") || lower.contains("/__tests__/") || lower.contains("/fixtures/") { return true }
+    let base = std.path.file_name(lower) ?? lower
+    base.contains(".test.") || base.contains(".spec.") || base.starts_with("test_")
+}
+
 // Tracked and untracked (not ignored) code files under the filters, sorted.
-priv fn dup_files(root: str, filters: [str]) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn dup_files(root: str, filters: [str], skip_tests: bool) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let files: Vec<str> = []
     for f in px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard"])) {
-        if dup_code_file(f) && dup_in_filters(f, filters) { files.push(f.clone()) }
+        if dup_code_file(f) && (!skip_tests || !dup_is_test_path(f)) && dup_in_filters(f, filters) { files.push(f.clone()) }
     }
     files.sort()
     files
@@ -344,7 +352,7 @@ priv fn dup_files(root: str, filters: [str]) -> Vec<str> needs { std.sys.Process
 
 pub fn run_dup(root: str, filters: [str], opts: DupOpts) -> DupReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
-    let files = dup_files(root, filters)
+    let files = dup_files(root, filters, opts.skip_tests)
     let all: Vec<Vec<u32>> = []
     let lines: Vec<Vec<u64>> = []
     let kept: Vec<str> = []
@@ -390,13 +398,90 @@ pub fn dup_findings(rep: DupReport) -> Vec<UFinding> {
     } for c in rep.clones]
 }
 
+priv fn dup_default_targets(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out: Vec<str> = []
+    for p in px_nonempty_lines(px_git_out(root, ["ls-files", "--", "*package.manifest.json"])) {
+        if p.ends_with("/package.manifest.json") {
+            let d = p[0u64..(p.len() - 22u64)].clone()
+            if !out.contains(d) { out.push(d) }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn dup_parse_targets(root: str, raw: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if raw.is_empty() { return dup_default_targets(root) }
+    let out: Vec<str> = []
+    for p in std.text.split(raw, ",") {
+        let t = std.text.trim(p)
+        let s = if t.ends_with("/") && t.len() > 1u64 { t[0u64..(t.len() - 1u64)].clone() } else { t }
+        if !s.is_empty() && !out.contains(s) { out.push(s) }
+    }
+    out
+}
+
+pub fn dup_counts_by_dir(clones: [DupClone], targets: [str]) -> Map<str, u64> {
+    let counts: Map<str, u64> = Map.new()
+    for t in targets { counts.insert(t.clone(), 0u64) }
+    for c in clones {
+        for t in targets {
+            let pre = "$t/"
+            if c.file.starts_with(pre) || c.other.starts_with(pre) {
+                counts.insert(t.clone(), (counts.lookup(t) ?? 0u64) + 1u64)
+            }
+        }
+    }
+    counts
+}
+
+priv fn format_dup_by_dir_json(counts: Map<str, u64>, targets: [str]) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{")
+    for i in 0u64..targets.len() {
+        if i > 0u64 { b.push_str(",") }
+        let t = targets[i]
+        let n = counts.lookup(t) ?? 0u64
+        b.push_str("${std.json.encode(t)}:$n")
+    }
+    b.push_str("}")
+    b.finish()
+}
+
 pub fn cmd_dup(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    if a.has("line-blocks") {
+        let min_l = a.num("min-lines", 8u64)
+        let min_c = a.num("min-chars", 200u64)
+        let blocks = run_dup_line_blocks(root, min_l, min_c)
+        if a.has("by-dir") || !a.get("targets").is_empty() {
+            let targets = dup_parse_targets(root, a.get("targets"))
+            targets.sort()
+            let counts = dl_counts_by_target(blocks, targets)
+            let js = format_dup_by_dir_json(counts, targets)
+            let tb = std.text.Builder.new()
+            for t in targets { tb.push_line("$t: ${counts.lookup(t) ?? 0u64}") }
+            ext_emit(a, js, tb.finish())
+            return 0u8
+        }
+        ext_emit(a, std.json.encode(blocks), "dup line-blocks: ${blocks.len()} block(s)\n")
+        return 0u8
+    }
     let th = a.get("threshold")
     let opts = DupOpts {
         min_tokens: a.num("min-tokens", 50u64), min_lines: a.num("min-lines", 5u64), renamed: a.has("renamed"),
+        skip_tests: a.has("skip-tests"),
         threshold: if th.is_empty() { -1.0 } else { a.num("threshold", 0u64).to_f64() }
     }
     let rep = run_dup(root, a.words, opts)
+    if a.has("by-dir") || !a.get("targets").is_empty() {
+        let targets = dup_parse_targets(root, a.get("targets"))
+        let counts = dup_counts_by_dir(rep.clones, targets)
+        let js = format_dup_by_dir_json(counts, targets)
+        let tb = std.text.Builder.new()
+        for t in targets { tb.push_line("$t: ${counts.lookup(t) ?? 0u64}") }
+        ext_emit(a, js, tb.finish())
+        return 0u8
+    }
     let fs = dup_findings(rep)
     let text = "${format_findings_text(fs)}dup: ${rep.clones.len()} copy(ies), ${rep.dup_tokens} of ${rep.tokens} tokens (${std.text.fmt_f64_fixed(rep.percent, 2u64)}%) in ${rep.files} files, ${rep.ms} ms\n"
     if ext_output_kind(a) == "sarif" { write_stdout("${sarif_encode(fs, [])}\n") } else { ext_emit(a, std.json.encode(rep), text) }

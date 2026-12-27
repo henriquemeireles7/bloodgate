@@ -1,0 +1,333 @@
+namespace clot
+
+// Data types and JSON config parsing for `clot arch` (native architecture map & boundary gate).
+// All repo-specific rules, prefixes, allowlists and pins come from JSON config / map files;
+// zero repo-specific names are hardcoded here.
+
+@derive(std.Json, Eq, Show)
+pub struct ArchNode {
+    pub id: str
+    pub root: str
+    pub imports: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchPin {
+    pub name: str
+    pub importer: str
+    pub manifest: str
+    pub version: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchEdge {
+    pub line: u64
+    pub spec: str
+    pub type_only: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchHit {
+    pub line: u64
+    pub rule: str
+}
+
+pub struct ArchJsReport {
+    pub imports: Vec<(u64, str)> = []
+    pub hits: Vec<ArchHit> = []
+    pub edges: Vec<ArchEdge> = []
+}
+
+pub struct ArchRuleText {
+    pub why: str = ""
+    pub fix: str = ""
+}
+
+pub struct ArchCfg {
+    pub root: str = ""
+    pub nodes: Vec<ArchNode> = []
+    pub stdlib: Set<str> = Set.new()
+    pub project_prefix: Map<str, str> = Map.new()
+    pub env_prefixes: Vec<str> = []
+    pub project_packages: Set<str> = Set.new()
+    pub project_packages_owner: str = ""
+    pub stack: Set<str> = Set.new()
+    pub pins: Vec<ArchPin> = []
+    pub swift: Set<str> = Set.new()
+    pub swift_default_project: str = ""
+    pub swift_file_project: str = ""
+    pub file_swift: Map<str, Set<str>> = Map.new()
+    pub operator_modules: Set<str> = Set.new()
+    pub operator_project: str = ""
+    pub relaxed_python_project: str = ""
+    pub internal_python_apps: Set<str> = Set.new()
+    pub legacy_bundles: Map<str, str> = Map.new()
+    pub synthetic_lines: Map<str, Map<str, Set<u64>>> = Map.new()
+    pub int_max_str_digits: u64 = 4300
+    pub shared_db_names: Vec<str> = []
+    pub pure_prefixes: Vec<str> = []
+    pub pure_exclude_prefixes: Vec<str> = []
+    pub sqlite_blocked_prefixes: Vec<str> = []
+    pub app_prefixes: Vec<str> = []
+    pub product_prefixes: Vec<str> = []
+    pub map_file: str = "packages/architecture/map.json"
+}
+
+pub struct ArchEntry {
+    pub path: str
+    pub has_body: bool = false
+    pub body: str = ""
+}
+
+pub struct ArchBracketTok {
+    pub is_punct: bool
+    pub ch: u8
+    pub off: u64
+}
+
+pub fn arch_check_brackets(toks: [ArchBracketTok], lines: [u64]) -> Option<u64> {
+    let stack: Vec<(u8, u64)> = []
+    for t in toks {
+        if !t.is_punct { continue }
+        if t.ch == 40u8 { stack.push((41u8, t.off)) }
+        else if t.ch == 91u8 { stack.push((93u8, t.off)) }
+        else if t.ch == 123u8 { stack.push((125u8, t.off)) }
+        else if t.ch == 41u8 || t.ch == 93u8 || t.ch == 125u8 {
+            if stack.len() == 0u64 { return .Some(arch_line_of_starts(lines, t.off)) }
+            let (exp, _) = stack.pop() ?? (0u8, 0u64)
+            if exp != t.ch { return .Some(arch_line_of_starts(lines, t.off)) }
+        }
+    }
+    if stack.len() > 0u64 {
+        let (_, off) = stack[stack.len() - 1u64]
+        return .Some(arch_line_of_starts(lines, off))
+    }
+    .None
+}
+
+pub fn arch_build_jump(toks: [ArchBracketTok]) -> Vec<u64> {
+    let jump: Vec<u64> = [i + 1u64 for i in 0u64..toks.len()]
+    let stack: Vec<u64> = []
+    for i in 0u64..toks.len() {
+        let t = toks[i]
+        if t.is_punct && (t.ch == 40u8 || t.ch == 91u8 || t.ch == 123u8) { stack.push(i) }
+        else if t.is_punct && (t.ch == 41u8 || t.ch == 93u8 || t.ch == 125u8) && stack.len() > 0u64 {
+            let o = stack.pop() ?? 0u64
+            jump[o] = i + 1u64
+        }
+    }
+    jump
+}
+
+pub fn arch_line_of_starts(starts: [u64], off: u64) -> u64 {
+    let lo = 0u64
+    let hi = starts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if starts[mid] <= off { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { 1u64 } else { lo }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchFinding {
+    pub kind: str
+    pub entry: i64 = -1
+    pub rule: str
+    pub state: str = "new"
+    pub key: str = ""
+    pub path: str
+    pub line: u64
+    pub violation: str
+    pub why: str = ""
+    pub fix: str = ""
+    pub command: str = ""
+}
+
+priv fn arch_json_cur(c: std.json.Cursor, depth: u64) -> yml.Node fails { std.json.Bad } {
+    if depth > 64u64 { return yml.Node.Null }
+    let k = c.kind()?
+    if k is .Null { return yml.Node.Null }
+    if k is .Str { return yml.Node.Str(c.as_str()?) }
+    if k is .Bool { return yml.Node.Str(if c.as_bool()? { "true" } else { "false" }) }
+    if k is .Number { return yml.Node.Str(std.text.from_utf8_lossy(c.raw()?)) }
+    if k is .Array {
+        let cur = c
+        let items: Vec<yml.Node> = []
+        loop {
+            match cur.next_elem()? {
+                .Some(el) => items.push(arch_json_cur(el, depth + 1u64)?)
+                .None => break
+            }
+        }
+        return yml.Node.Seq(items)
+    }
+    if k is .Object {
+        let cur = c
+        let ents: Vec<yml.Entry> = []
+        loop {
+            match cur.next_field()? {
+                .Some(f) => ents.push(yml.Entry { key: f.key_str()?, val: arch_json_cur(f.value, depth + 1u64)? })
+                .None => break
+            }
+        }
+        return yml.Node.Map(ents)
+    }
+    yml.Node.Null
+}
+
+pub fn arch_parse_json(raw: str) -> yml.Node {
+    let b: [u8] = raw
+    try {
+        let c = std.json.Cursor.new(b)
+        arch_json_cur(c, 0u64)?
+    } catch {
+        std.json.Bad { .. } => yml.Node.Null
+    }
+}
+
+priv fn node_str_set(n: yml.Node) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for s in n.str_list() { let _ = out.insert(s.clone()) }
+    out
+}
+
+priv fn node_str_map(n: yml.Node) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for e in n.entries() { out.insert(e.key.clone(), e.val.str_val()) }
+    out
+}
+
+priv fn node_u64(n: yml.Node, fallback: u64) -> u64 {
+    let raw = n.str_val()
+    if raw.is_empty() { return fallback }
+    try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
+}
+
+priv fn parse_arch_nodes(n: yml.Node) -> Vec<ArchNode> {
+    let out: Vec<ArchNode> = []
+    for it in n.items() {
+        out.push(ArchNode { id: it.get("id").str_val(), root: it.get("root").str_val(), imports: it.get("imports").str_list() })
+    }
+    out
+}
+
+priv fn parse_arch_pins(n: yml.Node) -> Vec<ArchPin> {
+    let out: Vec<ArchPin> = []
+    for it in n.items() {
+        out.push(ArchPin {
+            name: it.get("name").str_val(), importer: it.get("importer").str_val(),
+            manifest: it.get("manifest").str_val(), version: it.get("version").str_val()
+        })
+    }
+    out
+}
+
+priv fn parse_file_swift(n: yml.Node) -> Map<str, Set<str>> {
+    let out: Map<str, Set<str>> = Map.new()
+    for e in n.entries() { out.insert(e.key.clone(), node_str_set(e.val)) }
+    out
+}
+
+priv fn parse_synthetic_lines(n: yml.Node) -> Map<str, Map<str, Set<u64>>> {
+    let out: Map<str, Map<str, Set<u64>>> = Map.new()
+    for e in n.entries() {
+        let by_hash: Map<str, Set<u64>> = Map.new()
+        for h in e.val.entries() {
+            let lines: Set<u64> = Set.new()
+            for ln in h.val.items() {
+                let v = node_u64(ln, 0u64)
+                if v > 0u64 { let _ = lines.insert(v) }
+            }
+            by_hash.insert(h.key.clone(), lines)
+        }
+        out.insert(e.key.clone(), by_hash)
+    }
+    out
+}
+
+priv fn default_or_list(n: yml.Node, fallback: [str]) -> Vec<str> {
+    let xs = n.str_list()
+    if xs.len() > 0u64 { xs } else { [s.clone() for s in fallback] }
+}
+
+pub fn parse_arch_cfg(c: yml.Node, root: str) -> ArchCfg {
+    let pp = node_str_map(c.get("project_prefix"))
+    let env_prefixes: Vec<str> = []
+    for e in c.get("project_prefix").entries() {
+        let v = e.val.str_val()
+        if !v.is_empty() && !env_prefixes.contains(v) { env_prefixes.push(v.clone()) }
+    }
+    for v in c.get("env_prefixes").str_list() {
+        if !v.is_empty() && !env_prefixes.contains(v) { env_prefixes.push(v.clone()) }
+    }
+    let fs_node = c.get("file_swift")
+    let pkg_node = c.get("project_packages")
+    ArchCfg {
+        root: root.clone()
+        nodes: parse_arch_nodes(c.get("nodes"))
+        stdlib: node_str_set(c.get("stdlib"))
+        project_prefix: pp
+        env_prefixes
+        project_packages: node_str_set(pkg_node)
+        project_packages_owner: c.get("project_packages_owner").str_val()
+        stack: node_str_set(c.get("stack"))
+        pins: parse_arch_pins(c.get("pins"))
+        swift: node_str_set(c.get("swift"))
+        swift_default_project: c.get("swift_default_project").str_val()
+        swift_file_project: c.get("swift_file_project").str_val()
+        file_swift: parse_file_swift(fs_node)
+        operator_modules: node_str_set(c.get("operator_modules"))
+        operator_project: c.get("operator_project").str_val()
+        relaxed_python_project: c.get("relaxed_python_project").str_val()
+        internal_python_apps: node_str_set(c.get("internal_python_apps"))
+        legacy_bundles: node_str_map(c.get("legacy_bundles"))
+        synthetic_lines: parse_synthetic_lines(c.get("synthetic_lines"))
+        int_max_str_digits: node_u64(c.get("int_max_str_digits"), 4300u64)
+        shared_db_names: c.get("shared_db_names").str_list()
+        pure_prefixes: default_or_list(c.get("pure_prefixes"), ["packages/"])
+        pure_exclude_prefixes: c.get("pure_exclude_prefixes").str_list()
+        sqlite_blocked_prefixes: default_or_list(c.get("sqlite_blocked_prefixes"), ["apps/internal/", "tools/", "packages/"])
+        app_prefixes: default_or_list(c.get("app_prefixes"), ["apps/", "packages/"])
+        product_prefixes: default_or_list(c.get("product_prefixes"), ["apps/products/"])
+        map_file: c.get("map_file").str_or("packages/architecture/map.json")
+    }
+}
+
+pub fn parse_arch_entries(n: yml.Node) -> Vec<ArchEntry> {
+    let out: Vec<ArchEntry> = []
+    for item in n.items() {
+        let pair = item.items()
+        if pair.len() < 1u64 { continue }
+        let p = pair[0].str_val()
+        if pair.len() >= 2u64 && !(pair[1] is .Null) {
+            out.push(ArchEntry { path: p, has_body: true, body: pair[1].str_val() })
+        } else {
+            out.push(ArchEntry { path: p, has_body: false, body: "" })
+        }
+    }
+    out
+}
+
+pub fn parse_arch_rules_text(n: yml.Node) -> Map<str, ArchRuleText> {
+    let out: Map<str, ArchRuleText> = Map.new()
+    for e in n.entries() {
+        out.insert(e.key.clone(), ArchRuleText { why: e.val.get("why").str_val(), fix: e.val.get("fix").str_val() })
+    }
+    out
+}
+
+pub fn arch_has_prefix(path: str, prefixes: [str]) -> bool {
+    for p in prefixes {
+        if path.starts_with(p) { return true }
+    }
+    false
+}
+
+pub fn arch_is_js(path: str) -> bool {
+    let exts: Vec<str> = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
+    for e in exts {
+        if path.ends_with(e) { return true }
+    }
+    false
+}

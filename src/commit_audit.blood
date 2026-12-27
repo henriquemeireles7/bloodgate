@@ -123,7 +123,41 @@ priv fn task_source(root: str) -> (str, str) needs { std.sys.Fs, std.sys.Process
     if !held.is_empty() || cmd.is_empty() { return (key, held) }
     let r = px_run(PxJob { id: "task-cmd", cwd: root.clone(), script: cmd, timeout_ms: 5000u64 })
     let lines = if r.ok { px_nonempty_lines(r.out) } else { [] }
-    (key, if lines.len() > 0u64 { std.text.trim(lines[0]) } else { "" })
+    (key, if lines.len() > 0u64 { std.text.join(lines, "\n") } else { "" })
+}
+
+priv fn split_trailer_line(raw: str) -> Option<(str, str)> {
+    let t = std.text.trim(raw)
+    let p = try { std.text.split_once(t, ":")? } catch { std.NotFound { .. } => { return .None } }
+    let k = std.text.trim(p.before)
+    let v = std.text.trim(p.after)
+    if k.is_empty() || v.is_empty() || k.contains(" ") { return .None }
+    .Some((k, v))
+}
+
+priv fn apply_task_trailers(msg: str, key: str, raw: str) -> (str, Vec<str>) {
+    let next = msg.clone()
+    let added: Vec<str> = []
+    let lines = px_nonempty_lines(raw)
+    for ln in lines {
+        match split_trailer_line(ln) {
+            .Some((k, v)) => {
+                if !has_trailer(next, k) {
+                    let updated = add_trailer(next, "$k: $v")
+                    if updated != next { next = updated; added.push("$k: $v") }
+                }
+            }
+            .None => {
+                let v = std.text.trim(ln)
+                if !v.is_empty() && !has_trailer(next, key) {
+                    let updated = add_trailer(next, "$key: $v")
+                    if updated != next { next = updated; added.push("$key: $v") }
+                }
+                break
+            }
+        }
+    }
+    (next, added)
 }
 
 // Returns what it did, for tests and `--json`; a failure never blocks the commit.
@@ -132,10 +166,9 @@ pub fn prepare_commit_msg(root: str, file: str, source: str) -> str needs { std.
     if (env_var("SKIP_PREPARE") ?? "") == "1" { return "skipped: CLOT_SKIP_PREPARE=1" }
     let msg = read_text_or_empty(file)
     let (key, task) = task_source(root)
-    if has_trailer(msg, key) { return "kept: the message has a $key: trailer" }
     if task.is_empty() { return "no task: set CLOT_TASK or git config clot.taskCmd" }
-    let next = add_trailer(msg, "$key: $task")
-    if next == msg { return "kept: the message is empty" }
+    let (next, added) = apply_task_trailers(msg, key, task)
+    if added.len() == 0u64 { return if has_trailer(msg, key) { "kept: the message has a $key: trailer" } else { "kept: the message is empty" } }
     // In place, like git's own editors: an atomic rename with two fsyncs buys nothing for a message file.
     let ok = try {
         let fd = std.sys.Fs.open(file, .Truncate)?
@@ -143,7 +176,7 @@ pub fn prepare_commit_msg(root: str, file: str, source: str) -> str needs { std.
         std.sys.Fs.write_all(fd, next)?
         true
     } catch { std.sys.IoError { .. } => false }
-    if ok { "added $key: $task" } else { "could not write $file" }
+    if ok { "added ${std.text.join(added, ", ")}" } else { "could not write $file" }
 }
 
 pub fn cmd_prepare_commit_msg(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
@@ -166,6 +199,16 @@ pub struct ChangeEntry {
     pub scope: str = ""
     pub subject: str
     pub breaking: bool = false
+    pub group: str = ""
+}
+
+priv fn trailer_value(msg: str, key: str) -> str {
+    let want = "$key:"
+    for l in std.text.lines(msg) {
+        let t = std.text.trim(l)
+        if t.starts_with(want) { return std.text.trim(glob.drop_bytes(t, want.len())) }
+    }
+    ""
 }
 
 pub fn change_entry(sha: str, msg: str) -> ChangeEntry {
@@ -174,6 +217,41 @@ pub fn change_entry(sha: str, msg: str) -> ChangeEntry {
     if !h.ok || !is_valid_conventional_subject(header) { return ChangeEntry { sha: sha.clone(), subject: header } }
     let head = try { std.text.split_once(header, ": ")?.before } catch { std.NotFound { .. } => "" }
     ChangeEntry { sha: sha.clone(), kind: h.kind, scope: h.scope, subject: h.subject, breaking: head.ends_with("!") || msg.contains("BREAKING CHANGE:") }
+}
+
+pub fn changelog_entries_grouped(root: str, range: str, group_by: str) -> Vec<ChangeEntry> needs { std.sys.Process, std.sys.Env } {
+    let out: Vec<ChangeEntry> = []
+    for rec in commit_records(root, range) {
+        let e = change_entry(rec.before, rec.after)
+        if !group_by.is_empty() {
+            let v = trailer_value(rec.after, group_by)
+            e.group = if v.is_empty() { "other" } else { v }
+        }
+        out.push(e)
+    }
+    out
+}
+
+pub fn format_changelog_grouped(entries: [ChangeEntry]) -> str {
+    let groups: Vec<str> = []
+    for e in entries {
+        if !groups.contains(e.group) { groups.push(e.group.clone()) }
+    }
+    groups.sort()
+    let b = std.text.Builder.new()
+    for g in groups {
+        b.push_line("## $g")
+        b.push_line("")
+        for i in 0u64..entries.len() {
+            let e = entries[entries.len() - 1u64 - i].clone()
+            if e.group != g { continue }
+            let scope = if e.scope.is_empty() { "" } else { "**${e.scope}:** " }
+            b.push_line("- $scope${e.subject} (${e.sha})")
+        }
+        b.push_line("")
+    }
+    let text = b.finish()
+    if text.is_empty() { "No changes.\n" } else { text }
 }
 
 priv fn short_subject_full(msg: str) -> str {
@@ -223,7 +301,14 @@ pub fn format_changelog(entries: [ChangeEntry]) -> str {
 
 pub fn cmd_changelog(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let range = a.word(0u64, "")
-    let entries = changelog_entries(root, if range.is_empty() { default_changelog_range(root) } else { range })
+    let group_by = a.get("group-by")
+    let r = if range.is_empty() { default_changelog_range(root) } else { range }
+    if !group_by.is_empty() {
+        let entries = changelog_entries_grouped(root, r, group_by)
+        ext_emit(a, std.json.encode(entries), format_changelog_grouped(entries))
+        return 0u8
+    }
+    let entries = changelog_entries(root, r)
     ext_emit(a, std.json.encode(entries), format_changelog(entries))
     0u8
 }

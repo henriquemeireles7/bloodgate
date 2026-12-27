@@ -1,0 +1,356 @@
+namespace clot
+
+// CLI entrypoints for `clot arch`:
+// - `clot arch boundary --stdin`: parallel boundary scan JSON RPC (replaces Rust factory-gate)
+// - `clot arch --files [--root R] [--stdin] [--all] [--gate-only] [--text] [--snapshot FILE] [paths...]`: write-time check
+// - `clot arch [DIR] [--map FILE] [--json]`: full-repo architecture map audit
+
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut out)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn format_hits_json(all_hits: [Vec<ArchHit>], defers: [u64]) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"hits\":[")
+    for i in 0u64..all_hits.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("[")
+        for j in 0u64..all_hits[i].len() {
+            if j > 0u64 { b.push_str(",") }
+            let h = all_hits[i][j]
+            b.push_str("[${h.line},${std.json.encode(h.rule)}]")
+        }
+        b.push_str("]")
+    }
+    b.push_str("],\"defer\":[")
+    for i in 0u64..defers.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("[${defers[i]},\"json\"]")
+    }
+    b.push_str("]}")
+    b.finish()
+}
+
+priv struct BoundaryWorkOut {
+    idx: u64
+    hits: Vec<ArchHit> = []
+    defer_json: bool = false
+}
+
+priv fn boundary_worker(cfg: ArchCfg, entries: [ArchEntry], reads: [str], next_idx: std.sync.Atomic<u64>) -> Vec<BoundaryWorkOut> needs { std.sys.Fs } {
+    let out: Vec<BoundaryWorkOut> = []
+    let n_ent = entries.len()
+    let total = n_ent + reads.len()
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= total { break }
+        if i < n_ent {
+            let e = entries[i]
+            let (hs, df, _) = arch_lint_one(cfg, e.path, e.has_body, e.body)
+            out.push(BoundaryWorkOut { idx: i, hits: hs, defer_json: df })
+        } else {
+            let p = reads[i - n_ent]
+            let body_opt = arch_read_repo_file(cfg.root, p)
+            let (hs, df, _) = match body_opt {
+                .Some(b) => arch_lint_one(cfg, p, true, b)
+                .None => arch_lint_one(cfg, p, false, "")
+            }
+            out.push(BoundaryWorkOut { idx: i, hits: hs, defer_json: df })
+        }
+    }
+    out
+}
+
+priv fn cmd_arch_boundary(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let raw = read_stdin_all()
+    if raw.is_empty() {
+        emit_cli_error(ext_format(a), "empty_request", "clot arch boundary expects JSON on stdin.", "Pipe {\"root\",\"config\",\"entries\",\"read\"} to stdin.")
+        return 2u8
+    }
+    let doc = arch_parse_json(raw)
+    let root = doc.get("root").str_val()
+    let cfg = parse_arch_cfg(doc.get("config"), root)
+    let entries = parse_arch_entries(doc.get("entries"))
+    let reads = doc.get("read").str_list()
+    arch_verify_pins(mut cfg, entries)
+    let total = entries.len() + reads.len()
+    let next_idx = std.sync.Atomic.new(0u64)
+    let w = std.tasks.Tasks.width()
+    let w2 = if total < 16u64 { 1u64 } else if w > total / 8u64 + 1u64 { total / 8u64 + 1u64 } else { w }
+    let got: Vec<BoundaryWorkOut> = if w2 <= 1u64 {
+        boundary_worker(cfg, entries, reads, next_idx)
+    } else {
+        let acc: Vec<BoundaryWorkOut> = []
+        scope {
+            let tasks: Vec<std.tasks.Task<Vec<BoundaryWorkOut>, std.tasks.NoError>> = []
+            for _wi in 0u64..w2 { tasks.push(fork { boundary_worker(cfg, entries, reads, next_idx) }) }
+            for t in move tasks {
+                for r in move std.tasks.Task.join_ok(move t) { acc.push(move r) }
+            }
+        }
+        acc
+    }
+    let all_hits: Vec<Vec<ArchHit>> = [[] for _ in 0u64..total]
+    let defer_flags: Vec<bool> = [false for _ in 0u64..total]
+    for r in move got {
+        let idx = r.idx
+        all_hits[idx] = move r.hits
+        defer_flags[idx] = r.defer_json
+    }
+    let defers: Vec<u64> = []
+    for i in 0u64..total { if defer_flags[i] { defers.push(i) } }
+    write_stdout("${format_hits_json(all_hits, defers)}\n")
+    0u8
+}
+
+priv fn format_finding_json(f: ArchFinding) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"kind\":${std.json.encode(f.kind)}")
+    if f.entry >= 0i64 { b.push_str(",\"entry\":${f.entry}") }
+    b.push_str(",\"rule\":${std.json.encode(f.rule)},\"state\":${std.json.encode(f.state)}")
+    if !f.key.is_empty() { b.push_str(",\"key\":${std.json.encode(f.key)}") }
+    b.push_str(",\"path\":${std.json.encode(f.path)},\"line\":${f.line},\"violation\":${std.json.encode(f.violation)},\"why\":${std.json.encode(f.why)},\"fix\":${std.json.encode(f.fix)}")
+    if !f.command.is_empty() { b.push_str(",\"command\":${std.json.encode(f.command)}") }
+    b.push_str("}")
+    b.finish()
+}
+
+priv fn emit_arch_files_out(text_mode: bool, code: u8, checked: [str], defers: [(u64, str)], map_err: str, findings: [ArchFinding], ms: f64) needs { std.sys.Stdio } {
+    let new_cnt = 0u64
+    for f in findings { if f.state == "new" { new_cnt = new_cnt + 1u64 } }
+    if text_mode {
+        let b = std.text.Builder.new()
+        for f in findings {
+            if f.state != "new" { continue }
+            b.push_line("${f.path}:${f.line} ${f.rule}")
+            b.push_line("  violation: ${f.violation}")
+            b.push_line("  why: ${f.why}")
+            b.push_line("  fix: ${f.fix}")
+            if !f.command.is_empty() { b.push_line("  command: ${f.command}") }
+        }
+        let known = findings.len() - new_cnt
+        if known > 0u64 { b.push_line("($known known finding(s) in the ratchet baseline or watch list, not new)") }
+        write_stdout(b.finish())
+        return
+    }
+    let b = std.text.Builder.new()
+    b.push_str("{\"ok\":${if code == 0u8 { "true" } else { "false" }},\"new\":$new_cnt,\"checked\":${std.json.encode(checked.to_vec())},\"skipped\":[],\"defer\":[")
+    for i in 0u64..defers.len() {
+        if i > 0u64 { b.push_str(",") }
+        let (idx, p) = defers[i]
+        b.push_str("[$idx,${std.json.encode(p)}]")
+    }
+    b.push_str("],\"map_error\":${if map_err.is_empty() { "null" } else { std.json.encode(map_err) }},\"findings\":[")
+    for i in 0u64..findings.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str(format_finding_json(findings[i]))
+    }
+    b.push_str("],\"ms\":${std.text.fmt_f64_fixed(ms, 2u64)}}\n")
+    write_stdout(b.finish())
+}
+
+priv fn default_arch_snap_path(root: str) -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    let cache = if !xdg.is_empty() { xdg } else { "${std.sys.Env.var("HOME") ?? "/tmp"}/.cache" }
+    let slug = std.text.replace(root, "/", "%")
+    "$cache/clot/arch-snap/$slug.json"
+}
+
+priv fn arch_snap_is_fresh(root: str, snap: yml.Node) -> bool needs { std.sys.Fs } {
+    let want = snap.get("key").str_val()
+    let watch = snap.get("watch_files").str_list()
+    if want.is_empty() || watch.len() == 0u64 { return true }
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    for rel in watch {
+        let full = std.path.join(root, rel)
+        let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => { return false } }
+        buf.push_bytes(std.bytes.of_str(rel))
+        buf.push_byte(0u8)
+        buf.push_bytes(bytes.view_of())
+        buf.push_byte(0u8)
+    }
+    sha256_hex(buf.view_of()) == want
+}
+
+priv fn cmd_arch_files(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let snap_path = if !a.get("snapshot").is_empty() { a.get("snapshot") } else { default_arch_snap_path(root) }
+    let snap_raw = read_text_or_empty(snap_path)
+    if snap_raw.is_empty() {
+        write_stdout("{\"ok\":false,\"stale\":\"no snapshot for this checkout\"}\n")
+        return 4u8
+    }
+    let snap = arch_parse_json(snap_raw)
+    if !arch_snap_is_fresh(root, snap) {
+        write_stdout("{\"ok\":false,\"stale\":\"snapshot inputs changed\"}\n")
+        return 4u8
+    }
+    let cfg = parse_arch_cfg(snap.get("config"), root)
+    let rules_text = parse_arch_rules_text(snap.get("rules"))
+    let entries: Vec<ArchEntry> = if a.has("stdin") {
+        parse_arch_entries(arch_parse_json(read_stdin_all()))
+    } else {
+        let out: Vec<ArchEntry> = []
+        let start = if a.word(0u64, "") == "files" { 1u64 } else { 0u64 }
+        for idx in start..a.words.len() {
+            let w = a.words[idx]
+            let rel = if w.starts_with("$root/") { glob.drop_bytes(w, root.len() + 1u64) } else { w.clone() }
+            if std.sys.Fs.exists(std.path.join(root, rel)) ?? false { out.push(ArchEntry { path: rel, has_body: false }) }
+        }
+        out
+    }
+    arch_verify_pins(mut cfg, entries)
+    let findings: Vec<ArchFinding> = []
+    let defers: Vec<(u64, str)> = []
+    let known: Map<str, Vec<ArchEdge>> = Map.new()
+    let bodies: Map<str, str> = Map.new()
+    let map_targets: Vec<str> = []
+    let checked: Vec<str> = []
+    let gate_only = a.has("gate-only")
+    for idx in 0u64..entries.len() {
+        let e = entries[idx]
+        checked.push(e.path.clone())
+        if e.path.ends_with(".png") { defers.push((idx, e.path.clone())); continue }
+        let (has_b, body) = if e.has_body { (true, e.body.clone()) } else {
+            match arch_read_repo_file(root, e.path) { .Some(b) => (true, b), .None => (false, "") }
+        }
+        let (hs, df, edges) = arch_lint_one(cfg, e.path, has_b, body)
+        let is_manifest = e.path.ends_with(".json")
+        if df { defers.push((idx, e.path.clone())); if !is_manifest { continue } }
+        for h in hs {
+            let rt = rules_text.lookup(h.rule) ?? ArchRuleText {}
+            findings.push(ArchFinding {
+                kind: "gate", entry: idx.to_i64(), rule: h.rule.clone(), state: "new",
+                path: e.path.clone(), line: h.line, violation: "${h.rule} at ${e.path}:${h.line}",
+                why: rt.why.clone(), fix: rt.fix.clone()
+            })
+        }
+        if !gate_only && arch_map_listed(e.path) && !map_targets.contains(e.path) {
+            known.insert(e.path.clone(), edges)
+            if has_b { bodies.insert(e.path.clone(), body) }
+            map_targets.push(e.path.clone())
+        }
+    }
+    let map_err = ""
+    if map_targets.len() > 0u64 {
+        let map_rel = if a.get("map").is_empty() { cfg.map_file.clone() } else { a.get("map") }
+        match arch_eval_map(root, map_rel, map_targets, known, bodies) {
+            .Ok(ms) => { for m in ms { findings.push(m.clone()) } }
+            .Err(err) => { map_err = err }
+        }
+    }
+    let new_cnt = 0u64
+    for f in findings { if f.state == "new" { new_cnt = new_cnt + 1u64 } }
+    let code = if defers.len() > 0u64 || !map_err.is_empty() { 4u8 } else if new_cnt > 0u64 { 1u8 } else { 0u8 }
+    let ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    emit_arch_files_out(a.has("text"), code, checked, defers, map_err, findings, ms)
+    code
+}
+
+priv struct FullEdgeOut {
+    path: str
+    edges: Vec<ArchEdge> = []
+    body: str = ""
+    err: str = ""
+}
+
+priv fn full_edges_worker(root: str, files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<FullEdgeOut> needs { std.sys.Fs } {
+    let out: Vec<FullEdgeOut> = []
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= files.len() { break }
+        let p = files[i]
+        let body = read_text_or_empty(std.path.join(root, p))
+        let edges: Vec<ArchEdge> = []
+        let err = ""
+        if !(p.ends_with(".html") || p.ends_with(".json") || body.is_empty()) {
+            match arch_scan_js_edges(p, body) {
+                .Ok(es) => { edges = es }
+                .Err(e) => { err = e }
+            }
+        }
+        out.push(FullEdgeOut { path: p.clone(), edges, body, err })
+    }
+    out
+}
+
+priv fn format_map_finding_json(f: ArchFinding) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"rule\":${std.json.encode(f.rule)},\"state\":${std.json.encode(f.state)},\"key\":${std.json.encode(f.key)},\"file\":${std.json.encode(f.path)},\"path\":${std.json.encode(f.path)},\"line\":${f.line},\"violation\":${std.json.encode(f.violation)},\"why\":${std.json.encode(f.why)},\"fix\":${std.json.encode(f.fix)}")
+    if !f.command.is_empty() { b.push_str(",\"command\":${std.json.encode(f.command)}") }
+    b.push_str("}")
+    b.finish()
+}
+
+priv fn emit_arch_full_json(res: ArchFullResult, ms: f64) needs { std.sys.Stdio } {
+    let b = std.text.Builder.new()
+    b.push_str("{\"schema\":\"factory.architecture.report/1\",\"ok\":${if res.ok { "true" } else { "false" }},\"files\":${res.files},\"totals\":${std.json.encode(res.totals)},\"coverage\":${std.json.encode(res.coverage)},\"rules\":${std.json.encode(res.rules)},\"findings\":[")
+    for i in 0u64..res.findings.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str(format_map_finding_json(res.findings[i]))
+    }
+    b.push_str("],\"ms\":${std.text.fmt_f64_fixed(ms, 2u64)}}\n")
+    write_stdout(b.finish())
+}
+
+priv fn cmd_arch_full(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let map_rel = if !a.get("map").is_empty() { a.get("map") } else if !ext.arch_map.is_empty() { ext.arch_map.clone() } else { "packages/architecture/map.json" }
+    let listed: Vec<str> = []
+    for p in px_nonempty_lines(px_git_out(root, ["ls-files", "apps", "packages", "tools"])) {
+        if arch_map_listed(p) { listed.push(p.clone()) }
+    }
+    listed.sort()
+    let next_idx = std.sync.Atomic.new(0u64)
+    let w = std.tasks.Tasks.width()
+    let w2 = if listed.len() < 16u64 { 1u64 } else if w > listed.len() / 8u64 + 1u64 { listed.len() / 8u64 + 1u64 } else { w }
+    let parsed: Vec<FullEdgeOut> = if w2 <= 1u64 {
+        full_edges_worker(root, listed, next_idx)
+    } else {
+        let acc: Vec<FullEdgeOut> = []
+        scope {
+            let tasks: Vec<std.tasks.Task<Vec<FullEdgeOut>, std.tasks.NoError>> = []
+            for _wi in 0u64..w2 { tasks.push(fork { full_edges_worker(root, listed, next_idx) }) }
+            for t in move tasks {
+                for r in move std.tasks.Task.join_ok(move t) { acc.push(move r) }
+            }
+        }
+        acc
+    }
+    let known: Map<str, Vec<ArchEdge>> = Map.new()
+    let bodies: Map<str, str> = Map.new()
+    let parse_errs: Vec<str> = []
+    for r in move parsed {
+        if !r.err.is_empty() { parse_errs.push(r.err.clone()) }
+        known.insert(r.path.clone(), move r.edges)
+        bodies.insert(r.path.clone(), move r.body)
+    }
+    if parse_errs.len() > 0u64 {
+        write_stdout("{\"ok\":false,\"errors\":${std.json.encode(parse_errs)}}\n")
+        return 2u8
+    }
+    match arch_eval_map_full(root, map_rel, listed, known, bodies, true) {
+        .Err(msg) => {
+            write_stdout("{\"ok\":false,\"errors\":[${std.json.encode(msg)}]}\n")
+            2u8
+        }
+        .Ok(res) => {
+            let ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+            let code = if res.ok { 0u8 } else { 1u8 }
+            if a.is_json() { emit_arch_full_json(res, ms) }
+            else { emit_arch_files_out(true, code, listed, [], "", res.findings, ms) }
+            code
+        }
+    }
+}
+
+pub fn cmd_arch(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    if a.word(0u64, "") == "boundary" { return cmd_arch_boundary(a) }
+    if a.word(0u64, "") == "files" || a.has("stdin") { return cmd_arch_files(a, root) }
+    cmd_arch_full(a, root, ext)
+}

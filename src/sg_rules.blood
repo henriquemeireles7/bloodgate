@@ -15,6 +15,7 @@ pub struct SgRule {
     pub keywords: Vec<Vec<str>> = []
     pub nots: Vec<Vec<SgTok>> = []
     pub regex: str = ""
+    pub unless_regex: str = ""
     pub include: Vec<str> = []
     pub exclude: Vec<str> = []
     pub message: str = ""
@@ -40,12 +41,17 @@ priv fn sg_lang_exts(lang: str) -> Vec<str> {
     if l == "cpp" || l == "c++" { return ["cc", "cpp", "cxx", "hpp", "hh"] }
     if l == "c" { return ["c", "h"] }
     if l == "yaml" { return ["yml", "yaml"] }
+    if l == "html" { return ["html", "htm", "tmpl"] }
+    if l == "sql" { return ["sql"] }
+    if l == "json" { return ["json", "jsonc"] }
+    if l == "css" { return ["css", "scss"] }
+    if l == "markdown" || l == "md" { return ["md", "mdx"] }
     if l == "generic" || l == "none" || l == "regex" { return [] }
     [l]
 }
 
 priv fn sg_known_exts() -> Vec<str> {
-    ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "py", "pyi", "go", "rs", "java", "rb", "sh", "bash", "kt", "kts", "swift", "php", "cs", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "scala", "lua", "blood", "vue", "svelte"]
+    ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "py", "pyi", "go", "rs", "java", "rb", "sh", "bash", "kt", "kts", "swift", "php", "cs", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "scala", "lua", "blood", "vue", "svelte", "html", "htm", "tmpl", "sql", "json", "css", "md"]
 }
 
 pub fn sg_file_ext(path: str) -> str {
@@ -82,7 +88,7 @@ priv fn sg_set_langs(mut r: SgRule, langs: [str]) {
 }
 
 pub fn sg_rule_from_cfg(c: StructuralRuleCfg) -> SgRule {
-    let r = SgRule { id: c.id.clone(), severity: sg_norm_severity(c.severity), regex: c.pattern_regex.clone(), message: c.message.clone(), fix: c.fix.clone() }
+    let r = SgRule { id: c.id.clone(), severity: sg_norm_severity(c.severity), regex: c.pattern_regex.clone(), unless_regex: c.unless_regex.clone(), message: c.message.clone(), fix: c.fix.clone() }
     sg_set_langs(mut r, c.languages)
     if !c.pattern.is_empty() { sg_add_pattern(mut r, c.pattern) }
     for p in c.patterns_any { sg_add_pattern(mut r, p) }

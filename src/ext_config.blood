@@ -31,6 +31,7 @@ pub struct StructuralRuleCfg {
     pub patterns_any: Vec<str> = []
     pub pattern_not: Vec<str> = []
     pub pattern_regex: str = ""
+    pub unless_regex: str = ""
     pub paths: Vec<str> = []
     pub message: str = ""
     pub fix: str = ""
@@ -44,6 +45,7 @@ pub struct LintToolCfg {
     pub glob: Vec<str> = []
     pub parser: str = "gnu"
     pub dir: str = "."
+    pub configs: Vec<str> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -81,6 +83,8 @@ pub struct ExtConfig {
     pub wt_isolate_db: bool = false
     pub wt_isolate_env: Vec<str> = []
     pub tasks: Vec<TaskCfg> = []
+    pub workspaces: Vec<str> = []
+    pub arch_map: str = ""
     pub branch_rules: BranchRulesCfg = BranchRulesCfg {}
     pub commit_rules: CommitRulesCfg = CommitRulesCfg {}
 }
@@ -89,17 +93,20 @@ pub fn ext_config_path(root: str) -> str needs { std.sys.Fs } {
     config_path_in(root)
 }
 
-// Missing file -> defaults. Malformed JSON -> Err with a one-line reason.
-pub fn load_ext_config(root: str) -> Result<ExtConfig, str> needs { std.sys.Fs } {
-    let path = ext_config_path(root)
+pub fn load_ext_config_path(path: str) -> Result<ExtConfig, str> needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(path) ?? false) { return .Ok(ExtConfig {}) }
     try {
         let raw = std.sys.Fs.read_text(path)?
         Result.Ok(std.json.decode<ExtConfig>(raw)?)
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => Result.Err("could not read $path")
-        std.json.Bad { .. } => Result.Err("clot.json is not valid for the parity sections (hook_jobs, structural_rules, lint_tools, queue_policies, wt_*)")
+        std.json.Bad { .. } => Result.Err("$path is not valid for the parity sections (hook_jobs, structural_rules, lint_tools, queue_policies, wt_*)")
     }
+}
+
+// Missing file -> defaults. Malformed JSON -> Err with a one-line reason.
+pub fn load_ext_config(root: str) -> Result<ExtConfig, str> needs { std.sys.Fs } {
+    load_ext_config_path(ext_config_path(root))
 }
 
 // POSIX single-quote quoting for paths spliced into `sh -c` scripts.

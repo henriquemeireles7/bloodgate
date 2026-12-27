@@ -1,0 +1,174 @@
+namespace clot
+
+// Shared parity helpers for JUnit test-ID inventory floors, load-aware gate backoff,
+// protected-path actor allowlists, active-process worktree guards, stale git lock cleanup,
+// and ratchet baseline regression checks against a git ref.
+
+priv fn extract_xml_attr(tag: str, attr: str) -> str {
+    let needle = " $attr=\""
+    let at = text_find(tag, needle)
+    if at is .None { return "" }
+    let start = (at ?? 0u64) + needle.len()
+    let b: [u8] = tag
+    let end = std.bytes.find_byte(b, start, b.len(), 34u8)
+    if end >= b.len() { return "" }
+    std.text.from_utf8_lossy(b[start..end])
+}
+
+// Parse JUnit XML `<testcase ...>` keys in the same `file::classname::name` format used by bun test.
+pub fn parse_junit_testcase_keys(xml: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos = 0u64
+    let b: [u8] = xml
+    while pos < b.len() {
+        let at = std.bytes.find(b, pos, b.len(), b"<testcase ")
+        if at >= b.len() { break }
+        let gt = std.bytes.find_byte(b, at, b.len(), 62u8)
+        if gt >= b.len() { break }
+        let tag = std.text.from_utf8_lossy(b[at..(gt + 1u64)])
+        let file = extract_xml_attr(tag, "file")
+        let cls = extract_xml_attr(tag, "classname")
+        let name = extract_xml_attr(tag, "name")
+        if !name.is_empty() { out.push("$file::$cls::$name") }
+        pos = gt + 1u64
+    }
+    out
+}
+
+// Verify every required testcase ID in `step.inventory_file` executed in `step.junit_file` with 0 missing / 0 duplicates.
+pub fn verify_inventory_floor(root: str, step: StepConfig) -> Option<str> needs { std.sys.Fs } {
+    if step.inventory_file.is_empty() || step.junit_file.is_empty() { return .None }
+    let inv_path = if step.inventory_file.starts_with("/") { step.inventory_file.clone() } else { std.path.join(root, step.inventory_file) }
+    let xml_path = if step.junit_file.starts_with("/") { step.junit_file.clone() } else { std.path.join(root, step.junit_file) }
+    let inv_raw = read_text_or_empty(inv_path)
+    if inv_raw.is_empty() { return .Some("inventory_file missing or empty: ${step.inventory_file}") }
+    let required: Vec<str> = try { std.json.decode<Vec<str>>(inv_raw)? } catch { std.json.Bad { .. } => { return .Some("invalid JSON in inventory_file: ${step.inventory_file}") } }
+    let xml_raw = read_text_or_empty(xml_path)
+    if xml_raw.is_empty() { return .Some("junit_file missing or empty: ${step.junit_file}") }
+    let found = parse_junit_testcase_keys(xml_raw)
+    let seen: Set<str> = Set.new()
+    let dups = 0u64
+    for id in found {
+        if !seen.insert(id.clone()) { dups = dups + 1u64 }
+    }
+    let missing = 0u64
+    for id in required {
+        if !seen.contains(id) { missing = missing + 1u64 }
+    }
+    if missing > 0u64 || dups > 0u64 {
+        return .Some("test-ID inventory floor breached: $missing missing, $dups duplicate(s) vs ${step.inventory_file}")
+    }
+    .None
+}
+
+// Read 1-minute load average from /proc/loadavg on Linux; returns 0.0 when unavailable.
+pub fn read_loadavg_1m() -> f64 needs { std.sys.Fs } {
+    if !std.os.linux() { return 0.0 }
+    let raw = std.text.trim(read_text_or_empty("/proc/loadavg"))
+    if raw.is_empty() { return 0.0 }
+    let first = try { std.text.split_once(raw, " ")?.before } catch { std.NotFound { .. } => raw.clone() }
+    try { std.num.parse_f64(first)? } catch { std.Malformed { .. } => 0.0 }
+}
+
+// Wait briefly while 1m load exceeds `max_load` (capped at 60 s so a gate never hangs forever).
+pub fn wait_for_load_below(max_load: f64) needs { std.sys.Fs, std.sys.Clock } {
+    if max_load <= 0.0 || !std.os.linux() { return }
+    let tries = 0u64
+    while tries < 120u64 && read_loadavg_1m() > max_load {
+        std.sys.Clock.sleep(std.time.Duration { ns: 500000000i64 })
+        tries = tries + 1u64
+    }
+}
+
+// Current actor name for protected_path_owners checks (CLOT_ACTOR, GIT_AUTHOR_NAME, or git config user.name).
+pub fn current_actor_name(root: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let a = std.sys.Env.var_non_empty("CLOT_ACTOR") ?? (std.sys.Env.var_non_empty("GIT_AUTHOR_NAME") ?? "")
+    if !a.is_empty() { return std.text.trim(a) }
+    let (ok, name) = run_git_ok(root, ["config", "--get", "user.name"])
+    if ok { std.text.trim(name) } else { "" }
+}
+
+// True when `actor` is listed in `owners` for a prefix matching `file`.
+pub fn protected_owner_allowed(file: str, actor: str, owners: [ProtectedPathOwner]) -> bool {
+    if actor.is_empty() || owners.len() == 0u64 { return false }
+    let low_actor = std.text.lower(actor)
+    for rule in owners {
+        let hit = if rule.path.ends_with("/") { file.starts_with(rule.path) } else { file == rule.path || file.starts_with("${rule.path}/") }
+        if !hit { continue }
+        for o in rule.owners {
+            if std.text.lower(o) == low_actor { return true }
+        }
+    }
+    false
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 { return false }
+    for c in b {
+        if !std.text.is_ascii_digit(c) { return false }
+    }
+    true
+}
+
+priv fn self_pid_str() -> str needs { std.sys.Fs } {
+    let target = try { std.sys.Fs.read_link("/proc/self")? } catch { std.sys.IoError { .. } => "" }
+    std.text.trim(target)
+}
+
+// Live processes (excluding self) whose cwd is inside `dir` (Linux /proc).
+pub fn wt_active_pids_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    if !std.os.linux() { return found }
+    let resolved = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => dir.clone() }
+    let prefix = if resolved.ends_with("/") { resolved.clone() } else { "$resolved/" }
+    let me = self_pid_str()
+    let entries = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => { return found } }
+    for ent in entries {
+        let name = ent.name
+        if !is_all_digits(name) || name == me { continue }
+        let cwd = try { std.sys.Fs.read_link("/proc/$name/cwd")? } catch { std.sys.IoError { .. } => { continue } }
+        if cwd == resolved || cwd.starts_with(prefix) {
+            let comm = std.text.trim(read_text_or_empty("/proc/$name/comm"))
+            found.push(if comm.is_empty() { name.clone() } else { "$name($comm)" })
+            if found.len() >= 5u64 { break }
+        }
+    }
+    found
+}
+
+// Clear a stale `.git/*.lock` named in git's stderr when its mtime is older than CLOT_STALE_LOCK_S (default 120 s).
+pub fn maybe_clear_stale_git_lock(detail: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let marker = "Unable to create '"
+    let at = text_find(detail, marker)
+    if at is .None { return false }
+    let start = (at ?? 0u64) + marker.len()
+    let b: [u8] = detail
+    let end = std.bytes.find_byte(b, start, b.len(), 39u8)
+    if end >= b.len() { return false }
+    let lock_path = std.text.from_utf8_lossy(b[start..end])
+    if !lock_path.ends_with(".lock") || !lock_path.contains("/.git") { return false }
+    let max_age_s = try { std.num.parse_u64(env_var("STALE_LOCK_S") ?? "120")? } catch { std.Malformed { .. } | std.Overflow { .. } => 120u64 }
+    let st = try { std.sys.Fs.stat(lock_path)? } catch { std.sys.IoError { .. } => { return false } }
+    if st.kind != .File { return false }
+    let now_s = now_epoch_s()
+    let mtime_s = if st.modified.ns > 0i64 { (st.modified.ns / 1000000000i64).to_u64() } else { 0u64 }
+    if now_s < mtime_s || (now_s - mtime_s) < max_age_s { return false }
+    try { std.sys.Fs.remove(lock_path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// Verify baseline ceilings in `current` did not increase relative to `<ref>:<rel_path>`.
+pub fn check_baseline_vs_ref(root: str, base_path: str, ref_name: str, current: Baseline) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+    let rel = if base_path.starts_with("$root/") { glob.drop_bytes(base_path, root.len() + 1u64) } else { base_path.clone() }
+    let (ok, raw) = run_git_ok(root, ["show", "$ref_name:$rel"])
+    if !ok || raw.is_empty() { return [] }
+    let old = try { std.json.decode<Baseline>(raw)? } catch { std.json.Bad { .. } => { return ["baseline at $ref_name:$rel is not valid JSON"] } }
+    let old_map: Map<str, u64> = Map.new()
+    for e in old.rules { old_map.insert(e.rule.clone(), e.count) }
+    let breaches: Vec<str> = []
+    for e in current.rules {
+        let prev = old_map.lookup(e.rule) ?? 0u64
+        if e.count > prev { breaches.push("${e.rule}: ceiling raised from $prev to ${e.count} vs $ref_name") }
+    }
+    breaches
+}

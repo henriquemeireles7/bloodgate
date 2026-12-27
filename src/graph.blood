@@ -102,6 +102,10 @@ pub fn ws_patterns(root: str, mut sources: Vec<str>) -> Vec<str> needs { std.sys
         if m != "." { pats.push(m.clone()) }
         if sources.len() == 0u64 || sources[sources.len() - 1u64] != "workspace.blood" { sources.push("workspace.blood") }
     }
+    if load_ext_config(root) is .Ok(ext) && ext.workspaces.len() > 0u64 {
+        sources.push("clot.json")
+        for p in ext.workspaces { pats.push(p.clone()) }
+    }
     pats
 }
 
@@ -146,6 +150,10 @@ priv fn ws_dir_selected(dir: str, pats: [str]) -> bool {
 }
 
 priv fn ws_manifest_name(root: str, manifest: str, dir: str) -> str needs { std.sys.Fs } {
+    if manifest.ends_with("package.manifest.json") {
+        let id = ws_read_doc(root, manifest).get("id").str_val()
+        if !id.is_empty() { return id }
+    }
     if manifest.ends_with("package.json") {
         let n = ws_read_doc(root, manifest).get("name").str_val()
         if !n.is_empty() { return n }
@@ -163,17 +171,17 @@ priv fn ws_manifest_name(root: str, manifest: str, dir: str) -> str needs { std.
 }
 
 priv fn ws_is_manifest(rel: str) -> bool {
-    rel.ends_with("package.json") || rel.ends_with("package.blood") || rel.ends_with("tsconfig.json")
+    rel.ends_with("package.manifest.json") || rel.ends_with("package.json") || rel.ends_with("package.blood") || rel.ends_with("tsconfig.json")
 }
 
-// One package per selected directory; package.json wins over package.blood over tsconfig.json.
+// One package per selected directory; package.manifest.json wins over package.json over package.blood over tsconfig.json.
 priv fn ws_collect(root: str, pats: [str], tracked: [str]) -> Vec<WsPackage> needs { std.sys.Fs } {
     let by_dir: Map<str, str> = Map.new()
     let order: Vec<str> = []
     for f in tracked {
         if !ws_is_manifest(f) { continue }
         let base = glob.drop_bytes(f, ws_dir_of(f).len() + 1u64)
-        if base != "package.json" && base != "package.blood" && base != "tsconfig.json" { continue }
+        if base != "package.manifest.json" && base != "package.json" && base != "package.blood" && base != "tsconfig.json" { continue }
         let dir = ws_dir_of(f)
         if dir == "." || !ws_dir_selected(dir, pats) { continue }
         match by_dir.lookup(dir) {
@@ -191,7 +199,7 @@ priv fn ws_collect(root: str, pats: [str], tracked: [str]) -> Vec<WsPackage> nee
 }
 
 priv fn ws_rank(f: str) -> u64 {
-    if f.ends_with("package.json") { 0u64 } else if f.ends_with("package.blood") { 1u64 } else { 2u64 }
+    if f.ends_with("package.manifest.json") { 0u64 } else if f.ends_with("package.json") { 1u64 } else if f.ends_with("package.blood") { 2u64 } else { 3u64 }
 }
 
 priv fn ws_push_unique(mut xs: Vec<str>, s: str) {
@@ -209,6 +217,9 @@ priv fn ws_link(root: str, mut pkgs: Vec<WsPackage>) needs { std.sys.Fs } {
     }
     for i in 0u64..pkgs.len() {
         let deps: Vec<str> = []
+        for e in ws_read_doc(root, std.path.join(pkgs[i].dir, "package.manifest.json")).get("imports").str_list() {
+            if names.contains(e) && e != pkgs[i].name { ws_push_unique(mut deps, e) }
+        }
         let doc = ws_read_doc(root, std.path.join(pkgs[i].dir, "package.json"))
         for sec in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
             for e in doc.get(sec).entries() {
@@ -282,7 +293,7 @@ pub fn ws_load_graph(root: str) -> WsGraph needs { std.sys.Fs, std.sys.Process, 
     let g = WsGraph { root: root.clone() }
     let pats = ws_patterns(root, mut g.sources)
     if pats.len() == 0u64 { return g }
-    let tracked = px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard", "--", "*package.json", "*package.blood", "*tsconfig.json"]))
+    let tracked = px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard", "--", "*package.manifest.json", "*package.json", "*package.blood", "*tsconfig.json"]))
     let pkgs = ws_collect(root, pats, tracked)
     ws_link(root, mut pkgs)
     let (order, cyc) = ws_topo(pkgs)

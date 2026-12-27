@@ -24,6 +24,7 @@ pub struct ParsedArgs {
     pub only_steps: str = ""
     pub remote: str = ""
     pub sha: str = ""
+    pub check_baseline_ref: str = ""
     pub interval_override: Option<u64> = .None
     pub tries_override: Option<u64> = .None
     pub format: OutputFormat = .Text
@@ -58,6 +59,9 @@ pub struct ParsedArgs {
     pub allow_red: bool = false
     pub once: bool = false
     pub start: bool = false
+    pub warn_only: bool = false
+    pub adopt: bool = false
+    pub wt_sync: bool = false
     pub error_msg: str = ""
 }
 
@@ -170,6 +174,7 @@ priv fn apply_string_flag(flag: str, val: str, mut out: ParsedArgs) -> bool {
     if flag == "--only" { out.only_steps = val.clone(); return true }
     if flag == "--remote" { out.remote = val.clone(); return true }
     if flag == "--sha" { out.sha = val.clone(); return true }
+    if flag == "--check-baseline" { out.check_baseline_ref = val.clone(); return true }
     false
 }
 
@@ -181,7 +186,7 @@ priv fn is_value_flag(flag: str) -> bool {
         || flag == "--dup-lines" || flag == "--workers"
         || flag == "--name" || flag == "--base" || flag == "--pool-dir"
         || flag == "--size" || flag == "--max-age-min"
-        || flag == "--only" || flag == "--remote" || flag == "--sha"
+        || flag == "--only" || flag == "--remote" || flag == "--sha" || flag == "--check-baseline"
         || flag == "--interval" || flag == "--tries" || flag == "--audit"
 }
 
@@ -247,6 +252,9 @@ priv fn apply_bool_flag(flag: str, mut out: ParsedArgs) -> bool {
     if flag == "--allow-red" { out.allow_red = true; return true }
     if flag == "--once" { out.once = true; return true }
     if flag == "--start" { out.start = true; return true }
+    if flag == "--warn-only" { out.warn_only = true; return true }
+    if flag == "--adopt" { out.adopt = true; return true }
+    if flag == "--sync" { out.wt_sync = true; return true }
     false
 }
 

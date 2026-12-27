@@ -1,0 +1,372 @@
+namespace clot
+
+// Native Blood JS/TS/JSX/TSX analyzer for `clot arch` (lexer in arch_js_lex.blood).
+
+// Single-pass bracket balance + jump table + simple syntax-error check (`const = ;`).
+priv fn js_check_and_jump(toks: [JsTok], lines: [u64]) -> (Option<u64>, Vec<u64>) {
+    let n = toks.len()
+    let jump: Vec<u64> = [n for _ in 0u64..n]
+    let stack: Vec<(u8, u64, u64)> = [] // (expected_close, tok_idx, byte_off)
+    let err: Option<u64> = .None
+    for i in 0u64..n {
+        let t = toks[i]
+        if t.kind == 4u8 && t.text.len() == 1u64 {
+            let ch = t.text.byte(0u64)
+            if ch == 40u8 { stack.push((41u8, i, t.off)) }
+            else if ch == 91u8 { stack.push((93u8, i, t.off)) }
+            else if ch == 123u8 { stack.push((125u8, i, t.off)) }
+            else if ch == 41u8 || ch == 93u8 || ch == 125u8 {
+                if stack.len() == 0u64 { return (.Some(arch_line_of_starts(lines, t.off)), jump) }
+                let (exp, oidx, _) = stack.pop() ?? (0u8, 0u64, 0u64)
+                if exp != ch { return (.Some(arch_line_of_starts(lines, t.off)), jump) }
+                jump[oidx] = i + 1u64
+            }
+        } else if err is .None && t.kind == 1u8 && (t.text == "const" || t.text == "let" || t.text == "var") {
+            let stmt_start = i == 0u64 || t.nl || list_has([";", "{", "}", "export", "declare", "("], toks[i - 1u64].text)
+            let prev_as = i > 0u64 && (toks[i - 1u64].text == "as" || toks[i - 1u64].text == "." || toks[i - 1u64].text == "?.")
+            if stmt_start && !prev_as && i + 1u64 < n {
+                let nx = toks[i + 1u64]
+                if nx.kind == 4u8 && (nx.text == "=" || nx.text == ";") { err = .Some(arch_line_of_starts(lines, nx.off)) }
+            }
+        }
+    }
+    if stack.len() > 0u64 {
+        let (_, _, off) = stack[0]
+        return (.Some(arch_line_of_starts(lines, off)), jump)
+    }
+    (err, jump)
+}
+
+priv fn js_is_env_at(toks: [JsTok], i: u64) -> Option<(u64, u64)> {
+    // Matches: (process | Bun | import.meta) (. | ?.) env   OR   (process | Bun)['env']
+    let n = toks.len()
+    if i >= n { return .None }
+    let t0 = toks[i]
+    let next = if t0.kind == 1u8 && (t0.text == "process" || t0.text == "Bun") {
+        i + 1u64
+    } else if t0.kind == 1u8 && t0.text == "import" && i + 2u64 < n && toks[i + 1u64].text == "." && toks[i + 2u64].text == "meta" {
+        i + 3u64
+    } else {
+        return .None
+    }
+    if next + 1u64 < n && (toks[next].text == "." || toks[next].text == "?.") && toks[next + 1u64].kind == 1u8 && toks[next + 1u64].text == "env" {
+        return .Some((i, next + 2u64))
+    }
+    if next + 2u64 < n && toks[next].text == "[" && toks[next + 1u64].kind == 3u8 && js_unquote(toks[next + 1u64].text) == "env" && toks[next + 2u64].text == "]" {
+        return .Some((i, next + 3u64))
+    }
+    .None
+}
+
+priv fn js_env_key_after(toks: [JsTok], after: u64) -> str {
+    let n = toks.len()
+    if after + 1u64 < n && (toks[after].text == "." || toks[after].text == "?.") && toks[after + 1u64].kind == 1u8 {
+        return toks[after + 1u64].text.clone()
+    }
+    if after + 2u64 < n && toks[after].text == "[" && toks[after + 1u64].kind == 3u8 && toks[after + 2u64].text == "]" {
+        return js_unquote(toks[after + 1u64].text)
+    }
+    ""
+}
+
+priv fn js_match_env_prefix(key: str, prefixes: [str]) -> Option<str> {
+    for p in prefixes {
+        if key.starts_with("${p}_") { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn js_is_log_call(toks: [JsTok], i: u64) -> Option<u64> {
+    let n = toks.len()
+    if i + 3u64 < n && toks[i].text == "console" && (toks[i + 1u64].text == "." || toks[i + 1u64].text == "?.")
+        && list_has(["info", "log", "debug", "warn", "error", "dir"], toks[i + 2u64].text) && toks[i + 3u64].text == "(" {
+        return .Some(i + 3u64)
+    }
+    if i + 5u64 < n && toks[i].text == "process" && toks[i + 1u64].text == "."
+        && (toks[i + 2u64].text == "stdout" || toks[i + 2u64].text == "stderr")
+        && toks[i + 3u64].text == "." && toks[i + 4u64].text == "write" && toks[i + 5u64].text == "(" {
+        return .Some(i + 5u64)
+    }
+    .None
+}
+
+priv fn js_all_type_specs(toks: [JsTok], lo: u64, hi: u64) -> bool {
+    let any = false
+    let i = lo
+    while i < hi {
+        if toks[i].text == "," { i = i + 1u64; continue }
+        any = true
+        if toks[i].text != "type" { return false }
+        while i < hi && toks[i].text != "," { i = i + 1u64 }
+    }
+    any
+}
+
+// Scan `import` / `export` statement starting at token `i`; returns next token index or `i`.
+priv fn js_scan_import_export(toks: [JsTok], jump: [u64], in_type: [bool], i: u64, lines: [u64], mut rep: ArchJsReport) -> u64 {
+    let n = toks.len()
+    let kw = toks[i].text
+    let line = arch_line_of_starts(lines, toks[i].off)
+    if i > 0u64 && (toks[i - 1u64].text == "." || toks[i - 1u64].text == "?.") { return i }
+    if kw == "import" && i + 1u64 < n && toks[i + 1u64].text == "(" {
+        let end = jump[i + 1u64]
+        let is_type = (in_type.len() > i && in_type[i]) || (i > 0u64 && list_has([":", "typeof", "extends"], toks[i - 1u64].text))
+        if i + 2u64 < end && toks[i + 2u64].kind == 3u8 && i + 3u64 == end - 1u64 {
+            let spec = js_unquote(toks[i + 2u64].text)
+            rep.imports.push((line, spec.clone()))
+            rep.edges.push(ArchEdge { line, spec, type_only: is_type })
+        } else if !is_type {
+            rep.hits.push(ArchHit { line, rule: "DYNAMIC" })
+        }
+        return i
+    }
+    if kw == "import" && i + 1u64 < n && toks[i + 1u64].kind == 3u8 {
+        let spec = js_unquote(toks[i + 1u64].text)
+        rep.imports.push((line, spec.clone()))
+        rep.edges.push(ArchEdge { line, spec, type_only: false })
+        return i + 1u64
+    }
+    if kw == "import" && i + 1u64 < n && toks[i + 1u64].text == "." { return i }
+    let j = i + 1u64
+    let type_decl = false
+    if j < n && toks[j].text == "type" && j + 1u64 < n && toks[j + 1u64].text != "from" && toks[j + 1u64].text != "=" {
+        type_decl = true
+        j = j + 1u64
+    }
+    if kw == "import" && j + 4u64 < n && toks[j].kind == 1u8 && toks[j + 1u64].text == "=" && toks[j + 2u64].text == "require" && toks[j + 3u64].text == "(" {
+        if toks[j + 4u64].kind == 3u8 { rep.imports.push((line, js_unquote(toks[j + 4u64].text))) }
+        else { rep.hits.push(ArchHit { line, rule: "DYNAMIC" }) }
+        return j + 4u64
+    }
+    if kw == "export" && j < n && !(toks[j].text == "{" || toks[j].text == "*") { return i }
+    let all_type_braces = false
+    let saw_braces = false
+    let saw_default = false
+    let limit = if i + 256u64 < n { i + 256u64 } else { n }
+    while j < limit {
+        if toks[j].text == "{" {
+            saw_braces = true
+            let b_end = jump[j]
+            all_type_braces = js_all_type_specs(toks, j + 1u64, if b_end > 0u64 { b_end - 1u64 } else { j + 1u64 })
+            j = b_end
+            continue
+        }
+        if toks[j].text == "from" && j + 1u64 < n && toks[j + 1u64].kind == 3u8 {
+            let spec = js_unquote(toks[j + 1u64].text)
+            let is_type = type_decl || (saw_braces && !saw_default && all_type_braces)
+            rep.imports.push((line, spec.clone()))
+            rep.edges.push(ArchEdge { line, spec, type_only: is_type })
+            return j + 1u64
+        }
+        if toks[j].text == ";" || (toks[j].nl && toks[j].text != "from" && !saw_braces && toks[j].kind == 1u8 && list_has(["const", "let", "var", "function", "class", "import", "export", "return"], toks[j].text)) { break }
+        if !saw_braces && toks[j].kind == 1u8 && toks[j].text != "*" && toks[j].text != "as" { saw_default = true }
+        j = j + 1u64
+    }
+    i
+}
+
+// Mark tokens inside `type Name = ...;` or `interface Name { ... }` so type property names don't trigger PURE.
+priv fn js_type_regions(toks: [JsTok], jump: [u64]) -> Vec<bool> {
+    let n = toks.len()
+    let in_type: Vec<bool> = [false for _ in 0u64..n]
+    let i = 0u64
+    while i < n {
+        let t = toks[i]
+        let stmt_start = i == 0u64 || toks[i - 1u64].nl || list_has([";", "{", "}", "export", "declare"], toks[i - 1u64].text)
+        if stmt_start && t.kind == 1u8 && (t.text == "interface" || t.text == "type") && i + 1u64 < n && toks[i + 1u64].kind == 1u8 {
+            let j = i + 2u64
+            while j < n && toks[j].text != "{" && toks[j].text != ";" && toks[j].text != "=" { j = j + 1u64 }
+            if j < n && toks[j].text == "=" {
+                j = j + 1u64
+                let d = 0u64
+                while j < n {
+                    if toks[j].text == "{" || toks[j].text == "(" || toks[j].text == "[" {
+                        let e = jump[j]
+                        for k in j..e { in_type[k] = true }
+                        j = e
+                        continue
+                    }
+                    in_type[j] = true
+                    if d == 0u64 && (toks[j].text == ";" || (j + 1u64 < n && toks[j + 1u64].nl && list_has(["const", "let", "var", "function", "class", "import", "export", "type", "interface", "return"], toks[j + 1u64].text))) { break }
+                    j = j + 1u64
+                }
+            } else if j < n && toks[j].text == "{" {
+                let e = jump[j]
+                for k in j..e { in_type[k] = true }
+                i = e
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    in_type
+}
+
+priv fn js_is_plain_field(toks: [JsTok], i: u64, in_type: [bool]) -> bool {
+    if in_type.len() > i && in_type[i] { return true }
+    let n = toks.len()
+    if i > 0u64 && (toks[i - 1u64].text == "." || toks[i - 1u64].text == "?.") { return true }
+    // Non-shorthand object literal key or inline TS type property: `{ key: val }`, `{ readonly key: T; key?: T }`.
+    let prev_obj = i > 0u64 && (toks[i - 1u64].text == "{" || toks[i - 1u64].text == "," || toks[i - 1u64].text == ";" || toks[i - 1u64].text == "readonly")
+    let next_colon = (i + 1u64 < n && toks[i + 1u64].text == ":") || (i + 2u64 < n && toks[i + 1u64].text == "?" && toks[i + 2u64].text == ":")
+    if prev_obj && next_colon { return true }
+    false
+}
+
+priv fn js_date_is_allowed(toks: [JsTok], jump: [u64], i: u64) -> bool {
+    let n = toks.len()
+    // `new Date(arg)` with at least one non-spread argument.
+    if i > 0u64 && toks[i - 1u64].text == "new" && i + 1u64 < n && toks[i + 1u64].text == "(" {
+        let end = jump[i + 1u64]
+        if end > i + 3u64 && toks[i + 2u64].text != "..." { return true }
+    }
+    // `Date.UTC` or `Date.parse`.
+    if i + 2u64 < n && toks[i + 1u64].text == "." && (toks[i + 2u64].text == "UTC" || toks[i + 2u64].text == "parse") { return true }
+    // Type annotation `: Date` or `<Date>`.
+    if i > 0u64 && (toks[i - 1u64].text == ":" || toks[i - 1u64].text == "<" || toks[i - 1u64].text == "as") { return true }
+    false
+}
+
+priv fn js_check_destructure_env(toks: [JsTok], jump: [u64], i: u64, lines: [u64], prefixes: [str], mut rep: ArchJsReport) {
+    let end = jump[i]
+    if end + 1u64 >= toks.len() || toks[end].text != "=" { return }
+    if js_is_env_at(toks, end + 1u64) is .None { return }
+    let k = i + 1u64
+    while k + 1u64 < end {
+        let tk = toks[k]
+        let prev_ok = k == i + 1u64 || toks[k - 1u64].text == ","
+        if prev_ok && (tk.kind == 1u8 || tk.kind == 3u8) {
+            let name = if tk.kind == 3u8 { js_unquote(tk.text) } else { tk.text.clone() }
+            if js_match_env_prefix(name, prefixes) is .Some(p) {
+                rep.hits.push(ArchHit { line: arch_line_of_starts(lines, tk.off), rule: "ENV:$p" })
+            }
+        }
+        k = k + 1u64
+    }
+}
+
+priv fn js_check_pure_and_dynamic(toks: [JsTok], jump: [u64], in_type: [bool], i: u64, lines: [u64], shared: bool, mut rep: ArchJsReport) {
+    let t = toks[i]
+    let n = toks.len()
+    let line = arch_line_of_starts(lines, t.off)
+    if js_is_plain_field(toks, i, in_type) { return }
+    if t.kind != 1u8 { return }
+    let id = t.text
+    if id == "eval" { rep.hits.push(ArchHit { line, rule: "DYNAMIC" }) }
+    if id == "Function" && i + 1u64 < n && toks[i + 1u64].text == "(" { rep.hits.push(ArchHit { line, rule: "DYNAMIC" }) }
+    let is_decl = i > 0u64 && toks[i - 1u64].text == "function"
+    if !is_decl && ((id == "require" && i + 1u64 < n && toks[i + 1u64].text == "(")
+        || (id == "require" && i + 3u64 < n && toks[i + 1u64].text == "." && toks[i + 2u64].text == "resolve" && toks[i + 3u64].text == "(")) {
+        let lp = if toks[i + 1u64].text == "(" { i + 1u64 } else { i + 3u64 }
+        let opt = i > 0u64 && toks[i - 1u64].text == "?."
+        if lp + 1u64 < n && toks[lp + 1u64].kind == 3u8 && jump[lp] == lp + 3u64 {
+            let spec = js_unquote(toks[lp + 1u64].text)
+            rep.imports.push((line, spec.clone()))
+            if lp == i + 1u64 && !opt { rep.edges.push(ArchEdge { line, spec, type_only: false }) }
+        } else {
+            rep.hits.push(ArchHit { line, rule: "DYNAMIC" })
+        }
+    }
+    if !shared { return }
+    if list_has(["globalThis", "global", "window", "self", "process", "console", "Bun", "Deno", "performance", "setTimeout", "setInterval"], id) {
+        rep.hits.push(ArchHit { line, rule: "PURE" })
+        return
+    }
+    if id == "Date" && !js_date_is_allowed(toks, jump, i) {
+        rep.hits.push(ArchHit { line, rule: "PURE" })
+        return
+    }
+    if id == "fetch" && i + 1u64 < n && toks[i + 1u64].text == "(" {
+        rep.hits.push(ArchHit { line, rule: "PURE" })
+        return
+    }
+    if (id == "Math" && i + 3u64 < n && toks[i + 1u64].text == "." && toks[i + 2u64].text == "random" && toks[i + 3u64].text == "(")
+        || (id == "crypto" && i + 3u64 < n && toks[i + 1u64].text == "." && toks[i + 2u64].text == "randomUUID" && toks[i + 3u64].text == "(") {
+        rep.hits.push(ArchHit { line, rule: "PURE" })
+    }
+}
+
+priv struct JsChecked {
+    lines: Vec<u64>
+    toks: Vec<JsTok>
+    jump: Vec<u64>
+    hits: Vec<ArchHit>
+    err_line: u64 = 0
+}
+
+priv fn arch_js_lex_checked(path: str, source: str) -> JsChecked {
+    let b: [u8] = source
+    let lines = arch_ecma_lines(b)
+    let jsx = path.ends_with(".tsx") || path.ends_with(".jsx")
+    let lx = js_lex_slice(source, 0u64, lines, jsx)
+    if lx.parse_err > 0u64 {
+        return JsChecked { lines, toks: [], jump: [], hits: [], err_line: arch_line_of_starts(lines, lx.parse_err - 1u64) }
+    }
+    let (syn_err, jump) = js_check_and_jump(lx.toks, lines)
+    if syn_err is .Some(el) {
+        return JsChecked { lines, toks: [], jump: [], hits: [], err_line: el }
+    }
+    JsChecked { lines, toks: lx.toks, jump, hits: lx.hits, err_line: 0u64 }
+}
+
+priv fn js_scan_all(ch: JsChecked, source: str, full: bool, shared: bool, env_prefixes: [str]) -> ArchJsReport {
+    let rep = ArchJsReport { hits: if full { ch.hits } else { [] } }
+    let toks = ch.toks
+    let jump = ch.jump
+    let lines = ch.lines
+    let in_type: Vec<bool> = if (full && shared) || source.contains("import(") { js_type_regions(toks, jump) } else { [] }
+    let n = toks.len()
+    let i = 0u64
+    while i < n {
+        let t = toks[i]
+        if t.kind == 1u8 && (t.text == "import" || t.text == "export") {
+            let next = js_scan_import_export(toks, jump, in_type, i, lines, mut rep)
+            if next > i { i = next + 1u64; continue }
+        }
+        if !full {
+            if t.kind == 1u8 && t.text == "require" && i + 1u64 < n && toks[i + 1u64].text == "(" {
+                let is_decl = i > 0u64 && toks[i - 1u64].text == "function"
+                let prev_dot = i > 0u64 && (toks[i - 1u64].text == "." || toks[i - 1u64].text == "?.")
+                if !is_decl && !prev_dot && i + 2u64 < n && toks[i + 2u64].kind == 3u8 && jump[i + 1u64] == i + 4u64 {
+                    rep.edges.push(ArchEdge { line: arch_line_of_starts(lines, t.off), spec: js_unquote(toks[i + 2u64].text), type_only: false })
+                }
+            }
+            i = i + 1u64
+            continue
+        }
+        if t.kind == 4u8 && t.text == "{" { js_check_destructure_env(toks, jump, i, lines, env_prefixes, mut rep) }
+        if js_is_log_call(toks, i) is .Some(lp) {
+            let end = jump[lp]
+            for k in (lp + 1u64)..end {
+                if js_is_env_at(toks, k) is .Some((at, _)) {
+                    rep.hits.push(ArchHit { line: arch_line_of_starts(lines, toks[at].off), rule: "LOG-ENV" })
+                }
+            }
+        }
+        if js_is_env_at(toks, i) is .Some((at, after)) {
+            let line = arch_line_of_starts(lines, toks[at].off)
+            if shared { rep.hits.push(ArchHit { line, rule: "PURE" }) }
+            let key = js_env_key_after(toks, after)
+            if js_match_env_prefix(key, env_prefixes) is .Some(p) {
+                rep.hits.push(ArchHit { line, rule: "ENV:$p" })
+            }
+        }
+        js_check_pure_and_dynamic(toks, jump, in_type, i, lines, shared, mut rep)
+        i = i + 1u64
+    }
+    rep
+}
+
+pub fn arch_scan_js_edges(path: str, source: str) -> Result<Vec<ArchEdge>, str> {
+    let ch = arch_js_lex_checked(path, source)
+    if ch.err_line > 0u64 { return .Err("$path: parse error at line ${ch.err_line}") }
+    .Ok(js_scan_all(ch, source, false, false, []).edges)
+}
+
+pub fn arch_scan_js(path: str, source: str, shared: bool, env_prefixes: [str]) -> ArchJsReport {
+    let ch = arch_js_lex_checked(path, source)
+    if ch.err_line > 0u64 {
+        return ArchJsReport { hits: [ArchHit { line: ch.err_line, rule: "PARSE" }] }
+    }
+    js_scan_all(ch, source, true, shared, env_prefixes)
+}

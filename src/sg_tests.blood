@@ -49,11 +49,12 @@ test "rules: scanning honours pattern-not, silencing comments and regex columns"
     let set = sg_rule_yaml("  - id: log\n    message: stray\n    pattern: console.log(...)\n    pattern-not: console.log(\"ok\")\n  - id: todo\n    severity: INFO\n    message: todo\n    pattern-regex: TODO\n")
     let rxs: Vec<rx.Regex> = [rx.compile(r.regex) for r in set.rules]
     let code = "console.log(a)\nconsole.log(\"ok\")\n// nosemgrep\nconsole.log(b)\nconsole.log(c) // bloodgate-ok\nx() // TODO later\n"
-    let fs = sg_scan_text(set.rules, rxs, "src/a.js", code)
+    let empty_u: Vec<rx.Regex> = [rx.compile("") for _ in set.rules]
+    let fs = sg_scan_text(set.rules, rxs, empty_u, "src/a.js", code)
     assert fs.len() == 2u64
     assert fs[1].rule == "todo" && fs[1].line == 6u64 && fs[1].col == 8u64 && fs[1].severity == "info"
     assert fs[0].rule == "log" && fs[0].line == 1u64 && fs[0].fingerprint == "src/a.js:log:1"
-    assert sg_scan_text(set.rules, rxs, "img/a.png", code).len() == 1u64
+    assert sg_scan_text(set.rules, rxs, empty_u, "img/a.png", code).len() == 1u64
 }
 
 test "rules --fix: source-text binds, silenced lines, overlaps and nots" {
@@ -61,7 +62,7 @@ test "rules --fix: source-text binds, silenced lines, overlaps and nots" {
     assert set.rules.len() == 2u64
     let code = "if (a.b  ==  f( 1, 2 )) {}\nif (x == null) {}\nconsole.log(a == b)\nif (q == r) {} // bloodgate-ok: kept on purpose\n"
     let edits = sg_fix_edits(set.rules, "src/x.ts", code)
-    assert sg_scan_text(set.rules, [rx.compile(""), rx.compile("")], "src/x.ts", code)[0].message == "loose (fix: a.b === f(1,2))"
+    assert sg_scan_text(set.rules, [rx.compile(""), rx.compile("")], [rx.compile(""), rx.compile("")], "src/x.ts", code)[0].message == "loose (fix: a.b === f(1,2))"
     assert [e.rule.clone() for e in edits] == ["eq", "log"]
     assert sg_apply_edits(code, edits) == "if (a.b === f( 1, 2 )) {}\nif (x == null) {}\nlogger.info(a == b)\nif (q == r) {} // bloodgate-ok: kept on purpose\n"
     assert sg_fix_edits(set.rules, "src/x.py", code).len() == 0u64

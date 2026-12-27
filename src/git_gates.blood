@@ -173,8 +173,9 @@ priv fn git_changed_lines_count(root: str, git_ref: str) -> u64 needs { std.sys.
 pub fn check_diff_scope(root: str, git_ref: str, changed_files: [str], cfg: Config, allow_protected: bool, max_files_ov: Option<u64>, max_lines_ov: Option<u64>) -> Vec<Finding> needs { std.sys.Process, std.sys.Env } {
     let out: Vec<Finding> = []
     if !allow_protected && cfg.protected_paths.len() > 0u64 {
+        let actor = if cfg.protected_path_owners.len() > 0u64 { current_actor_name(root) } else { "" }
         for f in changed_files {
-            if excluded_by_prefix(f, cfg.protected_paths) {
+            if excluded_by_prefix(f, cfg.protected_paths) && !protected_owner_allowed(f, actor, cfg.protected_path_owners) {
                 out.push(Finding {
                     rule: "guard/protected-path"
                     file: f.clone()

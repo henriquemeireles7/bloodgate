@@ -118,7 +118,14 @@ priv fn cmd_ratchet(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, st
             return 2u8
         }
     }
-    if p.update { return write_updated_baseline(p, base_path, existing, rep) }
+    if !p.check_baseline_ref.is_empty() {
+        let reg = check_baseline_vs_ref(p.root, base_path, p.check_baseline_ref, existing.clone())
+        if reg.len() > 0u64 {
+            emit_cli_error(p.format, "baseline_regression", std.text.join(reg, "; "), "Keep baseline ceilings at or below ${p.check_baseline_ref}.")
+            return 1u8
+        }
+    }
+    if p.update || p.adopt { return write_updated_baseline(p, base_path, existing, rep) }
     let out_str = if p.format == .Json { "${std.json.encode(rep)}\n" } else { format_text_report(rep) }
     write_stdout(out_str)
     if rep.ratchet_breaches == 0u64 { 0u8 } else { 1u8 }
@@ -217,10 +224,15 @@ priv fn cmd_commit_msg(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
     }
     let max_chars = p.max_chars_override ?? ext.commit_rules.max_chars
     let findings = commit_message_findings(msg, conventional, build_required_trailers(cfg, p), ext.commit_rules, max_chars)
+    if p.warn_only {
+        for i in 0u64..findings.len() { findings[i].severity = severity_str(.Warn) }
+    }
+    let errs = if p.warn_only { 0u64 } else { findings.len() }
+    let warns = if p.warn_only { findings.len() } else { 0u64 }
     let rep = Report {
-        ok: findings.len() == 0u64, version: VERSION, root: p.root.clone(), elapsed_ms: 0.1,
+        ok: errs == 0u64, version: VERSION, root: p.root.clone(), elapsed_ms: 0.1,
         files_scanned: 1, bytes_scanned: msg.len(), skipped_binary: 0, skipped_large: 0,
-        workers: 1, errors: findings.len(), warnings: 0, ratchet_breaches: 0, ratchets: [], findings
+        workers: 1, errors: errs, warnings: warns, ratchet_breaches: 0, ratchets: [], findings
     }
     let out = if p.format == .Json { "${std.json.encode(rep)}\n" } else { format_text_report(rep) }
     write_stdout(out)
@@ -335,6 +347,7 @@ priv fn cmd_run(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
 }
 
 priv fn emit_wt_open(p: ParsedArgs, link_deps: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if p.wt_sync && !p.dry_run { wt_sync_remote(p.root, p.wt_base) }
     match wt_open(p.root, p.wt_name, p.wt_base, p.wt_pool_dir, link_deps, p.dry_run) {
         .Err(msg) => { emit_cli_error(p.format, msg, "Could not open worktree.", "Verify git repo and ref."); 2u8 }
         .Ok(rep) => {

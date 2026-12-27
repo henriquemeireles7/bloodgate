@@ -148,6 +148,12 @@ pub struct SuiteConfig {
 
 // One gate step: a shell command whose pass is cached by the git content of its inputs.
 @derive(std.Json, Eq, Show)
+pub struct ProtectedPathOwner {
+    pub path: str
+    pub owners: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
 pub struct StepConfig {
     pub id: str
     pub cmd: str
@@ -156,6 +162,9 @@ pub struct StepConfig {
     pub after: Vec<str> = []
     pub timeout_s: u64 = 0
     pub min_tests: u64 = 0
+    // Exact JUnit test-ID floor: JSON array of required testcase keys verified against junit_file.
+    pub inventory_file: str = ""
+    pub junit_file: str = ""
     // Re-run a failing step up to this many times; a later pass is reported as "flaky".
     pub retries: u64 = 0
     // A failing quarantined step is reported but does not fail the gate.
@@ -176,6 +185,7 @@ pub struct Config {
     pub duplication_min_lines: u64 = 12
     pub unused_exports: bool = false
     pub protected_paths: Vec<str> = []
+    pub protected_path_owners: Vec<ProtectedPathOwner> = []
     pub max_changed_files: u64 = 0
     pub max_changed_lines: u64 = 0
     pub commit_conventional: bool = true
@@ -198,6 +208,10 @@ pub struct Config {
     pub ci_autostart: bool = false
     // When a red-main bisect names a commit (and a rerun confirms it), the watcher lands its revert.
     pub ci_revert_red: bool = false
+    // Load-aware backoff (1m load average), shared cross-clone land slot dir, and remote offload wrapper.
+    pub gate_max_load: f64 = 0.0
+    pub gate_slot_dir: str = ""
+    pub gate_offload_cmd: str = ""
 }
 
 @derive(std.Json, Eq, Show)

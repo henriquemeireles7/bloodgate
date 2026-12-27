@@ -1,0 +1,377 @@
+namespace clot
+
+// Single-pass JS/TS/JSX/TSX lexer for `clot arch` (split from arch_js.blood).
+
+pub struct JsTok {
+    pub kind: u8 // 1=ident, 2=num, 3=str, 4=punct, 5=regex, 6=tpl
+    pub text: str
+    pub off: u64
+    pub nl: bool
+}
+
+priv struct JsLex {
+    src: str
+    b: [u8]
+    i: u64 = 0
+    jsx: bool = false
+    toks: Vec<JsTok> = []
+    hits: Vec<ArchHit> = []
+    parse_err: u64 = 0 // 1-based byte offset+1 of earliest parse error (0 = none)
+    lines: Vec<u64> = []
+}
+
+pub struct JsLexOut {
+    pub toks: Vec<JsTok>
+    pub hits: Vec<ArchHit>
+    pub parse_err: u64
+}
+
+pub fn arch_ecma_lines(b: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = [0u64]
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 10u8 { starts.push(i + 1u64); i = i + 1u64; continue }
+        if c == 13u8 {
+            if i + 1u64 < b.len() && b[i + 1u64] == 10u8 { i = i + 2u64 } else { i = i + 1u64 }
+            starts.push(i)
+            continue
+        }
+        if c == 226u8 && i + 2u64 < b.len() && b[i + 1u64] == 128u8 && (b[i + 2u64] == 168u8 || b[i + 2u64] == 169u8) {
+            i = i + 3u64
+            starts.push(i)
+            continue
+        }
+        i = i + 1u64
+    }
+    starts
+}
+
+priv fn js_set_err(mut lx: JsLex, off: u64) {
+    let v = off + 1u64
+    if lx.parse_err == 0u64 || v < lx.parse_err { lx.parse_err = v }
+}
+
+priv fn js_check_suppress(mut lx: JsLex, start: u64, end: u64) {
+    let text = std.text.from_utf8_lossy(lx.b[start..end])
+    for pat in ["@ts-ignore", "@ts-nocheck"] { // clot-ok: detects TS suppression comments in scanned JS/TS sources
+        let at = text_find(text, pat)
+        if at is .Some(k) {
+            let after = k + pat.len()
+            let tb: [u8] = text
+            let ok_end = after >= tb.len() || !(std.text.is_ascii_alnum(tb[after]) || tb[after] == 95u8)
+            if ok_end {
+                lx.hits.push(ArchHit { line: arch_line_of_starts(lx.lines, start), rule: "SUPPRESS" })
+                return
+            }
+        }
+    }
+}
+
+priv fn js_is_id_start(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || c == 95u8 || c == 36u8 || c >= 128u8
+}
+
+priv fn js_is_id_part(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == 95u8 || c == 36u8 || c >= 128u8
+}
+
+priv fn js_regex_ok(toks: [JsTok], jsx: bool) -> bool {
+    if toks.len() == 0u64 { return true }
+    let t = toks[toks.len() - 1u64]
+    if jsx && t.kind == 4u8 && t.text == "<" { return false }
+    if t.kind == 1u8 {
+        return list_has(["return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "instanceof", "yield", "await"], t.text)
+    }
+    t.kind == 4u8 && t.text != ")" && t.text != "]" && t.text != "}" && t.text != "++" && t.text != "--"
+}
+
+pub fn js_unquote(raw: str) -> str {
+    let b: [u8] = raw
+    if b.len() < 2u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 1u64
+    let end = b.len() - 1u64
+    while i < end {
+        let c = b[i]
+        if c == 92u8 && i + 1u64 < end {
+            let n = b[i + 1u64]
+            if n == 110u8 { out.push_byte(10u8) }
+            else if n == 114u8 { out.push_byte(13u8) }
+            else if n == 116u8 { out.push_byte(9u8) }
+            else { out.push_byte(n) }
+            i = i + 2u64
+            continue
+        }
+        out.push_byte(c)
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn js_scan_str(mut lx: JsLex, nl: bool) {
+    let start = lx.i
+    let q = lx.b[lx.i]
+    lx.i = lx.i + 1u64
+    while lx.i < lx.b.len() {
+        let c = lx.b[lx.i]
+        if c == 92u8 { lx.i = lx.i + 2u64; continue }
+        if c == q {
+            lx.i = lx.i + 1u64
+            lx.toks.push(JsTok { kind: 3u8, text: std.text.from_utf8_lossy(lx.b[start..lx.i]), off: start, nl })
+            return
+        }
+        if c == 10u8 || c == 13u8 { js_set_err(mut lx, start); return }
+        lx.i = lx.i + 1u64
+    }
+    js_set_err(mut lx, start)
+}
+
+priv fn js_skip_tpl_regex(b: [u8], pos: u64) -> Option<u64> {
+    let j = pos + 1u64
+    let cls = false
+    while j < b.len() {
+        let rc = b[j]
+        if rc == 10u8 || rc == 13u8 { return .None }
+        if rc == 92u8 { j = j + 2u64; continue }
+        if rc == 91u8 { cls = true }
+        else if rc == 93u8 { cls = false }
+        else if rc == 47u8 && !cls {
+            j = j + 1u64
+            while j < b.len() && std.text.is_ascii_alnum(b[j]) { j = j + 1u64 }
+            return .Some(j)
+        }
+        j = j + 1u64
+    }
+    .None
+}
+
+priv fn js_scan_template(mut lx: JsLex, nl: bool) {
+    let start = lx.i
+    lx.i = lx.i + 1u64
+    let has_expr = false
+    while lx.i < lx.b.len() {
+        let c = lx.b[lx.i]
+        if c == 92u8 { lx.i = lx.i + 2u64; continue }
+        if c == 36u8 && lx.i + 1u64 < lx.b.len() && lx.b[lx.i + 1u64] == 123u8 {
+            has_expr = true
+            lx.i = lx.i + 2u64
+            let inner_start = lx.i
+            let d = 1u64
+            let last_non_ws = 123u8
+            while lx.i < lx.b.len() && d > 0u64 {
+                let ch = lx.b[lx.i]
+                if ch == 92u8 { lx.i = lx.i + 2u64; continue }
+                if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 { lx.i = lx.i + 1u64; continue }
+                if ch == 34u8 || ch == 39u8 {
+                    let q = ch
+                    lx.i = lx.i + 1u64
+                    while lx.i < lx.b.len() {
+                        let sc = lx.b[lx.i]
+                        if sc == 92u8 { lx.i = lx.i + 2u64; continue }
+                        if sc == q { lx.i = lx.i + 1u64; break }
+                        if sc == 10u8 || sc == 13u8 { break }
+                        lx.i = lx.i + 1u64
+                    }
+                    last_non_ws = q
+                    continue
+                }
+                if ch == 47u8 && lx.i + 1u64 < lx.b.len() && lx.b[lx.i + 1u64] == 47u8 {
+                    lx.i = std.bytes.find_byte(lx.b, lx.i + 2u64, lx.b.len(), 10u8)
+                    continue
+                }
+                if ch == 47u8 && lx.i + 1u64 < lx.b.len() && lx.b[lx.i + 1u64] == 42u8 {
+                    let ce = std.bytes.find(lx.b, lx.i + 2u64, lx.b.len(), b"*/")
+                    lx.i = if ce >= lx.b.len() { lx.b.len() } else { ce + 2u64 }
+                    continue
+                }
+                if ch == 47u8 && (last_non_ws == 40u8 || last_non_ws == 44u8 || last_non_ws == 61u8 || last_non_ws == 91u8 || last_non_ws == 58u8 || last_non_ws == 33u8 || last_non_ws == 63u8 || last_non_ws == 38u8 || last_non_ws == 124u8 || last_non_ws == 59u8 || last_non_ws == 123u8) {
+                    if js_skip_tpl_regex(lx.b, lx.i) is .Some(nj) { lx.i = nj; last_non_ws = 47u8; continue }
+                }
+                if ch == 96u8 {
+                    lx.i = lx.i + 1u64
+                    let nd = 0u64
+                    while lx.i < lx.b.len() {
+                        let sc = lx.b[lx.i]
+                        if sc == 92u8 { lx.i = lx.i + 2u64; continue }
+                        if sc == 36u8 && lx.i + 1u64 < lx.b.len() && lx.b[lx.i + 1u64] == 123u8 { nd = nd + 1u64; lx.i = lx.i + 2u64; continue }
+                        if sc == 125u8 && nd > 0u64 { nd = nd - 1u64; lx.i = lx.i + 1u64; continue }
+                        if sc == 96u8 && nd == 0u64 { lx.i = lx.i + 1u64; break }
+                        lx.i = lx.i + 1u64
+                    }
+                    last_non_ws = 96u8
+                    continue
+                }
+                if ch == 123u8 { d = d + 1u64; lx.i = lx.i + 1u64; last_non_ws = 123u8; continue }
+                if ch == 125u8 { d = d - 1u64; if d > 0u64 { lx.i = lx.i + 1u64 }; last_non_ws = 125u8; continue }
+                last_non_ws = ch
+                lx.i = lx.i + 1u64
+            }
+            if d > 0u64 { js_set_err(mut lx, start); return }
+            let sub_src = std.text.from_utf8_lossy(lx.b[inner_start..lx.i])
+            let sub = js_lex_slice(sub_src, inner_start, lx.lines, lx.jsx)
+            for t in sub.toks { lx.toks.push(t.clone()) }
+            for h in sub.hits { lx.hits.push(h.clone()) }
+            if sub.parse_err > 0u64 { js_set_err(mut lx, sub.parse_err - 1u64) }
+            lx.i = lx.i + 1u64
+            continue
+        }
+        if c == 96u8 {
+            lx.i = lx.i + 1u64
+            if !has_expr {
+                lx.toks.push(JsTok { kind: 6u8, text: std.text.from_utf8_lossy(lx.b[start..lx.i]), off: start, nl })
+            }
+            return
+        }
+        lx.i = lx.i + 1u64
+    }
+    js_set_err(mut lx, start)
+}
+
+priv fn js_scan_comment(mut lx: JsLex) -> bool {
+    let i = lx.i
+    let blen = lx.b.len()
+    if i + 1u64 >= blen { return false }
+    let c0 = lx.b[i]
+    let c1 = lx.b[i + 1u64]
+    if c0 == 47u8 && c1 == 47u8 {
+        let e = std.bytes.find_byte(lx.b, i + 2u64, blen, 10u8)
+        js_check_suppress(mut lx, i, e)
+        lx.i = e
+        return true
+    }
+    if c0 == 47u8 && c1 == 42u8 {
+        let e = std.bytes.find(lx.b, i + 2u64, blen, b"*/")
+        if e >= blen { js_set_err(mut lx, i); lx.i = blen; return true }
+        js_check_suppress(mut lx, i, e + 2u64)
+        lx.i = e + 2u64
+        return true
+    }
+    false
+}
+
+priv fn js_scan_regex(mut lx: JsLex, nl: bool) -> bool {
+    let b = lx.b
+    let start = lx.i
+    if js_skip_tpl_regex(b, start) is .Some(j) {
+        lx.toks.push(JsTok { kind: 5u8, text: std.text.from_utf8_lossy(b[start..j]), off: start, nl })
+        lx.i = j
+        return true
+    }
+    false
+}
+
+priv fn jsx_can_open(toks: [JsTok]) -> bool {
+    if toks.len() == 0u64 { return true }
+    let t = toks[toks.len() - 1u64]
+    if t.kind == 1u8 { return list_has(["return", "else", "case", "yield", "await", "default"], t.text) }
+    t.kind == 4u8 && list_has(["(", "[", "{", ",", ":", "?", "=", "=>", "&", "|", "!", ">", ";"], t.text)
+}
+
+priv fn jsx_skip_children(mut lx: JsLex, base_off: u64, mut jsx_depth: u64) {
+    let blen = lx.b.len()
+    while lx.i < blen && jsx_depth > 0u64 {
+        let c = lx.b[lx.i]
+        if c == 123u8 { return }
+        if c == 60u8 {
+            if lx.i + 1u64 < blen && lx.b[lx.i + 1u64] == 47u8 {
+                let gt = std.bytes.find_byte(lx.b, lx.i + 2u64, blen, 62u8)
+                if gt >= blen { js_set_err(mut lx, base_off + lx.i); lx.i = blen; return }
+                lx.i = gt + 1u64
+                jsx_depth = jsx_depth - 1u64
+                continue
+            }
+            if lx.i + 1u64 < blen && (lx.b[lx.i + 1u64] == 62u8 || std.text.is_ascii_alpha(lx.b[lx.i + 1u64])) { return }
+        }
+        lx.i = lx.i + 1u64
+    }
+}
+
+priv fn js_lex_loop(mut lx: JsLex, base_off: u64) {
+    let blen = lx.b.len()
+    if base_off == 0u64 && blen >= 2u64 && lx.b[0] == 35u8 && lx.b[1] == 33u8 {
+        lx.i = std.bytes.find_byte(lx.b, 0u64, blen, 10u8)
+    }
+    let nl = true
+    let jsx_depth = 0u64
+    let in_jsx_tag = false
+    let brace_jsx: Vec<i64> = []
+    while lx.i < blen {
+        if lx.jsx && jsx_depth > 0u64 && !in_jsx_tag {
+            let c0 = lx.b[lx.i]
+            if c0 != 123u8 && c0 != 60u8 { jsx_skip_children(mut lx, base_off, mut jsx_depth); continue }
+            if c0 == 60u8 && lx.i + 1u64 < blen && lx.b[lx.i + 1u64] == 47u8 { jsx_skip_children(mut lx, base_off, mut jsx_depth); continue }
+        }
+        let c = lx.b[lx.i]
+        if c == 10u8 || c == 13u8 { nl = true; lx.i = lx.i + 1u64; continue }
+        if c == 32u8 || c == 9u8 || c == 11u8 || c == 12u8 { lx.i = lx.i + 1u64; continue }
+        if c == 194u8 && lx.i + 1u64 < blen && lx.b[lx.i + 1u64] == 133u8 { js_set_err(mut lx, base_off + lx.i); lx.i = lx.i + 2u64; continue }
+        if c == 226u8 && lx.i + 2u64 < blen && lx.b[lx.i + 1u64] == 128u8 && lx.b[lx.i + 2u64] == 139u8 { js_set_err(mut lx, base_off + lx.i); lx.i = lx.i + 3u64; continue }
+        if c == 47u8 && js_scan_comment(mut lx) { continue }
+        if c == 34u8 || c == 39u8 { js_scan_str(mut lx, nl); nl = false; continue }
+        if c == 96u8 { js_scan_template(mut lx, nl); nl = false; continue }
+        if c == 47u8 && !in_jsx_tag && js_regex_ok(lx.toks, lx.jsx) && js_scan_regex(mut lx, nl) { nl = false; continue }
+        if std.text.is_ascii_digit(c) {
+            let s = lx.i
+            while lx.i < blen && (std.text.is_ascii_alnum(lx.b[lx.i]) || lx.b[lx.i] == 95u8 || lx.b[lx.i] == 46u8) { lx.i = lx.i + 1u64 }
+            lx.toks.push(JsTok { kind: 2u8, text: std.text.from_utf8_lossy(lx.b[s..lx.i]), off: base_off + s, nl })
+            nl = false
+            continue
+        }
+        if js_is_id_start(c) || (c == 35u8 && lx.i + 1u64 < blen && js_is_id_start(lx.b[lx.i + 1u64])) {
+            let s = lx.i
+            lx.i = lx.i + 1u64
+            while lx.i < blen && js_is_id_part(lx.b[lx.i]) { lx.i = lx.i + 1u64 }
+            lx.toks.push(JsTok { kind: 1u8, text: std.text.from_utf8_lossy(lx.b[s..lx.i]), off: base_off + s, nl })
+            nl = false
+            continue
+        }
+        let s = lx.i
+        let two = lx.i + 1u64 < blen
+        let ch2 = if two { lx.b[lx.i + 1u64] } else { 0u8 }
+        if lx.jsx && c == 60u8 && !in_jsx_tag {
+            if two && ch2 == 62u8 && (jsx_depth > 0u64 || jsx_can_open(lx.toks)) { lx.i = lx.i + 2u64; jsx_depth = jsx_depth + 1u64; nl = false; continue }
+            if two && std.text.is_ascii_alpha(ch2) && (jsx_depth > 0u64 || jsx_can_open(lx.toks)) { in_jsx_tag = true; lx.i = lx.i + 1u64; nl = false; continue }
+        }
+        if lx.jsx && in_jsx_tag {
+            if c == 47u8 && two && ch2 == 62u8 { in_jsx_tag = false; lx.i = lx.i + 2u64; nl = false; continue }
+            if c == 62u8 { in_jsx_tag = false; jsx_depth = jsx_depth + 1u64; lx.i = lx.i + 1u64; nl = false; continue }
+        }
+        if c == 123u8 {
+            if in_jsx_tag { brace_jsx.push(-(jsx_depth.to_i64() + 2i64)); in_jsx_tag = false; jsx_depth = 0u64 }
+            else if lx.jsx && jsx_depth > 0u64 { brace_jsx.push(jsx_depth.to_i64()); jsx_depth = 0u64 }
+            else { brace_jsx.push(-1i64) }
+            lx.toks.push(JsTok { kind: 4u8, text: "{", off: base_off + s, nl })
+            lx.i = lx.i + 1u64
+            nl = false
+            continue
+        }
+        if c == 125u8 {
+            let saved = if brace_jsx.len() > 0u64 { brace_jsx.pop() ?? -1i64 } else { -1i64 }
+            if saved <= -2i64 { in_jsx_tag = true; jsx_depth = (-saved - 2i64).to_u64() }
+            else if saved > 0i64 { jsx_depth = saved.to_u64() }
+            lx.toks.push(JsTok { kind: 4u8, text: "}", off: base_off + s, nl })
+            lx.i = lx.i + 1u64
+            nl = false
+            continue
+        }
+        if c == 63u8 && ch2 == 46u8 && !(lx.i + 2u64 < blen && std.text.is_ascii_digit(lx.b[lx.i + 2u64])) {
+            lx.toks.push(JsTok { kind: 4u8, text: "?.", off: base_off + s, nl }); lx.i = lx.i + 2u64; nl = false; continue
+        }
+        if c == 61u8 && ch2 == 62u8 {
+            lx.toks.push(JsTok { kind: 4u8, text: "=>", off: base_off + s, nl }); lx.i = lx.i + 2u64; nl = false; continue
+        }
+        if c == 46u8 && ch2 == 46u8 && lx.i + 2u64 < blen && lx.b[lx.i + 2u64] == 46u8 {
+            lx.toks.push(JsTok { kind: 4u8, text: "...", off: base_off + s, nl }); lx.i = lx.i + 3u64; nl = false; continue
+        }
+        lx.toks.push(JsTok { kind: 4u8, text: std.text.from_utf8_lossy(lx.b[s..(s + 1u64)]), off: base_off + s, nl })
+        lx.i = lx.i + 1u64
+        nl = false
+    }
+}
+
+pub fn js_lex_slice(src: str, base_off: u64, lines: [u64], jsx: bool) -> JsLexOut {
+    let lx = JsLex { src: src.clone(), b: std.bytes.of_str(src), jsx, lines: lines.to_vec() }
+    js_lex_loop(mut lx, base_off)
+    JsLexOut { toks: lx.toks, hits: lx.hits, parse_err: lx.parse_err }
+}

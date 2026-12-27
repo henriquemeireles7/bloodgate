@@ -1,0 +1,100 @@
+namespace clot
+
+// Unit tests covering the full factory parity map:
+// clot arch (JS/TS, Python, Swift, queue-export, map rules), workspace manifest graph,
+// rules unless_regex + html/tmpl/sql/json, multi-trailer prepare-commit-msg, changelog --group-by,
+// dup --skip-tests/--by-dir, submit 0|1|2 priorities, JUnit inventory floor, and protected_path_owners.
+
+test "arch js scanner covers pure, dynamic, log-env, foreign-env, suppress, parse and type-only" {
+    let prefixes: Vec<str> = ["ALPHA", "BETA"]
+    // Indirect eval & alias are DYNAMIC; plain field math.eval is not.
+    let r1 = arch_scan_js("apps/a/x.ts", "(0, eval)('1')", false, prefixes)
+    assert r1.hits.len() == 1u64 && r1.hits[0].rule == "DYNAMIC"
+    let r2 = arch_scan_js("apps/a/x.ts", "math.eval(expr)", false, prefixes)
+    assert r2.hits.len() == 0u64
+    // PURE in shared packages: computed globals flagged, type fields & new Date(0) & Date.UTC allowed.
+    let p1 = arch_scan_js("packages/core/x.ts", "globalThis['Date']['now']()", true, prefixes)
+    assert p1.hits.len() >= 1u64 && p1.hits[0].rule == "PURE"
+    let p2 = arch_scan_js("packages/core/x.ts", "type Cfg = { process: string; console(): void }\nconst d = new Date(0)\nconst u = Date.UTC(2025, 0, 1)", true, prefixes)
+    assert p2.hits.len() == 0u64
+    let p3 = arch_scan_js("packages/core/x.ts", "const p = {process: payload, console: sink}", true, prefixes)
+    assert p3.hits.len() == 0u64
+    let p4 = arch_scan_js("packages/core/x.ts", "const p = {process}", true, prefixes)
+    assert p4.hits.len() >= 1u64 && p4.hits[0].rule == "PURE"
+    // LOG-ENV & FOREIGN-ENV (destructuring + member access).
+    let l1 = arch_scan_js("apps/a/x.ts", "console.log(process['env'])", false, prefixes)
+    assert l1.hits.len() == 1u64 && l1.hits[0].rule == "LOG-ENV"
+    let e1 = arch_scan_js("apps/a/x.ts", "const { ALPHA_KEY: k } = process.env", false, prefixes)
+    assert e1.hits.len() == 1u64 && e1.hits[0].rule == "ENV:ALPHA"
+    // SUPPRESS & PARSE.
+    let s1 = arch_scan_js("apps/a/x.ts", "// @ts-ignore\nconst a = 1", false, prefixes) // clot-ok: unit test fixture for SUPPRESS rule
+    assert s1.hits.len() == 1u64 && s1.hits[0].rule == "SUPPRESS"
+    let pe = arch_scan_js("apps/a/x.ts", "const = ;", false, prefixes)
+    assert pe.hits.len() == 1u64 && pe.hits[0].rule == "PARSE"
+    // Type-only vs runtime import edges.
+    let im = arch_scan_js("packages/a/x.ts", "import type { A } from './a'\nimport { b } from './b'\nexport { type C } from './c'", false, prefixes)
+    assert im.edges.len() == 3u64
+    assert im.edges[0].type_only && !im.edges[1].type_only && im.edges[2].type_only
+}
+
+test "arch python, swift, blocked assets, secrets and queue-export" {
+    let cfg = ArchCfg {
+        stdlib: Set.new(),
+        swift: Set.new(),
+        swift_default_project: "ios-app",
+        nodes: [ArchNode { id: "ios-app", root: "apps/products/ios-app", imports: [] }],
+        shared_db_names: ["shared.db"]
+    }
+    let _ = cfg.stdlib.insert("json")
+    let _ = cfg.swift.insert("Foundation")
+    // Python PARSE, DYNAMIC, LOG-ENV, SHARED-DB.
+    let py1 = arch_py_findings(cfg, "tools/x.py", "def f(")
+    assert py1.len() == 1u64 && py1[0].rule == "PARSE"
+    let py2 = arch_py_findings(cfg, "tools/x.py", "subprocess.run(args, shell=True)\nprint(os.getenv('K'))\nimport sqlite3")
+    assert py2.len() == 3u64
+    // Swift IMPORT & SUPPRESS.
+    let sw1 = arch_swift_findings(cfg, "apps/products/ios-app/x.swift", "import Foundation\nimport SecretMod\n// swiftlint:disable all")
+    assert sw1.len() == 2u64
+    // Blocked path, secret lines, shared db, queue export.
+    assert arch_blocked_path("apps/a/.env") && arch_blocked_path("a/b.sqlite3") && !arch_blocked_path("apps/a/config.txt")
+    assert arch_shared_db_lines("const x = 'shared.db'", ["shared.db"]).len() == 1u64
+    assert arch_queue_export("a.json", "{\"bundle_id\":\"authentic-queue-snapshot-1\"}", Map.new(), 4300u64) == 1u8
+    assert arch_queue_export("a.jsonl", "{\"table\":\"demo_briefs\",\"id\":1,\"status\":\"OPEN\"}", Map.new(), 4300u64) == 1u8
+    assert arch_queue_export("a.json", "{\"bundle_id\":\"synthetic-demo\"}", Map.new(), 4300u64) == 0u8
+}
+
+test "rules unless_regex and extended html/tmpl/sql/json languages" {
+    let c = StructuralRuleCfg {
+        id: "ui/no-raw-button",
+        severity: "error",
+        languages: ["html"],
+        pattern_regex: "<button\\b",
+        unless_regex: "data-ui-kit",
+        message: "use shared button"
+    }
+    let r = sg_rule_from_cfg(c)
+    assert sg_applies(r, "apps/web/index.html", "html")
+    assert sg_applies(r, "apps/web/page.tmpl", "tmpl")
+    let re = rx.compile(r.regex)
+    let ure = rx.compile(r.unless_regex)
+    let fs = sg_scan_text([r], [re], [ure], "apps/web/index.html", "<button>bad</button>\n<button data-ui-kit>ok</button>\n")
+    assert fs.len() == 1u64 && fs[0].line == 1u64
+}
+
+test "parity helpers: junit inventory, protected owners, dup skip-tests and by-dir, submit priority" {
+    let xml = "<testsuites><testcase file=\"a.test.ts\" classname=\"S\" name=\"t1\"/><testcase file=\"a.test.ts\" classname=\"S\" name=\"t2\"/></testsuites>"
+    let keys = parse_junit_testcase_keys(xml)
+    assert keys.len() == 2u64 && keys[0] == "a.test.ts::S::t1"
+    let owners: Vec<ProtectedPathOwner> = [ProtectedPathOwner { path: "tools/guard-checks.ts", owners: ["Checks"] }]
+    assert protected_owner_allowed("tools/guard-checks.ts", "Checks", owners)
+    assert !protected_owner_allowed("tools/guard-checks.ts", "OtherBot", owners)
+    assert dup_is_test_path("apps/a/foo.test.ts") && dup_is_test_path("tests/bar.ts") && !dup_is_test_path("apps/a/index.ts")
+    let clones: Vec<DupClone> = [DupClone { file: "apps/a/x.ts", start: 1, end: 10, other: "apps/b/y.ts", other_start: 1, other_end: 10, tokens: 60 }]
+    let counts = dup_counts_by_dir(clones, ["apps/a", "apps/b", "apps/c"])
+    assert (counts.lookup("apps/a") ?? 9u64) == 1u64 && (counts.lookup("apps/c") ?? 9u64) == 0u64
+    let items: Vec<SubmitItem> = [
+        SubmitItem { branch: "low-b", head: "1", at_s: 1, priority: "low" },
+        SubmitItem { branch: "norm-b", head: "2", at_s: 2, priority: "normal" }
+    ]
+    assert submit_lane(items) == "normal"
+}

@@ -10,11 +10,11 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" || b == "doctor" }
     if a == "queue" { return b == "approve" || b == "train" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" || b == "checkpoint" || b == "restore" || b == "lease" || b == "sync" }
-    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready"
+    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "arch"
 }
 
 pub fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch", "skip-tests", "by-dir", "line-blocks", "stdin", "gate-only", "text", "fallback"]
 }
 
 priv fn ext_sub_start(first: str) -> u64 {
@@ -334,7 +334,8 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     }
     if first == "verify-release" { return cmd_verify_release(a) }
     let root = if takes_plain_words(first) { ext_root_plain(a) } else { ext_root(mut a) }
-    let ext = match load_ext_config(root) {
+    let cfg_override = a.get("config")
+    let ext = match if cfg_override.is_empty() { load_ext_config(root) } else { load_ext_config_path(cfg_override) } {
         .Ok(c) => c
         .Err(msg) => {
             emit_cli_error(ext_format(a), "invalid_config", msg, "Fix clot.json (see README: parity sections).")
@@ -364,6 +365,7 @@ priv fn cmd_ext_tools(first: str, sub: str, a: ExtArgs, root: str, ext: ExtConfi
     if first == "flaky" { return cmd_flaky(a, root) }
     if first == "test" { return cmd_test(a, root) }
     if first == "stack" { return cmd_stack(a, sub, root) }
+    if first == "arch" { return cmd_arch(a, root, ext) }
     emit_cli_error(ext_format(a), "unknown command '$first $sub'", "This command is not available.", "Run `clot --help`.")
     2u8
 }

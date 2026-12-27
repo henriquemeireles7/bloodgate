@@ -1,0 +1,298 @@
+namespace clot
+
+// Native Blood Python static analyzer for `clot arch`:
+// Detects PARSE, IMPORT, SHARED-DB, DYNAMIC, and LOG-ENV without spawning Python.
+
+priv struct PyTok {
+    kind: u8 // 1=ident, 2=num, 3=str, 4=punct
+    text: str
+    off: u64
+    nl: bool
+}
+
+priv struct PyLex {
+    b: [u8]
+    i: u64 = 0
+    toks: Vec<PyTok> = []
+    parse_err: u64 = 0
+    lines: Vec<u64> = []
+}
+
+priv fn arch_py_lines(b: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = [0u64]
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 { starts.push(i + 1u64); i = i + 1u64; continue }
+        if b[i] == 13u8 {
+            if i + 1u64 < b.len() && b[i + 1u64] == 10u8 { i = i + 2u64 } else { i = i + 1u64 }
+            starts.push(i)
+            continue
+        }
+        i = i + 1u64
+    }
+    starts
+}
+
+priv fn py_scan_str(mut lx: PyLex, start: u64, nl: bool) {
+    let b = lx.b
+    let q = b[lx.i]
+    let triple = lx.i + 2u64 < b.len() && b[lx.i + 1u64] == q && b[lx.i + 2u64] == q
+    lx.i = lx.i + if triple { 3u64 } else { 1u64 }
+    while lx.i < b.len() {
+        let c = b[lx.i]
+        if c == 92u8 { lx.i = lx.i + 2u64; continue }
+        if triple {
+            if c == q && lx.i + 2u64 < b.len() && b[lx.i + 1u64] == q && b[lx.i + 2u64] == q {
+                lx.i = lx.i + 3u64
+                lx.toks.push(PyTok { kind: 3u8, text: std.text.from_utf8_lossy(b[start..lx.i]), off: start, nl })
+                return
+            }
+        } else {
+            if c == q {
+                lx.i = lx.i + 1u64
+                lx.toks.push(PyTok { kind: 3u8, text: std.text.from_utf8_lossy(b[start..lx.i]), off: start, nl })
+                return
+            }
+            if c == 10u8 || c == 13u8 { lx.parse_err = start + 1u64; return }
+        }
+        lx.i = lx.i + 1u64
+    }
+    lx.parse_err = start + 1u64
+}
+
+priv fn py_is_str_prefix(b: [u8], i: u64) -> Option<u64> {
+    let j = i
+    while j < b.len() && j - i < 2u64 {
+        let c = b[j]
+        if c == 114u8 || c == 82u8 || c == 98u8 || c == 66u8 || c == 102u8 || c == 70u8 || c == 117u8 || c == 85u8 { j = j + 1u64 } else { break }
+    }
+    if j > i && j < b.len() && (b[j] == 34u8 || b[j] == 39u8) { .Some(j) } else { .None }
+}
+
+priv struct PyLexOut {
+    toks: Vec<PyTok>
+    parse_err: u64
+}
+
+priv fn py_lex_all(source: str, lines: [u64]) -> PyLexOut {
+    let lx = PyLex { b: std.bytes.of_str(source), lines: lines.to_vec() }
+    let blen = lx.b.len()
+    let nl = true
+    while lx.i < blen && lx.parse_err == 0u64 {
+        let c = lx.b[lx.i]
+        if c == 10u8 || c == 13u8 { nl = true; lx.i = lx.i + 1u64; continue }
+        if c == 32u8 || c == 9u8 { lx.i = lx.i + 1u64; continue }
+        if c == 35u8 { lx.i = std.bytes.find_byte(lx.b, lx.i, blen, 10u8); continue }
+        if c == 34u8 || c == 39u8 { py_scan_str(mut lx, lx.i, nl); nl = false; continue }
+        if py_is_str_prefix(lx.b, lx.i) is .Some(qpos) {
+            let s = lx.i
+            lx.i = qpos
+            py_scan_str(mut lx, s, nl)
+            nl = false
+            continue
+        }
+        if std.text.is_ascii_digit(c) {
+            let s = lx.i
+            while lx.i < blen && (std.text.is_ascii_alnum(lx.b[lx.i]) || lx.b[lx.i] == 95u8 || lx.b[lx.i] == 46u8) { lx.i = lx.i + 1u64 }
+            lx.toks.push(PyTok { kind: 2u8, text: std.text.from_utf8_lossy(lx.b[s..lx.i]), off: s, nl })
+            nl = false
+            continue
+        }
+        if std.text.is_ascii_alpha(c) || c == 95u8 || c >= 128u8 {
+            let s = lx.i
+            while lx.i < blen && (std.text.is_ascii_alnum(lx.b[lx.i]) || lx.b[lx.i] == 95u8 || lx.b[lx.i] >= 128u8) { lx.i = lx.i + 1u64 }
+            lx.toks.push(PyTok { kind: 1u8, text: std.text.from_utf8_lossy(lx.b[s..lx.i]), off: s, nl })
+            nl = false
+            continue
+        }
+        let s = lx.i
+        lx.toks.push(PyTok { kind: 4u8, text: std.text.from_utf8_lossy(lx.b[s..(s + 1u64)]), off: s, nl })
+        lx.i = lx.i + 1u64
+        nl = false
+    }
+    PyLexOut { toks: lx.toks, parse_err: lx.parse_err }
+}
+
+priv fn py_bracket_toks(toks: [PyTok]) -> Vec<ArchBracketTok> {
+    [ArchBracketTok { is_punct: t.kind == 4u8 && t.text.len() == 1u64, ch: if t.text.len() > 0u64 { t.text.byte(0u64) } else { 0u8 }, off: t.off } for t in toks]
+}
+
+priv fn py_check_brackets(toks: [PyTok], lines: [u64]) -> Option<u64> {
+    arch_check_brackets(py_bracket_toks(toks), lines)
+}
+
+priv fn py_build_jump(toks: [PyTok]) -> Vec<u64> {
+    arch_build_jump(py_bracket_toks(toks))
+}
+
+priv fn py_allowed_mod(cfg: ArchCfg, project: Option<str>, level: u64, from_mod: Option<str>, full: str) -> bool {
+    if level != 0u64 { return false }
+    let head = try { std.text.split_once(full, ".")?.before } catch { std.NotFound { .. } => full.clone() }
+    let is_std = cfg.stdlib.contains(head)
+    let .Some(proj) = project else { return false }
+    if !cfg.operator_project.is_empty() && proj == cfg.operator_project {
+        let target = match from_mod {
+            .Some(m) => if m.is_empty() { return is_std } else { m.clone() }
+            .None => full.clone()
+        }
+        return is_std || cfg.operator_modules.contains(target)
+    }
+    if cfg.internal_python_apps.contains(proj) { return is_std || head == proj }
+    if !cfg.relaxed_python_project.is_empty() && proj == cfg.relaxed_python_project {
+        let ok_head = is_std || list_has(["pytest", "conftest", "apps", "scripts"], head)
+        return ok_head && !full.starts_with("apps.products") && !full.starts_with("apps.internal")
+    }
+    false
+}
+
+priv fn py_record_mod(cfg: ArchCfg, path: str, is_app: bool, project: Option<str>, line: u64, level: u64, from_mod: Option<str>, full: str, mut hits: Vec<ArchHit>) {
+    if is_app && !py_allowed_mod(cfg, project, level, from_mod, full) { hits.push(ArchHit { line, rule: "IMPORT" }) }
+    if !is_app && (full.starts_with("apps.products.") || full.starts_with("apps.internal.")) { hits.push(ArchHit { line, rule: "IMPORT" }) }
+    let head = try { std.text.split_once(full, ".")?.before } catch { std.NotFound { .. } => full.clone() }
+    if head == "sqlite3" {
+        let is_internal = match project { .Some(p) => cfg.internal_python_apps.contains(p), .None => false }
+        if is_internal || (!path.contains("/tests/") && !path.starts_with("tests/")) {
+            hits.push(ArchHit { line, rule: "SHARED-DB" })
+        }
+    }
+}
+
+priv fn py_dotted(toks: [PyTok], i: u64) -> (str, u64) {
+    let n = toks.len()
+    let b = std.text.Builder.new()
+    let j = i
+    while j < n && toks[j].kind == 1u8 {
+        if j > i { b.push_str(".") }
+        b.push_str(toks[j].text)
+        j = j + 1u64
+        if j < n && toks[j].text == "." { j = j + 1u64 } else { break }
+    }
+    (b.finish(), j)
+}
+
+priv fn py_scan_import_stmt(cfg: ArchCfg, path: str, is_app: bool, project: Option<str>, toks: [PyTok], jump: [u64], i: u64, lines: [u64], mut hits: Vec<ArchHit>) -> u64 {
+    let n = toks.len()
+    let line = arch_line_of_starts(lines, toks[i].off)
+    if toks[i].text == "import" {
+        let j = i + 1u64
+        while j < n && !toks[j].nl && toks[j].text != ";" {
+            let (m, nx) = py_dotted(toks, j)
+            if !m.is_empty() { py_record_mod(cfg, path, is_app, project, line, 0u64, .None, m, mut hits) }
+            j = nx
+            if j < n && toks[j].text == "as" { j = j + 2u64 }
+            if j < n && toks[j].text == "," { j = j + 1u64 } else { break }
+        }
+        return j
+    }
+    // `from ... import ...`
+    let j = i + 1u64
+    let level = 0u64
+    while j < n && toks[j].text == "." { level = level + 1u64; j = j + 1u64 }
+    let mod_name = ""
+    if j < n && toks[j].kind == 1u8 && toks[j].text != "import" {
+        let (m, nx) = py_dotted(toks, j)
+        mod_name = m
+        j = nx
+    }
+    if j >= n || toks[j].text != "import" { return j }
+    j = j + 1u64
+    let end = n
+    let in_paren = false
+    if j < n && toks[j].text == "(" { end = jump[j]; j = j + 1u64; in_paren = true }
+    while j < end {
+        if !in_paren && (toks[j].nl || toks[j].text == ";") { break }
+        if toks[j].text == ")" { j = j + 1u64; break }
+        if toks[j].kind == 1u8 || toks[j].text == "*" {
+            let full = if mod_name.is_empty() { ".${toks[j].text}" } else { "$mod_name.${toks[j].text}" }
+            py_record_mod(cfg, path, is_app, project, line, level, .Some(mod_name.clone()), full, mut hits)
+            j = j + 1u64
+            if j < end && toks[j].text == "as" { j = j + 2u64 }
+        } else {
+            j = j + 1u64
+        }
+    }
+    j
+}
+
+priv fn py_call_chain(toks: [PyTok], lp: u64) -> (str, u64) {
+    if lp == 0u64 || toks[lp - 1u64].kind != 1u8 { return ("", lp) }
+    let start = lp - 1u64
+    while start >= 2u64 && toks[start - 1u64].text == "." && toks[start - 2u64].kind == 1u8 { start = start - 2u64 }
+    let b = std.text.Builder.new()
+    let k = start
+    while k < lp {
+        b.push_str(toks[k].text)
+        k = k + 1u64
+    }
+    (b.finish(), start)
+}
+
+priv fn py_has_shell_true(toks: [PyTok], lo: u64, hi: u64) -> bool {
+    let k = lo
+    while k + 2u64 < hi {
+        if toks[k].text == "shell" && toks[k + 1u64].text == "=" {
+            if toks[k + 2u64].text != "False" { return true }
+        }
+        k = k + 1u64
+    }
+    false
+}
+
+priv fn py_has_os_env(toks: [PyTok], lo: u64, hi: u64) -> bool {
+    let k = lo
+    while k < hi {
+        if k + 2u64 < hi && toks[k].text == "os" && toks[k + 1u64].text == "." && (toks[k + 2u64].text == "environ" || toks[k + 2u64].text == "getenv") {
+            return true
+        }
+        if toks[k].kind == 3u8 && (toks[k].text.starts_with("f") || toks[k].text.starts_with("F"))
+            && (toks[k].text.contains("os.environ") || toks[k].text.contains("os.getenv")) {
+            return true
+        }
+        k = k + 1u64
+    }
+    false
+}
+
+pub fn arch_py_findings(cfg: ArchCfg, path: str, body: str) -> Vec<ArchHit> {
+    let b: [u8] = body
+    let lines = arch_py_lines(b)
+    let lx = py_lex_all(body, lines)
+    if lx.parse_err > 0u64 { return [ArchHit { line: arch_line_of_starts(lines, lx.parse_err - 1u64), rule: "PARSE" }] }
+    if py_check_brackets(lx.toks, lines) is .Some(err_line) { return [ArchHit { line: err_line, rule: "PARSE" }] }
+    let hits: Vec<ArchHit> = []
+    let project = arch_owner(cfg, path)
+    let is_app = arch_has_prefix(path, cfg.app_prefixes)
+    let exempt = match project {
+        .Some(p) => (!cfg.relaxed_python_project.is_empty() && p == cfg.relaxed_python_project)
+            || (!cfg.operator_project.is_empty() && p == cfg.operator_project && path.starts_with("apps/internal/$p/"))
+            || (cfg.internal_python_apps.contains(p) && path.starts_with("apps/internal/$p/"))
+        .None => false
+    }
+    if is_app && !exempt { hits.push(ArchHit { line: 1u64, rule: "IMPORT" }) }
+    let toks = lx.toks
+    let jump = py_build_jump(toks)
+    let n = toks.len()
+    let i = 0u64
+    while i < n {
+        let t = toks[i]
+        let stmt = i == 0u64 || t.nl || toks[i - 1u64].text == ";" || toks[i - 1u64].text == ":"
+        if stmt && t.kind == 1u8 && (t.text == "import" || t.text == "from") {
+            i = py_scan_import_stmt(cfg, path, is_app, project, toks, jump, i, lines, mut hits)
+            continue
+        }
+        if t.kind == 4u8 && t.text == "(" {
+            let end = jump[i]
+            let (name, start) = py_call_chain(toks, i)
+            let line = arch_line_of_starts(lines, toks[start].off)
+            if list_has(["eval", "exec", "os.system", "os.popen", "builtins.eval", "builtins.exec", "__import__"], name)
+                || (name.starts_with("subprocess.") && py_has_shell_true(toks, i + 1u64, end)) {
+                hits.push(ArchHit { line, rule: "DYNAMIC" })
+            }
+            if list_has(["print", "sys.stdout.write", "sys.stderr.write"], name) || name.starts_with("logging.") || name.starts_with("logger.") {
+                if py_has_os_env(toks, i + 1u64, end) { hits.push(ArchHit { line, rule: "LOG-ENV" }) }
+            }
+        }
+        i = i + 1u64
+    }
+    hits
+}

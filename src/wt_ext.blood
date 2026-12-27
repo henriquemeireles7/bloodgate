@@ -301,12 +301,17 @@ pub fn wt_gc(root: str, max_age_s: u64, dry_run: bool) -> Vec<WtInfo> needs { st
             all[i].action = "kept: $why"
             continue
         }
+        let pids = wt_active_pids_in(all[i].path)
+        if pids.len() > 0u64 {
+            all[i].action = "kept: active process(es) ${std.text.join(pids, ", ")}"
+            continue
+        }
         if dry_run {
             all[i].action = "would remove"
             continue
         }
-        let r = px_git(root, ["worktree", "remove", all[i].path.clone()])
-        all[i].action = if r.ok { "removed" } else { "kept: ${std.text.trim(r.err)}" }
+        let (ok_rm, err_rm) = run_git_retry(root, ["worktree", "remove", all[i].path.clone()])
+        all[i].action = if ok_rm { "removed" } else { "kept: ${std.text.trim(err_rm)}" }
     }
     if !dry_run { let _ = px_git(root, ["worktree", "prune"]) }
     all

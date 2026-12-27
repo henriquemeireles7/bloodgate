@@ -282,18 +282,41 @@ pub fn sync_shared_deps(wt_dir: str, deps_dir: str) -> WtDepsResult needs { std.
     WtDepsResult { linked, installed, skipped }
 }
 
-priv fn reset_warm_slot(wt_path: str, sha: str) -> Result<(), str> needs { std.sys.Process, std.sys.Env } {
-    let (ok1, err1) = run_git_ok(wt_path, ["reset", "--hard", sha.clone()])
+// Git command with stale `.git/*.lock` auto-clear and exponential backoff (up to 3 retries).
+pub fn run_git_retry(cwd: str, args: [str]) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let try_idx = 0u64
+    let delay_ms = 250u64
+    while try_idx < 4u64 {
+        let (ok, out) = run_git_ok(cwd, [a.clone() for a in args])
+        if ok { return (true, out) }
+        let is_lock = out.contains(".lock'") || out.contains("index.lock") || std.text.lower(out).contains("cannot lock ref")
+        if !is_lock || try_idx >= 3u64 { return (false, out) }
+        let _ = maybe_clear_stale_git_lock(out)
+        std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * 1000000u64).to_i64() })
+        delay_ms = delay_ms * 2u64
+        try_idx = try_idx + 1u64
+    }
+    (false, "git retry exhausted")
+}
+
+// Fetch the remote branch before opening a worktree (`clot wt open --sync`).
+pub fn wt_sync_remote(root: str, base_ref: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let branch = if base_ref.starts_with("origin/") { glob.drop_bytes(base_ref, 7u64) } else { "main" }
+    let _ = run_git_retry(root, ["fetch", "--quiet", "--no-tags", "origin", branch])
+}
+
+priv fn reset_warm_slot(wt_path: str, sha: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let (ok1, err1) = run_git_retry(wt_path, ["reset", "--hard", sha.clone()])
     if !ok1 { return .Err("git reset failed in $wt_path: $err1") }
-    let (ok2, err2) = run_git_ok(wt_path, ["clean", "-fd", "-e", "node_modules"])
+    let (ok2, err2) = run_git_retry(wt_path, ["clean", "-fd", "-e", "node_modules"])
     if !ok2 { return .Err("git clean failed in $wt_path: $err2") }
     .Ok(())
 }
 
-priv fn create_cold_worktree(repo_root: str, dest: str, sha: str) -> Result<WtOpenMode, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn create_cold_worktree(repo_root: str, dest: str, sha: str) -> Result<WtOpenMode, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let parent = try { std.path.parent(dest)? } catch { std.NotFound { .. } => "." }
     let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
-    let (ok, err) = run_git_ok(repo_root, ["worktree", "add", "--detach", dest.clone(), sha.clone()])
+    let (ok, err) = run_git_retry(repo_root, ["worktree", "add", "--detach", dest.clone(), sha.clone()])
     if !ok { return .Err("git worktree add failed: $err") }
     if std.os.macos() { .Ok(.ColdApfs) } else { .Ok(.ColdExt4) }
 }
@@ -453,6 +476,12 @@ pub fn wt_finish(wt_path: str, pool_override: str, recycle: bool, force: bool, d
     if !ok_common || common_dir.is_empty() { return .Err("not a git worktree: $wt_real") }
     let repo_root = canonical_or_self(try { std.path.parent(common_dir)? } catch { std.NotFound { .. } => wt_real.clone() })
     if wt_real == repo_root { return .Err("refusing to finish or delete the main repository root: $repo_root") }
+    if !force {
+        let active = wt_active_pids_in(wt_real)
+        if active.len() > 0u64 {
+            return .Err("worktree is in use by active process(es): ${std.text.join(active, ", ")} (exit them or pass --force)")
+        }
+    }
     if !force && git_is_dirty(wt_real) {
         return .Err("worktree has uncommitted changes (commit, discard, or pass --force)")
     }
@@ -472,7 +501,7 @@ pub fn wt_finish(wt_path: str, pool_override: str, recycle: bool, force: bool, d
         mark_slot_recycled(store_path, lock_path, repo_root, wt_real, sha, now_epoch_s())
     } else {
         let rm_args: Vec<str> = if force { ["worktree", "remove", "--force", wt_real.clone()] } else { ["worktree", "remove", wt_real.clone()] }
-        let (ok_rm, err_rm) = run_git_ok(repo_root, move rm_args)
+        let (ok_rm, err_rm) = run_git_retry(repo_root, rm_args)
         if !ok_rm { return .Err("git worktree remove failed: $err_rm") }
         drop_slot_from_store(store_path, lock_path, repo_root, wt_real)
     }
@@ -507,7 +536,7 @@ priv fn prune_pool_slots(repo_root: str, move slots: Vec<WtSlot>, do_prune: bool
     (kept, pruned)
 }
 
-priv fn fill_warm_slots(repo_root: str, pool_dir: str, deps_dir: str, sha: str, target_size: u64, link_deps: bool, now_s: u64, mut slots: Vec<WtSlot>) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn fill_warm_slots(repo_root: str, pool_dir: str, deps_dir: str, sha: str, target_size: u64, link_deps: bool, now_s: u64, mut slots: Vec<WtSlot>) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let (cur_warm, _) = count_pool_states(slots)
     let warmed: u64 = 0
     while cur_warm < target_size {

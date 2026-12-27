@@ -80,12 +80,16 @@ pub fn enqueue_submit(state_dir: str, branch: str, head: str, priority: str) -> 
 
 priv fn is_waiting(it: SubmitItem) -> bool { it.status == "queued" || it.status == "running" }
 
-// The lane the next train takes: "high" while any high branch waits, else every waiting branch ("").
+// The lane the next train takes: "high" while any high branch waits; "normal" when both normal and low wait; else everything ("").
 pub fn submit_lane(items: [SubmitItem]) -> str {
+    let has_normal = false
+    let has_low = false
     for it in items {
-        if it.priority == "high" && is_waiting(it) { return "high" }
+        if !is_waiting(it) { continue }
+        if it.priority == "high" { return "high" }
+        if it.priority == "low" { has_low = true } else { has_normal = true }
     }
-    ""
+    if has_normal && has_low { "normal" } else { "" }
 }
 
 // Only one watcher drains, so an item still "running" when a drain starts was cut off by a crash: it runs again.
@@ -303,14 +307,22 @@ priv fn submit_refusal(root: str, target: str, branch: str, head: str, base: str
     if bad.len() > 0u64 { format_audit_refusal(bad) } else { "" }
 }
 
+priv fn normalize_priority(raw: str) -> str {
+    if raw.is_empty() || raw == "normal" || raw == "1" { return "normal" }
+    if raw == "high" || raw == "0" || raw == "urgent" { return "high" }
+    if raw == "low" || raw == "2" { return "low" }
+    ""
+}
+
 pub fn cmd_submit(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let state_dir = resolve_state_dir(root)
     let _ = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
     if a.has("status") { return submit_status(a, state_dir) }
     if a.has("cancel") { return cmd_submit_cancel(a, root, state_dir) }
-    let prio = if a.get("priority").is_empty() { "normal" } else { a.get("priority") }
-    if prio != "normal" && prio != "high" {
-        emit_cli_error(ext_format(a), "unknown priority '$prio'", "--priority takes normal or high.", "Use `clot submit --priority high` for a hotfix.")
+    let raw_prio = a.get("priority")
+    let prio = normalize_priority(raw_prio)
+    if prio.is_empty() {
+        emit_cli_error(ext_format(a), "unknown priority '$raw_prio'", "--priority takes 0|1|2 or high|normal|low.", "Use `clot submit --priority 0` (or high) for a hotfix.")
         return 2u8
     }
     let .Some(cfg) = ext_config_or_emit(a, root) else { return 2u8 }

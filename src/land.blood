@@ -37,6 +37,8 @@ pub struct LandOptions {
     pub ci_hook: str = ""
     // `ci_revert_red`: the watcher lands a revert of the commit a red-main bisect names.
     pub revert_red: bool = false
+    // Optional cross-process / cross-clone land slot directory (defaults to state_dir).
+    pub slot_dir: str = ""
 }
 
 priv struct Attempt {
@@ -149,8 +151,10 @@ priv fn land_once(root: str, state_dir: str, steps: [StepConfig], opts: LandOpti
     if !gate_or_refuse(root, steps, opts, base, mut a) { return a }
     let t_wait = std.sys.Clock.now()
     let gate_s = a.gate_s
+    let lock_dir = if opts.slot_dir.is_empty() { state_dir.clone() } else { opts.slot_dir.clone() }
+    let _ = try { std.sys.Fs.make_dir_all(lock_dir)?; true } catch { std.sys.IoError { .. } => false }
     try {
-        std.sys.Fs.with_lock(std.path.join(state_dir, "land.lock"), .Exclusive, { => land_in_slot(root, steps, opts, base, gate_s, t_wait) })?
+        std.sys.Fs.with_lock(std.path.join(lock_dir, "land.lock"), .Exclusive, { => land_in_slot(root, steps, opts, base, gate_s, t_wait) })?
     } catch {
         std.sys.IoError { .. } => attempt("push_fail", base, "could not take the land slot lock")
     }

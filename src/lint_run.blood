@@ -245,7 +245,15 @@ pub fn cmd_lint(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs,
         return 0u8
     }
     let paths: Vec<str> = [w.clone() for w in a.words]
-    let files = if a.has("all-files") || paths.len() > 0u64 { sec_worktree_files(root, paths) } else { let (_b, fs) = ext_changed_files(a, root); fs }
+    let files_arg = a.get("files")
+    let files = if !files_arg.is_empty() {
+        px_nonempty_lines(read_text_or_empty(files_arg))
+    } else if a.has("all-files") || paths.len() > 0u64 {
+        sec_worktree_files(root, paths)
+    } else {
+        let (_b, fs) = ext_changed_files(a, root)
+        fs
+    }
     let opts = LintOptions { fix: a.has("fix"), no_cache: a.has("no-cache"), width: a.num("jobs", std.tasks.Tasks.width()) }
     let rep = run_lint(root, specs, files, opts)
     if a.has("new-only") {

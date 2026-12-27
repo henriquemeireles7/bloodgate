@@ -22,7 +22,7 @@ pub fn gate_options_from(p: ParsedArgs, cfg: Config) -> GateOptions needs { std.
     let opts = GateOptions {
         use_receipts: !p.no_receipts, jobs: p.workers_override ?? 4u64, only: split_csv(p.only_steps),
         dry_run: p.dry_run, ttl_s: cfg.receipt_ttl_h * 3600u64, audit_pct: p.audit_override ?? cfg.audit_pct,
-        explain: p.explain
+        explain: p.explain, max_load: cfg.gate_max_load, offload_cmd: cfg.gate_offload_cmd.clone()
     }
     if !p.changed_ref.is_empty() {
         opts.changed = try { discover_all_changed_paths(p.root, p.changed_ref)? } catch { std.sys.IoError { .. } => [] }
@@ -45,7 +45,7 @@ pub fn land_options_from(p: ParsedArgs, cfg: Config) -> LandOptions needs { std.
         remote: if p.remote.is_empty() { cfg.land_remote.clone() } else { p.remote.clone() },
         branch: if p.branch_name.is_empty() { cfg.land_branch.clone() } else { p.branch_name.clone() },
         tries: p.tries_override ?? 5u64, allow_red: p.allow_red, gate: gate_options_from(p, cfg),
-        ci_hook: cfg.ci_on_result.clone(), revert_red: cfg.ci_revert_red
+        ci_hook: cfg.ci_on_result.clone(), revert_red: cfg.ci_revert_red, slot_dir: cfg.gate_slot_dir.clone()
     }
 }
 

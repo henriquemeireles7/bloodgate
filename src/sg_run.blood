@@ -64,20 +64,21 @@ pub fn sg_not_at(r: SgRule, src: SgSrc, at: u64) -> bool {
     false
 }
 
-priv fn sg_regex_hits(r: SgRule, re: rx.Regex, path: str, text: str, mut out: Vec<UFinding>) {
+priv fn sg_regex_hits(r: SgRule, re: rx.Regex, unless_re: rx.Regex, path: str, text: str, mut out: Vec<UFinding>) {
     let n = 0u64
     let b: [u8] = text
     let off = 0u64
+    let has_unless = !r.unless_regex.is_empty()
     for l in std.text.lines(text) {
         n = n + 1u64
         if re.find(l) is .Some((s, _e)) {
-            if !sg_silenced(b, off + s) { out.push(sg_hit_finding(r, path, n, s + 1u64, [])) }
+            if (!has_unless || unless_re.find(l) is .None) && !sg_silenced(b, off + s) { out.push(sg_hit_finding(r, path, n, s + 1u64, [])) }
         }
         off = off + l.len() + 1u64
     }
 }
 
-pub fn sg_scan_text(rules: [SgRule], rxs: [rx.Regex], path: str, text: str) -> Vec<UFinding> {
+pub fn sg_scan_text(rules: [SgRule], rxs: [rx.Regex], unless_rxs: [rx.Regex], path: str, text: str) -> Vec<UFinding> {
     let out: Vec<UFinding> = []
     let ext = sg_file_ext(path)
     let b: [u8] = text
@@ -86,7 +87,7 @@ pub fn sg_scan_text(rules: [SgRule], rxs: [rx.Regex], path: str, text: str) -> V
     for i in 0u64..rules.len() {
         let r = rules[i]
         if !sg_applies(r, path, ext) { continue }
-        if !r.regex.is_empty() { sg_regex_hits(r, rxs[i], path, text, mut out) }
+        if !r.regex.is_empty() { sg_regex_hits(r, rxs[i], unless_rxs[i], path, text, mut out) }
         let lines: Set<u64> = Set.new()
         for j in 0u64..r.any.len() {
             if !sg_keywords_in(text, r.keywords[j]) { continue }
@@ -104,31 +105,32 @@ pub fn sg_scan_text(rules: [SgRule], rxs: [rx.Regex], path: str, text: str) -> V
     out
 }
 
-priv fn sg_scan_file(rules: [SgRule], rxs: [rx.Regex], root: str, rel: str) -> Vec<UFinding> needs { std.sys.Fs } {
+priv fn sg_scan_file(rules: [SgRule], rxs: [rx.Regex], unless_rxs: [rx.Regex], root: str, rel: str) -> Vec<UFinding> needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read(std.path.join(root, rel)) ?? []
     if bytes.len() == 0u64 || bytes.len() > 2000000u64 || sec_is_binary(bytes) { return [] }
-    sg_scan_text(rules, rxs, rel, std.text.from_utf8_lossy(bytes))
+    sg_scan_text(rules, rxs, unless_rxs, rel, std.text.from_utf8_lossy(bytes))
 }
 
-priv fn sg_worker(rules: [SgRule], rxs: [rx.Regex], root: str, files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<UFinding> needs { std.sys.Fs } {
+priv fn sg_worker(rules: [SgRule], rxs: [rx.Regex], unless_rxs: [rx.Regex], root: str, files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<UFinding> needs { std.sys.Fs } {
     let out: Vec<UFinding> = []
     loop {
         let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
         if i >= files.len() { break }
-        for f in sg_scan_file(rules, rxs, root, files[i]) { out.push(f.clone()) }
+        for f in sg_scan_file(rules, rxs, unless_rxs, root, files[i]) { out.push(f.clone()) }
     }
     out
 }
 
 pub fn sg_scan_files(rules: [SgRule], root: str, files: [str], width: u64) -> Vec<UFinding> needs { std.sys.Fs, std.tasks.Tasks } {
     let rxs: Vec<rx.Regex> = [rx.compile(r.regex) for r in rules]
+    let unless_rxs: Vec<rx.Regex> = [rx.compile(r.unless_regex) for r in rules]
     let w = if width > files.len() / 64u64 + 1u64 { files.len() / 64u64 + 1u64 } else { width }
     let next_idx = std.sync.Atomic.new(0u64)
-    if w <= 1u64 { return sg_worker(rules, rxs, root, files, next_idx) }
+    if w <= 1u64 { return sg_worker(rules, rxs, unless_rxs, root, files, next_idx) }
     let out: Vec<UFinding> = []
     scope {
         let tasks: Vec<std.tasks.Task<Vec<UFinding>, std.tasks.NoError>> = []
-        for _wi in 0u64..w { tasks.push(fork { sg_worker(rules, rxs, root, files, next_idx) }) }
+        for _wi in 0u64..w { tasks.push(fork { sg_worker(rules, rxs, unless_rxs, root, files, next_idx) }) }
         for t in move tasks {
             for f in move std.tasks.Task.join_ok(move t) { out.push(f.clone()) }
         }
@@ -169,7 +171,15 @@ pub fn cmd_rules(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs
         return 0u8
     }
     let paths: Vec<str> = [w.clone() for w in a.words]
-    let files = if a.has("staged") || a.has("changed") { let (_b, fs) = ext_changed_files(a, root); fs } else { sec_worktree_files(root, paths) }
+    let files_arg = a.get("files")
+    let files = if !files_arg.is_empty() {
+        px_nonempty_lines(read_text_or_empty(files_arg))
+    } else if a.has("staged") || a.has("changed") {
+        let (_b, fs) = ext_changed_files(a, root)
+        fs
+    } else {
+        sec_worktree_files(root, paths)
+    }
     if a.has("fix") {
         let fx = sg_fix_files(set.rules, root, files, a.has("dry-run"))
         if ext_output_kind(a) == "text" { write_stdout(format_fix_text(fx, a.has("dry-run"))) }
