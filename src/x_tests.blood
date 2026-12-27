@@ -1,0 +1,44 @@
+namespace clot
+
+priv fn x_t_args(xs: [str]) -> Vec<std.bytes.Bytes> { [x_b(s) for s in xs] }
+
+test "clot x takes flags before the script and passes the rest through" {
+    let o = x_parse(x_t_args(["x", "--dev", "s.blood", "--dev", "a b"]))
+    assert o.error.is_empty() && o.dev && o.file == "s.blood" && o.args.len() == 2u64
+    assert try { o.args[0].to_str()? } catch { std.Malformed { .. } => "" } == "--dev"
+    assert x_parse(x_t_args(["x", "--", "-odd.blood"])).file == "-odd.blood"
+    assert !x_parse(x_t_args(["x", "--nope", "s.blood"])).error.is_empty()
+    assert !x_parse(x_t_args(["x"])).error.is_empty()
+}
+
+test "a script keeps its line numbers inside the throwaway package" {
+    assert x_package_source("#!/usr/bin/env -S clot x\nfn main() {}\n") == "namespace script\nfn main() {}\n"
+    assert x_package_source("fn main() {}\n") == "namespace script\nfn main() {}\n"
+}
+
+test "the cache key moves with the source, the toolchain and the build mode" {
+    let k = x_key("blood|1|2|3", false, std.bytes.of_str("fn main() {}\n"))
+    assert k.len() == 64u64
+    assert k == x_key("blood|1|2|3", false, std.bytes.of_str("fn main() {}\n"))
+    assert k != x_key("blood|1|2|4", false, std.bytes.of_str("fn main() {}\n"))
+    assert k != x_key("blood|1|2|3", true, std.bytes.of_str("fn main() {}\n"))
+    assert k != x_key("blood|1|2|3", false, std.bytes.of_str("fn main() { }\n"))
+}
+
+test "a script builds once into the cache and a broken one does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let blood = x_blood()
+        if blood.is_empty() { return }
+        let tmp = std.test.TempDir.with_prefix("clot-x-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let bin = std.path.join(root, "ok")
+        assert x_build(blood, XOpts {}, "#!/usr/bin/env -S clot x\nfn main() needs { std.sys.Host } {\n    std.sys.Process.exit(3u8)\n}\n", bin)
+        let r = px_run(PxJob { id: "run", script: sh_quote(bin) })
+        assert !r.ok && r.code == 3u64
+        assert !x_build(blood, XOpts {}, "fn main() {\n    oops\n}\n", std.path.join(root, "bad"))
+        assert !try { std.sys.Fs.stat(std.path.join(root, "bad"))?; true } catch { std.sys.IoError { .. } => false }
+        let left = try { std.sys.Fs.list(root)?.len() } catch { std.sys.IoError { .. } => 99u64 }
+        assert left == 1u64
+    }
+}

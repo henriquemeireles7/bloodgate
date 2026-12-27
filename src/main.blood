@@ -545,6 +545,9 @@ priv fn cmd_queue(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
 
 pub fn main() {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Scripts first: a cached `clot x` starts its binary before any other command is parsed.
+        let raw = std.os.args_bytes()
+        if raw.len() > 0u64 && raw[0].view_range(0u64, raw[0].len()) == std.bytes.of_str("x") { let ec = cmd_x(raw); if ec != 0u8 { std.sys.Process.exit(ec) }; return }
         if is_ext_command(std.os.args()) { let ec = cmd_ext(std.os.args()); if ec != 0u8 { std.sys.Process.exit(ec) }; return }
         let p = parse_args(std.os.args())
         if !p.error_msg.is_empty() {

@@ -1,0 +1,142 @@
+namespace clot
+
+// `clot x FILE.blood [ARGS...]`: run a Blood script from a build cached by its source.
+// The hot path reads the script, hashes it with the toolchain's identity and starts the cached
+// binary: no compiler process at all. A miss builds once through a throwaway package; a script
+// that does not build falls back to `blood run`, so its errors point at the real file.
+
+pub struct XOpts {
+    pub file: str = ""
+    pub args: Vec<std.bytes.Bytes> = []
+    pub dev: bool = false
+    pub rebuild: bool = false
+    pub where_only: bool = false
+    pub error: str = ""
+}
+
+// Flags come before the script; everything after it belongs to the script.
+pub fn x_parse(args: [std.bytes.Bytes]) -> XOpts {
+    let o = XOpts {}
+    let i = 1u64
+    while i < args.len() {
+        let a = try { args[i].to_str()? } catch { std.Malformed { .. } => "" }
+        i = i + 1u64
+        if a == "--dev" { o.dev = true; continue }
+        if a == "--release" { o.dev = false; continue }
+        if a == "--rebuild" { o.rebuild = true; continue }
+        if a == "--where" { o.where_only = true; continue }
+        if a == "--" { if i < args.len() { o.file = try { args[i].to_str()? } catch { std.Malformed { .. } => "" }; i = i + 1u64 }; break }
+        if a.starts_with("-") && a != "-" { o.error = "unknown flag $a (flags go before the script)"; return o }
+        if a.is_empty() { o.error = "the script path is not UTF-8"; return o }
+        o.file = a
+        break
+    }
+    while i < args.len() { o.args.push(args[i].clone()); i = i + 1u64 }
+    if o.file.is_empty() && o.error.is_empty() { o.error = "usage: clot x [--dev] [--rebuild] [--where] FILE.blood [ARGS...]" }
+    o
+}
+
+// The compiler on PATH (or $CLOT_BLOOD), followed through its symlinks, so switching toolchains changes the key.
+pub fn x_blood() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("CLOT_BLOOD") is .Some(b) { return b.clone() }
+    let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    for d in std.text.split(path, ":") {
+        if d.is_empty() { continue }
+        let p = std.path.join(d, "blood")
+        let st = try { std.sys.Fs.stat(p)? } catch { std.sys.IoError { .. } => continue }
+        if st.kind == .File || st.kind == .Symlink { return p }
+    }
+    ""
+}
+
+pub fn x_identity(blood: str) -> str needs { std.sys.Fs } {
+    let real = try { std.path.resolve(blood)? } catch { std.sys.IoError { .. } => blood.clone() }
+    let st = try { std.sys.Fs.stat(real)? } catch { std.sys.IoError { .. } => return real }
+    "$real|${st.len}|${st.modified.ns}|${st.inode}"
+}
+
+pub fn x_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("CLOT_CACHE_DIR") is .Some(d) { return std.path.join(d, "x") }
+    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(d) { return std.path.join(d, "clot/x") }
+    std.path.join(std.sys.Env.var_non_empty("HOME") ?? "/tmp", ".cache/clot/x")
+}
+
+pub fn x_key(identity: str, dev: bool, src: [u8]) -> str {
+    let all = std.bytes.of_str("clot-x-v1\n$identity\n${if dev { "dev" } else { "release" }}\n")
+    for b in src { all.push(b) }
+    sha256_hex(all)
+}
+
+// The script as the entry of a one-file package: its shebang line becomes the namespace line,
+// so every other line keeps its number.
+pub fn x_package_source(src: str) -> str {
+    if src.starts_with("#!") {
+        let nl = try { std.text.find(src, "\n")? } catch { NotFound { .. } => return "namespace script\n" }
+        return "namespace script${src[nl..src.len()]}"
+    }
+    "namespace script\n$src"
+}
+
+priv fn x_build(blood: str, o: XOpts, src: str, bin: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let tmp = "$bin.tmp-${std.enc.hex_str(os_random(6u64))}"
+    let ok = try {
+        std.sys.Fs.make_dir_all(std.path.join(tmp, "src"))?
+        std.sys.write_text(std.path.join(tmp, "package.blood"), "Package {\n    name: \"script\"\n    version: \"0.0.0\"\n    entry: \"script.main\"\n}\n")?
+        std.sys.write_text(std.path.join(tmp, "src/main.blood"), x_package_source(src))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let built = ok && px_run(PxJob { id: "x-build", cwd: tmp.clone(), script: "${sh_quote(blood)} build ${if o.dev { "--dev" } else { "--release" }} -o bin" }).ok
+    let placed = built && try { std.sys.Fs.rename(std.path.join(tmp, "bin"), bin)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove_tree(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    placed
+}
+
+priv fn x_exit(e: std.sys.Exit) -> u8 {
+    match e {
+        .Code { code } => code
+        .Signal { number } => if number < 127u8 { 128u8 + number } else { 255u8 }
+        .Unknown => 1u8
+    }
+}
+
+priv fn x_exec(move argv: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let e = try { std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), opts)? } catch { std.sys.IoError { .. } => return 127u8 }
+    x_exit(e)
+}
+
+priv fn x_fail(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("clot x: $msg")
+    2u8
+}
+
+pub fn cmd_x(args: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let o = x_parse(args)
+    if !o.error.is_empty() { return x_fail(o.error) }
+    let src = try { std.sys.Fs.read_text(o.file)? } catch {
+        std.sys.IoError { .. } => return x_fail("cannot read ${o.file}")
+        std.Malformed { .. } => return x_fail("${o.file} is not UTF-8")
+    }
+    let blood = x_blood()
+    if blood.is_empty() { return x_fail("no blood on PATH (set CLOT_BLOOD)") }
+    let dir = x_cache_dir()
+    let bin = std.path.join(dir, x_key(x_identity(blood), o.dev, std.bytes.of_str(src)))
+    let have = !o.rebuild && try { std.sys.Fs.stat(bin)?.kind == .File } catch { std.sys.IoError { .. } => false }
+    if !have {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !x_build(blood, o, src, bin) {
+            if o.where_only { return x_fail("${o.file} does not build; run `blood run ${o.file}` for its errors") }
+            let argv: Vec<std.bytes.Bytes> = [x_b(blood), x_b("run"), x_b(o.file), x_b("--")]
+            for a in o.args { argv.push(a.clone()) }
+            return x_exec(move argv)
+        }
+    }
+    if o.where_only { write_stdout("$bin\n"); return 0u8 }
+    let argv: Vec<std.bytes.Bytes> = [x_b(bin)]
+    for a in o.args { argv.push(a.clone()) }
+    x_exec(move argv)
+}
+
+priv fn x_b(s: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(s)) }

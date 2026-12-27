@@ -302,6 +302,22 @@ What keeps a hit honest:
 
 A test runner that sends work to another machine hides those reads from the trace, so trace the local run.
 
+### Blood scripts that start in milliseconds (`clot x`)
+
+`clot x` runs a one-file Blood script from a build cached by its source and the compiler's identity. A cached run
+starts the binary straight away, with no compiler process in between; the first run, or any edit, builds once.
+
+```sh
+clot x tools/report.blood --since 7d     # flags before the script are clot's, the rest are the script's
+clot x --where tools/report.blood        # build if needed, print the cached binary's path
+clot x --dev --rebuild tools/report.blood
+```
+
+Make a script executable with `#!/usr/bin/env -S clot x` as its first line. A script that does not build is handed
+to `blood run`, so its errors point at your file. The cache lives in `$XDG_CACHE_HOME/clot/x` (`CLOT_CACHE_DIR`
+moves it, `CLOT_BLOOD` picks the compiler). On this server, a cached hello world took 4 ms with `clot x`, 11-19 ms
+with `blood run` and 19-24 ms for `bun -e 1`.
+
 ## Parity Toolkit
 
 The jobs teams usually spread over `act`, pre-commit/lefthook, Turborepo/Nx, gitleaks, Semgrep, a lint runner and a merge queue, in the same binary and with the same zero-network rule. Each command takes `--json`, and the finding commands also take `--sarif`.
