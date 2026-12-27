@@ -10,15 +10,15 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" }
     if a == "queue" { return b == "approve" || b == "train" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" }
-    a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup"
+    a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack"
 }
 
 priv fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict"]
 }
 
 priv fn ext_sub_start(first: str) -> u64 {
-    if first == "hooks" || first == "queue" || first == "wt" { 2u64 } else { 1u64 }
+    if first == "hooks" || first == "queue" || first == "wt" || first == "stack" { 2u64 } else { 1u64 }
 }
 
 // The repository to work on: --root, else the first word naming a directory (`secrets ../app`),
@@ -79,6 +79,17 @@ pub fn cmd_hooks_list(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.s
     0u8
 }
 
+pub fn train_opts(a: ExtArgs, cfg: Config) -> TrainOptions {
+    let target = a.get("branch")
+    let remote = a.get("remote")
+    TrainOptions {
+        remote: if remote.is_empty() { cfg.land_remote.clone() } else { remote },
+        target: if target.is_empty() { cfg.land_branch.clone() } else { target },
+        batch: a.num("batch", 0u64), dry_run: a.has("dry-run"), reorder: !a.has("no-reorder"), predict: a.has("predict"),
+        gate: GateOptions { jobs: a.num("jobs", 4u64), use_receipts: !a.has("no-cache"), ttl_s: cfg.receipt_ttl_h * 3600u64 }
+    }
+}
+
 priv fn cmd_train(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     if a.words.len() == 0u64 {
         emit_cli_error(ext_format(a), "train needs at least one branch", "Nothing to land.", "Run `bloodgate train feat/a feat/b [--batch N] [--dry-run]`.")
@@ -88,15 +99,7 @@ priv fn cmd_train(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
         .Some(c) => c
         .None => { return 2u8 }
     }
-    let target = a.get("branch")
-    let remote = a.get("remote")
-    let opts = TrainOptions {
-        remote: if remote.is_empty() { cfg.land_remote.clone() } else { remote },
-        target: if target.is_empty() { cfg.land_branch.clone() } else { target },
-        batch: a.num("batch", 0u64), dry_run: a.has("dry-run"),
-        gate: GateOptions { jobs: a.num("jobs", 4u64), use_receipts: !a.has("no-cache"), ttl_s: cfg.receipt_ttl_h * 3600u64 }
-    }
-    let rep = run_train(root, a.words, opts)
+    let rep = run_train(root, a.words, train_opts(a, cfg))
     ext_emit(a, std.json.encode(rep), format_train_text(rep))
     if rep.ok { 0u8 } else { 1u8 }
 }
@@ -265,7 +268,7 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
         return 2u8
     }
     // Task and branch names are not paths, even when a directory has the same name.
-    let root = if first == "task" || first == "branch-check" { ext_root_plain(a) } else { ext_root(mut a) }
+    let root = if first == "task" || first == "branch-check" || first == "stack" { ext_root_plain(a) } else { ext_root(mut a) }
     let ext = match load_ext_config(root) {
         .Ok(c) => c
         .Err(msg) => {
@@ -287,6 +290,8 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     if first == "rules" { return cmd_rules(a, root, ext) }
     if first == "lint" { return cmd_lint(a, root, ext) }
     if first == "dup" { return cmd_dup(a, root) }
+    if first == "flaky" { return cmd_flaky(a, root) }
+    if first == "stack" { return cmd_stack(a, sub, root) }
     emit_cli_error(ext_format(a), "unknown command '$first $sub'", "This command is not available.", "Run `bloodgate --help`.")
     2u8
 }

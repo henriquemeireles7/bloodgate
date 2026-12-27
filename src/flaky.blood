@@ -1,0 +1,117 @@
+namespace bloodgate
+
+// Flaky steps. A step with `"retries": N` that fails is re-run up to N times; a later pass is
+// reported as FLAKY (it passes, and the flake is recorded). `"quarantine": true` reports a failing
+// step as QUARANTINED without failing the gate; a branch policy that requires the step still holds
+// it. Every real run is appended to state/flaky.jsonl, and `bloodgate flaky` ranks steps by flake
+// rate, so a flaky step is fixed instead of silently retried forever.
+
+@derive(std.Json, Eq, Show)
+pub struct FlakyRun {
+    pub at_s: u64 = 0
+    pub step: str = ""
+    pub head: str = ""
+    // pass | fail | flaky | quarantined
+    pub result: str = ""
+    pub tries: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FlakyStat {
+    pub step: str
+    pub runs: u64 = 0
+    pub fails: u64 = 0
+    pub flakes: u64 = 0
+    pub rate: f64 = 0.0
+    pub last_flake_s: u64 = 0
+    pub advice: str = ""
+}
+
+pub fn flaky_ledger(state_dir: str) -> str { std.path.join(state_dir, "flaky.jsonl") }
+
+// Re-runs a failed step; returns the run to report and how many retries it took (0 = none).
+pub fn flaky_retry(root: str, step: StepConfig, first: StepRun) -> (StepRun, u64) needs { std.sys.Process, std.sys.Env } {
+    if first.ok || step.retries == 0u64 { return (first.clone(), 0u64) }
+    let env = px_child_env()
+    let last = first.clone()
+    for k in 1u64..(step.retries + 1u64) {
+        let r = exec_step(root, step, env)
+        r.ms = r.ms + last.ms
+        if r.ok { return (r, k) }
+        last = r
+    }
+    (last, step.retries)
+}
+
+pub fn flaky_settle(state_dir: str, step: StepConfig, mut r: StepResult, tries: u64, head: str, now_s: u64) needs { std.sys.Fs } {
+    if r.status == "pass" && tries > 0u64 {
+        r.status = "flaky"
+        r.detail = "passed on retry $tries of ${step.retries}; the first run failed"
+    } else if r.status == "fail" && step.quarantine {
+        r.status = "quarantined"
+        r.detail = "${r.detail}; quarantined, so it does not block (fix it, then drop `quarantine`)"
+    }
+    if r.status == "fail" && tries > 0u64 { r.detail = "${r.detail} (failed ${tries + 1u64} times)" }
+    let rec = FlakyRun { at_s: now_s, step: step.id.clone(), head: head.clone(), result: r.status.clone(), tries }
+    append_line(flaky_ledger(state_dir), std.json.encode(rec))
+}
+
+priv fn flaky_advice(s: FlakyStat) -> str {
+    if s.flakes == 0u64 { return if s.fails == 0u64 { "stable" } else { "fails without flaking: a real failure" } }
+    if s.flakes >= 3u64 && s.rate >= 10.0 { return "flaky: fix it or mark it quarantine while fixing" }
+    "flaky: add retries or fix it"
+}
+
+// Per-step stats over the newest `window` runs of each step.
+pub fn flaky_stats(lines: [str], window: u64) -> Vec<FlakyStat> {
+    let runs: Vec<FlakyRun> = []
+    for l in lines {
+        let r: Option<FlakyRun> = try { .Some(std.json.decode<FlakyRun>(l)?) } catch { std.json.Bad { .. } => .None }
+        if r is .Some(v) { runs.push(v) }
+    }
+    let ids: Vec<str> = []
+    for r in runs {
+        if !ids.contains(r.step) { ids.push(r.step.clone()) }
+    }
+    ids.sort()
+    [flaky_stat_of(runs, id, window) for id in ids]
+}
+
+// One step's stats over its newest `window` runs.
+priv fn flaky_stat_of(runs: [FlakyRun], id: str, window: u64) -> FlakyStat {
+    let st = FlakyStat { step: id.clone() }
+    let k = runs.len()
+    while k > 0u64 && st.runs < window {
+        k = k - 1u64
+        let r = runs[k]
+        if r.step != id { continue }
+        st.runs = st.runs + 1u64
+        if r.result == "fail" || r.result == "quarantined" { st.fails = st.fails + 1u64 }
+        if r.result == "flaky" {
+            st.flakes = st.flakes + 1u64
+            if r.at_s > st.last_flake_s { st.last_flake_s = r.at_s }
+        }
+    }
+    st.rate = st.flakes.to_f64() * 100.0 / st.runs.to_f64()
+    st.advice = flaky_advice(st)
+    st
+}
+
+pub fn format_flaky_text(stats: [FlakyStat]) -> str {
+    let out = std.text.Builder.new()
+    if stats.len() == 0u64 { out.push_line("flaky: no step runs recorded yet (bloodgate gate records them)") }
+    for s in stats { out.push_line("${pad_right(s.step, 20u64)} runs=${s.runs} fails=${s.fails} flakes=${s.flakes} (${std.text.fmt_f64_fixed(s.rate, 1u64)}%)  ${s.advice}") }
+    out.finish()
+}
+
+pub fn cmd_flaky(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    let path = flaky_ledger(resolve_state_dir(root))
+    if a.word(0u64, "") == "clear" {
+        let _ = try { std.sys.write_text(path, "")?; true } catch { std.sys.IoError { .. } => false }
+        write_stdout("flaky: ledger cleared\n")
+        return 0u8
+    }
+    let stats = flaky_stats(std.text.lines(read_text_or_empty(path)), a.num("window", 50u64))
+    ext_emit(a, std.json.encode(stats), format_flaky_text(stats))
+    0u8
+}

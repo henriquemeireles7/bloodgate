@@ -1,0 +1,54 @@
+namespace bloodgate
+
+// Conflict prediction for the merge train. Before any gate runs, every pair of queued cars is
+// merged in memory with `git merge-tree --write-tree` (no worktree, no checkout). Cars that clash
+// with the fewest others go first, so one branch that conflicts with many does not push the rest
+// out of the train. `train --predict` prints the pairs and lands nothing.
+
+// Index pairs (i < j) of heads whose changes conflict with each other.
+pub fn tr_conflict_pairs(root: str, heads: [str]) -> Vec<(u64, u64)> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.sys.Env } {
+    let jobs: Vec<PxJob> = []
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0u64..heads.len() {
+        for j in (i + 1u64)..heads.len() {
+            jobs.push(PxJob { id: "$i:$j", cwd: root.clone(), script: "git merge-tree --write-tree --no-messages --name-only ${sh_quote(heads[i])} ${sh_quote(heads[j])} >/dev/null", timeout_ms: 60000u64 })
+            pairs.push((i, j))
+        }
+    }
+    let out: Vec<(u64, u64)> = []
+    let res = px_run_all(jobs, std.tasks.Tasks.width())
+    for k in 0u64..res.len() {
+        // Exit 1 is "merged with conflicts"; anything else (old git, bad ref) predicts nothing.
+        if !res[k].ok && res[k].code == 1u64 { out.push(pairs[k]) }
+    }
+    out
+}
+
+// Order of the n cars: fewest predicted conflicts first, queue order breaking ties.
+pub fn tr_reorder(n: u64, pairs: [(u64, u64)]) -> Vec<u64> {
+    let deg: Vec<u64> = [0u64 for _i in 0u64..n]
+    for p in pairs {
+        deg[p.0] = deg[p.0] + 1u64
+        deg[p.1] = deg[p.1] + 1u64
+    }
+    let keys: Vec<u64> = [(deg[i] << 32u64) | i for i in 0u64..n]
+    keys.sort()
+    [k & 4294967295u64 for k in keys]
+}
+
+// Fills conflicts_with on the queued cars and returns their landing order (indexes into cars).
+pub fn tr_predict(root: str, mut cars: Vec<TrainCar>, reorder: bool) -> Vec<u64> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.sys.Env } {
+    let q: Vec<u64> = []
+    for i in 0u64..cars.len() {
+        if cars[i].status == "queued" { q.push(i) }
+    }
+    if q.len() < 2u64 { return q }
+    let pairs = tr_conflict_pairs(root, [cars[i].head.clone() for i in q])
+    for p in pairs {
+        let (a, b) = (q[p.0], q[p.1])
+        cars[a].conflicts_with.push(cars[b].branch.clone())
+        cars[b].conflicts_with.push(cars[a].branch.clone())
+    }
+    if !reorder { return q }
+    [q[k] for k in tr_reorder(q.len(), pairs)]
+}

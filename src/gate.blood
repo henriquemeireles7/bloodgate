@@ -46,10 +46,10 @@ pub struct GateOptions {
     pub audit_pct: u64 = 0
 }
 
-priv struct StepRun {
-    ok: bool
-    output: str
-    ms: f64
+pub struct StepRun {
+    pub ok: bool
+    pub output: str
+    pub ms: f64
 }
 
 pub fn resolve_state_dir(root: str) -> str needs { std.sys.Env, std.sys.Process } {
@@ -161,7 +161,7 @@ pub fn tail_lines(text: str, n: u64) -> str {
     std.text.join(out, "\n")
 }
 
-priv fn exec_step(root: str, step: StepConfig, env: Option<Vec<str>>) -> StepRun needs { std.sys.Process } {
+pub fn exec_step(root: str, step: StepConfig, env: Option<Vec<str>>) -> StepRun needs { std.sys.Process } {
     let cmd = px_command_env("sh", root, env)
     cmd.args = ["-c", step.cmd.clone()]
     cmd.timeout_ns = step.timeout_s * 1000000000u64
@@ -294,8 +294,12 @@ priv fn run_ready(root: str, state_dir: str, tk: [u8], ready: [StepConfig], use_
         audits.push(audited)
     }
     let runs = exec_parallel(root, to_run, opts.jobs)
+    let head = if to_run.len() == 0u64 { "" } else { git_rev(root, "HEAD") }
     for i in 0..to_run.len() {
-        out.push(finish_step(root, state_dir, tk, to_run[i], runs[i], keys[i], now_s, audits[i]))
+        let (run, tries) = flaky_retry(root, to_run[i], runs[i])
+        let r = finish_step(root, state_dir, tk, to_run[i], run, keys[i], now_s, audits[i])
+        flaky_settle(state_dir, to_run[i], mut r, tries, head, now_s)
+        out.push(move r)
     }
     out
 }
@@ -410,7 +414,7 @@ pub fn run_gate(root: str, steps: [StepConfig], opts: GateOptions) -> GateReport
     let cached: u64 = 0
     let failed: u64 = 0
     for r in ordered {
-        if r.status == "pass" || r.status == "fail" { ran = ran + 1u64 }
+        if r.status == "pass" || r.status == "fail" || r.status == "flaky" || r.status == "quarantined" { ran = ran + 1u64 }
         if r.status == "cached" { cached = cached + 1u64 }
         if r.status == "fail" || r.status == "blocked" { failed = failed + 1u64 }
     }

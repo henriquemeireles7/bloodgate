@@ -1,0 +1,130 @@
+namespace bloodgate
+
+// Flaky steps, train conflict prediction and stacked branches.
+
+priv fn qn_status(rep: GateReport, id: str) -> str {
+    for s in rep.steps {
+        if s.id == id { return s.status.clone() }
+    }
+    ""
+}
+
+test "flaky: stats rank steps by flake rate inside the window" {
+    let lines: Vec<str> = [
+        std.json.encode(FlakyRun { at_s: 1u64, step: "unit", result: "pass" }),
+        std.json.encode(FlakyRun { at_s: 2u64, step: "unit", result: "flaky", tries: 1u64 }),
+        "not json",
+        std.json.encode(FlakyRun { at_s: 3u64, step: "e2e", result: "fail", tries: 2u64 }),
+        std.json.encode(FlakyRun { at_s: 4u64, step: "unit", result: "flaky", tries: 2u64 }),
+        std.json.encode(FlakyRun { at_s: 5u64, step: "unit", result: "pass" })
+    ]
+    let all = flaky_stats(lines, 50u64)
+    assert [s.step.clone() for s in all] == ["e2e", "unit"]
+    assert all[0].runs == 1u64 && all[0].fails == 1u64 && all[0].flakes == 0u64 && all[0].advice == "fails without flaking: a real failure"
+    assert all[1].runs == 4u64 && all[1].flakes == 2u64 && all[1].rate == 50.0 && all[1].last_flake_s == 4u64
+    let recent = flaky_stats(lines, 1u64)
+    assert recent[1].runs == 1u64 && recent[1].flakes == 0u64 && recent[1].advice == "stable"
+    assert format_flaky_text(all).contains("flakes=2 (50.0%)")
+}
+
+test "flaky: a retried pass is flaky, a quarantined failure does not fail the gate, both are recorded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-flaky-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert tt_sh(repo, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && echo x > a.txt && git add a.txt && git commit -qm init")
+        let mark = std.test.TempDir.join(tmp, "seen")?
+        let flaky = StepConfig { id: "unit", cmd: "test -f '$mark' && exit 0; touch '$mark'; exit 1", timeout_s: 30u64, retries: 2u64 }
+        let broken = StepConfig { id: "e2e", cmd: "echo nope; exit 1", timeout_s: 30u64, quarantine: true }
+        let r = run_gate(repo, [flaky, broken], GateOptions { use_receipts: false })
+        assert r.ok && r.failed == 0u64 && r.ran == 2u64
+        assert qn_status(r, "unit") == "flaky" && qn_status(r, "e2e") == "quarantined"
+        let strict = StepConfig { id: "lint", cmd: "exit 1", timeout_s: 30u64, retries: 1u64 }
+        let r2 = run_gate(repo, [strict], GateOptions { use_receipts: false })
+        assert !r2.ok && qn_status(r2, "lint") == "fail" && r2.steps[0].detail.contains("failed 2 times")
+        let stats = flaky_stats(std.text.lines(read_text_or_empty(flaky_ledger(resolve_state_dir(repo)))), 50u64)
+        assert [s.step.clone() for s in stats] == ["e2e", "lint", "unit"]
+        assert stats[2].flakes == 1u64 && stats[0].fails == 1u64 && stats[1].fails == 1u64
+    }
+}
+
+test "train predict: merge-tree finds clashing branches and the clashing car goes last" {
+    assert tr_reorder(3u64, [(0u64, 1u64), (0u64, 2u64)]) == [1u64, 2u64, 0u64]
+    assert tr_reorder(3u64, []) == [0u64, 1u64, 2u64]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-pred-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert tt_sh(repo, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && seq 1 20 > f.txt && git add f.txt && git commit -qm init && git switch -qc a && sed -i 's/^5$/five-a/' f.txt && git commit -qam a && git switch -q main && git switch -qc b && sed -i 's/^5$/five-b/' f.txt && git commit -qam b && git switch -q main && git switch -qc c && echo new > g.txt && git add g.txt && git commit -qm c && git switch -q main")
+        let heads: Vec<str> = [px_git_out(repo, ["rev-parse", b.clone()]) for b in ["a", "b", "c"]]
+        assert tr_conflict_pairs(repo, heads) == [(0u64, 1u64)]
+        let cars: Vec<TrainCar> = [TrainCar { branch: "a", head: heads[0].clone() }, TrainCar { branch: "b", head: heads[1].clone() }, TrainCar { branch: "c", head: heads[2].clone() }]
+        let order = tr_predict(repo, mut cars, true)
+        assert order == [2u64, 0u64, 1u64]
+        assert cars[0].conflicts_with == ["b"] && cars[1].conflicts_with == ["a"] && cars[2].conflicts_with.len() == 0u64
+        assert tr_predict(repo, mut cars, false) == [0u64, 1u64, 2u64]
+    }
+}
+
+test "stack: new, list, restack after the parent moves, and re-parent after landing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-stack-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert tt_sh(repo, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && echo base > a.txt && git add a.txt && git commit -qm init")
+        let one = stack_new(repo, "p1", "")
+        assert one.ok && one.trunk == "main" && st_current(repo) == "p1"
+        assert tt_sh(repo, "echo one > one.txt && git add one.txt && git commit -qm one")
+        assert stack_new(repo, "p2", "").ok
+        assert tt_sh(repo, "echo two > two.txt && git add two.txt && git commit -qm two")
+        let l = stack_load(repo, "origin")
+        assert l.ok && l.trunk == "main" && [b.name.clone() for b in l.branches] == ["p1", "p2"]
+        assert [b.depth for b in l.branches] == [0u64, 1u64] && l.branches[1].ahead == 1u64 && !l.branches[1].needs_restack
+        assert format_stack_text(l).contains("    * p2  +1")
+        // Amend p1 from another worktree; p2 must move onto the new p1 with only its own commit.
+        assert tt_sh(repo, "git worktree add -q ../w1 p1 && cd ../w1 && echo fix >> one.txt && git commit -qam fix")
+        let moved = stack_load(repo, "origin")
+        assert moved.branches[1].needs_restack
+        let rs = stack_restack(repo, "origin")
+        assert rs.ok && [b.action.clone() for b in rs.branches] == ["up-to-date", "restacked"]
+        assert tt_sh(repo, "git merge-base --is-ancestor p1 p2 && test \"$$(git rev-list --count p1..p2)\" = 1 && grep -q fix one.txt")
+        assert !stack_load(repo, "origin").branches[1].needs_restack
+        // Landing p1 re-parents p2 onto main, based on the landed commit.
+        assert tt_sh(repo, "git -C ../w1 switch -q --detach && git switch -q p1 && git switch -q main && git merge -q --ff-only p1 && git switch -q p1")
+        let p1_head = px_git_out(repo, ["rev-parse", "p1"])
+        stack_after_land(repo, stack_load(repo, "origin"))
+        assert st_cfg(repo, "p2", "bgParent") == "main" && st_cfg(repo, "p2", "bgBase") == p1_head && st_cfg(repo, "p1", "bgParent") == ""
+        assert tt_sh(repo, "git switch -q p2")
+        let after = stack_load(repo, "origin")
+        assert after.ok && after.trunk == "main" && [b.name.clone() for b in after.branches] == ["p2"]
+        assert after.branches[0].ahead == 1u64 && !after.branches[0].needs_restack
+        assert !stack_new(repo, "p2", "").ok
+    }
+}
+
+test "stack land: the train lands each parent's commits once, then the child restacks only its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-sland-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let top = std.test.TempDir.join(tmp, "t")?
+        std.sys.Fs.make_dir_all(top)?
+        assert tt_sh(top, "git init -q --bare -b main remote.git && git clone -q remote.git w 2>/dev/null && cd w && git config user.name t && git config user.email t@example.invalid && printf '{\"version\":1,\"steps\":[{\"id\":\"ok\",\"cmd\":\"true\"}]}\\n' > bloodgate.json && git add . && git commit -qm 'chore: init' && git push -q origin main")
+        let repo = std.path.join(top, "w")
+        assert stack_new(repo, "p1", "").ok && tt_sh(repo, "echo x > x && git add x && GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git commit -qm 'feat: x'")
+        assert stack_new(repo, "p2", "").ok && tt_sh(repo, "echo y > y && git add y && GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git commit -qm 'feat: y'")
+        assert stack_new(repo, "p3", "").ok && tt_sh(repo, "echo z > z && git add z && GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git commit -qm 'feat: z' && git switch -q p2")
+        let (rep, tr) = stack_land(repo, TrainOptions {})
+        assert tr.ok && rep.ok && [c.status.clone() for c in tr.cars] == ["landed", "landed"]
+        assert tt_sh(repo, "test \"$$(git log --format=%s origin/main | tr '\\n' ,)\" = 'feat: y,feat: x,chore: init,'")
+        assert st_cfg(repo, "p3", "bgParent") == "main" && st_cfg(repo, "p2", "bgParent") == "" && st_cfg(repo, "p1", "bgParent") == ""
+        assert tt_sh(repo, "git switch -q p3")
+        let l = stack_load(repo, "origin")
+        assert l.ok && l.branches[0].needs_restack
+        let rs = stack_restack(repo, "origin")
+        assert rs.ok && rs.branches[0].action == "restacked"
+        assert tt_sh(repo, "test \"$$(git rev-list --count origin/main..p3)\" = 1 && git merge-base --is-ancestor origin/main p3")
+    }
+}

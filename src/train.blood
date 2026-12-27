@@ -14,6 +14,8 @@ pub struct TrainCar {
     pub status: str = "queued"
     pub detail: str = ""
     pub landed_sha: str = ""
+    // Queued cars this one is predicted to conflict with (git merge-tree).
+    pub conflicts_with: Vec<str> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -37,6 +39,8 @@ pub struct TrainOptions {
     pub target: str = "main"
     pub batch: u64 = 0
     pub dry_run: bool = false
+    pub reorder: bool = true
+    pub predict: bool = false
     pub gate: GateOptions = GateOptions {}
 }
 
@@ -48,6 +52,8 @@ priv struct TrainCtx {
     gate_runs: u64 = 0
     policy: BranchPolicyCfg = BranchPolicyCfg {}
     opts: TrainOptions
+    // Original heads of cars already landed in this train: a stacked car skips their commits.
+    landed: Vec<str> = []
 }
 
 priv fn tr_fetch(root: str, opts: TrainOptions) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
@@ -149,7 +155,7 @@ pub fn tr_policy_breach(pol: BranchPolicyCfg, rep: GateReport) -> str {
     for id in pol.required {
         let passed = false
         for s in rep.steps {
-            if s.id == id && (s.status == "pass" || s.status == "cached") { passed = true }
+            if s.id == id && (s.status == "pass" || s.status == "cached" || s.status == "flaky") { passed = true }
         }
         if !passed { return "required step `$id` did not pass" }
     }
@@ -171,9 +177,12 @@ priv fn tr_prepare_wt(ctx: TrainCtx) -> bool needs { std.sys.Fs, std.sys.Process
     cok
 }
 
-// Replays the car's own commits (base..head, no merges) onto the train worktree.
-priv fn tr_apply(ctx: TrainCtx, car: TrainCar) -> str needs { std.sys.Process, std.sys.Env } {
-    let (ok, list) = run_git_ok(ctx.root, ["rev-list", "--reverse", "--no-merges", "${ctx.base}..${car.head}"])
+// Replays the car's own commits (base..head, no merges, none reachable from `prior` cars) onto the
+// train worktree.
+priv fn tr_apply(ctx: TrainCtx, car: TrainCar, prior: [str]) -> str needs { std.sys.Process, std.sys.Env } {
+    let ra: Vec<str> = ["rev-list", "--reverse", "--no-merges", "${ctx.base}..${car.head}"]
+    for p in prior { ra.push("^$p") }
+    let (ok, list) = run_git_ok(ctx.root, move ra)
     if !ok { return "could not list commits: $list" }
     let shas: Vec<str> = []
     for l in std.text.lines(list) {
@@ -223,10 +232,12 @@ priv fn tr_mark(mut cars: Vec<TrainCar>, idx: [u64], status: str, detail: str) {
 // Applies the group; returns the indices that applied, recording each car's sha on the tip.
 priv fn tr_apply_group(ctx: TrainCtx, mut cars: Vec<TrainCar>, idx: [u64]) -> Vec<u64> needs { std.sys.Process, std.sys.Env } {
     let applied: Vec<u64> = []
+    let prior = ctx.landed.clone()
     for i in idx {
-        let err = tr_apply(ctx, cars[i])
+        let err = tr_apply(ctx, cars[i], prior)
         if err.is_empty() {
             cars[i].landed_sha = git_rev(ctx.wt, "HEAD")
+            prior.push(cars[i].head.clone())
             applied.push(i)
         } else {
             cars[i].status = "conflict"
@@ -254,6 +265,7 @@ priv fn tr_land_group(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, idx: [u64]) ne
         }
         tr_mark(mut cars, applied, if ctx.opts.dry_run { "would-land" } else { "landed" }, "gated together with ${applied.len()} car(s)")
         ctx.base = git_rev(ctx.wt, "HEAD")
+        for i in applied { ctx.landed.push(cars[i].head.clone()) }
         return
     }
     if applied.len() == 1u64 {
@@ -303,10 +315,17 @@ priv fn tr_run_locked(root: str, state_dir: str, branches: [str], opts: TrainOpt
     let pol = tr_policy_at(root, base, opts.target)
     let cars = tr_load_cars(root, state_dir, pol, base, branches)
     let ctx = TrainCtx { root: root.clone(), wt: std.path.join(state_dir, "train-wt"), base: base.clone(), policy: pol, opts: opts.clone() }
+    let order = tr_predict(root, mut cars, opts.reorder)
+    if opts.predict {
+        for i in order { cars[i].status = "predicted" }
+        rep.tip = base.clone()
+        rep.cars = cars
+        return
+    }
     let size = if opts.batch == 0u64 { cars.len() } else { opts.batch }
     let group: Vec<u64> = []
-    for i in 0u64..cars.len() {
-        if cars[i].status == "queued" { group.push(i) }
+    for i in order {
+        group.push(i)
         if group.len() >= size {
             tr_land_group(mut ctx, mut cars, group)
             group = []
@@ -334,7 +353,7 @@ pub fn run_train(root: str, branches: [str], opts: TrainOptions) -> TrainReport 
         rep.detail = "could not take the land slot lock"
     }
     for c in rep.cars {
-        if c.status != "landed" && c.status != "would-land" { rep.ok = false }
+        if c.status != "landed" && c.status != "would-land" && c.status != "predicted" { rep.ok = false }
         append_line(std.path.join(state_dir, "train.jsonl"), "{\"at_s\":${now_epoch_s()},\"car\":${std.json.encode(c)},\"base\":\"${rep.base}\"}")
     }
     rep.elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
@@ -348,7 +367,8 @@ pub fn format_train_text(rep: TrainReport) -> str {
     if !rep.detail.is_empty() { out.push_line("  ${rep.detail}") }
     for c in rep.cars {
         let sha = if c.landed_sha.is_empty() || (c.status != "landed" && c.status != "would-land") { "" } else { " ${c.landed_sha[0..12]}" }
-        out.push_line("  ${c.status}  ${c.branch}$sha  ${c.detail}")
+        let clash = if c.conflicts_with.len() == 0u64 { "" } else { "  [predicted conflict with ${std.text.join(c.conflicts_with, ", ")}]" }
+        out.push_line("  ${c.status}  ${c.branch}$sha  ${c.detail}$clash")
     }
     out.push_line(if rep.ok { "ok" } else { "FAILED" })
     out.finish()

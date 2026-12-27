@@ -1,0 +1,306 @@
+namespace bloodgate
+
+// Stacked branches, kept in git config so plain git keeps working:
+//   branch.<name>.bgParent  the branch it is stacked on
+//   branch.<name>.bgBase    the parent's commit it was last rebased onto
+// `stack new NAME` starts a branch on the current one, `stack list` draws the tree with how far each
+// branch is ahead and whether its parent moved, `stack restack` rebases every branch onto its
+// parent's new tip (only its own commits, via `rebase --onto`), parents before children, and
+// `stack land` sends the current branch with everything under it through the merge train, then
+// re-parents its children onto the trunk.
+
+@derive(std.Json, Eq, Show)
+pub struct StackBranch {
+    pub name: str
+    pub parent: str = ""
+    pub base: str = ""
+    pub depth: u64 = 0
+    pub ahead: u64 = 0
+    pub needs_restack: bool = false
+    // restacked | up-to-date | conflict | dirty | skipped
+    pub action: str = ""
+    pub detail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StackReport {
+    pub ok: bool = true
+    pub current: str = ""
+    pub trunk: str = ""
+    pub branches: Vec<StackBranch> = []
+    pub detail: str = ""
+}
+
+priv fn st_cfg(root: str, name: str, key: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    px_git_out(root, ["config", "--get", "branch.$name.$key"])
+}
+
+priv fn st_set(root: str, name: str, key: str, val: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    px_git(root, ["config", "branch.$name.$key", val.clone()]).ok
+}
+
+// (name, parent) for every stacked branch that still exists, sorted by name.
+pub fn st_parents(root: str) -> Vec<StackBranch> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out: Vec<StackBranch> = []
+    let heads: Vec<str> = px_nonempty_lines(px_git_out(root, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]))
+    for l in px_nonempty_lines(px_git_out(root, ["config", "--get-regexp", "^branch\\..*\\.bgparent$"])) {
+        let sp = std.text.split(l, " ")
+        if sp.len() < 2u64 { continue }
+        let key = sp[0]
+        let name = glob.drop_bytes(std.text.from_utf8_lossy(key[0..(key.len() - 9u64)]), 7u64)
+        if heads.contains(name) { out.push(StackBranch { name, parent: sp[1].clone() }) }
+    }
+    out
+}
+
+pub fn st_parent_of(bs: [StackBranch], n: str) -> Option<str> {
+    for b in bs {
+        if b.name == n { return .Some(b.parent.clone()) }
+    }
+    .None
+}
+
+// Every branch of the stack holding `cur`, parents before children, with depths.
+pub fn st_order(parents: [StackBranch], cur: str) -> Vec<StackBranch> {
+    let root = cur.clone()
+    let guard = 0u64
+    while st_parent_of(parents, root) is .Some(p) && st_parent_of(parents, p) is .Some(_) && guard < 64u64 {
+        root = p
+        guard = guard + 1u64
+    }
+    let out: Vec<StackBranch> = [StackBranch { name: root.clone(), parent: st_parent_of(parents, root) ?? "" }]
+    let k = 0u64
+    while k < out.len() && out.len() < 256u64 {
+        let me = out[k].name.clone()
+        let d = out[k].depth + 1u64
+        for b in parents {
+            if b.parent == me && !st_has(out, b.name) { out.push(StackBranch { name: b.name.clone(), parent: me.clone(), depth: d }) }
+        }
+        k = k + 1u64
+    }
+    out
+}
+
+priv fn st_has(bs: [StackBranch], n: str) -> bool {
+    for b in bs {
+        if b.name == n { return true }
+    }
+    false
+}
+
+priv fn st_current(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    px_git_out(root, ["symbolic-ref", "--short", "-q", "HEAD"])
+}
+
+// The commit a branch should sit on: for the trunk, its remote copy when that is ahead.
+pub fn st_parent_rev(root: str, parent: str, remote: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let local = px_git_out(root, ["rev-parse", "-q", "--verify", "refs/heads/$parent^{commit}"])
+    let up = px_git_out(root, ["rev-parse", "-q", "--verify", "refs/remotes/$remote/$parent^{commit}"])
+    if up.is_empty() { return local }
+    if local.is_empty() || px_git(root, ["merge-base", "--is-ancestor", local.clone(), up.clone()]).ok { up } else { local }
+}
+
+pub fn stack_load(root: str, remote: str) -> StackReport needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let rep = StackReport { current: st_current(root) }
+    let parents = st_parents(root)
+    if rep.current.is_empty() || (st_parent_of(parents, rep.current) is .None && !st_is_parent(parents, rep.current)) {
+        rep.ok = false
+        rep.detail = "the current branch is not part of a stack; start one with `bloodgate stack new NAME`"
+        return rep
+    }
+    let all = st_order(parents, rep.current)
+    // On the trunk itself: list every stack that starts from it.
+    let skip = if all[0].parent.is_empty() { 1u64 } else { 0u64 }
+    rep.trunk = if skip == 1u64 { all[0].name.clone() } else { all[0].parent.clone() }
+    for i in skip..all.len() { rep.branches.push(all[i].clone()) }
+    for i in 0u64..rep.branches.len() {
+        let b = rep.branches[i].clone()
+        let prev = st_parent_rev(root, b.parent, remote)
+        rep.branches[i].base = st_cfg(root, b.name, "bgBase")
+        let from = if prev.is_empty() { b.parent.clone() } else { prev.clone() }
+        rep.branches[i].ahead = wt_num(px_git_out(root, ["rev-list", "--count", "$from..refs/heads/${b.name}"]))
+        rep.branches[i].needs_restack = !prev.is_empty() && rep.branches[i].base != prev
+    }
+    rep
+}
+
+priv fn st_is_parent(parents: [StackBranch], n: str) -> bool {
+    for b in parents {
+        if b.parent == n { return true }
+    }
+    false
+}
+
+pub fn stack_new(root: str, name: str, parent: str) -> StackReport needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let p = if parent.is_empty() { st_current(root) } else { parent.clone() }
+    let rep = StackReport { current: name.clone(), trunk: p.clone() }
+    let base = px_git_out(root, ["rev-parse", "-q", "--verify", "refs/heads/$p^{commit}"])
+    if p.is_empty() || base.is_empty() {
+        rep.ok = false
+        rep.detail = "no parent branch: check out a branch first or pass --parent"
+        return rep
+    }
+    let r = px_git(root, ["switch", "-q", "-c", name.clone(), base.clone()])
+    if !r.ok {
+        rep.ok = false
+        rep.detail = std.text.trim(r.err)
+        return rep
+    }
+    let _ = st_set(root, name, "bgParent", p)
+    let _ = st_set(root, name, "bgBase", base)
+    rep.branches = [StackBranch { name: name.clone(), parent: p.clone(), base: base.clone(), action: "created" }]
+    rep
+}
+
+// The worktree that has `name` checked out, "" when none.
+priv fn st_checked_out(root: str, name: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    for w in wt_list_all_light(root) {
+        if w.branch == name { return w.path.clone() }
+    }
+    ""
+}
+
+priv fn st_rebase_in(wt: str, onto: str, old: str, name: str, detached: bool) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let before = px_git_out(wt, ["rev-parse", "refs/heads/$name"])
+    if detached {
+        let co = px_git(wt, ["checkout", "-q", "--detach", "refs/heads/$name"])
+        if !co.ok { return std.text.trim(co.err) }
+    }
+    let r = px_git(wt, ["rebase", "-q", "--onto", onto.clone(), old.clone()])
+    if !r.ok {
+        let _ = px_git(wt, ["rebase", "--abort"])
+        return "conflict: ${px_tail(std.text.trim("${r.out}\n${r.err}"), 3u64)}"
+    }
+    if detached {
+        let u = px_git(wt, ["update-ref", "refs/heads/$name", "HEAD", before.clone()])
+        if !u.ok { return std.text.trim(u.err) }
+    }
+    ""
+}
+
+priv fn st_private_wt(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let wt = std.path.join(resolve_state_dir(root), "stack-wt")
+    if std.sys.Fs.exists(std.path.join(wt, ".git")) ?? false { return wt }
+    let _ = px_git(root, ["worktree", "prune"])
+    if px_git(root, ["worktree", "add", "-q", "--detach", "--force", wt.clone(), "HEAD"]).ok { wt } else { "" }
+}
+
+priv fn st_restack_one(root: str, mut b: StackBranch, remote: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let onto = st_parent_rev(root, b.parent, remote)
+    let old = if b.base.is_empty() { px_git_out(root, ["merge-base", b.name.clone(), onto.clone()]) } else { b.base.clone() }
+    if onto.is_empty() { b.action = "skipped"; b.detail = "parent ${b.parent} is gone"; return }
+    if old == onto { b.action = "up-to-date"; return }
+    let at = st_checked_out(root, b.name)
+    if !at.is_empty() && !px_git_out(at, ["status", "--porcelain", "--untracked-files=no"]).is_empty() {
+        b.action = "dirty"
+        b.detail = "uncommitted changes in $at"
+        return
+    }
+    let wt = if at.is_empty() { st_private_wt(root) } else { at }
+    if wt.is_empty() { b.action = "skipped"; b.detail = "could not prepare a worktree"; return }
+    let err = st_rebase_in(wt, onto, old, b.name, at.is_empty())
+    if !err.is_empty() { b.action = "conflict"; b.detail = err; return }
+    let _ = st_set(root, b.name, "bgBase", onto)
+    b.base = onto.clone()
+    b.needs_restack = false
+    b.action = "restacked"
+    b.detail = "onto ${b.parent} ${std.text.from_utf8_lossy(onto[0..12])}"
+}
+
+pub fn stack_restack(root: str, remote: str) -> StackReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let rep = stack_load(root, remote)
+    if !rep.ok { return rep }
+    let failed: Vec<str> = []
+    for i in 0u64..rep.branches.len() {
+        if failed.contains(rep.branches[i].parent) {
+            rep.branches[i].action = "skipped"
+            rep.branches[i].detail = "its parent did not restack"
+            failed.push(rep.branches[i].name.clone())
+            continue
+        }
+        st_restack_one(root, mut rep.branches[i], remote)
+        let act = rep.branches[i].action
+        if act == "conflict" || act == "dirty" || act == "skipped" {
+            rep.ok = false
+            failed.push(rep.branches[i].name.clone())
+        }
+    }
+    rep
+}
+
+// The current branch and its stack ancestors up to (not including) the trunk, child first.
+priv fn st_up(rep: StackReport) -> Vec<str> {
+    let up: Vec<str> = [rep.current.clone()]
+    let cur = rep.current.clone()
+    while st_parent_of(rep.branches, cur) is .Some(p) && p != rep.trunk && !up.contains(p) {
+        up.push(p.clone())
+        cur = p
+    }
+    up
+}
+
+// After the current branch landed: its stack ancestors are done, and its children now sit on the
+// trunk. Their bgBase stays the old parent commit, so a restack replays only their own commits.
+pub fn stack_after_land(root: str, rep: StackReport) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let done = st_up(rep)
+    for b in rep.branches {
+        if done.contains(b.parent) && !done.contains(b.name) { let _ = st_set(root, b.name, "bgParent", rep.trunk) }
+    }
+    for d in done { let _ = px_git(root, ["config", "--unset", "branch.$d.bgParent"]); let _ = px_git(root, ["config", "--unset", "branch.$d.bgBase"]) }
+}
+
+pub fn format_stack_text(rep: StackReport) -> str {
+    let out = std.text.Builder.new()
+    if !rep.trunk.is_empty() { out.push_line(rep.trunk) }
+    for b in rep.branches {
+        let pad = std.text.repeat("  ", b.depth + 1u64)
+        let mark = if b.name == rep.current { "* " } else { "" }
+        let rs = if b.needs_restack { "  needs restack" } else { "" }
+        let act = if b.action.is_empty() { "" } else { "  -> ${b.action}${if b.detail.is_empty() { "" } else { ": ${b.detail}" }}" }
+        out.push_line("$pad$mark${b.name}  +${b.ahead}$rs$act")
+    }
+    if !rep.detail.is_empty() { out.push_line(rep.detail) }
+    out.finish()
+}
+
+// Lands the current branch with every stack ancestor under it, in order, then re-parents its children.
+pub fn stack_land(root: str, opts: TrainOptions) -> (StackReport, TrainReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let rep = stack_load(root, opts.remote)
+    if !rep.ok { return (rep, TrainReport { ok: false, detail: rep.detail.clone() }) }
+    let up = st_up(rep)
+    let chain: Vec<str> = [up[up.len() - 1u64 - i].clone() for i in 0u64..up.len()]
+    let o = opts.clone()
+    o.target = rep.trunk.clone()
+    o.reorder = false
+    let tr = run_train(root, chain, o)
+    let last = tr.cars.len()
+    if tr.ok && !opts.dry_run && last > 0u64 && tr.cars[last - 1u64].status == "landed" { stack_after_land(root, rep) }
+    rep.ok = tr.ok
+    (rep, tr)
+}
+
+pub fn cmd_stack(a: ExtArgs, sub: str, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let cfg = match resolve_config_or_emit(ParsedArgs { root: root.clone(), format: ext_format(a) }) {
+        .Some(c) => c
+        .None => { return 2u8 }
+    }
+    let remote = if a.get("remote").is_empty() { cfg.land_remote.clone() } else { a.get("remote") }
+    if sub == "land" {
+        let (rep, tr) = stack_land(root, train_opts(a, cfg))
+        ext_emit(a, std.json.encode(tr), "${format_stack_text(rep)}${format_train_text(tr)}")
+        return if tr.ok { 0u8 } else { 1u8 }
+    }
+    let rep = if sub == "new" {
+        let name = a.word(0u64, "")
+        if name.is_empty() {
+            emit_cli_error(ext_format(a), "stack new needs a branch name", "Nothing to create.", "Run `bloodgate stack new feat/part-2 [--parent feat/part-1]`.")
+            return 2u8
+        }
+        stack_new(root, name, a.get("parent"))
+    } else if sub == "restack" { stack_restack(root, remote) } else if sub == "list" || sub.is_empty() { stack_load(root, remote) } else {
+        emit_cli_error(ext_format(a), "unknown stack command '$sub'", "Use new, list, restack or land.", "Run `bloodgate stack list`.")
+        return 2u8
+    }
+    ext_emit(a, std.json.encode(rep), format_stack_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}
