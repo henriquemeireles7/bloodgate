@@ -1,0 +1,64 @@
+namespace clot
+
+test "lint: sarif reports from any tool become findings" {
+    let doc = "semgrep 1.0 starting\n{\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"semgrep\"}},\"results\":[{\"ruleId\":\"py.eval\",\"level\":\"error\",\"message\":{\"text\":\"eval is unsafe\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"file:///r/app/my%20m.py\"},\"region\":{\"startLine\":4,\"startColumn\":2}}}]},{\"ruleId\":\"note1\",\"level\":\"note\",\"message\":{\"text\":\"fyi\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"b.py\"},\"region\":{\"startLine\":1}}}]},{\"ruleId\":\"ok\",\"kind\":\"pass\",\"message\":{\"text\":\"fine\"}},{\"message\":{\"text\":\"no location\"}}]}]}"
+    let fs = lint_parse("sarif", "", "semgrep", "/r", "py", doc)
+    assert fs.len() == 3u64
+    assert fs[0].rule == "py.eval" && fs[0].file == "app/my m.py" && fs[0].line == 4u64 && fs[0].col == 2u64 && fs[0].severity == "error" && fs[0].message == "eval is unsafe"
+    assert fs[1].file == "py/b.py" && fs[1].severity == "info" && fs[1].col == 0u64
+    assert fs[2].rule == "semgrep" && fs[2].file == "" && fs[2].severity == "warning"
+    assert lint_parse("sarif", "", "t", "/r", ".", "Traceback: boom").len() == 0u64
+    assert lint_whole_doc("sarif") && lint_whole_doc("checkstyle") && !lint_whole_doc("regex")
+}
+
+test "lint: checkstyle xml becomes findings with entities decoded" {
+    let xml = "<?xml version=\"1.0\"?>\n<checkstyle version=\"8.0\">\n<file name=\"/r/src/A.kt\">\n  <error line=\"3\" column=\"9\" severity=\"warning\" message=\"Unexpected &quot;var&quot; &amp; &lt;x&gt; &#233;&#x1F600;\" source=\"ktlint:standard:no-var\"/>\n  <error severity=\"ignore\" line=\"1\" message=\"skip\"/>\n</file>\n<file name='B.php'><error line='7' message='Missing doc'/></file>\n</checkstyle>"
+    let fs = lint_parse("checkstyle", "", "ktlint", "/r", ".", xml)
+    assert fs.len() == 2u64
+    assert fs[0].file == "src/A.kt" && fs[0].line == 3u64 && fs[0].col == 9u64 && fs[0].severity == "warning" && fs[0].rule == "ktlint:standard:no-var"
+    assert fs[0].message == "Unexpected \"var\" & <x> é😀"
+    assert fs[1].file == "B.php" && fs[1].rule == "ktlint" && fs[1].severity == "error" && fs[1].message == "Missing doc"
+    assert lint_xml_unescape("a &bogus; &#0; &#xZZ; b") == "a &bogus; &#0; &#xZZ; b"
+    assert lint_xml_attr("error xline=\"1\" line=\"2\"", "line") == "2"
+}
+
+test "lint: a regex pattern turns any line format into findings" {
+    let pat = "^(?P<file>[^:]+):(?P<line>\\d+):(?P<col>\\d+) (?P<severity>\\w+) \\[(?P<rule>[^\\]]+)\\] (?P<message>.*)$$"
+    let out = "checking 2 files\nsrc/a.lua:3:1 Warning [unused-var] x is never read\n./b.lua:9:4 err [syntax] unexpected end\nsummary: 2 problems"
+    let fs = lint_parse("regex", pat, "selene", "/r", "lua", out)
+    assert fs.len() == 2u64
+    assert fs[0].file == "lua/src/a.lua" && fs[0].line == 3u64 && fs[0].col == 1u64 && fs[0].severity == "warning" && fs[0].rule == "unused-var" && fs[0].message == "x is never read"
+    assert fs[1].file == "lua/b.lua" && fs[1].severity == "error" && fs[1].rule == "syntax"
+    assert lint_parse("regex", "(unclosed", "t", "/r", ".", out).len() == 0u64
+    assert lint_parse("regex", "^(?P<message>.*)$$", "t", "/r", ".", out).len() == 0u64
+    let spec = lint_spec_from_cfg(LintToolCfg { id: "selene", cmd: "selene {files}", parser: "regex", pattern: pat.clone() })
+    assert spec.pattern == pat && spec.parser == "regex"
+    assert lint_parser_problem("regex", pat) == "" && lint_parser_problem("sarif", "") == "" && lint_parser_problem("", "") == ""
+    assert std.text.contains(lint_parser_problem("regex", ""), "needs")
+    assert std.text.contains(lint_parser_problem("regex", "(?P<line>\\d+)"), "no (?P<file>")
+    assert std.text.contains(lint_parser_problem("regex", "(x"), "bad pattern")
+    assert std.text.contains(lint_parser_problem("sairf", ""), "unknown parser")
+}
+
+test "lint: sarif and regex tools run end to end, and a mistyped parser fails instead of passing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-lintfmt-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "a.txt", "ok\nTODO x\n")
+        let sarif_doc = "{\"runs\":[{\"results\":[{\"ruleId\":\"r1\",\"level\":\"warning\",\"message\":{\"text\":\"hm\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"a.txt\"},\"region\":{\"startLine\":2}}}]}]}]}"
+        let sarif = LintSpec { id: "sar", cmd: "printf '%s' '$sarif_doc'; echo 'a.txt:1: noise on stderr' >&2", globs: ["*.txt"], parser: "sarif" }
+        let regex = LintSpec { id: "todo", cmd: "grep -Hn TODO {files}; true", globs: ["*.txt"], parser: "regex", pattern: "^(?P<file>[^:]+):(?P<line>\\d+):(?P<message>.*)$$" }
+        let typo = LintSpec { id: "typo", cmd: "true", globs: ["*.txt"], parser: "sairf" }
+        let r = run_lint(repo, [sarif, regex, typo], ["a.txt"], LintOptions { no_cache: true })
+        assert r.findings.len() == 3u64 && !r.ok
+        let rules = [f.rule.clone() for f in r.findings]
+        assert rules.contains("tool-failed") && rules.contains("r1") && rules.contains("todo")
+        for f in r.findings {
+            if f.rule == "r1" { assert f.line == 2u64 && f.severity == "warning" && f.file == "a.txt" }
+            if f.rule == "todo" { assert f.line == 2u64 && f.message == "TODO x" && f.severity == "error" }
+        }
+    }
+}

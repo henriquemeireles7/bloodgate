@@ -1,7 +1,7 @@
 namespace clot
 
 priv fn lint_one(parser: str, dir: str, out: str) -> UFinding {
-    let fs = lint_parse(parser, "t", "/r", dir, out)
+    let fs = lint_parse(parser, "", "t", "/r", dir, out)
     assert fs.len() == 1u64
     fs[0].clone()
 }
@@ -31,10 +31,10 @@ test "lint: gnu, oxlint, ruff, tsc, biome and eslint output become one finding s
     assert tsc.file == "web/src/b.ts" && tsc.line == 12u64 && tsc.col == 7u64 && tsc.rule == "TS2322"
     let bio = lint_one("github", ".", "::warning title=lint/style/useConst,file=src/c.ts,line=4,col=2::This let can be const")
     assert bio.rule == "lint/style/useConst" && bio.file == "src/c.ts" && bio.line == 4u64 && bio.severity == "warning"
-    let es = lint_parse("eslint-json", "eslint", "/r", ".", "[{\"filePath\":\"/r/a.js\",\"messages\":[{\"ruleId\":\"no-undef\",\"severity\":2,\"message\":\"x is not defined\",\"line\":1,\"column\":3},{\"ruleId\":null,\"severity\":1,\"message\":\"File ignored because of a matching ignore pattern\"}]}]")
+    let es = lint_parse("eslint-json", "", "eslint", "/r", ".", "[{\"filePath\":\"/r/a.js\",\"messages\":[{\"ruleId\":\"no-undef\",\"severity\":2,\"message\":\"x is not defined\",\"line\":1,\"column\":3},{\"ruleId\":null,\"severity\":1,\"message\":\"File ignored because of a matching ignore pattern\"}]}]")
     assert es.len() == 1u64 && es[0].rule == "no-undef" && es[0].file == "a.js" && es[0].col == 3u64
-    assert lint_parse("gnu", "t", "/r", ".", "Found 3 errors.\nhttp://x: y\nmy file.ts:1:2: nope").len() == 0u64
-    assert lint_parse("eslint-json", "t", "/r", ".", "Oops! Something went wrong").len() == 0u64
+    assert lint_parse("gnu", "", "t", "/r", ".", "Found 3 errors.\nhttp://x: y\nmy file.ts:1:2: nope").len() == 0u64
+    assert lint_parse("eslint-json", "", "t", "/r", ".", "Oops! Something went wrong").len() == 0u64
 }
 
 test "lint: files are scoped to a tool's dir and globs and quoted into the command" {

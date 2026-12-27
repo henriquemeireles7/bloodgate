@@ -506,7 +506,7 @@ clot queue resume
 - **`affected`** marks the packages under the changed files plus everything that depends on them. A root lockfile or shared manifest marks every package. `--run` runs a command in each one, in dependency waves, and a failure blocks only its dependents.
 - **`secrets`** skips placeholders, code expressions and test fixtures in its generic entropy rule. Known-format tokens (cloud keys, GitHub/Stripe/Slack tokens, private keys) still fire everywhere.
 - **`rules`** reads `structural_rules` from `clot.json` and Semgrep YAML files listed in `semgrep_rule_files`. A rule that uses a Semgrep feature clot does not support, such as `pattern-inside` or more than one positive pattern, is skipped and listed with the reason. It is never half-applied. Silence one hit with `nosemgrep` or `clot-ok:` on the line or the line above.
-- **`lint`** finds each linter by its config file and its binary in `node_modules/.bin` or `.venv/bin`, and it never installs anything. It caches results by the content of the files and config, so an unchanged tree returns in about 0.1 s. A linter that crashes or is missing shows up as a `tool-failed` finding; it does not count as a pass.
+- **`lint`** finds each linter by its config file and its binary in `node_modules/.bin` or `.venv/bin`, and it never installs anything. It caches results by the content of the files and config, so an unchanged tree returns in about 0.1 s. A linter that crashes or is missing shows up as a `tool-failed` finding; it does not count as a pass. Any other linter joins through `lint_tools`: `parser` is `gnu` (`file:line:col: message`), `tsc`, `github` (`::error file=...`), `eslint-json`, `sarif` (SARIF 2.1.0 on stdout, as semgrep, CodeQL, bandit, hadolint and tflint print), `checkstyle` (checkstyle XML, as ktlint, detekt, phpcs and swiftlint print), or `regex` with a `pattern` whose named groups `file`, `line`, `col`, `severity`, `rule` and `message` pick out each finding.
 - **`train`** reads the policy of the target branch (`queue_policies`: required steps, test floor, review paths, CODEOWNERS) from the target branch, never from the branch under test. Before it gates, it merges every pair of queued branches in memory and lands the ones that clash with the fewest others first (`--no-reorder` keeps queue order). A branch that contains an earlier car's commits, such as a stacked one, lands only its own.
 - **`stack`** keeps each branch's parent in git config (`branch.NAME.bgParent`), so plain git keeps working. `restack` replays only a branch's own commits onto its parent's new tip. A branch checked out in a worktree with uncommitted changes is skipped, not touched. After `stack land`, the children move onto the trunk; run `stack restack` to rebase them.
 - **Flaky steps:** a step with `"retries": 2` that fails is run again; a later pass is reported as `flaky` and still passes. `"quarantine": true` reports a failing step without failing the gate, but a `queue_policies` entry that requires the step still blocks. Every run is appended to `flaky.jsonl` in the state dir; `clot flaky` ranks steps by flake rate.
@@ -542,7 +542,9 @@ clot queue resume
     { "id": "self-compare", "pattern": "$X === $X", "paths": ["src/**", "!src/**/*.test.ts"] }
   ],
   "lint_tools": [
-    { "id": "shellcheck", "cmd": "shellcheck -f gcc {files}", "glob": ["**/*.sh"], "parser": "gnu" }
+    { "id": "shellcheck", "cmd": "shellcheck -f gcc {files}", "glob": ["**/*.sh"], "parser": "gnu" },
+    { "id": "semgrep", "cmd": "semgrep scan --sarif --config p/ci {files}", "glob": ["**/*.py"], "parser": "sarif" },
+    { "id": "mylint", "cmd": "mylint {files}", "parser": "regex", "pattern": "^(?P<file>[^:]+):(?P<line>\\d+) (?P<severity>\\w+) (?P<rule>\\S+) (?P<message>.*)$" }
   ],
   "queue_policies": [
     { "branch": "main", "required": ["test"], "min_tests": 400, "require_review_paths": ["payments/**"], "merge_method": "squash" }

@@ -28,3 +28,17 @@ test "regex: pathological patterns stay linear" {
     assert !compile("(a*)*b").search(input)
     assert compile("(a|aa)*$$").search(input)
 }
+
+test "regex: named groups return what each one matched" {
+    let r = compile("^(?P<file>[^:]+):(?P<line>\\d+)(:(?P<col>\\d+))? (?:x|y)(?P<message>.*)$$")
+    assert r.ok
+    let m = r.named("src/a.ts:12:7 xboom") ?? Map.new()
+    assert (m.get_cloned("file") ?? "") == "src/a.ts" && (m.get_cloned("line") ?? "") == "12"
+    assert (m.get_cloned("col") ?? "") == "7" && (m.get_cloned("message") ?? "") == "boom"
+    let n = r.named("b.py:3 y") ?? Map.new()
+    assert (n.get_cloned("line") ?? "") == "3" && n.get_cloned("col").is_none() && (n.get_cloned("message") ?? "x") == ""
+    assert r.named("no match here").is_none()
+    assert compile("(?P<w>b+)").named("aabbbc") is .Some(_)
+    assert (compile("(?P<w>b+)").named("aabbbc") ?? Map.new()).get_cloned("w") == .Some("bbb")
+    assert compile("(a)(?=b)").ok == false
+}

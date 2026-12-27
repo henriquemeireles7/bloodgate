@@ -108,9 +108,9 @@ priv fn lint_collect(root: str, s: LintSpec, results: [PxResult], ids: [u64], mu
     let out: Vec<UFinding> = []
     for j in ids {
         let r = results[j]
-        let fs = lint_parse(s.parser, s.id, root, s.dir, r.out)
-        if s.parser != "eslint-json" {
-            for f in lint_parse(s.parser, s.id, root, s.dir, r.err) { fs.push(f.clone()) }
+        let fs = lint_parse(s.parser, s.pattern, s.id, root, s.dir, r.out)
+        if !lint_whole_doc(s.parser) {
+            for f in lint_parse(s.parser, s.pattern, s.id, root, s.dir, r.err) { fs.push(f.clone()) }
         }
         if !r.ok && fs.len() == 0u64 {
             run.status = "error"
@@ -124,9 +124,19 @@ priv fn lint_collect(root: str, s: LintSpec, results: [PxResult], ids: [u64], mu
     out
 }
 
+// A tool whose parser settings cannot work fails before it runs.
+priv fn lint_bad_spec(s: LintSpec, mut rep: LintReport) -> bool {
+    let why = lint_parser_problem(s.parser, s.pattern)
+    if why.is_empty() { return false }
+    rep.tools.push(LintToolRun { id: s.id.clone(), status: "error", note: why.clone() })
+    rep.findings.push(UFinding { tool: s.id.clone(), rule: "tool-failed", file: s.dir.clone(), message: "${s.id}: $why" })
+    true
+}
+
 priv fn lint_plan(root: str, specs: [LintSpec], files: [str], opts: LintOptions, state: str, mut rep: LintReport, mut plans: Vec<LintPlan>) needs { std.sys.Fs, std.tasks.Tasks } {
     for ti in 0u64..specs.len() {
         let s = specs[ti]
+        if lint_bad_spec(s, mut rep) { continue }
         let fl = lint_existing(root, s, files)
         if fl.len() == 0u64 {
             rep.tools.push(LintToolRun { id: s.id.clone(), status: "skipped", note: "no matching files" })

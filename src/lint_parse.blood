@@ -7,6 +7,7 @@ namespace clot
 //   tsc     `file(line,col): error TS2322: message`
 //   github  `::error file=a.ts,line=3,col=5,title=rule::message` (biome --reporter=github, ...)
 //   eslint-json  `eslint --format json`
+//   sarif, checkstyle, regex  see lint_formats.blood
 // Paths come back relative to the repo root whether the tool printed them absolute, relative to
 // its own directory, or with a leading `./`.
 
@@ -156,8 +157,16 @@ pub fn lint_parse_eslint(tool: str, root: str, dir: str, out: str) -> Vec<UFindi
     fs
 }
 
-pub fn lint_parse(parser: str, tool: str, root: str, dir: str, out: str) -> Vec<UFinding> {
+// A parser that reads one document from stdout, not lines from both streams.
+pub fn lint_whole_doc(parser: str) -> bool {
+    parser == "eslint-json" || parser == "sarif" || parser == "checkstyle"
+}
+
+pub fn lint_parse(parser: str, pattern: str, tool: str, root: str, dir: str, out: str) -> Vec<UFinding> {
     if parser == "eslint-json" { return lint_parse_eslint(tool, root, dir, out) }
+    if parser == "sarif" { return lint_parse_sarif(tool, root, dir, out) }
+    if parser == "checkstyle" { return lint_parse_checkstyle(tool, root, dir, out) }
+    if parser == "regex" { return lint_parse_regex(pattern, tool, root, dir, out) }
     let fs: Vec<UFinding> = []
     for l in std.text.lines(out) {
         let t = std.text.trim(l)

@@ -1,0 +1,274 @@
+namespace clot
+
+// Structured linter reports -> UFinding, for tools that do not print gnu lines:
+//   sarif        SARIF 2.1.0 JSON (semgrep, CodeQL, bandit, hadolint, tflint, checkov, ... --format sarif)
+//   checkstyle   checkstyle XML (ktlint, detekt, phpcs, swiftlint, eslint -f checkstyle, ...)
+//   regex        any line format: `"parser": "regex"` with a `pattern` naming the groups
+//                (?P<file>...), (?P<line>...), (?P<col>...), (?P<severity>...), (?P<rule>...), (?P<message>...)
+
+@derive(std.Json)
+pub struct SarifInText {
+    pub text: str = ""
+}
+
+@derive(std.Json)
+pub struct SarifInArtifact {
+    pub uri: str = ""
+}
+
+@derive(std.Json)
+pub struct SarifInRegion {
+    pub startLine: u64 = 0
+    pub startColumn: u64 = 0
+}
+
+@derive(std.Json)
+pub struct SarifInPhysical {
+    pub artifactLocation: SarifInArtifact = SarifInArtifact {}
+    pub r#region: SarifInRegion = SarifInRegion {}
+}
+
+@derive(std.Json)
+pub struct SarifInLocation {
+    pub physicalLocation: SarifInPhysical = SarifInPhysical {}
+}
+
+@derive(std.Json)
+pub struct SarifInResult {
+    pub ruleId: Option<str> = .None
+    pub level: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub message: SarifInText = SarifInText {}
+    pub locations: Vec<SarifInLocation> = []
+}
+
+@derive(std.Json)
+pub struct SarifInRun {
+    pub results: Vec<SarifInResult> = []
+}
+
+@derive(std.Json)
+pub struct SarifInLog {
+    pub runs: Vec<SarifInRun> = []
+}
+
+priv fn lf_hex(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_u64() }
+    let l = std.text.ascii_lower(c)
+    if l >= 97u8 && l <= 102u8 { return (l - 87u8).to_u64() }
+    16u64
+}
+
+// A SARIF artifact URI as a path: `file://` dropped, %XX decoded.
+pub fn lint_uri_path(uri: str) -> str {
+    let u = if uri.starts_with("file://") { glob.drop_bytes(uri, 7u64) } else { uri.clone() }
+    if text_find(u, "%").is_none() { return u }
+    let b: [u8] = u
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 37u8 && i + 2u64 < b.len() && lf_hex(b[i + 1u64]) < 16u64 && lf_hex(b[i + 2u64]) < 16u64 {
+            out.push((lf_hex(b[i + 1u64]) * 16u64 + lf_hex(b[i + 2u64])).to_u8())
+            i = i + 3u64
+            continue
+        }
+        out.push(b[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn lf_sarif_sev(level: str) -> str {
+    if level == "error" { return "error" }
+    if level == "note" || level == "none" { return "info" }
+    "warning"
+}
+
+// The JSON document in `out`, from its first `{` when a tool printed a banner before it.
+priv fn lf_json_body(out: str) -> str {
+    let t = std.text.trim(out)
+    if t.starts_with("{") || t.starts_with("[") { return t }
+    let at = text_find(t, "{") ?? t.len()
+    glob.drop_bytes(t, at)
+}
+
+pub fn lint_parse_sarif(tool: str, root: str, dir: str, out: str) -> Vec<UFinding> {
+    let fs: Vec<UFinding> = []
+    let log = try { std.json.decode<SarifInLog>(lf_json_body(out))? } catch { std.json.Bad { .. } => { return fs } }
+    for run in log.runs {
+        for r in run.results {
+            let kind = r.kind.clone() ?? "fail"
+            if kind == "pass" || kind == "notApplicable" { continue }
+            let level = r.level.clone() ?? (if kind == "fail" { "warning" } else { "note" })
+            let (file, line, col) = if r.locations.len() == 0u64 { ("", 0u64, 0u64) } else {
+                let p = r.locations[0].physicalLocation
+                (lint_rel(root, dir, lint_uri_path(p.artifactLocation.uri)), p.r#region.startLine, p.r#region.startColumn)
+            }
+            fs.push(UFinding { tool: tool.clone(), rule: r.ruleId.clone() ?? tool.clone(), file, line, col, severity: lf_sarif_sev(level), message: r.message.text.clone() })
+        }
+    }
+    fs
+}
+
+// XML character references and the five named entities.
+pub fn lint_xml_unescape(s: str) -> str {
+    if text_find(s, "&").is_none() { return s.clone() }
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len() {
+        let lim = if i + 12u64 < b.len() { i + 12u64 } else { b.len() }
+        let semi = if b[i] == 38u8 { std.bytes.find_byte(b, i, lim, 59u8) } else { lim }
+        if semi >= lim {
+            out.push(b[i])
+            i = i + 1u64
+            continue
+        }
+        lf_entity(mut out, b[i..(semi + 1u64)])
+        i = semi + 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn lf_named_entity(ent: str) -> u8 {
+    if ent == "amp" { return 38u8 }
+    if ent == "lt" { return 60u8 }
+    if ent == "gt" { return 62u8 }
+    if ent == "quot" { return 34u8 }
+    if ent == "apos" { return 39u8 }
+    0u8
+}
+
+// `&#NN;` / `&#xHH;` -> the code point, or 0 when it is not a valid one.
+priv fn lf_char_ref(b: [u8]) -> u64 {
+    if b.len() < 2u64 || b[0] != 35u8 { return 0u64 }
+    let hex = b[1] == 120u8 || b[1] == 88u8
+    let base = if hex { 16u64 } else { 10u64 }
+    let n = 0u64
+    for k in (if hex { 2u64 } else { 1u64 })..b.len() {
+        let d = lf_hex(b[k])
+        if d >= base || n > 1114111u64 { return 0u64 }
+        n = n * base + d
+    }
+    if n > 1114111u64 || (n >= 55296u64 && n <= 57343u64) { return 0u64 }
+    n
+}
+
+priv fn lf_push_utf8(mut out: Vec<u8>, n: u64) {
+    if n < 128u64 { out.push(n.to_u8()); return }
+    if n < 2048u64 {
+        out.push((192u64 + n / 64u64).to_u8())
+    } else if n < 65536u64 {
+        out.push((224u64 + n / 4096u64).to_u8())
+        out.push((128u64 + (n / 64u64) % 64u64).to_u8())
+    } else {
+        out.push((240u64 + n / 262144u64).to_u8())
+        out.push((128u64 + (n / 4096u64) % 64u64).to_u8())
+        out.push((128u64 + (n / 64u64) % 64u64).to_u8())
+    }
+    out.push((128u64 + n % 64u64).to_u8())
+}
+
+// One `&...;` reference (`raw` includes both ends) decoded onto `out`, or copied as is.
+priv fn lf_entity(mut out: Vec<u8>, raw: [u8]) {
+    let inner = raw[1u64..(raw.len() - 1u64)]
+    let named = lf_named_entity(std.text.from_utf8_lossy(inner))
+    let n = if named > 0u8 { named.to_u64() } else { lf_char_ref(inner) }
+    if n == 0u64 {
+        for c in raw { out.push(c) }
+        return
+    }
+    lf_push_utf8(mut out, n)
+}
+
+// The value of attribute `name` in one XML start tag's text (`file name="a" ...`), unescaped; "" when absent.
+pub fn lint_xml_attr(tag: str, name: str) -> str {
+    let b: [u8] = tag
+    let from = 0u64
+    loop {
+        let at = try { std.text.find_from(tag, "$name=", from)? } catch { NotFound { .. } => return "" }
+        let q = at + name.len() + 1u64
+        let starts = at == 0u64 || b[at - 1u64] == 32u8 || b[at - 1u64] == 9u8 || b[at - 1u64] == 10u8 || b[at - 1u64] == 13u8
+        if starts && q < b.len() && (b[q] == 34u8 || b[q] == 39u8) {
+            let end = std.bytes.find_byte(b, q + 1u64, b.len(), b[q])
+            if end < b.len() { return lint_xml_unescape(std.text.from_utf8_lossy(b[(q + 1u64)..end])) }
+        }
+        from = at + 1u64
+    }
+}
+
+priv fn lf_checkstyle_sev(s: str) -> str {
+    if s == "warning" { return "warning" }
+    if s == "info" { return "info" }
+    "error"
+}
+
+pub fn lint_parse_checkstyle(tool: str, root: str, dir: str, out: str) -> Vec<UFinding> {
+    let fs: Vec<UFinding> = []
+    let b: [u8] = out
+    let file = ""
+    let i = 0u64
+    while i < b.len() {
+        let lt = std.bytes.find_byte(b, i, b.len(), 60u8)
+        if lt >= b.len() { break }
+        let gt = std.bytes.find_byte(b, lt, b.len(), 62u8)
+        if gt >= b.len() { break }
+        let tag = std.text.from_utf8_lossy(b[(lt + 1u64)..gt])
+        i = gt + 1u64
+        if tag.starts_with("file ") || tag.starts_with("file\t") || tag.starts_with("file\n") {
+            file = lint_rel(root, dir, lint_xml_attr(tag, "name"))
+            continue
+        }
+        if !(tag.starts_with("error ") || tag.starts_with("error\t") || tag.starts_with("error\n")) { continue }
+        let sev = lint_xml_attr(tag, "severity")
+        if sev == "ignore" { continue }
+        let src = lint_xml_attr(tag, "source")
+        let line = std.text.parse_u64(lint_xml_attr(tag, "line")) ?? 0u64
+        let col = std.text.parse_u64(lint_xml_attr(tag, "column")) ?? 0u64
+        fs.push(UFinding { tool: tool.clone(), rule: if src.is_empty() { tool.clone() } else { src }, file: file.clone(), line, col, severity: lf_checkstyle_sev(sev), message: lint_xml_attr(tag, "message") })
+    }
+    fs
+}
+
+priv fn lf_get(m: Map<str, str>, k: str) -> str { m.get_cloned(k) ?? "" }
+
+priv fn lf_regex_sev(s: str) -> str {
+    let l = std.text.lower(s)
+    if l.starts_with("w") { return "warning" }
+    if l.starts_with("i") || l.starts_with("n") || l.starts_with("h") { return "info" }
+    "error"
+}
+
+// One finding per output line the pattern matches with a non-empty `file` group.
+pub fn lint_parse_regex(pattern: str, tool: str, root: str, dir: str, out: str) -> Vec<UFinding> {
+    let fs: Vec<UFinding> = []
+    let r = rx.compile(pattern)
+    if !r.ok { return fs }
+    for l in std.text.lines(out) {
+        let .Some(m) = r.named(std.text.trim_end(l)) else { continue }
+        let file = lf_get(m, "file")
+        if file.is_empty() { continue }
+        let rule = lf_get(m, "rule")
+        let sev = lf_get(m, "severity")
+        fs.push(UFinding { tool: tool.clone(), rule: if rule.is_empty() { tool.clone() } else { rule }, file: lint_rel(root, dir, file), line: std.text.parse_u64(lf_get(m, "line")) ?? 0u64, col: std.text.parse_u64(lf_get(m, "col")) ?? 0u64, severity: if sev.is_empty() { "error" } else { lf_regex_sev(sev) }, message: lf_get(m, "message") })
+    }
+    fs
+}
+
+// Why a tool's parser settings cannot work ("" when they can), so a typo fails loudly instead of
+// parsing nothing and passing.
+pub fn lint_parser_problem(parser: str, pattern: str) -> str {
+    if parser == "regex" {
+        if pattern.is_empty() { return "\"parser\": \"regex\" needs a \"pattern\"" }
+        let r = rx.compile(pattern)
+        if !r.ok { return "bad pattern: ${r.error}" }
+        for n in r.names {
+            if n == "file" { return "" }
+        }
+        return "the pattern has no (?P<file>...) group"
+    }
+    for k in ["", "gnu", "tsc", "github", "eslint-json", "sarif", "checkstyle"] {
+        if parser == k { return "" }
+    }
+    "unknown parser \"$parser\" (gnu, tsc, github, eslint-json, sarif, checkstyle or regex)"
+}
