@@ -1,0 +1,112 @@
+namespace bloodgate
+
+// A signed stat cache for content hashes. A file whose size, mtime, ctime, inode and device all match its
+// signed entry is not read again. User space cannot set ctime, so an edit that puts the old mtime back still
+// misses. A file changed in the last 2 s is never cached (git's "racy clean" rule), and a cache that fails
+// its HMAC is ignored as a whole.
+
+priv const HASHCACHE_V1: str = "bloodgate-hashcache-v1"
+priv const HC_RACY_NS: i64 = 2000000000
+
+// The cache sits in the worktree's own git dir, so it is removed together with the worktree.
+pub fn hash_cache_path(root: str, purpose: str) -> str needs { std.sys.Fs } {
+    let dotgit = std.path.join(root, ".git")
+    let st = try { std.sys.Fs.stat(dotgit)? } catch { std.sys.IoError { .. } => { return "" } }
+    if st.kind == .Dir { return std.path.join(dotgit, "bloodgate-hashcache-$purpose") }
+    let line = std.text.trim(read_text_or_empty(dotgit))
+    if !line.starts_with("gitdir: ") { return "" }
+    let dir = line[8u64..line.len()].clone()
+    if dir.is_empty() || dir.contains("\n") { return "" }
+    let abs = if std.path.is_abs(dir) { dir } else { std.path.join(root, dir) }
+    std.path.join(abs, "bloodgate-hashcache-$purpose")
+}
+
+priv fn hc_sig(st: std.sys.Stat) -> str {
+    "${st.len}:${st.modified.ns}:${st.changed.ns}:${st.inode}:${st.inode_hi}:${st.dev}"
+}
+
+priv fn hc_body(root: str, lines: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(lines.len() * 120u64 + 128u64)
+    b.push_str("$HASHCACHE_V1\nroot=$root\n")
+    for l in lines {
+        b.push_str(l)
+        b.push_byte(10u8)
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// path -> "sig\tsha" from a cache file that carries a valid tag for this root; empty otherwise.
+pub fn load_hash_cache(tk: [u8], path: str, root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let m: Map<str, str> = Map.new()
+    if tk.len() != 32u64 || path.is_empty() { return m }
+    let lines = read_text_or_empty(path).lines()
+    if lines.len() < 3u64 || lines[0] != HASHCACHE_V1 || lines[1] != "root=$root" { return m }
+    let last = lines[lines.len() - 1u64]
+    if !last.starts_with("mac=") { return m }
+    let entries: Vec<str> = []
+    for i in 2u64..(lines.len() - 1u64) { entries.push(lines[i].clone()) }
+    if !trust_ok(tk, std.bytes.of_str(hc_body(root, entries)), last[4u64..last.len()].clone()) { return m }
+    for e in entries {
+        let parts = std.text.split(e, "\t")
+        if parts.len() == 3u64 { m.insert(parts[0].clone(), "${parts[1]}\t${parts[2]}") }
+    }
+    m
+}
+
+priv fn save_hash_cache(tk: [u8], path: str, root: str, lines: [str]) needs { std.sys.Fs } {
+    let body = hc_body(root, lines)
+    let _ = try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("${body}mac=${trust_mac(tk, std.bytes.of_str(body))}\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// Same result as hash_files_parallel; files with a matching signed stat entry skip the read. Each file is
+// stat'ed before it is read, so a write that lands in between leaves a stale signature that misses next time.
+pub fn hash_files_cached(root: str, files: [str], workers: u64, tk: [u8], cache_path: str) -> Vec<HashedEntry> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    hash_files_cached_before(root, files, workers, tk, cache_path, std.sys.Clock.wall().ns - HC_RACY_NS)
+}
+
+// Only files whose mtime and ctime are both older than `limit` (ns since the epoch) are cached.
+pub fn hash_files_cached_before(root: str, files: [str], workers: u64, tk: [u8], cache_path: str, limit: i64) -> Vec<HashedEntry> needs { std.sys.Fs, std.tasks.Tasks } {
+    if tk.len() != 32u64 || cache_path.is_empty() { return hash_files_parallel(root, files, workers) }
+    let cache = load_hash_cache(tk, cache_path, root)
+    let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    let entries: Vec<HashedEntry> = []
+    let misses: Vec<str> = []
+    let sigs: Map<str, str> = Map.new()
+    let keep: Vec<str> = []
+    for rel in files {
+        let st = try { std.sys.Fs.stat("${root_slash}${rel}")? } catch { std.sys.IoError { .. } => { misses.push(rel.clone()); continue } }
+        let stable = st.kind == .File && st.changed.ns > 0 && st.changed.ns < limit && st.modified.ns < limit && !rel.contains("\t") && !rel.contains("\n")
+        if !stable { misses.push(rel.clone()); continue }
+        let sig = hc_sig(st)
+        if cache.lookup_str(rel) is .Some(v) {
+            let parts = std.text.split(v, "\t")
+            if parts.len() == 2u64 && parts[0] == sig {
+                entries.push(HashedEntry { file: rel.clone(), sha256: parts[1].clone() })
+                keep.push("${rel}\t${v}")
+                continue
+            }
+        }
+        sigs.insert(rel.clone(), sig)
+        misses.push(rel.clone())
+    }
+    let fresh = hash_files_parallel(root, misses, workers)
+    let dirty = keep.len() != cache.len()
+    for e in move fresh {
+        if sigs.lookup_str(e.file) is .Some(sig) {
+            keep.push("${e.file}\t${sig}\t${e.sha256}")
+            dirty = true
+        }
+        entries.push(move e)
+    }
+    if dirty {
+        keep.sort_by { (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) }
+        save_hash_cache(tk, cache_path, root, keep)
+    }
+    entries.sort_by { (a: HashedEntry, b: HashedEntry) -> std.Ordering => std.bytes.cmp(a.file, b.file) }
+    entries
+}

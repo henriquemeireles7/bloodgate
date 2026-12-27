@@ -126,12 +126,12 @@ priv fn input_matches(file: str, inputs: [str]) -> bool {
     false
 }
 
-pub fn build_input_index(root: str, steps: [StepConfig]) -> InputIndex needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+pub fn build_input_index(root: str, steps: [StepConfig], tk: [u8]) -> InputIndex needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let (ok, listing) = run_git_ok(root, ["ls-files", "-z"])
-    index_from_listing(root, ok, listing, steps)
+    index_from_listing(root, ok, listing, steps, tk)
 }
 
-priv fn index_from_listing(root: str, ok: bool, listing: str, steps: [StepConfig]) -> InputIndex needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn index_from_listing(root: str, ok: bool, listing: str, steps: [StepConfig], tk: [u8]) -> InputIndex needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if !ok { return empty_input_index() }
     let files: Vec<str> = []
     for f in move std.text.split(listing, "\0") {
@@ -140,7 +140,7 @@ priv fn index_from_listing(root: str, ok: bool, listing: str, steps: [StepConfig
             if plain_inputs(s.inputs) && input_matches(f, s.inputs) { files.push(f.clone()); break }
         }
     }
-    let entries = hash_files_parallel(root, files, 8u64)
+    let entries = hash_files_cached(root, files, 8u64, tk, hash_cache_path(root, "inputs"))
     if entries.len() != files.len() { return empty_input_index() }
     InputIndex { ok: true, entries }
 }
@@ -303,8 +303,8 @@ pub fn receipt_key_for(root: str, step: StepConfig, use_receipts: bool, idx: Inp
 
 // A cached step is trusted only with outputs that hash to what its receipt signed: present files are checked
 // in place (a stale or swapped binary re-runs), missing ones come back from the digest-checked cache.
-priv fn cached_result(root: str, state_dir: str, s: StepConfig, key: str, r: Receipt) -> Option<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
-    let detail = if outputs_digest(root, s.outputs) == r.outputs {
+priv fn cached_result(root: str, state_dir: str, tk: [u8], s: StepConfig, key: str, r: Receipt) -> Option<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let detail = if outputs_digest_cached(root, s.outputs, tk) == r.outputs {
         "signed receipt for the same input content"
     } else if s.outputs.len() > 0u64 && sc_restore_digest(root, state_dir, key, s.outputs) == r.outputs {
         "signed receipt for the same input content; outputs restored from the verified cache"
@@ -334,7 +334,7 @@ priv fn run_ready(root: str, state_dir: str, tk: [u8], idx: InputIndex, ready: [
         let audited = if key.is_empty() { false } else if load_receipt(tk, state_dir, key, now_s, opts.ttl_s) is .Some(r) {
             if audit_pick(opts.audit_pct) {
                 true
-            } else if cached_result(root, state_dir, s, key, r) is .Some(c) {
+            } else if cached_result(root, state_dir, tk, s, key, r) is .Some(c) {
                 out.push(c)
                 continue
             } else {
@@ -457,7 +457,7 @@ priv fn schedule_waves(root: str, state_dir: str, tk: [u8], move first: InputInd
             if r.status != "cached" { any_ran = true }
             results.push(move r)
         }
-        if any_ran && use_receipts { idx = build_input_index(root, selected) }
+        if any_ran && use_receipts { idx = build_input_index(root, selected, tk) }
     }
     for s in selected {
         if !done.contains(s.id) { results.push(step_result(s.id, "blocked", "dependency cycle or unknown step in `after`")) }
@@ -510,7 +510,7 @@ pub fn run_gate(root: str, steps: [StepConfig], opts: GateOptions) -> GateReport
         if !step_selected(s, opts) { continue }
         if step_affected(s, opts) { selected.push(s.clone()) } else { results.push(step_result(s.id, "skipped", "no changed file under its inputs")) }
     }
-    let idx = if use_receipts { index_from_listing(root, facts.listing_ok, facts.listing, selected) } else { empty_input_index() }
+    let idx = if use_receipts { index_from_listing(root, facts.listing_ok, facts.listing, selected, tk) } else { empty_input_index() }
     for r in move schedule_waves(root, state_dir, tk, move idx, selected, use_receipts, opts, now_epoch_s()) { results.push(move r) }
     let ordered = order_results(steps, results)
     let ran: u64 = 0
