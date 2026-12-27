@@ -223,20 +223,20 @@ A cache that skips work is only as good as its proof that the work was done. clo
 Every release's `SHA256SUMS` is signed twice on the maintainer's own machine, where the private keys stay: once with **SLH-DSA-SHAKE-128s** (FIPS 205, built only from hashes, so a quantum computer does not break it) and once with **Ed25519**. Both must verify.
 
 - **`install.sh` checks both** with OpenSSL 3.5+ when one is installed (macOS: `brew install openssl`), else with a clot already on the machine. A bad signature always stops the install. An unsigned release only warns, for the older tags; set `CLOT_REQUIRE_SIG=1` to refuse it.
-- **`clot verify-release DIR`** checks a downloaded release with its own SLH-DSA verifier, written in Blood and tested against OpenSSL, and the public keys compiled into it. It then checks every file in the folder against the signed `SHA256SUMS`.
+- **`clot verify-release DIR`** checks a downloaded release with its own SLH-DSA verifier, written in Blood and tested against OpenSSL, and the public keys compiled into it. It then checks every file in the folder against the signed `SHA256SUMS`, and fails if none of the listed files is there.
 - **Public keys** are in [`keys/`](keys), in `install.sh` and in [`src/release_sig.blood`](src/release_sig.blood). Maintainers sign with [`scripts/sign-release.sh`](scripts/sign-release.sh).
 - **What stays classical, honestly.** GitHub's TLS certificates, SSH host keys and git's SHA-1 object ids are GitHub's to change. A quantum attacker who could forge those still cannot forge a release that passes both signatures. Pushes over SSH already agree keys with ML-KEM (`mlkem768x25519-sha256`).
 
 ### How clot tests and releases itself
 
-clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 137 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download or a bad signature is refused.
+clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 139 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download or a bad signature is refused.
 
 - **Landing:** `clot land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
 - **GitHub is a mirror:** we push there for discovery and backup only, so there are no Actions, checks or statuses. Verdicts live in the signed ledger `.git/bloodgate/ci.jsonl` (`clot ci status`). `ci_on_result` runs [`scripts/on-red.sh`](scripts/on-red.sh), which only acts on a red-main bisect.
 - **Releases:** [`scripts/release.sh`](scripts/release.sh) builds a tag only when our CI passed it. It builds Linux x86-64 natively and cross-builds macOS arm64 with zig ([`scripts/zig-cc-macos.sh`](scripts/zig-cc-macos.sh)), stops for `SHA256SUMS` to be signed on the maintainer machine, checks both signatures with the tag's own binary, uploads a signed draft, and installs it through `install.sh` with signatures required. After a smoke test on a real Mac, `--publish` makes it the latest release.
 - **Forks:** pull requests from forks get no automatic CI, so the server never runs untrusted code. A maintainer runs `clot ci run --sha <commit>` after reading the change.
 
-On clot itself, a cold `clot gate .` (check, 137 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
+On clot itself, a cold `clot gate .` (check, 139 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
 
 ## Merge Queue & Affected Suites
 

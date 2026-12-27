@@ -63,14 +63,23 @@ priv fn create_key(path: str) needs { std.sys.Fs } {
     }
 }
 
-// The machine key, created on first use. Empty when there is no home to keep it in: every check then fails
-// closed, so nothing is ever reused unsigned.
+// The machine key, created on first use and replaced by a fresh one if it is malformed or not owner-only
+// (receipts signed under the old key then simply re-run). Empty when there is no home to keep it in: every
+// check then fails closed, so nothing is ever reused unsigned.
 pub fn trust_key() -> Vec<u8> needs { std.sys.Fs, std.sys.Env } {
     let path = trust_key_path()
     if path.is_empty() { return [] }
-    let k = parse_key_text(read_text_or_empty(path))
+    let k = key_from_file(path)
     if k.len() == 32u64 { return k }
     create_key(path)
+    key_from_file(path)
+}
+
+// The key in `path`, or empty (fail closed) when it is malformed, not a regular file, or open to group or
+// others: like ssh with a private key, a key someone else can read or write is not ours alone.
+pub fn key_from_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return [] } }
+    if st.kind != .File || (st.mode.to_u64() & 63u64) != 0u64 { return [] }
     parse_key_text(read_text_or_empty(path))
 }
 

@@ -27,7 +27,7 @@ if [ "${1:-}" = --init ]; then
 fi
 
 sums=${1:?usage: scripts/sign-release.sh path/to/SHA256SUMS | --init}
-[ -f "$sums" ] || { echo "sign-release: no file $sums" >&2; exit 1; }
+[ -s "$sums" ] || { echo "sign-release: no file $sums, or it is empty" >&2; exit 1; }
 grep -Eqv '^[0-9a-f]{64}  [A-Za-z0-9._-]+$' "$sums" && { echo "sign-release: $sums has lines that are not '<sha256>  <name>'" >&2; exit 1; }
 for k in slh ed25519; do
   [ -f "$keys/$k.pem" ] || { echo "sign-release: missing $keys/$k.pem (run --init once)" >&2; exit 1; }

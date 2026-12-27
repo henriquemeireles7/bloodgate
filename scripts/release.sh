@@ -22,6 +22,11 @@ repo=$(git -C "$root" remote get-url origin | sed -E 's#^(https://([^/@]*@)?gith
 
 if [ "$mode" = --publish ]; then
   gh release view "$tag" --repo "$repo" --json isDraft -q .isDraft | grep -qx true || { echo "release: $tag is not a draft"; exit 1; }
+  # Check the draft as it is on GitHub now, not as it was uploaded: assets can change in between.
+  pub="$root/build/release/$tag/publish-check"
+  rm -rf "$pub"; mkdir -p "$pub"
+  gh release download "$tag" --repo "$repo" -D "$pub"
+  "$clot" verify-release "$pub" || { echo "release: the draft on GitHub does not verify; not publishing"; exit 1; }
   gh release edit "$tag" --repo "$repo" --draft=false --latest
   echo "release: $tag published"
   exit 0

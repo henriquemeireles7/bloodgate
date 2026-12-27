@@ -74,3 +74,16 @@ test "verify-release needs both signatures and every listed file to match" {
         assert !half.ok && half.slh_dsa && !half.ed25519
     }
 }
+
+test "verify-release fails when no file listed in SHA256SUMS is in the folder" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-rel-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        for f in ["SHA256SUMS", "SHA256SUMS.slh.sig", "SHA256SUMS.ed25519.sig"] {
+            std.sys.Fs.write(std.path.join(dir, f), vec_file("release/$f"))?
+        }
+        let none = verify_release_dir(dir, TEST_SLH_PK, TEST_ED_PK)
+        assert !none.ok && none.slh_dsa && none.ed25519 && none.files_checked == 0u64 && none.problems.len() == 1u64
+    }
+}

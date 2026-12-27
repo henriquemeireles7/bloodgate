@@ -6,7 +6,8 @@ namespace clot
 //   SHA256SUMS.slh.sig      SLH-DSA-SHAKE-128s (FIPS 205), hash-only, so it holds against quantum computers
 //   SHA256SUMS.ed25519.sig  Ed25519, the classical check that has had decades of review
 // Both must verify (a hybrid: a forger has to break both), then every listed file present in DIR must hash
-// to its line. The public keys are compiled in and also kept in keys/ for OpenSSL users.
+// to its line, and at least one must be there (a PASS that checked nothing is a FAIL). The public keys
+// are compiled in and also kept in keys/ for OpenSSL users.
 
 pub const RELEASE_SLH_PK: str = "c4a6848cfa3d161f5e8f3a9d753758983c55bc5e67ecf6b14ddc925de61c97d3"
 pub const RELEASE_ED25519_PK: str = "7dd15285e98dcc7146f9ab05edd0a613ed20e0ca3a1a27107f10a4d0bcf446df"
@@ -77,7 +78,10 @@ pub fn verify_release_dir(dir: str, slh_pk_hex: str, ed_pk_hex: str) -> ReleaseC
     rep.ed25519 = ed
     if !slh { rep.problems.push("SHA256SUMS.slh.sig is missing or does not verify (SLH-DSA-SHAKE-128s)") }
     if !ed { rep.problems.push("SHA256SUMS.ed25519.sig is missing or does not verify (Ed25519)") }
-    if slh && ed { check_listed_files(dir, std.text.from_utf8_lossy(sums.view_of()), mut rep) }
+    if slh && ed {
+        check_listed_files(dir, std.text.from_utf8_lossy(sums.view_of()), mut rep)
+        if rep.files_checked == 0u64 { rep.problems.push("no file listed in SHA256SUMS is in $dir, so nothing was checked") }
+    }
     rep.ok = slh && ed && rep.problems.len() == 0u64
     rep
 }
