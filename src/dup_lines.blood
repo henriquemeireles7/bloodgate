@@ -301,7 +301,7 @@ priv fn dl_shard_worker(shards: [Vec<DlWinRef>], raw_to_fi: [u64], min_lines: u6
 
 pub fn run_dup_line_blocks(root: str, min_lines: u64, min_chars: u64) -> Vec<DupLineBlock> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let raw_paths: Vec<str> = []
-    for p in px_nonempty_lines(px_git_out(root, ["ls-files"])) {
+    for p in px_nul_paths(px_git_out(root, ["ls-files", "-z"])) {
         if dl_is_dup_path(p) { raw_paths.push(p.clone()) }
     }
     raw_paths.sort()

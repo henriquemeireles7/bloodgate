@@ -47,6 +47,8 @@ pub struct TaskOpts {
     pub ranges: Map<str, Vec<str>> = Map.new()
     pub affected: bool = false
     pub changed: Vec<str> = []
+    // `changed` still lacks the untracked files, which the world's listing adds.
+    pub add_untracked: bool = false
     pub dry_run: bool = false
     pub no_cache: bool = false
     pub width: u64 = 4
@@ -100,11 +102,23 @@ priv fn task_add_root_pkg(root: str, mut w: TaskWorld) needs { std.sys.Fs } {
     w.pkgs.push(WsPackage { name, dir: ".", manifest: "package.json" })
 }
 
+// `--affected`: the files changed since the base; untracked ones come from the world's listing.
+pub fn task_affected_opts(a: ExtArgs, root: str, mut opts: TaskOpts) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if !opts.affected { return }
+    opts.changed = ext_changed_tracked(a, root).1
+    opts.add_untracked = !a.has("staged")
+}
+
 // `task_select` with the `[ref]` ranges of `--filter` read from git, its untracked files taken from
 // the world's listing. Ranges a caller already set are kept.
 pub fn task_select_in(root: str, w: TaskWorld, opts: TaskOpts) -> (Vec<u64>, Vec<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let o = opts.clone()
     if o.ranges.len() == 0u64 { o.ranges = filter_changed(root, filter_ranges([filter_parse(f) for f in o.filter]), w.untracked) }
+    if o.add_untracked {
+        for u in w.untracked { o.changed.push(u.clone()) }
+        o.changed.sort()
+        o.changed.dedup()
+    }
     task_select(w, o)
 }
 
@@ -128,9 +142,10 @@ pub fn task_file_groups(pkgs: [WsPackage], files: [str]) -> Vec<Vec<str>> {
     groups
 }
 
-priv fn task_group_of(pkgs: [WsPackage], n: TaskNode) -> u64 {
-    if n.dir == "." { return pkgs.len() }
-    ws_find(pkgs, n.pkg) ?? pkgs.len()
+// The `task_file_groups` slot of a node's files; `at` is `ws_name_index` of the same packages.
+priv fn task_group_of(at: Map<str, u64>, n_pkgs: u64, n: TaskNode) -> u64 {
+    if n.dir == "." { return n_pkgs }
+    at.get_cloned(n.pkg) ?? n_pkgs
 }
 
 priv fn task_node_files(groups: [Vec<str>], gi: u64, n: TaskNode) -> Vec<str> {
@@ -198,10 +213,11 @@ priv fn task_global_digest(root: str, w: TaskWorld, files: [str], vars: [(str, s
 pub fn task_keys(root: str, w: TaskWorld, mut plan: TaskPlan, width: u64) -> Vec<TaskManifest> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let listed = w.listed
     let groups = task_file_groups(w.pkgs, listed)
+    let at = ws_name_index(w.pkgs)
     let per: Vec<Vec<str>> = []
     let union: Vec<str> = []
     for n in plan.nodes {
-        let fs = task_node_files(groups, task_group_of(w.pkgs, n), n)
+        let fs = task_node_files(groups, task_group_of(at, w.pkgs.len(), n), n)
         for f in fs { union.push(f.clone()) }
         per.push(fs)
     }
@@ -501,7 +517,7 @@ pub fn cmd_task(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs,
         no_cache: a.has("no-cache") || a.has("force"), width: a.num("jobs", std.tasks.Tasks.width()),
         only: a.has("only"), args: a.rest.clone(), cont: mode, summarize: a.has("summarize")
     }
-    if opts.affected { opts.changed = ext_changed_files(a, root).1 }
+    task_affected_opts(a, root, mut opts)
     if a.has("graph") {
         let (_, plan) = task_plan_for(root, ext, opts)
         for e in plan.errors { write_stderr("clot task: $e\n") }
@@ -554,10 +570,11 @@ priv fn task_wait_change(root: str, ext: ExtConfig, opts: TaskOpts, every_ms: u6
 pub fn task_watch_set(root: str, ext: ExtConfig, opts: TaskOpts) -> TaskWatch needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let (w, plan) = task_plan_for(root, ext, opts)
     let groups = task_file_groups(w.pkgs, w.listed)
+    let at = ws_name_index(w.pkgs)
     let wt = TaskWatch {}
     let seen: Map<str, str> = Map.new()
     for n in plan.nodes {
-        for f in task_node_files(groups, task_group_of(w.pkgs, n), n) {
+        for f in task_node_files(groups, task_group_of(at, w.pkgs.len(), n), n) {
             wt.files.push(f.clone())
             task_watch_dirs(f, mut seen, mut wt.dirs)
         }

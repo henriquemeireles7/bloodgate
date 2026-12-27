@@ -128,6 +128,14 @@ test "task parity end to end: fail-fast, only, args, hash, summary, globals, ls,
         let rt = run_tasks(dir, ext, TaskOpts { tasks: ["//#check"] })
         let none = run_tasks(dir, ext, TaskOpts { tasks: ["build"], affected: true })
         assert none.ok && none.nodes.len() == 0u64 && none.errors.len() == 0u64
+        assert sh_ok(dir, "echo n > b/src/new.ts")
+        let changed = ext_changed_files(parse_ext_args(["affected"], 1u64, ext_bool_flags()), dir).1
+        let aff = compute_affected(ws_load_graph(dir), changed)
+        let un = run_ls(dir, ext, TaskOpts { affected: true, add_untracked: true })
+        assert aff.packages.len() == 1u64 && aff.packages[0].name == "b"
+        assert un.packages.len() == 1u64 && un.packages[0].name == aff.packages[0].name
+        assert run_ls(dir, ext, TaskOpts { affected: true }).packages.len() == 0u64
+        assert sh_ok(dir, "rm b/src/new.ts")
         assert rt.ok && rt.nodes[0].output == "root-check"
         let ls = run_ls(dir, ext, TaskOpts { filter: ["...a"] })
         assert ls.packages.len() == 2u64 && ls.packages[1].tasks == ["build", "t"]
@@ -149,6 +157,53 @@ test "task parity end to end: fail-fast, only, args, hash, summary, globals, ls,
         let ch = run_ls(dir, ext, TaskOpts { filter: ["[HEAD]"] })
         assert ch.ok && ch.packages.len() == 1u64 && ch.packages[0].name == "b"
     }
+}
+
+test "listing keeps non-ASCII and space-edged names, so editing one changes the task key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-tuq-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        assert sh_ok(dir, "mkdir -p a/src && git init -q -b main . && git config user.name t && git config user.email t@example.invalid && printf '{\"name\":\"r\",\"workspaces\":[\"a\"]}' > package.json && printf '{\"name\":\"a\"}' > a/package.json && echo 1 > 'a/src/café.ts' && echo 2 > 'a/src/ two.ts' && git add -A && git commit -qm i && echo 3 > 'a/src/nové.ts'")
+        let ls = ws_listing_tagged(dir)
+        assert ls.files.contains("a/src/café.ts") && ls.files.contains("a/src/ two.ts") && ls.untracked == ["a/src/nové.ts"]
+        let ext = ExtConfig { tasks: [TaskCfg { name: "build", cmd: "true" }] }
+        let k1 = run_tasks(dir, ext, TaskOpts { tasks: ["build"], dry_run: true }).nodes[0].key
+        assert sh_ok(dir, "echo x >> 'a/src/café.ts'")
+        assert run_tasks(dir, ext, TaskOpts { tasks: ["build"], dry_run: true }).nodes[0].key != k1
+    }
+}
+
+test "check --changed and review holds see non-ASCII paths, and bad refs fail closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-tuq2-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && echo 1 > a.ts && git add -A && git commit -qm i && git checkout -qb f && mkdir billing && echo 2 > 'billing/café.ts' && git add -A && git commit -qm f && echo 3 > 'nové.ts'")
+        let ch = discover_all_changed_paths(dir, "main")?
+        assert ch == ["billing/café.ts", "nové.ts"]
+        assert discover_all_changed_paths(dir, "no-such-ref")?.contains("a.ts")
+        let pol = BranchPolicyCfg { require_review_paths: ["billing/*"] }
+        let car = TrainCar { branch: "f", head: "f" }
+        assert tr_hold_reason(dir, std.path.join(dir, ".st"), pol, "main", car).starts_with("needs review: billing/café.ts")
+        assert tr_hold_reason(dir, std.path.join(dir, ".st"), pol, "no-such-base", car).starts_with("needs review")
+    }
+}
+
+// The plain longest-prefix scan `owner_in` replaced, kept as its reference.
+priv fn owner_of(pkgs: [WsPackage], path: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0u64..pkgs.len() {
+        let d = pkgs[i].dir
+        if (path.starts_with("$d/") || path == d) && d.len() >= best_len {
+            best = .Some(i)
+            best_len = d.len()
+        }
+    }
+    best
 }
 
 test "owner_in matches owner_of: nested dirs, the root package, exact dirs" {

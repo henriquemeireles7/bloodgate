@@ -60,7 +60,7 @@ pub fn format_ls_text(rep: LsReport) -> str {
 // The selection options `ls` shares with `task`: --filter (with git ranges) and --affected.
 pub fn ws_select_opts(a: ExtArgs, root: str) -> TaskOpts needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let opts = TaskOpts { filter: a.all("filter"), affected: a.has("affected") }
-    if opts.affected { opts.changed = ext_changed_files(a, root).1 }
+    task_affected_opts(a, root, mut opts)
     opts
 }
 
@@ -154,7 +154,7 @@ pub fn run_prune(root: str, targets: [str], out: str, docker: bool) -> PruneRepo
     let keep_dirs: Vec<str> = [g.packages[i].dir.clone() for i in 0u64..g.packages.len() if keep[i]]
     keep_dirs.push(".")
     rep.packages = [g.packages[i].name.clone() for i in 0u64..g.packages.len() if keep[i]]
-    let files = prune_files(g.packages, keep, px_nonempty_lines(px_git_out(root, ["ls-files", "--cached"])))
+    let files = prune_files(g.packages, keep, px_nul_paths(px_git_out(root, ["ls-files", "-z", "--cached"])))
     let full = if docker { std.path.join(out, "full") } else { out.clone() }
     for f in files {
         if !prune_copy(root, f, full, keep_dirs) { rep.errors.push("could not copy $f") }

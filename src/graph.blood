@@ -285,14 +285,45 @@ pub fn ws_find(pkgs: [WsPackage], name: str) -> Option<u64> {
     .None
 }
 
+// Package name -> index of the first package of that name, as `ws_find` answers it.
+pub fn ws_name_index(pkgs: [WsPackage]) -> Map<str, u64> {
+    let at: Map<str, u64> = Map.new()
+    for i in 0u64..pkgs.len() {
+        if !at.contains(pkgs[i].name) { at.insert(pkgs[i].name.clone(), i) }
+    }
+    at
+}
+
+// Each package's dependencies inside the workspace, as indexes (the first package of a name), found
+// through one name map instead of a scan per edge.
+pub fn ws_dep_index(pkgs: [WsPackage]) -> Vec<Vec<u64>> {
+    let at = ws_name_index(pkgs)
+    let out: Vec<Vec<u64>> = []
+    for p in pkgs {
+        let ds: Vec<u64> = []
+        for d in p.deps {
+            if at.get_cloned(d) is .Some(j) { ds.push(j) }
+        }
+        out.push(ds)
+    }
+    out
+}
+
+// The packages that depend on each one: `ws_dep_index` turned around.
+pub fn ws_rev_index(deps: [Vec<u64>]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in deps { out.push([]) }
+    for i in 0u64..deps.len() {
+        for j in deps[i] { out[j].push(i) }
+    }
+    out
+}
+
 // Kahn's order: dependencies before dependents. Packages left over sit on a cycle.
 pub fn ws_topo(pkgs: [WsPackage]) -> (Vec<u64>, Vec<str>) {
-    let indeg: Vec<u64> = [0u64 for _ in pkgs]
-    for p in pkgs {
-        for d in p.deps {
-            if ws_find(pkgs, d) is .Some(_) { indeg[ws_find(pkgs, p.name) ?? 0u64] = indeg[ws_find(pkgs, p.name) ?? 0u64] + 1u64 }
-        }
-    }
+    let deps = ws_dep_index(pkgs)
+    let rev = ws_rev_index(deps)
+    let indeg: Vec<u64> = [deps[i].len() for i in 0u64..pkgs.len()]
     let order: Vec<u64> = []
     let done: Vec<bool> = [false for _ in pkgs]
     let progressed = true
@@ -303,9 +334,7 @@ pub fn ws_topo(pkgs: [WsPackage]) -> (Vec<u64>, Vec<str>) {
             done[i] = true
             order.push(i)
             progressed = true
-            for j in 0u64..pkgs.len() {
-                if pkgs[j].deps.contains(pkgs[i].name) { indeg[j] = indeg[j] - 1u64 }
-            }
+            for j in rev[i] { indeg[j] = indeg[j] - 1u64 }
         }
     }
     let cyc: Vec<str> = []
@@ -330,7 +359,7 @@ pub struct WsListing {
 // does not make git walk the tree for untracked files a second time.
 pub fn ws_listing_tagged(root: str) -> WsListing needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let out = WsListing {}
-    for l in px_nonempty_lines(px_git_out(root, ["ls-files", "-t", "--cached", "--others", "--exclude-standard"])) {
+    for l in px_nul_paths(px_git_out(root, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard"])) {
         if l.len() < 3u64 || l[1u64..2u64] != " " { continue }
         let f = l[2u64..l.len()].clone()
         if l.starts_with("?") { out.untracked.push(f.clone()) }

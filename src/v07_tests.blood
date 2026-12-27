@@ -233,6 +233,16 @@ test "--base last-green measures changes from the newest commit local CI passed"
         assert files.len() == 2u64 && files.contains("pkg/a.txt")
         let c = parse_ext_args(["affected", "--changed", "HEAD~1"], 1u64, ext_bool_flags())
         assert ext_changed_files(c, repo).1 == ["pkg/b.txt"]
+        // A ref git cannot resolve widens to every file; an option-shaped one never reaches git.
+        let typo = parse_ext_args(["secrets", "--changed", "no-such-ref"], 1u64, ext_bool_flags())
+        assert ext_base(typo, repo) == EXT_EMPTY_TREE && ext_changed_files(typo, repo).1.len() == 3u64
+        let inj = parse_ext_args(["secrets", "--changed=--output=pkg/x.txt"], 1u64, ext_bool_flags())
+        assert ext_changed_files(inj, repo).1.len() == 3u64 && !(std.sys.Fs.exists(std.path.join(repo, "pkg/x.txt")) ?? false)
+        assert ext_checked_ref(repo, "HEAD~1") == "HEAD~1"
+        let sel = filter_parse("[--output=pkg/y.txt]")
+        assert !sel.error.is_empty() && sel.range.is_empty()
+        let pick = filter_pick([WsPackage { name: "p", dir: "pkg", manifest: "" }], [filter_parse("[no-such-ref]")], filter_changed(repo, ["no-such-ref"], []))
+        assert pick.errors.len() == 1u64 && pick.errors[0].contains("git cannot diff")
     }
 }
 

@@ -13,6 +13,14 @@ priv fn tt_world() -> TaskWorld {
 
 priv fn tt_ids(p: TaskPlan) -> Vec<str> { [n.id.clone() for n in p.nodes] }
 
+// `--explain` lines of one package of a `compute_affected` report.
+priv fn tt_because(pkgs: [WsPackage], changed: [str], name: str) -> Vec<str> {
+    for p in compute_affected(WsGraph { root: "", packages: pkgs.to_vec() }, changed).packages {
+        if p.name == name { return p.because.clone() }
+    }
+    ["not affected"]
+}
+
 test "task plan: ^build runs dependencies first, missing scripts drop out" {
     let w = tt_world()
     let p = task_plan(w, [2u64], ["test"])
@@ -51,11 +59,9 @@ test "task inputs, keys and miss reasons" {
 test "affected --explain: changed files, dependency chain and root files" {
     let pkgs = tt_world().pkgs
     let changed = ["packages/core/src/a.ts", "README.md"]
-    let marks = affected_marks(pkgs, changed)
-    assert affected_because(pkgs, changed, marks, 0u64) == ["packages/core/src/a.ts"]
-    assert affected_because(pkgs, changed, marks, 2u64) == ["depends on web -> ui -> core (changed)"]
-    let g = ["bun.lock"]
-    assert affected_because(pkgs, g, affected_marks(pkgs, g), 1u64) == ["root file bun.lock"]
+    assert tt_because(pkgs, changed, "core") == ["packages/core/src/a.ts"]
+    assert tt_because(pkgs, changed, "web") == ["depends on web -> ui -> core (changed)"]
+    assert tt_because(pkgs, ["bun.lock"], "ui") == ["root file bun.lock"]
 }
 
 priv fn tt_status(rep: TaskReport) -> str {

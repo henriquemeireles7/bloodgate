@@ -343,7 +343,7 @@ pub fn dup_is_test_path(f: str) -> bool {
 // Tracked and untracked (not ignored) code files under the filters, sorted.
 priv fn dup_files(root: str, filters: [str], skip_tests: bool) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let files: Vec<str> = []
-    for f in px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard"])) {
+    for f in px_nul_paths(px_git_out(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])) {
         if dup_code_file(f) && (!skip_tests || !dup_is_test_path(f)) && dup_in_filters(f, filters) { files.push(f.clone()) }
     }
     files.sort()
@@ -400,7 +400,7 @@ pub fn dup_findings(rep: DupReport) -> Vec<UFinding> {
 
 priv fn dup_default_targets(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let out: Vec<str> = []
-    for p in px_nonempty_lines(px_git_out(root, ["ls-files", "--", "*package.manifest.json"])) {
+    for p in px_nul_paths(px_git_out(root, ["ls-files", "-z", "--", "*package.manifest.json"])) {
         if p.ends_with("/package.manifest.json") {
             let d = p[0u64..(p.len() - 22u64)].clone()
             if !out.contains(d) { out.push(d) }

@@ -2,24 +2,19 @@ namespace clot
 
 // git-backed path discovery for `check --changed`: lives outside core because it spawns git.
 
+// Paths of a `-z` git listing (so non-ASCII and space-edged names arrive as they are, not C-quoted).
 priv fn run_git_lines(root: str, move args: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let cmd = px_command("git", root)
     cmd.args = move args
     let res = std.sys.Process.run_status(cmd)?
-    let out: Vec<str> = []
-    if res.stdout.is_empty() { return out }
-    for ln in move res.stdout.lines() {
-        let trimmed = ln.trim()
-        if !trimmed.is_empty() && is_safe_rel_path(trimmed) {
-            out.push(move trimmed)
-        }
-    }
-    out
+    let paths = px_nul_paths(res.stdout.clone())
+    [p.clone() for p in paths if is_safe_rel_path(p)]
 }
 
+// A ref git cannot resolve widens to every tracked file (see `ext_checked_ref`) rather than to none.
 pub fn discover_all_changed_paths(root: str, git_ref: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let diff_args: Vec<str> = ["diff", "--name-only", "--diff-filter=d", git_ref.clone()]
-    let untracked_args: Vec<str> = ["ls-files", "--others", "--exclude-standard"]
+    let diff_args: Vec<str> = ["diff", "--name-only", "-z", "--diff-filter=d", "--end-of-options", ext_checked_ref(root, git_ref)]
+    let untracked_args: Vec<str> = ["ls-files", "-z", "--others", "--exclude-standard"]
     let a = run_git_lines(root, move diff_args)?
     let b = run_git_lines(root, move untracked_args)?
     let seen: Set<str> = Set.new()
@@ -39,7 +34,7 @@ pub fn discover_changed_files(root: str, git_ref: str, cfg: Config) -> Vec<str> 
 }
 
 pub fn discover_staged_paths(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let args: Vec<str> = ["diff", "--cached", "--name-only", "--diff-filter=ACMR"]
+    let args: Vec<str> = ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"]
     run_git_lines(root, move args)?
 }
 
@@ -48,7 +43,7 @@ pub fn discover_staged_files(root: str, cfg: Config) -> Vec<str> needs { std.sys
 }
 
 pub fn list_tracked_files(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let args: Vec<str> = ["ls-files", "--cached", "--others", "--exclude-standard"]
+    let args: Vec<str> = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
     let out = run_git_lines(root, move args)?
     out.sort()
     out

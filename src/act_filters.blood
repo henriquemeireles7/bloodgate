@@ -210,9 +210,9 @@ pub fn act_changed_files(root: str) -> Option<Vec<str>> needs { std.sys.Process,
     if base.is_empty() { return .None }
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
-    let lists = [px_git_out(root, ["diff", "--name-only", "--no-renames", base]), px_git_out(root, ["ls-files", "--others", "--exclude-standard"])]
+    let lists = [px_git_out(root, ["diff", "--name-only", "-z", "--no-renames", base]), px_git_out(root, ["ls-files", "-z", "--others", "--exclude-standard"])]
     for l in lists {
-        for f in px_nonempty_lines(l) {
+        for f in px_nul_paths(l) {
             if !seen.contains(f) { seen.insert(f.clone()); out.push(f.clone()) }
         }
     }

@@ -67,6 +67,7 @@ priv fn fs_core(mut sel: FilterSel, body: str) {
         if at == core.len() { sel.error = "--filter ${sel.raw}: ']' without '['"; return }
         sel.range = core[(at + 1u64)..(core.len() - 1u64)].clone()
         if sel.range.is_empty() { sel.error = "--filter ${sel.raw}: empty git range []"; return }
+        if sel.range.starts_with("-") { sel.error = "--filter ${sel.raw}: a git range cannot start with '-'"; sel.range = ""; return }
         core = core[0u64..at].clone()
     }
     if core.starts_with("{") && core.ends_with("}") {
@@ -121,17 +122,23 @@ priv fn fs_core_match(p: WsPackage, s: FilterSel) -> bool {
 // Grows `seed` along dependency edges: towards what each package depends on (`down`), or
 // towards the packages that depend on it.
 pub fn ws_closure(pkgs: [WsPackage], seed: [bool], down: bool) -> Vec<bool> {
+    let deps = ws_dep_index(pkgs)
+    ws_reach(if down { deps } else { ws_rev_index(deps) }, seed)
+}
+
+// `seed` and everything reachable from it along `next`, each edge followed once.
+pub fn ws_reach(next: [Vec<u64>], seed: [bool]) -> Vec<bool> {
     let m = seed.to_vec()
-    let grew = true
-    while grew {
-        grew = false
-        for i in 0u64..pkgs.len() {
-            for d in pkgs[i].deps {
-                let j = ws_find(pkgs, d) ?? pkgs.len()
-                if j == pkgs.len() { continue }
-                let (from, to) = if down { (i, j) } else { (j, i) }
-                if m[from] && !m[to] { m[to] = true; grew = true }
-            }
+    let todo: Vec<u64> = []
+    for i in 0u64..m.len() {
+        if m[i] { todo.push(i) }
+    }
+    let k = 0u64
+    while k < todo.len() {
+        let i = todo[k]
+        k = k + 1u64
+        for j in next[i] {
+            if !m[j] { m[j] = true; todo.push(j) }
         }
     }
     m
@@ -175,6 +182,7 @@ pub fn filter_pick(pkgs: [WsPackage], sels: [FilterSel], changed: Map<str, Vec<s
     let any_pos = false
     for s in sels {
         if !s.error.is_empty() { r.errors.push(s.error.clone()); continue }
+        if !s.range.is_empty() && !changed.contains(s.range) { r.errors.push("--filter ${s.raw}: git cannot diff against ${s.range}"); continue }
         let set = fs_set(pkgs, s, changed)
         if fs_unknown_name(pkgs, s) { r.errors.push("--filter ${s.raw}: no package named ${s.name}") }
         if s.neg { fs_or(mut exc, set) } else { any_pos = true; fs_or(mut inc, set) }
@@ -188,7 +196,10 @@ pub fn filter_pick(pkgs: [WsPackage], sels: [FilterSel], changed: Map<str, Vec<s
 pub fn filter_changed(root: str, ranges: [str], untracked: [str]) -> Map<str, Vec<str>> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let out: Map<str, Vec<str>> = Map.new()
     for r in ranges {
-        let files = px_nonempty_lines(px_git_out(root, ["diff", "--name-only", r.clone()]))
+        let (ok, listing) = run_git_ok(root, ["diff", "--name-only", "-z", "--end-of-options", r.clone()])
+        // A range git cannot diff stays out of the map; the selection then names it as an error.
+        if !ok { continue }
+        let files = px_nul_paths(listing)
         if !std.text.contains(r, "...") {
             for u in untracked { files.push(u.clone()) }
         }

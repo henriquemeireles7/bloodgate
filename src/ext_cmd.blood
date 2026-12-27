@@ -144,13 +144,19 @@ priv fn cmd_graph(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
 
 // Changed files for --staged, --changed REF (default: merge-base with origin/main, else HEAD).
 pub fn ext_changed_files(a: ExtArgs, root: str) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    if a.has("staged") { return ("index", px_nonempty_lines(px_git_out(root, ["diff", "--cached", "--name-only"]))) }
-    let base = ext_base(a, root)
-    let files = px_nonempty_lines(px_git_out(root, ["diff", "--name-only", base.clone()]))
-    for u in px_nonempty_lines(px_git_out(root, ["ls-files", "--others", "--exclude-standard"])) {
+    let (base, files) = ext_changed_tracked(a, root)
+    if a.has("staged") { return (base, files) }
+    for u in px_nul_paths(px_git_out(root, ["ls-files", "-z", "--others", "--exclude-standard"])) {
         if !files.contains(u) { files.push(u.clone()) }
     }
     (base, files)
+}
+
+// `ext_changed_files` without the untracked files, for callers that already listed them.
+pub fn ext_changed_tracked(a: ExtArgs, root: str) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if a.has("staged") { return ("index", px_nul_paths(px_git_out(root, ["diff", "--cached", "--name-only", "-z"]))) }
+    let base = ext_base(a, root)
+    (base.clone(), px_nul_paths(px_git_out(root, ["diff", "--name-only", "-z", "--end-of-options", base])))
 }
 
 // The commit changes are measured from: `--changed REF` or `--base REF`, where `last-green` is the newest
@@ -162,7 +168,20 @@ pub fn ext_base(a: ExtArgs, root: str) -> str needs { std.sys.Fs, std.sys.Proces
         let g = ci_latest_green(root, resolve_state_dir(root), "HEAD", 200u64)
         return if g.is_empty() { ext_default_base(root) } else { g }
     }
-    if given.is_empty() { ext_default_base(root) } else { given }
+    if given.is_empty() { return ext_default_base(root) }
+    ext_checked_ref(root, given)
+}
+
+// git's empty tree: diffing against it counts every tracked file, and every line, as changed.
+pub const EXT_EMPTY_TREE: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+// A ref given on the command line, kept as typed when git resolves it to a commit. Text git cannot
+// resolve (a typo, or an option such as `--output=x`) becomes the empty tree, so `--changed`, `--new-only` and `--affected`
+// widen to everything instead of passing on nothing, and the text never reaches git as an option.
+pub fn ext_checked_ref(root: str, given: str) -> str needs { std.sys.Process, std.sys.Env } {
+    if given.starts_with("-") { return EXT_EMPTY_TREE }
+    let (ok, out) = run_git_ok(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$given^{commit}"])
+    if ok && !std.text.trim(out).is_empty() { given.clone() } else { EXT_EMPTY_TREE }
 }
 
 priv fn ext_default_base(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {

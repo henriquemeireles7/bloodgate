@@ -40,7 +40,8 @@ pub fn owner_dirs(pkgs: [WsPackage]) -> Map<str, u64> {
     m
 }
 
-// `owner_of` over an `owner_dirs` map: the path itself, then each parent dir, deepest first.
+// The package whose dir is the longest prefix of `path`, through an `owner_dirs` map: the path
+// itself, then each parent dir, deepest first.
 pub fn owner_in(dirs: Map<str, u64>, path: str) -> Option<u64> {
     let cur = path.clone()
     while !cur.is_empty() {
@@ -49,20 +50,6 @@ pub fn owner_in(dirs: Map<str, u64>, path: str) -> Option<u64> {
         cur = cur[0u64..j].clone()
     }
     .None
-}
-
-// Index of the package whose dir is the longest prefix of `path`.
-pub fn owner_of(pkgs: [WsPackage], path: str) -> Option<u64> {
-    let best: Option<u64> = .None
-    let best_len: u64 = 0
-    for i in 0u64..pkgs.len() {
-        let d = pkgs[i].dir
-        if (path.starts_with("$d/") || path == d) && d.len() >= best_len {
-            best = .Some(i)
-            best_len = d.len()
-        }
-    }
-    best
 }
 
 // Marks per package: 0 none, 1 changed, 2 dependent, 3 global. Graph order is deps-first.
@@ -80,20 +67,9 @@ pub fn affected_marks(pkgs: [WsPackage], changed: [str]) -> Vec<u8> {
         }
         return marks
     }
-    let grew = true
-    while grew {
-        grew = false
-        for i in 0u64..pkgs.len() {
-            if marks[i] != 0u8 { continue }
-            for d in pkgs[i].deps {
-                let j = ws_find(pkgs, d) ?? pkgs.len()
-                if j < pkgs.len() && marks[j] != 0u8 {
-                    marks[i] = 2u8
-                    grew = true
-                    break
-                }
-            }
-        }
+    let hit = ws_reach(ws_rev_index(ws_dep_index(pkgs)), [m != 0u8 for m in marks])
+    for i in 0u64..pkgs.len() {
+        if hit[i] && marks[i] == 0u8 { marks[i] = 2u8 }
     }
     marks
 }
@@ -105,15 +81,22 @@ priv fn why_str(m: u8) -> str {
 pub fn compute_affected(g: WsGraph, changed: [str]) -> AffectedReport {
     let rep = AffectedReport { changed_files: changed.len(), total_packages: g.packages.len() }
     let marks = affected_marks(g.packages, changed)
+    let ix = AffIndex { deps: ws_dep_index(g.packages), dirs: owner_dirs(g.packages) }
     for i in 0u64..g.packages.len() {
         if marks[i] == 0u8 { continue }
         let p = g.packages[i]
-        rep.packages.push(AffectedPkg { name: p.name.clone(), dir: p.dir.clone(), why: why_str(marks[i]), because: affected_because(g.packages, changed, marks, i) })
+        rep.packages.push(AffectedPkg { name: p.name.clone(), dir: p.dir.clone(), why: why_str(marks[i]), because: aff_because_in(g.packages, ix, changed, marks, i) })
     }
     rep
 }
 
-pub fn affected_because(pkgs: [WsPackage], changed: [str], marks: [u8], i: u64) -> Vec<str> {
+// The lookups `aff_because_in` needs, built once per report rather than once per package.
+priv struct AffIndex {
+    deps: Vec<Vec<u64>> = []
+    dirs: Map<str, u64> = Map.new()
+}
+
+priv fn aff_because_in(pkgs: [WsPackage], ix: AffIndex, changed: [str], marks: [u8], i: u64) -> Vec<str> {
     let out: Vec<str> = []
     if marks[i] == 3u8 {
         for f in changed { if is_global_input(f) { out.push("root file ${f}") } }
@@ -121,24 +104,23 @@ pub fn affected_because(pkgs: [WsPackage], changed: [str], marks: [u8], i: u64) 
     }
     if marks[i] == 1u8 {
         for f in changed {
-            if owner_of(pkgs, f) == .Some(i) { out.push(f.clone()) }
+            if owner_in(ix.dirs, f) == .Some(i) { out.push(f.clone()) }
         }
         return out
     }
-    out.push(affected_chain(pkgs, marks, i))
+    out.push(affected_chain(pkgs, ix.deps, marks, i))
     out
 }
 
 // `web -> ui -> core (changed)`: the first affected dependency at each step, until a changed one.
-priv fn affected_chain(pkgs: [WsPackage], marks: [u8], start: u64) -> str {
+priv fn affected_chain(pkgs: [WsPackage], deps: [Vec<u64>], marks: [u8], start: u64) -> str {
     let parts: Vec<str> = [pkgs[start].name.clone()]
     let at = start
     for _ in 0u64..pkgs.len() {
         if marks[at] == 1u8 { break }
         let next = pkgs.len()
-        for d in pkgs[at].deps {
-            let j = ws_find(pkgs, d) ?? pkgs.len()
-            if j < pkgs.len() && marks[j] != 0u8 && next == pkgs.len() { next = j }
+        for j in deps[at] {
+            if marks[j] != 0u8 && next == pkgs.len() { next = j }
         }
         if next == pkgs.len() { break }
         at = next
@@ -147,28 +129,46 @@ priv fn affected_chain(pkgs: [WsPackage], marks: [u8], start: u64) -> str {
     "depends on ${std.text.join(parts, " -> ")} (changed)"
 }
 
-// Only dependencies inside the affected set count.
-priv fn aff_state(g: WsGraph, rep: AffectedReport, k: u64) -> DepState {
-    let pi = ws_find(g.packages, rep.packages[k].name) ?? 0u64
-    let st = DepState.Ready
-    for d in g.packages[pi].deps {
-        for q in rep.packages {
-            if q.name != d { continue }
-            let one = if q.status == "failed" || q.status == "blocked" { DepState.Blocked } else if q.status.is_empty() { DepState.Waiting } else { DepState.Ready }
-            st = dep_state_join(st, one)
+// Per affected package: the affected packages it depends on (only those count), found once per run.
+priv fn aff_dep_rows(g: WsGraph, rep: AffectedReport) -> Vec<Vec<u64>> {
+    let at = ws_name_index(g.packages)
+    let by: Map<str, Vec<u64>> = Map.new()
+    for k in 0u64..rep.packages.len() {
+        let ks = by.get_cloned(rep.packages[k].name) ?? []
+        ks.push(k)
+        by.insert(rep.packages[k].name.clone(), ks)
+    }
+    let rows: Vec<Vec<u64>> = []
+    for p in rep.packages {
+        let row: Vec<u64> = []
+        let pi = at.get_cloned(p.name) ?? 0u64
+        for d in g.packages[pi].deps {
+            for q in by.get_cloned(d) ?? [] { row.push(q) }
         }
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn aff_state(rep: AffectedReport, row: [u64]) -> DepState {
+    let st = DepState.Ready
+    for qi in row {
+        let q = rep.packages[qi]
+        let one = if q.status == "failed" || q.status == "blocked" { DepState.Blocked } else if q.status.is_empty() { DepState.Waiting } else { DepState.Ready }
+        st = dep_state_join(st, one)
     }
     st
 }
 
 pub fn run_affected(root: str, g: WsGraph, mut rep: AffectedReport, cmd: str, width: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     rep.ran = true
+    let rows = aff_dep_rows(g, rep)
     loop {
         let jobs: Vec<PxJob> = []
         let idx: Vec<u64> = []
         for k in 0u64..rep.packages.len() {
             if !rep.packages[k].status.is_empty() { continue }
-            let st = aff_state(g, rep, k)
+            let st = aff_state(rep, rows[k])
             if st == .Blocked {
                 rep.packages[k].status = "blocked"
             } else if st == .Ready {

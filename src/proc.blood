@@ -153,6 +153,16 @@ pub fn px_nonempty_lines(text: str) -> Vec<str> {
     out
 }
 
+// The paths of a `git ... -z` listing, as they are: no C-style quoting of non-ASCII names, and
+// leading or trailing spaces kept.
+pub fn px_nul_paths(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in std.text.split(text, "\0") {
+        if !f.is_empty() { out.push(f.clone()) }
+    }
+    out
+}
+
 priv fn px_worker(jobs: [PxJob], base: Option<Vec<str>>, next_idx: std.sync.Atomic<u64>) -> Vec<(u64, PxResult)> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let out: Vec<(u64, PxResult)> = []
     loop {

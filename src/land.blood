@@ -73,9 +73,9 @@ priv fn fetch_base(root: str, opts: LandOptions) -> Result<str, str> needs { std
 priv fn rebase_onto(root: str, base: str) -> Result<(), str> needs { std.sys.Process, std.sys.Env } {
     let (ok, msg) = run_git_ok(root, ["rebase", "--quiet", base.clone()])
     if ok { return .Ok(()) }
-    let (_, files) = run_git_ok(root, ["diff", "--name-only", "--diff-filter=U"])
+    let (_, files) = run_git_ok(root, ["diff", "--name-only", "-z", "--diff-filter=U"])
     let _ = run_git_ok(root, ["rebase", "--abort"])
-    let named = if files.is_empty() { tail_lines(msg, 5u64) } else { std.text.join(files.lines(), ", ") }
+    let named = if files.is_empty() { tail_lines(msg, 5u64) } else { std.text.join(px_nul_paths(files), ", ") }
     .Err(named)
 }
 

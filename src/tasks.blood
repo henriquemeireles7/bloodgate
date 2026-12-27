@@ -122,43 +122,43 @@ pub fn task_cmd(w: TaskWorld, pi: u64, task: str) -> str {
     ""
 }
 
-priv fn task_find(plan: TaskPlan, id: str) -> Option<u64> {
-    for k in 0u64..plan.nodes.len() {
-        if plan.nodes[k].id == id { return .Some(k) }
-    }
-    .None
+// Lookups the planner makes per edge, kept as maps so a plan stays linear in its edges.
+priv struct TaskIx {
+    ids: Map<str, u64> = Map.new()
+    names: Map<str, u64> = Map.new()
+    // The ids on the current depends_on path, for cycle errors.
+    open: Map<str, bool> = Map.new()
 }
 
 priv fn task_rel(dir: str, p: str) -> str {
     if dir == "." || dir.is_empty() { p.clone() } else { std.path.join(dir, p) }
 }
 
-priv fn task_dep_nodes(mut plan: TaskPlan, w: TaskWorld, pi: u64, spec: str, path: [str]) -> Vec<u64> {
+priv fn task_dep_nodes(mut plan: TaskPlan, mut ix: TaskIx, w: TaskWorld, pi: u64, spec: str, path: [str]) -> Vec<u64> {
     let out: Vec<u64> = []
     let (pkg, t0) = task_split_id(spec)
     if !pkg.is_empty() {
         let .Some(j) = task_pkg_index(w, pkg) else { plan.errors.push("depends_on $spec: no package named $pkg"); return out }
-        if task_add(mut plan, w, j, t0, path) is .Some(k) { out.push(k) }
+        if task_add(mut plan, mut ix, w, j, t0, path) is .Some(k) { out.push(k) }
         return out
     }
     if !spec.starts_with("^") {
-        if task_add(mut plan, w, pi, spec, path) is .Some(k) { out.push(k) }
+        if task_add(mut plan, mut ix, w, pi, spec, path) is .Some(k) { out.push(k) }
         return out
     }
     let t = glob.drop_bytes(spec, 1u64)
     for d in w.pkgs[pi].deps {
-        let j = ws_find(w.pkgs, d) ?? w.pkgs.len()
-        if j == w.pkgs.len() { continue }
-        if task_add(mut plan, w, j, t, path) is .Some(k) { out.push(k) }
+        let .Some(j) = ix.names.get_cloned(d) else { continue }
+        if task_add(mut plan, mut ix, w, j, t, path) is .Some(k) { out.push(k) }
     }
     out
 }
 
 // Adds `pkg#task` after everything it depends on, so node order is a valid run order.
-pub fn task_add(mut plan: TaskPlan, w: TaskWorld, pi: u64, task: str, path: [str]) -> Option<u64> {
+priv fn task_add(mut plan: TaskPlan, mut ix: TaskIx, w: TaskWorld, pi: u64, task: str, path: [str]) -> Option<u64> {
     let id = "${w.pkgs[pi].name}#$task"
-    if task_find(plan, id) is .Some(k) { return .Some(k) }
-    if list_has(path, id) {
+    if ix.ids.get_cloned(id) is .Some(k) { return .Some(k) }
+    if ix.open.get_cloned(id) ?? false {
         plan.errors.push("task cycle: ${std.text.join(path.to_vec(), " -> ")} -> $id")
         return .None
     }
@@ -168,15 +168,18 @@ pub fn task_add(mut plan: TaskPlan, w: TaskWorld, pi: u64, task: str, path: [str
     next.push(id.clone())
     let c = task_cfg_at(w, pi, task)
     let deps: Vec<u64> = []
+    ix.open.insert(id.clone(), true)
     for spec in c.depends_on {
-        for k in task_dep_nodes(mut plan, w, pi, spec, next) {
+        for k in task_dep_nodes(mut plan, mut ix, w, pi, spec, next) {
             if !deps.contains(k) { deps.push(k) }
         }
     }
+    ix.open.insert(id.clone(), false)
     if !c.env_mode.is_empty() && c.env_mode != "strict" {
         plan.errors.push("task ${c.name}: env_mode must be \"strict\" or left out, not \"${c.env_mode}\"")
     }
     let dir = w.pkgs[pi].dir
+    ix.ids.insert(id.clone(), plan.nodes.len())
     plan.nodes.push(TaskNode {
         id, pkg: w.pkgs[pi].name.clone(), dir: dir.clone(), task: task.clone(), cmd, deps,
         inputs: c.inputs.clone(), outputs: [task_rel(dir, o) for o in c.outputs], env: c.env.clone(), cache: c.cache,
@@ -185,8 +188,8 @@ pub fn task_add(mut plan: TaskPlan, w: TaskWorld, pi: u64, task: str, path: [str
     .Some(plan.nodes.len() - 1u64)
 }
 
-priv fn task_add_root(mut plan: TaskPlan, w: TaskWorld, pi: u64, task: str) -> bool {
-    let .Some(k) = task_add(mut plan, w, pi, task, []) else { return false }
+priv fn task_add_root(mut plan: TaskPlan, mut ix: TaskIx, w: TaskWorld, pi: u64, task: str) -> bool {
+    let .Some(k) = task_add(mut plan, mut ix, w, pi, task, []) else { return false }
     if !plan.roots.contains(k) { plan.roots.push(k) }
     true
 }
@@ -195,15 +198,16 @@ priv fn task_add_root(mut plan: TaskPlan, w: TaskWorld, pi: u64, task: str) -> b
 // whatever the selection.
 pub fn task_plan(w: TaskWorld, selected: [u64], tasks: [str]) -> TaskPlan {
     let plan = TaskPlan {}
+    let ix = TaskIx { names: ws_name_index(w.pkgs) }
     for t in tasks {
         let (pkg, name) = task_split_id(t)
         if pkg.is_empty() {
-            for pi in selected { let _ = task_add_root(mut plan, w, pi, t) }
+            for pi in selected { let _ = task_add_root(mut plan, mut ix, w, pi, t) }
             continue
         }
         let .Some(pi) = task_pkg_index(w, pkg) else { plan.errors.push("$t: no package named $pkg"); continue }
         let before = plan.errors.len()
-        if !task_add_root(mut plan, w, pi, name) && plan.errors.len() == before { plan.errors.push("$t: $pkg has no '$name' script and clot.json tasks gives it no cmd") }
+        if !task_add_root(mut plan, mut ix, w, pi, name) && plan.errors.len() == before { plan.errors.push("$t: $pkg has no '$name' script and clot.json tasks gives it no cmd") }
     }
     plan
 }

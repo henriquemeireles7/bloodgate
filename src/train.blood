@@ -137,11 +137,10 @@ pub fn tr_is_approved(state_dir: str, branch: str, sha: str) -> bool needs { std
 pub fn tr_hold_reason(root: str, state_dir: str, pol: BranchPolicyCfg, base: str, car: TrainCar) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if pol.require_review_paths.len() == 0u64 && !pol.require_codeowners { return "" }
     if tr_is_approved(state_dir, car.branch, car.head) { return "" }
-    let (ok, changed) = run_git_ok(root, ["diff", "--name-only", "$base...${car.head}"])
-    if !ok { return "" }
+    let (ok, changed) = run_git_ok(root, ["diff", "--name-only", "-z", "$base...${car.head}"])
+    if !ok { return "needs review: git cannot diff $base...${car.head} (run `clot queue approve ${car.branch}` after review)" }
     let owners = if pol.require_codeowners { tr_codeowners_at(root, base) } else { "" }
-    for f in std.text.lines(changed) {
-        if f.is_empty() { continue }
+    for f in px_nul_paths(changed) {
         let reviewed_path = pol.require_review_paths.len() > 0u64 && glob.matches_list(pol.require_review_paths, f)
         if reviewed_path || (!owners.is_empty() && tr_codeowned(owners, f)) {
             return "needs review: $f (run `clot queue approve ${car.branch}` after review)"
@@ -195,9 +194,9 @@ priv fn tr_apply(ctx: TrainCtx, car: TrainCar, prior: [str]) -> str needs { std.
     for s in shas { args.push(s.clone()) }
     let (pok, msg) = run_git_ok(ctx.wt, move args)
     if pok { return "" }
-    let (_, files) = run_git_ok(ctx.wt, ["diff", "--name-only", "--diff-filter=U"])
+    let (_, files) = run_git_ok(ctx.wt, ["diff", "--name-only", "-z", "--diff-filter=U"])
     let _ = run_git_ok(ctx.wt, ["cherry-pick", "--abort"])
-    if files.is_empty() { tail_lines(msg, 3u64) } else { "conflicts with the train tip: ${std.text.join(files.lines(), ", ")}" }
+    if files.is_empty() { tail_lines(msg, 3u64) } else { "conflicts with the train tip: ${std.text.join(px_nul_paths(files), ", ")}" }
 }
 
 priv fn tr_gate(mut ctx: TrainCtx) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {

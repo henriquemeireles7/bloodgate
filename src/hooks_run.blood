@@ -56,13 +56,13 @@ priv fn hk_input_files(root: str, opts: HkOpts) -> Vec<str> needs { std.sys.Proc
     if opts.hook == "pre-push" {
         let up = px_git_out(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
         let base = if up.is_empty() { "origin/main" } else { up }
-        return px_nonempty_lines(px_git_out(root, ["diff", "--name-only", "--diff-filter=ACMR", "$base...HEAD"]))
+        return px_nul_paths(px_git_out(root, ["diff", "--name-only", "-z", "--diff-filter=ACMR", "$base...HEAD"]))
     }
     try { discover_staged_paths(root)? } catch { std.sys.IoError { .. } => [] }
 }
 
 priv fn hk_worktree_changes(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
-    px_nonempty_lines(px_git_out(root, ["diff", "--name-only"]))
+    px_nul_paths(px_git_out(root, ["diff", "--name-only", "-z"]))
 }
 
 // Saves every unstaged work-tree file as a git blob ("sha\tpath", "-\tpath" when
