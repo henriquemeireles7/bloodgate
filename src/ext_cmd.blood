@@ -348,7 +348,7 @@ priv fn cmd_act(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process
         return 2u8
     }
     if opts.list {
-        let host = ActHost { git_ref: if opts.git_ref.is_empty() { "refs/heads/${px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"])}" } else { opts.git_ref.clone() }, base: act_base_branch(root, opts) }
+        let host = ActHost { git_ref: if opts.git_ref.is_empty() { act_head(root).2 } else { opts.git_ref.clone() }, base: act_base_branch(root, opts) }
         let jobs = act_select(act_load_jobs_for(root, opts.workflow, act_trigger_of(root, host, opts)), opts.job)
         ext_emit(a, std.json.encode(jobs), format_act_list(jobs))
         return 0u8

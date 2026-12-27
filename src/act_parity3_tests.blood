@@ -322,3 +322,25 @@ test "act_mask: one pass hides overlapping, nested and repeated secrets whole, b
     let got = act_mask(ms, big.finish())
     assert std.text.contains(got, "line 777 ***\n") && std.text.contains(got, "line 19999 ***\n") && std.text.contains(got, "line 778 token-778\n")
 }
+
+test "a detached checkout carries the ref a push would: local branch, else origin's, else a tag, else none" {
+    assert act_detached_ref("refs/heads/main\nrefs/tags/v1\n") == "refs/heads/main"
+    assert act_detached_ref("refs/remotes/origin/HEAD\nrefs/remotes/origin/dev\n") == "refs/heads/dev"
+    assert act_detached_ref("refs/tags/v1\n") == "refs/tags/v1" && act_detached_ref("") == ""
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-dh-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(std.test.TempDir.path(tmp), "r")
+        let _d = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        assert sh_ok(dir, "git init -q -b trunk . && git config user.name t && git config user.email t@example.invalid && git commit -q --allow-empty -m one")
+        let sha = px_git_out(dir, ["rev-parse", "HEAD"])
+        assert act_head(dir) == ("trunk", sha.clone(), "refs/heads/trunk")
+        assert sh_ok(dir, "git checkout -q --detach")
+        assert act_head(dir) == ("trunk", sha.clone(), "refs/heads/trunk")
+        assert sh_ok(dir, "git commit -q --allow-empty -m two && git tag v2")
+        let two = px_git_out(dir, ["rev-parse", "HEAD"])
+        assert act_head(dir) == ("HEAD", two.clone(), "refs/tags/v2")
+        assert sh_ok(dir, "git commit -q --allow-empty -m three")
+        assert act_head(dir).1 != two && act_head(dir).0 == "HEAD" && act_head(dir).2 == ""
+    }
+}

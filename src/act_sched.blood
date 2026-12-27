@@ -102,10 +102,10 @@ priv fn act_host(root: str, opts: ActOptions) -> ActHost needs { std.sys.Env, st
     let url = act_cfg_value(cfg, "remote.origin.url")
     let repo = act_repo_slug(url, root)
     let actor = act_cfg_value(cfg, "user.name")
-    let (branch, sha) = git_head_native(root) ?? (px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"]), px_git_out(root, ["rev-parse", "HEAD"]))
+    let (branch, sha, head_ref) = act_head(root)
     ActHost {
         root: root.clone(), state_dir: resolve_state_dir(root), env: env.clone(), sha,
-        branch: branch.clone(), repository: repo, git_ref: if opts.git_ref.is_empty() { "refs/heads/$branch" } else { opts.git_ref.clone() },
+        branch: branch.clone(), repository: repo, git_ref: if opts.git_ref.is_empty() { head_ref } else { opts.git_ref.clone() },
         base: act_base_branch(root, opts), vars: opts.vars.clone(),
         actor: if actor.is_empty() { "local" } else { actor }, event: opts.event.clone(),
         run_id: "${now_epoch_s() * 1000u64 + (std.sys.Clock.now() / 1000000u64) % 1000u64}", isolate: opts.isolate, force: opts.force, services: opts.services,
@@ -113,6 +113,26 @@ priv fn act_host(root: str, opts: ActOptions) -> ActHost needs { std.sys.Env, st
         secrets: if opts.secret_file { opts.secrets.clone() } else { env.clone() }, secrets_env: !opts.secret_file,
         runners: if load_ext_config(root) is .Ok(x) { x.act_runners } else { [] }, hf_tk: trust_key()
     }
+}
+
+// (branch, sha, full ref) of the checkout, from .git files when they are plain, else git. A detached
+// HEAD takes the ref a push would carry: a local branch at that commit, else origin's, else a tag;
+// with none, the branch is "HEAD" and the ref is empty (branch and tag filters then match nothing).
+pub fn act_head(root: str) -> (str, str, str) needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let (branch, sha) = git_head_native(root) ?? (px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"]), px_git_out(root, ["rev-parse", "HEAD"]))
+    if branch != "HEAD" { return (branch.clone(), sha, "refs/heads/$branch") }
+    let r = act_detached_ref(px_git_out(root, ["for-each-ref", "--points-at", "HEAD", "--format=%(refname)", "refs/heads", "refs/remotes/origin", "refs/tags"]))
+    (if r.is_empty() || r.starts_with("refs/tags/") { "HEAD" } else { ref_short(r) }, sha, r)
+}
+
+// The first ref of a for-each-ref listing that names a branch or tag, with origin/x read as refs/heads/x.
+pub fn act_detached_ref(listing: str) -> str {
+    for l in px_nonempty_lines(listing) {
+        if l == "refs/remotes/origin/HEAD" { continue }
+        if l.starts_with("refs/remotes/origin/") { return "refs/heads/${glob.drop_bytes(l, 20u64)}" }
+        return l.clone()
+    }
+    ""
 }
 
 // The branch a pull request targets: --base, else the event payload, else origin's default branch, else main.

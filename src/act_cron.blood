@@ -233,7 +233,7 @@ priv fn act_wf_display(root: str, file: str) -> str needs { std.sys.Fs } {
 pub fn act_chain(root: str, opts: ActOptions, rep: ActReport) -> Vec<ActReport> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let out: Vec<ActReport> = []
     let level: Vec<ActReport> = [rep.clone()]
-    let branch = if opts.git_ref.is_empty() { px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"]) } else { ref_short(opts.git_ref) }
+    let branch = if opts.git_ref.is_empty() { act_head(root).0 } else { ref_short(opts.git_ref) }
     for depth in 0u64..3u64 {
         let next: Vec<ActReport> = []
         for r in level {
