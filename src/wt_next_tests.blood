@@ -125,3 +125,32 @@ test "wt conflicts: the same final bytes in both worktrees is a same-file note, 
         assert both_gone.kind == "same-file"
     }
 }
+
+test "wt list counts unpushed commits for all worktrees in one walk, as each worktree alone would" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-wtu-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        let c = "git add -A && git commit -qm"
+        // wa: two commits on its branch; wb: branched from wa plus one; wd: detached on wa plus one;
+        // we: detached on main; wf: a tagged commit; wg: a branch whose folder is gone (prunable).
+        assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && echo a > a && $c init && git worktree add -q ../wa -b wa && cd ../wa && echo 1 > x && $c a1 && echo 2 > x && $c a2 && git worktree add -q ../wb -b wb wa && git worktree add -q --detach ../wd wa && git worktree add -q --detach ../we main && git worktree add -q --detach ../wf main && git worktree add -q ../wg -b wg main")
+        let up = std.path.parent(dir) ?? "."
+        assert sh_ok(std.path.join(up, "wb"), "echo b > b && $c b") && sh_ok(std.path.join(up, "wd"), "echo d > d && $c d")
+        assert sh_ok(std.path.join(up, "wf"), "echo f > f && $c f && git tag t1") && sh_ok(std.path.join(up, "wg"), "echo g > g && $c g && echo dirty > g")
+        assert sh_ok(dir, "rm -rf ../wg")
+        let light = wt_list_all_light(dir)
+        let batch = wt_unpushed_all(dir, light) ?? []
+        assert batch.len() == light.len() && light.len() == 7u64
+        let all = wt_list_all(dir)
+        let got: Vec<str> = []
+        for i in 0u64..all.len() {
+            if !(std.sys.Fs.exists(all[i].path) ?? false) { continue }
+            assert batch[i] == wt_unpushed(all[i].path) && all[i].unpushed == batch[i]
+            got.push("${std.path.file_name(all[i].path) ?? "?"}=${all[i].unpushed}")
+        }
+        assert got == ["repo=0", "wa=0", "wb=1", "wd=1", "we=0", "wf=0"]
+        assert wt_head_times(dir, light).len() == 6u64
+    }
+}

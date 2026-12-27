@@ -224,30 +224,60 @@ pub fn wt_unpushed(wt: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.
     try { std.num.parse_u64(std.text.trim(r.out))? } catch { std.Malformed { .. } | std.Overflow { .. } => 1u64 }
 }
 
+priv fn wt_dirty_of(r: PxResult) -> u64 { if r.ok { px_nonempty_lines(r.out).len() } else { 1u64 } }
+
+// A read-only status: --no-optional-locks keeps it off index.lock, which an agent committing in that
+// worktree may hold at the same moment.
 priv fn wt_dirty_count(wt: str) -> u64 needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let r = px_git(wt, ["status", "--porcelain", "--untracked-files=normal"])
-    if !r.ok { return 1u64 }
-    px_nonempty_lines(r.out).len()
+    wt_dirty_of(px_git(wt, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"]))
 }
 
-priv fn wt_age_s(wt: str, meta: WtMeta) -> u64 needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let ct = px_git_out(wt, ["log", "-1", "--format=%ct"])
-    let last = try { std.num.parse_u64(ct)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+// Uncommitted changes per worktree: `git status` in each, several at once (each one is mostly
+// waiting on stat calls). A failed status counts as one change, so gc keeps the worktree.
+priv fn wt_dirty_counts(ws: [WtInfo], live: [bool]) -> Vec<u64> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let env = px_git_env()
+    let jobs: Vec<PxJob> = []
+    for i in 0u64..ws.len() { if live[i] { jobs.push(PxJob { id: ws[i].path.clone(), cwd: ws[i].path.clone(), script: "exec git --no-optional-locks status --porcelain --untracked-files=normal", env: env.clone() }) } }
+    let rs = px_run_all(jobs, std.tasks.Tasks.width())
+    let out: Vec<u64> = [0u64 for _ in ws]
+    let j = 0u64
+    for i in 0u64..ws.len() {
+        if !live[i] { continue }
+        out[i] = wt_dirty_of(rs[j])
+        j = j + 1u64
+    }
+    out
+}
+
+// Seconds since the later of the last commit and the worktree's creation. `times` holds commit
+// times read in one call for all worktrees; a HEAD it misses is read on its own.
+priv fn wt_age_s(w: WtInfo, meta: WtMeta, times: Map<str, u64>) -> u64 needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let last = match times.get_cloned(w.head) {
+        .Some(t) => t,
+        .None => {
+            let ct = px_git_out(w.path, ["log", "-1", "--format=%ct"])
+            try { std.num.parse_u64(ct)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        }
+    }
     let t = if meta.created_s > last { meta.created_s } else { last }
     let now = now_epoch_s()
     if t == 0u64 || t > now { 0u64 } else { now - t }
 }
 
-pub fn wt_list_all(root: str) -> Vec<WtInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn wt_list_all(root: str) -> Vec<WtInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let out = wt_list_all_light(root)
+    let live: Vec<bool> = [std.sys.Fs.exists(w.path) ?? false for w in out]
+    let times = wt_head_times(root, out)
+    let unpushed = wt_unpushed_all(root, out)
+    let dirty = wt_dirty_counts(out, live)
     for i in 0u64..out.len() {
-        if !(std.sys.Fs.exists(out[i].path) ?? false) { continue }
+        if !live[i] { continue }
         let meta = wt_read_meta(out[i].path)
         out[i].owner = meta.owner.clone()
         out[i].task = meta.task.clone()
-        out[i].age_s = wt_age_s(out[i].path, meta)
-        out[i].dirty = wt_dirty_count(out[i].path)
-        out[i].unpushed = wt_unpushed(out[i].path)
+        out[i].age_s = wt_age_s(out[i], meta, times)
+        out[i].dirty = dirty[i]
+        out[i].unpushed = match unpushed { .Some(v) => v[i], .None => wt_unpushed(out[i].path) }
     }
     out
 }
@@ -262,7 +292,7 @@ pub fn wt_keep_reason(w: WtInfo, max_age_s: u64) -> str {
     ""
 }
 
-pub fn wt_gc(root: str, max_age_s: u64, dry_run: bool) -> Vec<WtInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn wt_gc(root: str, max_age_s: u64, dry_run: bool) -> Vec<WtInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let all = wt_list_all(root)
     for i in 0u64..all.len() {
         if all[i].action == "prunable" { continue }

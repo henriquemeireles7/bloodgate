@@ -1,0 +1,100 @@
+namespace clot
+
+// `wt list` and `wt gc` facts for every worktree in two git calls in total, not three per
+// worktree: one `git show` reads every HEAD's commit time, one `git rev-list` finds every
+// unpushed commit. Either call failing falls back to the per-worktree calls.
+
+// Commit time by commit id; empty when git fails.
+pub fn wt_head_times(root: str, ws: [WtInfo]) -> Map<str, u64> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let m: Map<str, u64> = Map.new()
+    let args: Vec<str> = ["show", "-s", "--format=%H %ct"]
+    for w in ws { if !w.head.is_empty() { args.push(w.head.clone()) } }
+    if args.len() == 3u64 { return m }
+    let r = px_git(root, move args)
+    if !r.ok { return m }
+    for l in std.text.lines(r.out) {
+        let f = std.text.split_whitespace(l)
+        if f.len() != 2u64 { continue }
+        let t = try { std.num.parse_u64(f[1u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        if t > 0u64 { m.insert(f[0u64].clone(), t) }
+    }
+    m
+}
+
+// The commits `git rev-list --parents` printed, each with the parents that are also in the list.
+pub struct WtWalk {
+    pub ids: Vec<str> = []
+    pub parents: Vec<Vec<u64>> = []
+    pub index: Map<str, u64> = Map.new()
+}
+
+pub fn wt_walk_parse(text: str) -> WtWalk {
+    let g = WtWalk {}
+    let rows: Vec<Vec<str>> = []
+    for l in std.text.lines(text) {
+        let f = std.text.split_whitespace(l)
+        if f.len() == 0u64 { continue }
+        g.index.insert(f[0u64].clone(), g.ids.len())
+        g.ids.push(f[0u64].clone())
+        rows.push(f)
+    }
+    for f in rows {
+        let ps: Vec<u64> = []
+        for j in 1u64..f.len() {
+            let .Some(k) = g.index.get_cloned(f[j]) else { continue }
+            ps.push(k)
+        }
+        g.parents.push(ps)
+    }
+    g
+}
+
+// Which walked commits `head` reaches; all false when the walk never met it.
+pub fn wt_walk_reach(g: WtWalk, head: str) -> Vec<bool> {
+    let seen: Vec<bool> = [false for _ in g.ids]
+    let .Some(start) = g.index.get_cloned(head) else { return seen }
+    let stack: Vec<u64> = [start]
+    seen[start] = true
+    while stack.len() > 0u64 {
+        let k = stack.pop() ?? 0u64
+        for p in g.parents[k] {
+            if seen[p] { continue }
+            seen[p] = true
+            stack.push(p)
+        }
+    }
+    seen
+}
+
+// What `wt_unpushed` counts, for every worktree at once: commits reachable from its HEAD but from
+// no remote ref, no tag and no other local branch. The walk stops at every branch, remote and tag
+// except the branches worktrees have checked out; a commit one of those other branches reaches is
+// then taken out per worktree. None when git fails or a worktree has no HEAD id.
+pub fn wt_unpushed_all(root: str, ws: [WtInfo]) -> Option<Vec<u64>> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let args: Vec<str> = ["rev-list", "--parents"]
+    for w in ws {
+        if w.head.is_empty() { return .None }
+        args.push(w.head.clone())
+    }
+    args.push("--not")
+    for w in ws { if !w.branch.is_empty() { args.push("--exclude=${w.branch}") } }
+    for a in ["--branches", "--remotes", "--tags"] { args.push(a.clone()) }
+    let r = px_git(root, move args)
+    if !r.ok { return .None }
+    let g = wt_walk_parse(r.out)
+    let reach: Vec<Vec<bool>> = [wt_walk_reach(g, w.head) for w in ws]
+    // held[k]: how many checked-out branches reach walked commit k.
+    let held: Vec<u64> = [0u64 for _ in g.ids]
+    for i in 0u64..ws.len() {
+        if ws[i].branch.is_empty() { continue }
+        for k in 0u64..g.ids.len() { if reach[i][k] { held[k] = held[k] + 1u64 } }
+    }
+    .Some([wt_count_alone(reach[i], held, !ws[i].branch.is_empty()) for i in 0u64..ws.len()])
+}
+
+priv fn wt_count_alone(reach: [bool], held: [u64], own_branch: bool) -> u64 {
+    let n = 0u64
+    let mine = if own_branch { 1u64 } else { 0u64 }
+    for k in 0u64..reach.len() { if reach[k] && held[k] == mine { n = n + 1u64 } }
+    n
+}
