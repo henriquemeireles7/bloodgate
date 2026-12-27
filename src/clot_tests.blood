@@ -297,6 +297,32 @@ test "unused-export scanner flags orphaned exports and keeps referenced exports 
     }
 }
 
+test "unused-export table keeps over a thousand names apart, so only the unused half is flagged" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/bigrepo/src")?
+        let decl: Vec<str> = []
+        let uses: Vec<str> = []
+        for i in 0u64..1200u64 {
+            decl.push("export const name${i}x = ${i}")
+            if i % 2u64 == 0u64 { uses.push("name${i}x") }
+        }
+        std.sys.write_text("/bigrepo/src/names.ts", std.text.join(decl, "\n"))?
+        std.sys.write_text("/bigrepo/src/app.ts", std.text.join(uses, "\n"))?
+        let cfg = default_config()
+        cfg.defaults = false
+        cfg.unused_exports = true
+        let files: Vec<str> = ["src/names.ts", "src/app.ts"]
+        let stats = run_scan("/bigrepo", files, cfg, 1u64)
+        assert stats.findings.len() == 600u64
+        let odd = 0u64
+        for f in stats.findings {
+            if f.violation.contains("name1x") || f.violation.contains("name1199x") { odd = odd + 1u64 }
+            assert !f.violation.contains("name0x") && !f.violation.contains("name1198x")
+        }
+        assert odd == 2u64
+    }
+}
+
 test "identifier scan finds names across 32-byte edges, at the file end and after digits" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/edrepo/src")?

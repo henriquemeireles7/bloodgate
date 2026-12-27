@@ -191,11 +191,25 @@ priv fn export_name_on_line(line: [u8]) -> Option<str> {
     .None
 }
 
-// Exported names, plus a 2^18-bit table of their hashes so most identifiers skip the map lookup.
+// Exported names in an open-addressing table keyed by name hash (linear probing, at most half
+// full), plus a 2^18-bit table of the hashes so most identifiers never probe it. `keys` holds 0
+// for an empty slot, so a hash of 0 is stored as 1; `ids` numbers the names 0..len.
 priv struct ExportCands {
-    map: Map<u64, u32>
+    keys: Vec<u64>
+    ids: Vec<u32>
+    mask: u64
     bits: Vec<u64>
     len: u64
+}
+
+priv fn cand_key(h: u64) -> u64 { if h == 0u64 { 1u64 } else { h } }
+
+// The slot that holds hash `h`, or the empty slot where it would go.
+priv fn cand_slot(c: ExportCands, h: u64) -> u64 {
+    let k = cand_key(h)
+    let i = (h >> 40u64) & c.mask
+    while c.keys[i] != 0u64 && c.keys[i] != k { i = (i + 1u64) & c.mask }
+    i
 }
 
 // Bit j set when byte `at + j` is a letter or `_` (an identifier may start there), and when it is
@@ -243,12 +257,12 @@ priv fn count_ident(data: [u8], from: u64, to: u64, cands: ExportCands, stamp: u
     let h = ident_hash(data, from, to)
     let slot = h & 262143u64
     if (cands.bits[slot >> 6u64] & (1u64 << (slot & 63u64))) == 0u64 { return }
-    if cands.map.lookup(h) is .Some(cid) {
-        let ci = cid.to_u64()
-        if seen[ci] != stamp {
-            seen[ci] = stamp
-            counts[ci] = counts[ci] + 1u32
-        }
+    let s = cand_slot(cands, h)
+    if cands.keys[s] == 0u64 { return }
+    let ci = cands.ids[s].to_u64()
+    if seen[ci] != stamp {
+        seen[ci] = stamp
+        counts[ci] = counts[ci] + 1u32
     }
 }
 
@@ -312,12 +326,16 @@ priv fn export_pass2_worker(root_slash: str, files: [str], cands: ExportCands, m
 }
 
 priv fn build_cand_map(decls: [ExportDecl]) -> ExportCands {
-    let c = ExportCands { map: Map.new(), bits: [0u64 for _w in 0u64..4096u64], len: 0 }
+    let size = 1024u64
+    while size < decls.len() * 2u64 { size = size * 2u64 }
+    let c = ExportCands { keys: [0u64 for _s in 0u64..size], ids: [0u32 for _s in 0u64..size], mask: size - 1u64, bits: [0u64 for _w in 0u64..4096u64], len: 0 }
     for d in decls {
         let nb: [u8] = d.name
         let h = ident_hash(nb, 0u64, nb.len())
-        if c.map.lookup(h).is_none() {
-            c.map.insert(h, c.len.to_u32())
+        let s = cand_slot(c, h)
+        if c.keys[s] == 0u64 {
+            c.keys[s] = cand_key(h)
+            c.ids[s] = c.len.to_u32()
             c.len = c.len + 1u64
             let slot = h & 262143u64
             c.bits[slot >> 6u64] = c.bits[slot >> 6u64] | (1u64 << (slot & 63u64))
@@ -348,7 +366,7 @@ pub fn resolve_unused_exports(root: str, files: [str], decls: [ExportDecl], max_
     for d in decls {
         let nb: [u8] = d.name
         let h = ident_hash(nb, 0u64, nb.len())
-        let cid = (cands.map.lookup(h) ?? 0u32).to_u64()
+        let cid = cands.ids[cand_slot(cands, h)].to_u64()
         let refs = total_counts[cid].to_u64()
         if refs <= 1u64 {
             findings.push(Finding {
