@@ -1,0 +1,235 @@
+namespace clot
+
+// `clot act` inputs, events, secrets and reusable workflows:
+// - `--input k=v` fills `inputs.*` and `github.event.inputs.*` (defaults come from the workflow's
+//   workflow_dispatch / workflow_call inputs); `--eventpath FILE` loads an event payload into
+//   `github.event.*` and $GITHUB_EVENT_PATH.
+// - `--secret-file FILE` makes that file the only source of `secrets.*`; every secret value, and
+//   any value a step prints with `::add-mask::`, shows as *** in logs, tails and the JSON report.
+// - A job with `uses: ./.github/workflows/x.yml` runs that workflow's jobs in its place, with its
+//   `with:` as inputs and its `secrets:` (or `secrets: inherit`); remote reusable workflows need
+//   the network and are skipped.
+
+// The `on:` node (YAML 1.1 parsers read a bare `on` key as `true`).
+pub fn wf_on(doc: yml.Node) -> yml.Node {
+    let on = doc.get("on")
+    if on is .Null { doc.get("true") } else { on }
+}
+
+// Declared input defaults of workflow_dispatch and workflow_call, as k=v.
+pub fn wf_input_defaults(doc: yml.Node) -> Vec<str> {
+    let out: Vec<str> = []
+    let on = wf_on(doc)
+    for ev in ["workflow_dispatch", "workflow_call"] {
+        for e in on.get(ev).get("inputs").entries() {
+            if kv_get(out, e.key) is .None { out.push("${e.key}=${e.val.get("default").str_val()}") }
+        }
+    }
+    out
+}
+
+priv fn ev_scalar(c: std.json.Cursor, k: std.json.Kind) -> str fails { std.json.Bad } {
+    if k is .Str { return c.as_str()? }
+    if k is .Bool { return if c.as_bool()? { "true" } else { "false" } }
+    if k is .Null { return "" }
+    std.text.from_utf8_lossy(c.raw()?)
+}
+
+// Flattens a JSON event into github.event.a.b=value pairs (arrays index as .0, .1, ...).
+priv fn ev_flat(c: std.json.Cursor, prefix: str, mut out: Vec<str>, depth: u64) fails { std.json.Bad } {
+    if out.len() >= 5000u64 || depth > 16u64 { return }
+    let k = c.kind()?
+    if k is .Object {
+        let cur = c
+        let more = true
+        while more {
+            let nf = cur.next_field()?
+            if nf is .Some(f) { ev_flat(f.value, "$prefix.${f.key_str()?}", mut out, depth + 1u64)? } else { more = false }
+        }
+        return
+    }
+    if k is .Array {
+        let cur = c
+        let i = 0u64
+        let more = true
+        while more {
+            let ne = cur.next_elem()?
+            if ne is .Some(el) {
+                ev_flat(el, "$prefix.$i", mut out, depth + 1u64)?
+                i = i + 1u64
+            } else { more = false }
+        }
+        return
+    }
+    out.push("$prefix=${ev_scalar(c, k)?}")
+}
+
+// github.event.* pairs from an event payload; None when it is not a JSON object.
+pub fn act_event_vars(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let ok = try {
+        let c = std.json.Cursor.new(b)
+        if !(c.kind()? is .Object) { false } else {
+            ev_flat(c, "github.event", mut out, 0u64)?
+            true
+        }
+    } catch { std.json.Bad { .. } => false }
+    if ok { .Some(out) } else { .None }
+}
+
+// The payload written to $GITHUB_EVENT_PATH when no --eventpath is given.
+pub fn act_event_json(inputs: [str]) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\"inputs\":{")
+    for i in 0u64..inputs.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("${std.json.encode(kv_key(inputs[i]))}:${std.json.encode(kv_val(inputs[i]))}")
+    }
+    out.push_str("}}")
+    out.finish()
+}
+
+// Values to hide: each secret, and each line of a multi-line secret; 2+ bytes so logs stay readable.
+pub fn act_mask_values(pairs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pairs {
+        let v = kv_val(p)
+        if std.text.trim(v).len() >= 2u64 { out.push(v.clone()) }
+        if v.contains("\n") {
+            for l in std.text.lines(v) {
+                if std.text.trim(l).len() >= 2u64 { out.push(std.text.trim(l)) }
+            }
+        }
+    }
+    out
+}
+
+// Adds every `::add-mask::VALUE` a step printed.
+pub fn act_add_masks(mut masks: Vec<str>, output: str) {
+    for l in std.text.lines(output) {
+        let t = std.text.trim(l)
+        if t.starts_with("::add-mask::") {
+            let v = std.text.trim(glob.drop_bytes(t, 12u64))
+            if v.len() >= 2u64 { masks.push(v) }
+        }
+    }
+}
+
+// Longest values first, so a secret that contains another is hidden whole.
+pub fn act_mask(masks: [str], text: str) -> str {
+    if masks.len() == 0u64 { return text.clone() }
+    let ms = masks.to_vec()
+    ms.sort_by { (x: str, y: str) -> std.Ordering => if x.len() > y.len() { .Less } else if x.len() < y.len() { .Greater } else { .Equal } }
+    let out = text.clone()
+    for m in ms {
+        if !m.is_empty() { out = std.text.replace(out, m, "***") }
+    }
+    out
+}
+
+// Sets inputs.*, github.event.*, and secrets.* for one job, and its log masks.
+pub fn act_ctx_inputs(mut r: ActRun) {
+    let h = r.host
+    for p in h.event_vars { ctx_set(mut r, kv_key(p), kv_val(p)) }
+    let caller = AxCtx { vars: r.ctx.vars.clone() }
+    for p in h.secrets { caller.vars.insert("secrets.${kv_key(p)}", kv_val(p)) }
+    for p in r.job.call_matrix { caller.vars.insert("matrix.${kv_key(p)}", kv_val(p)) }
+    let inputs: Vec<str> = []
+    for p in r.job.input_defaults { kv_set(mut inputs, kv_key(p), ax_interp(kv_val(p), caller)) }
+    let given = if r.job.call_from.is_empty() { h.inputs.clone() } else { [] }
+    for p in r.job.call_with { kv_set(mut inputs, kv_key(p), ax_interp(kv_val(p), caller)) }
+    for p in given { kv_set(mut inputs, kv_key(p), kv_val(p)) }
+    for p in inputs {
+        ctx_set(mut r, "inputs.${kv_key(p)}", kv_val(p))
+        ctx_set(mut r, "github.event.inputs.${kv_key(p)}", kv_val(p))
+    }
+    r.inputs = inputs
+    let secrets: Vec<str> = []
+    if r.job.call_from.is_empty() || r.job.call_inherit {
+        for p in h.secrets { secrets.push(p.clone()) }
+    } else {
+        for p in r.job.call_secrets { secrets.push("${kv_key(p)}=${ax_interp(kv_val(p), caller)}") }
+    }
+    for p in secrets { ctx_set(mut r, "secrets.${kv_key(p)}", kv_val(p)) }
+    r.masks = act_mask_values(secrets)
+}
+
+priv fn act_call_path(uses: str) -> str {
+    let p = if uses.starts_with("./") { glob.drop_bytes(uses, 2u64) } else { uses.clone() }
+    first_or(std.text.split(p, "@"), p)
+}
+
+priv fn act_call_fail(j: ActJob, why: str) -> ActJob {
+    let out = j.clone()
+    out.call_error = why.clone()
+    out
+}
+
+// Jobs of one called workflow, renamed under the caller and wired to its needs and inputs.
+priv fn act_called_jobs(root: str, caller: ActJob, depth: u64, stack: [str]) -> Vec<ActJob> needs { std.sys.Fs } {
+    let path = act_call_path(caller.call)
+    if !caller.call.starts_with("./") { return [act_call_fail(caller, "skip: remote reusable workflow ${caller.call} needs network")] }
+    if depth >= 4u64 || list_has(stack, path) { return [act_call_fail(caller, "reusable workflows nest too deep or call themselves: $path")] }
+    let src = read_text_or_empty(std.path.join(root, path))
+    if src.is_empty() { return [act_call_fail(caller, "no reusable workflow at $path")] }
+    let st = stack.to_vec()
+    st.push(path.clone())
+    let inner = act_expand_calls(root, wf_jobs(path, src), depth + 1u64, st)
+    let out: Vec<ActJob> = []
+    for ij in inner {
+        let j = ij.clone()
+        j.workflow = caller.workflow.clone()
+        j.key = "${caller.key}/${ij.key}"
+        j.label = "${caller.label} / ${ij.label}"
+        j.needs = if ij.needs.len() == 0u64 { caller.needs.clone() } else { ["${caller.key}/$n" for n in ij.needs] }
+        if j.call_from.is_empty() {
+            j.call_from = path.clone()
+            j.call_with = caller.call_with.clone()
+            j.call_secrets = caller.call_secrets.clone()
+            j.call_inherit = caller.call_inherit
+            j.call_matrix = caller.matrix.clone()
+        }
+        if !caller.if_expr.is_empty() { j.if_expr = if ij.if_expr.is_empty() { caller.if_expr.clone() } else { "(${caller.if_expr}) && (${ij.if_expr})" } }
+        out.push(j)
+    }
+    if out.len() == 0u64 { return [act_call_fail(caller, "reusable workflow $path has no jobs")] }
+    out
+}
+
+// Replaces every caller job by the called workflow's jobs; a `needs: caller` waits for all of them.
+pub fn act_expand_calls(root: str, jobs: [ActJob], depth: u64, stack: [str]) -> Vec<ActJob> needs { std.sys.Fs } {
+    let any = false
+    for j in jobs {
+        if !j.call.is_empty() { any = true }
+    }
+    if !any { return jobs.to_vec() }
+    let out: Vec<ActJob> = []
+    for j in jobs {
+        if j.call.is_empty() || !j.call_error.is_empty() { out.push(j.clone()); continue }
+        for x in act_called_jobs(root, j, depth, stack) { out.push(x.clone()) }
+    }
+    act_rewire_needs(mut out)
+    out
+}
+
+// After expansion a `needs: caller` names a job that is gone: point it at every `caller/...` job of
+// the same workflow instead, keeping order and dropping repeats.
+priv fn act_rewire_needs(mut out: Vec<ActJob>) {
+    let keys: Set<str> = Set.new()
+    let ids: Vec<(str, str)> = [(j.key.clone(), j.workflow.clone()) for j in out]
+    for j in out { keys.insert(j.key.clone()) }
+    for i in 0u64..out.len() {
+        let nn: Vec<str> = []
+        for n in out[i].needs {
+            if keys.contains(n) {
+                if !list_has(nn, n) { nn.push(n.clone()) }
+                continue
+            }
+            for o in ids {
+                if o.0.starts_with("$n/") && o.1 == out[i].workflow && !list_has(nn, o.0) { nn.push(o.0.clone()) }
+            }
+        }
+        out[i].needs = nn
+    }
+}

@@ -94,7 +94,7 @@ priv fn svc_start_one(mut r: ActRun, engine: str, slug: str, raw: ActService) ->
     let name = svc_name(r.host.run_id, slug, s.id)
     r.services_up.push(name.clone())
     let res = svc_sh(r, "service ${s.id}", svc_run_cmd(engine, name, s), 600000u64)
-    r.log.push("== service ${s.id} (${s.image}) ==\n${res.out}${res.err}")
+    r.log.push(act_mask(r.masks, "== service ${s.id} (${s.image}) ==\n${res.out}${res.err}"))
     if !res.ok { return "service '${s.id}' did not start: ${std.text.trim(px_tail(res.err, 3u64))}" }
     ctx_put(mut r, "job.services.${s.id}.id", std.text.trim(res.out))
     ctx_put(mut r, "job.services.${s.id}.network", "")

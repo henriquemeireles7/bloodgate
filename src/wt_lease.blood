@@ -1,0 +1,220 @@
+namespace clot
+
+// `clot wt lease PATH... [--owner O] [--ttl-h 24] [--note N] [--force]`: advisory path leases so
+// parallel agents can say "I am working in src/api" before they start. Leases live in the shared
+// git dir (one book for every worktree), expire after a TTL and vanish with their worktree. Taking
+// a path another owner holds is refused unless --force; `wt conflicts` and the pre-commit hook
+// warn when a change touches a path someone else leased. Nothing is ever blocked by a lease.
+
+@derive(std.Json, Eq, Show)
+pub struct WtLease {
+    pub path: str
+    pub owner: str = ""
+    pub worktree: str = ""
+    pub at_s: u64 = 0
+    pub until_s: u64 = 0
+    pub note: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WtLeaseBook {
+    pub version: u64 = 1
+    pub leases: Vec<WtLease> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WtLeaseReport {
+    pub ok: bool = true
+    pub action: str = ""
+    pub taken: Vec<WtLease> = []
+    pub released: u64 = 0
+    pub held: Vec<WtLease> = []
+    pub leases: Vec<WtLease> = []
+    pub detail: str = ""
+}
+
+priv fn lease_trim(p: str) -> str {
+    let s = std.text.trim(p)
+    let t = if s.starts_with("./") { glob.drop_bytes(s, 2u64) } else { s.clone() }
+    let b: [u8] = t
+    if b.len() > 1u64 && b[b.len() - 1u64] == 47u8 { std.text.from_utf8_lossy(b[0u64..(b.len() - 1u64)]) } else { t }
+}
+
+// A lease on a directory covers everything under it; a pattern with * ? or { is a glob.
+pub fn lease_covers(pat: str, file: str) -> bool {
+    let p = lease_trim(pat)
+    if p == "." || p == "**" { return true }
+    if p.contains("*") || p.contains("?") || p.contains("{") { return glob.matches(p, file) }
+    file == p || file.starts_with("$p/")
+}
+
+pub fn lease_overlap(a: str, b: str) -> bool { lease_covers(a, lease_trim(b)) || lease_covers(b, lease_trim(a)) }
+
+pub fn lease_is_mine(l: WtLease, owner: str, wt: str) -> bool {
+    (!wt.is_empty() && l.worktree == wt) || (!owner.is_empty() && l.owner == owner)
+}
+
+// Drops expired leases and those whose worktree is gone (live is the set of worktree paths).
+pub fn lease_live(book: WtLeaseBook, now: u64, live: Set<str>) -> Vec<WtLease> {
+    let out: Vec<WtLease> = []
+    for l in book.leases {
+        if l.until_s > now && (l.worktree.is_empty() || live.contains(l.worktree)) { out.push(l.clone()) }
+    }
+    out
+}
+
+// Leases held by someone else that overlap path.
+pub fn lease_holders(leases: [WtLease], path: str, owner: str, wt: str) -> Vec<WtLease> {
+    let out: Vec<WtLease> = []
+    for l in leases {
+        if !lease_is_mine(l, owner, wt) && lease_overlap(l.path, path) { out.push(l.clone()) }
+    }
+    out
+}
+
+pub fn lease_take(leases: [WtLease], paths: [str], who: WtLease, ttl_s: u64, force: bool, mut rep: WtLeaseReport) -> Vec<WtLease> {
+    let book = leases.to_vec()
+    for raw in paths {
+        let p = lease_trim(raw)
+        if p.is_empty() { continue }
+        let held = lease_holders(book, p, who.owner, who.worktree)
+        for h in held { rep.held.push(h.clone()) }
+        if held.len() > 0u64 && !force {
+            rep.ok = false
+            continue
+        }
+        let l = WtLease { path: p.clone(), owner: who.owner.clone(), worktree: who.worktree.clone(), at_s: who.at_s, until_s: who.at_s + ttl_s, note: who.note.clone() }
+        let kept: Vec<WtLease> = []
+        for o in book {
+            if !(o.path == p && lease_is_mine(o, who.owner, who.worktree)) { kept.push(o.clone()) }
+        }
+        kept.push(l.clone())
+        book = kept
+        rep.taken.push(l)
+    }
+    book
+}
+
+// Releases this owner's leases on paths (all of them when paths is empty); returns the rest.
+pub fn lease_release(leases: [WtLease], paths: [str], owner: str, wt: str, mut rep: WtLeaseReport) -> Vec<WtLease> {
+    let want: Set<str> = Set.new()
+    for p in paths { want.insert(lease_trim(p)) }
+    let kept: Vec<WtLease> = []
+    for l in leases {
+        if lease_is_mine(l, owner, wt) && (want.len() == 0u64 || want.contains(l.path)) {
+            rep.released = rep.released + 1u64
+        } else {
+            kept.push(l.clone())
+        }
+    }
+    kept
+}
+
+// One line per foreign lease that covers any of files.
+pub fn lease_warnings(leases: [WtLease], files: [str], owner: str, wt: str, now: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in leases {
+        if lease_is_mine(l, owner, wt) { continue }
+        let hit: Vec<str> = []
+        for f in files {
+            if lease_covers(l.path, f) { hit.push(f.clone()) }
+        }
+        if hit.len() == 0u64 { continue }
+        let who = if l.owner.is_empty() { l.worktree.clone() } else { "${l.owner} (${l.worktree})" }
+        let left = if l.until_s > now { fmt_age(l.until_s - now) } else { "0m" }
+        let note = if l.note.is_empty() { "" } else { ": ${l.note}" }
+        out.push("${list_some(hit)} under ${l.path}, leased by $who for $left more$note")
+    }
+    out
+}
+
+priv fn lease_file(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } { std.path.join(resolve_state_dir(root), "leases.json") }
+
+pub fn lease_load(path: str) -> WtLeaseBook needs { std.sys.Fs } {
+    let text = read_text_or_empty(path)
+    if text.is_empty() { return WtLeaseBook {} }
+    try { std.json.decode<WtLeaseBook>(text)? } catch { std.json.Bad { .. } => WtLeaseBook {} }
+}
+
+priv fn lease_live_set(root: str) -> Set<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let s: Set<str> = Set.new()
+    for w in wt_list_all_light(root) {
+        if w.action != "prunable" { s.insert(w.path.clone()) }
+    }
+    s
+}
+
+// This worktree's identity: --owner, else CLOT_OWNER, else the owner `wt env` recorded.
+pub fn lease_me(root: str, owner: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let wt = std.text.trim(px_git_out(root, ["rev-parse", "--show-toplevel"]))
+    if !owner.is_empty() { return (owner.clone(), wt) }
+    if env_var("OWNER") is .Some(o) { return (o, wt) }
+    (wt_read_meta(wt).owner, wt)
+}
+
+priv fn lease_update_locked(root: str, path: str, paths: [str], who: WtLease, ttl_s: u64, mode: str, mut rep: WtLeaseReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let live = lease_live(lease_load(path), who.at_s, lease_live_set(root))
+    let next = if mode == "release" { lease_release(live, paths, who.owner, who.worktree, mut rep) } else if mode == "take" { lease_take(live, paths, who, ttl_s, rep.action == "force", mut rep) } else { live }
+    rep.leases = next.clone()
+    if mode == "list" { return }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.write_text(path, std.json.encode(WtLeaseBook { leases: next }))?
+    } catch {
+        std.sys.IoError { .. } => {
+            rep.ok = false
+            rep.detail = "could not write $path"
+        }
+    }
+}
+
+// mode is take, release or list.
+pub fn wt_lease(root: str, paths: [str], owner: str, ttl_s: u64, note: str, mode: str, force: bool) -> WtLeaseReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let (me, wt) = lease_me(root, owner)
+    let who = WtLease { path: "", owner: me, worktree: wt, at_s: now_epoch_s(), note: note.clone() }
+    let rep = WtLeaseReport { action: if force { "force" } else { mode.clone() } }
+    let path = lease_file(root)
+    let done = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.with_lock("$path.lock", .Exclusive, { => lease_update_locked(root, path, paths, who, ttl_s, mode, mut rep) })?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !done {
+        rep.ok = false
+        rep.detail = "could not lock $path"
+    }
+    rep.action = mode.clone()
+    rep
+}
+
+// Warnings for files leased by someone else; free when no lease was ever taken.
+pub fn lease_warnings_for(root: str, files: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if files.len() == 0u64 { return [] }
+    let path = lease_file(root)
+    if !(std.sys.Fs.exists(path) ?? false) { return [] }
+    let book = lease_load(path)
+    if book.leases.len() == 0u64 { return [] }
+    let now = now_epoch_s()
+    let (me, wt) = lease_me(root, "")
+    lease_warnings(lease_live(book, now, lease_live_set(root)), files, me, wt, now)
+}
+
+pub fn format_wt_lease_text(rep: WtLeaseReport, now: u64) -> str {
+    let out = std.text.Builder.new()
+    for l in rep.taken { out.push_line("leased ${l.path} for ${fmt_age(l.until_s - l.at_s)}") }
+    for h in rep.held {
+        let who = if h.owner.is_empty() { h.worktree.clone() } else { "${h.owner} (${h.worktree})" }
+        out.push_line("held: ${h.path} by $who until ${fmt_age(if h.until_s > now { h.until_s - now } else { 0u64 })} from now; pass --force to share it")
+    }
+    if rep.action == "release" { out.push_line("released ${rep.released} lease(s)") }
+    if rep.action == "list" {
+        for l in rep.leases {
+            let who = if l.owner.is_empty() { "-" } else { l.owner.clone() }
+            let note = if l.note.is_empty() { "" } else { "  ${l.note}" }
+            out.push_line("${l.path}  owner=$who  ${l.worktree}  ${fmt_age(if l.until_s > now { l.until_s - now } else { 0u64 })} left$note")
+        }
+        out.push_line("wt lease: ${rep.leases.len()} active lease(s)")
+    }
+    if !rep.detail.is_empty() { out.push_line(rep.detail) }
+    out.finish()
+}

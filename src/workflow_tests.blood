@@ -97,8 +97,8 @@ test "submit queues a branch and the watcher's drain lands it and records CI" {
         assert !alice.is_empty()
         assert sh_ok(alice, "git checkout -q -b good && printf 'g\\n' > g.txt && git add -A && git commit -qm 'feat: good' -m 'Task: j_abcdef' && git checkout -q -b red main && printf 'b\\n' > bad.txt && git add -A && git commit -qm 'feat: red' -m 'Task: j_abcdef' && git checkout -q main")
         let state = resolve_state_dir(alice)
-        assert enqueue_submit(state, "good", git_rev(alice, "refs/heads/good"))
-        assert enqueue_submit(state, "red", git_rev(alice, "refs/heads/red"))
+        assert enqueue_submit(state, "good", git_rev(alice, "refs/heads/good"), "normal")
+        assert enqueue_submit(state, "red", git_rev(alice, "refs/heads/red"), "normal")
         assert submit_pending(state)
         assert drain_submits(alice, state, TrainOptions {}) == 1u64
         assert !submit_pending(state)

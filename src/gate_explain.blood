@@ -1,0 +1,241 @@
+namespace clot
+
+// `clot gate --explain`, `clot gate --stats`, and secret scrubbing for stored step logs.
+// Each step that passes with a receipt leaves a manifest (`<state>/manifests/<step>`): its command and the
+// SHA-256 of every input it saw. When the step runs again, the manifest says why: which files changed, or
+// that only the command, the outputs, or the receipt's age did. Each gate run also appends its per-step
+// statuses and times to gate.jsonl, which `--stats` turns into p50/p95 and a cache hit rate per step.
+
+priv fn manifest_path(state_dir: str, step_id: str) -> str {
+    std.path.join(std.path.join(state_dir, "manifests"), step_id)
+}
+
+// The inputs a step's receipt key covers, from the shared index when it can, else from git.
+pub fn gate_step_entries(root: str, step: StepConfig, idx: InputIndex) -> Vec<HashedEntry> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    if idx.ok && plain_inputs(step.inputs) {
+        let out: Vec<HashedEntry> = []
+        for e in idx.entries {
+            if input_matches(e.file, step.inputs) { out.push(e.clone()) }
+        }
+        return out
+    }
+    let args: Vec<str> = ["ls-files", "-z", "--"]
+    for p in step.inputs { args.push(p.clone()) }
+    let (ok, listing) = run_git_ok(root, move args)
+    if !ok { return [] }
+    let files: Vec<str> = []
+    for f in move std.text.split(listing, "\0") {
+        if !f.is_empty() { files.push(f.clone()) }
+    }
+    hash_files_parallel(root, files, 8u64)
+}
+
+pub fn encode_manifest(cmd: str, entries: [HashedEntry]) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("cmd ${std.json.encode(cmd)}\n")
+    for e in entries {
+        if e.file.contains("\n") { continue }
+        b.push_str("${e.sha256} ${e.file}\n")
+    }
+    b.finish()
+}
+
+pub fn save_manifest(state_dir: str, step: StepConfig, entries: [HashedEntry]) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(std.path.join(state_dir, "manifests"))?
+        std.sys.Fs.write_atomic(manifest_path(state_dir, step.id), std.bytes.of_str(encode_manifest(step.cmd, entries)))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn list_some(names: [str]) -> str {
+    let shown: Vec<str> = []
+    for n in names {
+        if shown.len() == 5u64 { break }
+        shown.push(n.clone())
+    }
+    let more = if names.len() > 5u64 { " (+${names.len() - 5u64} more)" } else { "" }
+    "${std.text.join(shown, ", ")}$more"
+}
+
+// Why a step whose receipt missed must run, from the manifest of its last pass. Pure: `manifest` is the text.
+pub fn explain_from_manifest(manifest: str, cmd: str, entries: [HashedEntry]) -> str {
+    if manifest.trim().is_empty() { return "no earlier pass on record for this step" }
+    let old: Map<str, str> = Map.new()
+    let old_files: Vec<str> = []
+    let old_cmd = ""
+    for ln in manifest.lines() {
+        let lb4: [u8] = ln
+        if ln.starts_with("cmd ") { old_cmd = std.text.from_utf8_lossy(lb4[4..lb4.len()]); continue }
+        let lb: [u8] = ln
+        let sp = std.bytes.find_byte(lb, 0u64, lb.len(), 32u8)
+        if sp >= lb.len() { continue }
+        let file = std.text.from_utf8_lossy(lb[(sp + 1u64)..lb.len()])
+        old.insert(file.clone(), std.text.from_utf8_lossy(lb[0..sp]))
+        old_files.push(move file)
+    }
+    let changed: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for e in entries {
+        let _ = seen.insert(e.file.clone())
+        match old.lookup(e.file) {
+            .Some(h) => if h != e.sha256 { changed.push(e.file.clone()) }
+            .None => changed.push("${e.file} (new)")
+        }
+    }
+    for k in old_files {
+        if !seen.contains(k) { changed.push("$k (deleted)") }
+    }
+    if changed.len() > 0u64 { return "${changed.len()} input file(s) changed since the last pass: ${list_some(changed)}" }
+    if old_cmd != std.json.encode(cmd) { return "the command changed since the last pass" }
+    "same inputs as the last pass, but its receipt expired, was dropped, or the outputs or test floor changed"
+}
+
+// `miss` is why the receipt did not apply: "audit", "outputs", "nokey" or "noreceipt".
+pub fn gate_why(root: str, state_dir: str, step: StepConfig, idx: InputIndex, miss: str, off_why: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    if miss == "audit" { return "audit sample: a valid signed receipt exists, re-run on purpose to prove it still holds" }
+    if miss == "outputs" { return "its declared outputs no longer hash to what the signed receipt holds" }
+    if miss == "nokey" { return if off_why.is_empty() { "its inputs could not be hashed" } else { off_why.clone() } }
+    explain_from_manifest(read_text_or_empty(manifest_path(state_dir, step.id)), step.cmd, gate_step_entries(root, step, idx))
+}
+
+// ---- secret scrubbing -------------------------------------------------------------------------------
+
+// Step output with every secret the rule pack finds replaced by `***`, so `<state>/logs` and the step cache
+// never keep a token a test printed.
+pub fn scrub_secrets(pack: SecretPack, text: str) -> str {
+    if text.is_empty() { return text.clone() }
+    let found = sec_secrets_in(pack, text)
+    if found.len() == 0u64 { return text.clone() }
+    let out = text.clone()
+    for s in found {
+        if s.len() >= 6u64 { out = std.text.replace(out, s, "***") }
+    }
+    out
+}
+
+// ---- gate --stats -----------------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct GateLineStep {
+    pub id: str = ""
+    pub status: str = ""
+    pub ms: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GateLine {
+    pub at_s: u64 = 0
+    pub head: str = ""
+    pub ok: bool = false
+    pub ms: f64 = 0.0
+    pub ran: u64 = 0
+    pub cached: u64 = 0
+    pub failed: u64 = 0
+    pub steps: Vec<GateLineStep> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GateStepStats {
+    pub id: str
+    pub runs: u64 = 0
+    pub ran: u64 = 0
+    pub cached: u64 = 0
+    pub failed: u64 = 0
+    pub hit_pct: u64 = 0
+    pub p50_ms: u64 = 0
+    pub p95_ms: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GateStats {
+    pub runs: u64 = 0
+    pub window: u64 = 0
+    pub ok_runs: u64 = 0
+    pub p50_ms: u64 = 0
+    pub p95_ms: u64 = 0
+    pub steps: Vec<GateStepStats> = []
+}
+
+pub fn gate_line_json(rep: GateReport, at_s: u64) -> str {
+    let parts: Vec<str> = []
+    for r in rep.steps { parts.push("{\"id\":${std.json.encode(r.id)},\"status\":\"${r.status}\",\"ms\":${r.elapsed_ms.round()}}") }
+    "{\"at_s\":$at_s,\"head\":\"${rep.head}\",\"ok\":${rep.ok},\"ms\":${rep.elapsed_ms},\"ran\":${rep.ran},\"cached\":${rep.cached},\"failed\":${rep.failed},\"steps\":[${std.text.join(parts, ",")}]}"
+}
+
+priv fn pct_ms(xs: [f64], p: f64) -> u64 {
+    if xs.len() == 0u64 { return 0u64 }
+    let v: Vec<f64> = xs.to_vec()
+    std.perf.stats.sort_f64(mut v)
+    std.perf.stats.quantile_sorted(v, p).round().to_u64()
+}
+
+priv fn step_slot(mut acc: Vec<GateStepStats>, mut times: Vec<Vec<f64>>, id: str) -> u64 {
+    for i in 0u64..acc.len() {
+        if acc[i].id == id { return i }
+    }
+    acc.push(GateStepStats { id: id.clone() })
+    times.push([])
+    acc.len() - 1u64
+}
+
+priv fn add_step(mut st: GateStepStats, mut times: Vec<f64>, s: GateLineStep) {
+    if s.status == "skipped" || s.status == "blocked" || s.status == "would-run" { return }
+    st.runs = st.runs + 1u64
+    if s.status == "cached" { st.cached = st.cached + 1u64; return }
+    st.ran = st.ran + 1u64
+    if s.status == "fail" { st.failed = st.failed + 1u64 }
+    times.push(s.ms)
+}
+
+// Stats over the last `window` gate runs in gate.jsonl text. Lines from before per-step records count toward
+// the totals only. Step times are for runs that executed; a cached step costs no time.
+pub fn gate_stats_of(text: str, window: u64) -> GateStats {
+    let lines: Vec<GateLine> = []
+    for ln in text.lines() {
+        if ln.trim().is_empty() { continue }
+        let rec: Option<GateLine> = try { Option.Some(std.json.decode<GateLine>(ln)?) } catch { std.json.Bad { .. } => Option.None }
+        if rec is .Some(r) { lines.push(move r) }
+    }
+    let from = if lines.len() > window { lines.len() - window } else { 0u64 }
+    let out = GateStats { window }
+    let totals: Vec<f64> = []
+    let acc: Vec<GateStepStats> = []
+    let times: Vec<Vec<f64>> = []
+    for i in from..lines.len() {
+        out.runs = out.runs + 1u64
+        if lines[i].ok { out.ok_runs = out.ok_runs + 1u64 }
+        totals.push(lines[i].ms)
+        for s in lines[i].steps {
+            let k = step_slot(mut acc, mut times, s.id)
+            add_step(mut acc[k], mut times[k], s)
+        }
+    }
+    out.p50_ms = pct_ms(totals, 0.5)
+    out.p95_ms = pct_ms(totals, 0.95)
+    for k in 0u64..acc.len() {
+        acc[k].hit_pct = if acc[k].runs == 0u64 { 0u64 } else { acc[k].cached * 100u64 / acc[k].runs }
+        acc[k].p50_ms = pct_ms(times[k], 0.5)
+        acc[k].p95_ms = pct_ms(times[k], 0.95)
+    }
+    out.steps = acc
+    out
+}
+
+pub fn format_gate_stats(st: GateStats) -> str {
+    if st.runs == 0u64 { return "clot gate --stats: no gate runs recorded yet\n" }
+    let b = std.text.Builder.new()
+    b.push_str("clot gate --stats: last ${st.runs} run(s), ${st.ok_runs} passed, p50 ${st.p50_ms} ms, p95 ${st.p95_ms} ms\n")
+    for s in st.steps {
+        b.push_str("  ${s.id}  runs=${s.runs} cached=${s.hit_pct}% failed=${s.failed}  p50 ${s.p50_ms} ms  p95 ${s.p95_ms} ms\n")
+    }
+    b.finish()
+}
+
+pub fn cmd_gate_stats(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let st = gate_stats_of(read_text_or_empty(std.path.join(resolve_state_dir(p.root), "gate.jsonl")), 100u64)
+    write_stdout(if p.format == .Json { "${std.json.encode(st)}\n" } else { format_gate_stats(st) })
+    0u8
+}

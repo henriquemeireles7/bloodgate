@@ -1,0 +1,126 @@
+namespace clot
+
+// `clot lint --new-only` and `clot lint --baseline FILE [--update-baseline]`: adopt a linter on an old
+// codebase without fixing it first. `--new-only` keeps the findings on lines changed since the base (and
+// every finding in an untracked file). A baseline freezes today's findings in a reviewable JSON file keyed
+// on tool, rule, file and message (not the line, so moving code does not resurface them); a run then fails
+// only on findings beyond what the baseline holds.
+
+pub struct LineSpan {
+    pub file: str
+    pub from: u64
+    pub to: u64
+}
+
+// New-side line spans from `git diff -U0` text; a pure deletion adds none.
+pub fn diff_added_spans(diff: str) -> Vec<LineSpan> {
+    let out: Vec<LineSpan> = []
+    let file = ""
+    for l in diff.lines() {
+        if l.starts_with("+++ ") {
+            let lb: [u8] = l
+            file = if l.starts_with("+++ b/") { std.text.from_utf8_lossy(lb[6..lb.len()]) } else { "" }
+            continue
+        }
+        if !l.starts_with("@@ ") || file.is_empty() { continue }
+        let (start, count) = hunk_new_side(l)
+        if count > 0u64 { out.push(LineSpan { file: file.clone(), from: start, to: start + count - 1u64 }) }
+    }
+    out
+}
+
+// "@@ -a,b +c,d @@" -> (c, d); d defaults to 1.
+priv fn hunk_new_side(h: str) -> (u64, u64) {
+    let b: [u8] = h
+    let p = std.bytes.find_byte(b, 0u64, b.len(), 43u8)
+    if p >= b.len() { return (0u64, 0u64) }
+    let e = std.bytes.find_byte(b, p, b.len(), 32u8)
+    let spec = std.text.from_utf8_lossy(b[(p + 1u64)..e])
+    let parts = std.text.split(spec, ",")
+    let start = num_or(parts[0], 0u64)
+    let count = if parts.len() > 1u64 { num_or(parts[1], 0u64) } else { 1u64 }
+    (start, count)
+}
+
+priv fn num_or(raw: str, d: u64) -> u64 {
+    try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => d }
+}
+
+priv fn on_changed_line(f: UFinding, spans: [LineSpan]) -> bool {
+    for s in spans {
+        if s.file != f.file { continue }
+        if f.line == 0u64 || (f.line >= s.from && f.line <= s.to) { return true }
+    }
+    false
+}
+
+pub fn keep_new_only(findings: [UFinding], spans: [LineSpan], untracked: [str]) -> Vec<UFinding> {
+    let fresh: Set<str> = Set.new()
+    for u in untracked { let _ = fresh.insert(u.clone()) }
+    [f.clone() for f in findings if fresh.contains(f.file) || on_changed_line(f, spans)]
+}
+
+pub fn lint_changed_spans(root: str, base: str) -> (Vec<LineSpan>, Vec<str>) needs { std.sys.Process, std.sys.Env } {
+    let diff = px_git_out(root, ["-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", base.clone()])
+    let untracked = px_nonempty_lines(px_git_out(root, ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard"]))
+    (diff_added_spans(diff), untracked)
+}
+
+// ---- baseline ---------------------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct LintBaselineEntry {
+    pub fp: str = ""
+    pub tool: str = ""
+    pub rule: str = ""
+    pub file: str = ""
+    pub message: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LintBaseline {
+    pub version: u64 = 1
+    pub findings: Vec<LintBaselineEntry> = []
+}
+
+pub fn lint_fingerprint(f: UFinding) -> str {
+    let h = sha256_hex("lint-fp-v1\n${f.tool}\n${f.rule}\n${f.file}\n${f.message}")
+    let b: [u8] = h
+    std.text.from_utf8_lossy(b[0..16])
+}
+
+pub fn lint_baseline_of(findings: [UFinding]) -> LintBaseline {
+    LintBaseline { findings: [LintBaselineEntry { fp: lint_fingerprint(f), tool: f.tool.clone(), rule: f.rule.clone(), file: f.file.clone(), message: f.message.clone() } for f in findings] }
+}
+
+pub fn parse_lint_baseline(text: str) -> Option<LintBaseline> {
+    if text.trim().is_empty() { return .Some(LintBaseline {}) }
+    try { Option.Some(std.json.decode<LintBaseline>(text)?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+// Findings beyond the baseline. Each baseline entry absorbs one finding with the same fingerprint, so a
+// second copy of a frozen finding still counts as new. Returns (new findings, how many were frozen).
+pub fn lint_beyond_baseline(findings: [UFinding], bl: LintBaseline) -> (Vec<UFinding>, u64) {
+    let left: Map<str, u64> = Map.new()
+    for e in bl.findings { left.insert(e.fp.clone(), (left.lookup(e.fp) ?? 0u64) + 1u64) }
+    let out: Vec<UFinding> = []
+    let frozen = 0u64
+    for f in findings {
+        let fp = lint_fingerprint(f)
+        let n = left.lookup(fp) ?? 0u64
+        if n > 0u64 {
+            left.insert(fp, n - 1u64)
+            frozen = frozen + 1u64
+        } else {
+            out.push(f.clone())
+        }
+    }
+    (out, frozen)
+}
+
+pub fn lint_recount(mut rep: LintReport) {
+    rep.ok = true
+    for f in rep.findings {
+        if f.severity == "error" { rep.ok = false }
+    }
+}

@@ -107,7 +107,8 @@ priv fn act_local_action(mut r: ActRun, st: ActStep, name: str, mut out: Vec<Act
         let main = std.path.join(std.path.join(r.work, st.uses), doc.get("runs").get("main").str_val())
         let env = act_step_env(mut r, st.env, inputs)
         let res = px_run_in(PxJob { id: name.clone(), cwd: r.work.clone(), script: "node ${sh_quote(main)}", env: .Some(env), timeout_ms: 3600000u64 }, .None)
-        r.log.push("== $name ==\n${res.out}${res.err}")
+        act_add_masks(mut r.masks, res.out)
+        r.log.push(act_mask(r.masks, "== $name ==\n${res.out}${res.err}"))
         return ActStepResult { name: name.clone(), status: if res.ok { "ok" } else { "fail" }, detail: if res.ok { "local node action" } else { "exit ${res.code}" }, ms: res.ms, code: res.code }
     }
     ActStepResult { name: name.clone(), status: "skipped", detail: "action runs on $using (needs Docker)" }

@@ -26,6 +26,11 @@ pub struct TaskCfg {
     pub outputs: Vec<str> = []
     pub env: Vec<str> = []
     pub cache: bool = true
+    // "strict": the task sees only its `env` (hashed into the cache key), `pass_env` (passed through, not
+    // hashed: tokens, proxies) and a minimal base (PATH, HOME, TMPDIR, LANG, TERM, USER, SHELL), so an
+    // undeclared variable cannot change an output the cache then replays.
+    pub env_mode: str = ""
+    pub pass_env: Vec<str> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -40,6 +45,9 @@ pub struct TaskNode {
     pub outputs: Vec<str> = []
     pub env: Vec<str> = []
     pub cache: bool = true
+    // Resolved from the config's `env_mode` ("strict" or "", anything else is a plan error).
+    pub strict_env: bool = false
+    pub pass_env: Vec<str> = []
     pub key: str = ""
     pub status: str = ""
     pub reason: str = ""
@@ -122,10 +130,14 @@ pub fn task_add(mut plan: TaskPlan, w: TaskWorld, pi: u64, task: str, path: [str
             if !deps.contains(k) { deps.push(k) }
         }
     }
+    if !c.env_mode.is_empty() && c.env_mode != "strict" {
+        plan.errors.push("task ${c.name}: env_mode must be \"strict\" or left out, not \"${c.env_mode}\"")
+    }
     let dir = w.pkgs[pi].dir
     plan.nodes.push(TaskNode {
         id, pkg: w.pkgs[pi].name.clone(), dir: dir.clone(), task: task.clone(), cmd, deps,
-        inputs: c.inputs.clone(), outputs: [task_rel(dir, o) for o in c.outputs], env: c.env.clone(), cache: c.cache
+        inputs: c.inputs.clone(), outputs: [task_rel(dir, o) for o in c.outputs], env: c.env.clone(), cache: c.cache,
+        strict_env: c.env_mode == "strict", pass_env: c.pass_env.clone()
     })
     .Some(plan.nodes.len() - 1u64)
 }
@@ -154,6 +166,7 @@ pub fn task_key(n: TaskNode, files: [HashedEntry], dep_keys: [str], env_vals: [s
     b.push_str("bloodgate-task-v1\n${n.id}\n${n.cmd}\n")
     for o in n.outputs { b.push_str("out:$o\n") }
     for e in env_vals { b.push_str("env:$e\n") }
+    if n.strict_env { b.push_str("env-mode:strict\n") }
     for d in dep_keys { b.push_str("dep:$d\n") }
     b.push_str("global:$global\n")
     for e in files { b.push_str("${e.file}:${e.sha256}\n") }

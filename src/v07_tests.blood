@@ -1,0 +1,425 @@
+namespace clot
+
+// The v0.7 features: merge queue lanes, cancel and ETA; act inputs, secrets and reusable workflows; lint
+// baselines and changed-line filters; hooks doctor; cache stats and prune; last-green bases; strict task env;
+// worktree checkpoints, leases and sync; gate explain and stats; scrubbed logs.
+
+test "submit: the high lane goes first, ETA counts the train ahead, and the median train time" {
+    let q = SubmitQueue { items: [
+        SubmitItem { branch: "a", head: "1", at_s: 1u64, status: "running", started_s: 100u64 },
+        SubmitItem { branch: "b", head: "2", at_s: 2u64 },
+        SubmitItem { branch: "c", head: "3", at_s: 3u64, priority: "high" },
+        SubmitItem { branch: "d", head: "4", at_s: 4u64, status: "landed", done_at_s: 9u64 }
+    ] }
+    assert submit_lane(q.items) == "high"
+    assert submit_lane([SubmitItem { branch: "b", head: "2", at_s: 2u64 }]) == ""
+    let e = submit_with_eta(q, 60u64, 130u64)
+    assert e.items[0].eta_s == 30u64
+    assert e.items[2].eta_s == 90u64
+    assert e.items[1].eta_s == 150u64
+    assert e.items[3].eta_s == 0u64
+    assert submit_with_eta(q, 0u64, 130u64).items[1].eta_s == 0u64
+    assert format_submit_item(e.items[2]).contains("[high]") && format_submit_item(e.items[1]).contains("eta ~3m")
+    let rs: Vec<CiResult> = [
+        CiResult { sha: "x", status: "pass", seconds: 40.0, at_s: 1u64, ran: 1u64, cached: 0u64, source: "land" },
+        CiResult { sha: "y", status: "pass", seconds: 10.0, at_s: 2u64, ran: 1u64, cached: 0u64, source: "train" },
+        CiResult { sha: "z", status: "pass", seconds: 30.0, at_s: 3u64, ran: 1u64, cached: 0u64, source: "train" },
+        CiResult { sha: "w", status: "pass", seconds: 20.0, at_s: 4u64, ran: 1u64, cached: 0u64, source: "train" }
+    ]
+    assert submit_train_secs(rs) == 20u64
+    assert submit_train_secs([rs[0].clone()]) == 40u64
+    assert submit_train_secs([]) == 0u64
+}
+
+test "submit: a high-priority branch lands on its own train first; a queued branch can be cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-lane-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let alice = wf_fixture(std.test.TempDir.path(tmp), WF_RULES)
+        assert !alice.is_empty()
+        assert sh_ok(alice, "git checkout -q -b slow && printf 's\\n' > s.txt && git add -A && git commit -qm 'feat: slow' -m 'Task: j_abcdef' && git checkout -q -b hot main && printf 'h\\n' > h.txt && git add -A && git commit -qm 'fix: hot' -m 'Task: j_abcdef' && git checkout -q -b gone main && printf 'x\\n' > x.txt && git add -A && git commit -qm 'feat: gone' -m 'Task: j_abcdef' && git checkout -q main")
+        let state = resolve_state_dir(alice)
+        assert enqueue_submit(state, "slow", git_rev(alice, "refs/heads/slow"), "normal")
+        assert enqueue_submit(state, "gone", git_rev(alice, "refs/heads/gone"), "normal")
+        assert enqueue_submit(state, "hot", git_rev(alice, "refs/heads/hot"), "high")
+        assert cancel_submit(state, "gone") == "cancelled"
+        assert cancel_submit(state, "gone") == "none"
+        assert drain_submits(alice, state, TrainOptions {}) == 1u64
+        let q = load_submits(state)
+        assert q.items[2].status == "landed" && q.items[0].status == "queued" && q.items[1].status == "cancelled"
+        assert submit_pending(state)
+        assert drain_submits(alice, state, TrainOptions {}) == 1u64
+        assert load_submits(state).items[0].status == "landed"
+        assert !submit_pending(state)
+    }
+}
+
+test "gate explain: a manifest diff names changed, new and deleted inputs, then the command" {
+    let m = encode_manifest("bun test", [HashedEntry { file: "a/x.ts", sha256: "11" }, HashedEntry { file: "a/old.ts", sha256: "22" }])
+    let now: Vec<HashedEntry> = [HashedEntry { file: "a/x.ts", sha256: "99" }, HashedEntry { file: "a/new.ts", sha256: "33" }]
+    let why = explain_from_manifest(m, "bun test", now)
+    assert why.starts_with("3 input file(s) changed") && why.contains("a/x.ts") && why.contains("a/new.ts (new)") && why.contains("a/old.ts (deleted)")
+    let same: Vec<HashedEntry> = [HashedEntry { file: "a/x.ts", sha256: "11" }, HashedEntry { file: "a/old.ts", sha256: "22" }]
+    assert explain_from_manifest(m, "bun test --bail", same) == "the command changed since the last pass"
+    assert explain_from_manifest(m, "bun test", same).starts_with("same inputs as the last pass")
+    assert explain_from_manifest("", "bun test", same) == "no earlier pass on record for this step"
+}
+
+test "gate stats: p50/p95 and the cache hit rate per step, old lines count toward totals only" {
+    let l1 = "{\"at_s\":1,\"head\":\"a\",\"ok\":true,\"ms\":900.0,\"ran\":1,\"cached\":0,\"failed\":0}\n"
+    let l2 = "{\"at_s\":2,\"head\":\"b\",\"ok\":true,\"ms\":100.0,\"ran\":1,\"cached\":1,\"failed\":0,\"steps\":[{\"id\":\"test\",\"status\":\"pass\",\"ms\":80},{\"id\":\"lint\",\"status\":\"cached\",\"ms\":0}]}\n"
+    let l3 = "{\"at_s\":3,\"head\":\"c\",\"ok\":false,\"ms\":300.0,\"ran\":2,\"cached\":0,\"failed\":1,\"steps\":[{\"id\":\"test\",\"status\":\"fail\",\"ms\":200},{\"id\":\"lint\",\"status\":\"pass\",\"ms\":40}]}\n"
+    let text = "$l1$l2$l3${"not json"}\n"
+    let st = gate_stats_of(text, 100u64)
+    assert st.runs == 3u64 && st.ok_runs == 2u64 && st.p50_ms == 300u64
+    assert st.steps.len() == 2u64 && st.steps[0].id == "test" && st.steps[0].runs == 2u64 && st.steps[0].failed == 1u64 && st.steps[0].hit_pct == 0u64
+    assert st.steps[1].id == "lint" && st.steps[1].hit_pct == 50u64 && st.steps[1].p50_ms == 40u64
+    assert gate_stats_of(text, 1u64).runs == 1u64
+    assert format_gate_stats(st).contains("lint  runs=2 cached=50%")
+    assert format_gate_stats(gate_stats_of("", 100u64)).contains("no gate runs recorded")
+}
+
+test "gate scrubs secrets from stored step logs" {
+    let tok = "${"ghp"}_Qw7rTz9KpLm2Xv4Bn8Hj3Fd6Sa1Ge5Ycu0Ri"
+    let out = scrub_secrets(secrets_pack(), "ok 1\ntoken=$tok done\n")
+    assert !out.contains(tok) && out.contains("token=*** done")
+    assert scrub_secrets(secrets_pack(), "plain output\n") == "plain output\n"
+}
+
+test "gate --explain says why a step ran; passing leaves a manifest, logs keep no secret, stats see the runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-explain-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "a/x.txt", "one")
+        assert commit_file(repo, "b/y.txt", "one")
+        let steps: Vec<StepConfig> = [step("a", "printf 'token=%s_%s\\n' ghp Qw7rTz9KpLm2Xv4Bn8Hj3Fd6Sa1Ge5Ycu0Ri", ["a/"])]
+        let r1 = run_gate(repo, steps, GateOptions { explain: true })
+        assert status_of(r1, "a") == "pass" && r1.steps[0].why == "no earlier pass on record for this step"
+        let state = resolve_state_dir(repo)
+        let log = read_text_or_empty(std.path.join(std.path.join(state, "logs"), "a.log"))
+        assert log.contains("token=***") && !log.contains("Qw7rTz9KpLm2Xv4Bn8Hj3Fd6Sa1Ge5Ycu0Ri")
+        assert commit_file(repo, "a/x.txt", "two")
+        let r2 = run_gate(repo, steps, GateOptions { explain: true, dry_run: true })
+        assert status_of(r2, "a") == "would-run" && r2.steps[0].detail == "1 input file(s) changed since the last pass: a/x.txt"
+        let r3 = run_gate(repo, steps, GateOptions { explain: true })
+        assert r3.steps[0].why.contains("a/x.txt") && format_gate_text(r3).contains("  why: 1 input file(s) changed")
+        assert sh_ok(repo, "echo dirty > b/y.txt")
+        let r4 = run_gate(repo, steps, GateOptions { explain: true })
+        assert r4.steps[0].why.starts_with("the tree is dirty")
+        let st = gate_stats_of(read_text_or_empty(std.path.join(state, "gate.jsonl")), 100u64)
+        assert st.runs == 3u64 && st.steps.len() == 1u64 && st.steps[0].ran == 3u64
+    }
+}
+
+test "lint --new-only keeps findings on added lines and in untracked files" {
+    let diff = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -3,0 +4,2 @@ fn\n+x\n+y\n@@ -10 +12 @@\n-z\n+w\n@@ -20,3 +23,0 @@\n--- a/gone.ts\n+++ /dev/null\n@@ -1,2 +0,0 @@\n"
+    let spans = diff_added_spans(diff)
+    assert spans.len() == 2u64 && spans[0].file == "src/a.ts" && spans[0].from == 4u64 && spans[0].to == 5u64 && spans[1].from == 12u64 && spans[1].to == 12u64
+    let fs: Vec<UFinding> = [
+        UFinding { file: "src/a.ts", line: 5 }, UFinding { file: "src/a.ts", line: 7 }, UFinding { file: "src/a.ts", line: 12 },
+        UFinding { file: "src/a.ts", line: 0 }, UFinding { file: "new.ts", line: 99 }, UFinding { file: "old.ts", line: 1 }
+    ]
+    let kept = keep_new_only(fs, spans, ["new.ts"])
+    assert kept.len() == 4u64 && kept[0].line == 5u64 && kept[1].line == 12u64 && kept[2].line == 0u64 && kept[3].file == "new.ts"
+}
+
+test "lint --baseline freezes known findings by fingerprint, not by line, and counts copies" {
+    let a = UFinding { tool: "eslint", rule: "no-undef", file: "a.js", line: 3, message: "x is not defined" }
+    let moved = UFinding { tool: "eslint", rule: "no-undef", file: "a.js", line: 40, message: "x is not defined" }
+    let other = UFinding { tool: "eslint", rule: "no-undef", file: "a.js", line: 4, message: "y is not defined" }
+    let bl = lint_baseline_of([a.clone()])
+    let back = parse_lint_baseline(std.json.encode(bl))
+    assert back is .Some(b) && b.findings.len() == 1u64 && b.findings[0].fp == lint_fingerprint(moved)
+    let (fresh, frozen) = lint_beyond_baseline([moved.clone(), other.clone(), a.clone()], bl)
+    assert frozen == 1u64 && fresh.len() == 2u64 && fresh[0].message == "y is not defined" && fresh[1].line == 3u64
+    assert parse_lint_baseline("{nope") is .None
+    assert parse_lint_baseline("") is .Some(_)
+}
+
+test "hooks doctor: missing, foreign and non-executable hooks and core.hooksPath are named" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-doctor-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        let r0 = run_hooks_doctor(repo, ExtConfig {})
+        assert !r0.ok && r0.checks[1].name == "hook pre-commit" && r0.checks[1].detail == "not installed"
+        assert run_hooks_action(repo, .Install, false) is .Ok(_)
+        let r1 = run_hooks_doctor(repo, ExtConfig {})
+        for c in r1.checks {
+            if c.name.starts_with("hook ") { assert c.level == "ok" }
+        }
+        assert sh_ok(repo, "chmod -x .git/hooks/pre-push && git config core.hooksPath .husky/_")
+        let r2 = run_hooks_doctor(repo, ExtConfig {})
+        assert !r2.ok && r2.checks[0].level == "warn" && format_hooks_doctor(r2).contains("core.hooksPath: set to .husky/_")
+    }
+}
+
+test "hooks doctor: a job's tool is its first word after env assignments" {
+    assert job_tool("CI=1 FOO=bar eslint --fix {files}") == "eslint"
+    assert job_tool("  ") == ""
+    assert doctor_hook("pre-push", true, true, false, false).level == "fail"
+    assert doctor_hook("pre-push", true, false, true, false).level == "warn"
+    assert doctor_hook("pre-push", true, true, true, true).detail.contains("pre-bloodgate.bak")
+}
+
+test "cache prune: entries past the age limit go, then the least recently used until the rest fit" {
+    assert parse_size("2G") == .Some(2147483648u64) && parse_size("500m") == .Some(524288000u64) && parse_size("64K") == .Some(65536u64)
+    assert parse_size("123") == .Some(123u64) && parse_size("lots") is .None && parse_size("") is .None
+    let es: Vec<CacheEntry> = [
+        CacheEntry { area: "steps", path: "c", bytes: 100, used_s: 900 }, CacheEntry { area: "steps", path: "a", bytes: 100, used_s: 100 },
+        CacheEntry { area: "lint", path: "b", bytes: 100, used_s: 500 }, CacheEntry { area: "steps", path: "d", bytes: 100, used_s: 950 }
+    ]
+    let (drop, keep) = prune_plan(es, 250u64, 0u64, 1000u64)
+    assert drop.len() == 2u64 && drop[0].path == "a" && drop[1].path == "b" && keep.len() == 2u64
+    let (d2, _k2) = prune_plan(es, 0u64, 200u64, 1000u64)
+    assert d2.len() == 2u64 && d2[1].path == "b"
+    let st = cache_stats_of("/s", es)
+    assert st.entries == 4u64 && st.bytes == 400u64 && st.areas[0].entries == 3u64 && st.areas[0].oldest_s == 100u64 && st.areas[1].bytes == 100u64
+    assert fmt_bytes(1536u64) == "1 KiB" && fmt_bytes(3221225472u64) == "3.0 GiB"
+}
+
+test "cache stats and prune walk the step and lint caches on disk" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-cache-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = std.test.TempDir.path(tmp)
+        assert sh_ok(state, "mkdir -p cache/k1/out cache/k2 lint/eslint && printf 'abcd' > cache/k1/log && printf '123456' > cache/k1/out/bin && printf 'x' > cache/k2/log && printf '{}' > lint/eslint/k.json && touch -t 202001010000 cache/k2/log")
+        let es = cache_entries(state)
+        assert es.len() == 3u64
+        let st = cache_stats_of(state, es)
+        assert st.areas[0].entries == 2u64 && st.areas[0].bytes == 11u64 && st.areas[1].entries == 1u64
+        let dry = run_cache_prune(state, 0u64, 30u64 * 86400u64, now_epoch_s(), true)
+        assert dry.removed == 1u64 && dry.paths[0].ends_with("cache/k2") && std.sys.Fs.exists(std.path.join(state, "cache/k2"))?
+        let real = run_cache_prune(state, 0u64, 30u64 * 86400u64, now_epoch_s(), false)
+        assert real.removed == 1u64 && !std.sys.Fs.exists(std.path.join(state, "cache/k2"))? && real.kept == 2u64
+        sc_touch(state, "k1", now_epoch_s())
+        assert std.sys.Fs.exists(std.path.join(state, "cache/k1/used"))?
+    }
+}
+
+test "strict task env keeps the base, declared and passed variables only, and changes the cache key" {
+    let n = TaskNode { id: "web#build", env: ["NODE_ENV"], pass_env: ["NPM_TOKEN"], strict_env: true }
+    let env = task_strict_env(n, { v: str => if v == "PATH" { Option.Some("/bin") } else if v == "NODE_ENV" { Option.Some("production") } else if v == "NPM_TOKEN" { Option.Some("t") } else if v == "SECRET_X" { Option.Some("no") } else { Option.None } }, ["CLOT_TASK=build"])
+    assert env == ["PATH=/bin", "NODE_ENV=production", "NPM_TOKEN=t", "CLOT_TASK=build"]
+    let loose = TaskNode { id: "web#build", env: ["NODE_ENV"] }
+    assert task_key(n, [], [], [], "g") != task_key(loose, [], [], [], "g")
+    let w = TaskWorld { pkgs: [WsPackage { name: "web", dir: "apps/web", manifest: "" }], scripts: [["build=vite build"]], cfgs: [TaskCfg { name: "build", env_mode: "strict" }] }
+    assert task_plan(w, [0u64], ["build"]).nodes[0].strict_env
+    let typo = TaskWorld { pkgs: w.pkgs.clone(), scripts: w.scripts.clone(), cfgs: [TaskCfg { name: "build", env_mode: "stric" }] }
+    let p = task_plan(typo, [0u64], ["build"])
+    assert p.errors.len() == 1u64 && std.text.contains(p.errors[0], "env_mode must be") && !p.nodes[0].strict_env
+}
+
+test "--base last-green measures changes from the newest commit local CI passed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-green-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "clot.json", "{\"steps\":[{\"id\":\"t\",\"cmd\":\"true\"}]}")
+        let green = git_rev(repo, "HEAD")
+        assert run_ci_once(repo, green, true, 2u64, "") is .Ok(_)
+        assert commit_file(repo, "pkg/a.txt", "one")
+        assert commit_file(repo, "pkg/b.txt", "two")
+        let a = parse_ext_args(["affected", "--base", "last-green"], 1u64, ext_bool_flags())
+        assert ext_base(a, repo) == green
+        let (_b, files) = ext_changed_files(a, repo)
+        assert files.len() == 2u64 && files.contains("pkg/a.txt")
+        let c = parse_ext_args(["affected", "--changed", "HEAD~1"], 1u64, ext_bool_flags())
+        assert ext_changed_files(c, repo).1 == ["pkg/b.txt"]
+    }
+}
+
+test "wt lease: folders and globs cover files, foreign holders refuse, force shares, release frees" {
+    assert lease_covers("src/api", "src/api/x.ts") && lease_covers("./src/api/", "src/api/x.ts") && !lease_covers("src/api", "src/apix/y.ts")
+    assert lease_covers("src/**/*.sql", "src/db/m/1.sql") && !lease_covers("src/**/*.sql", "src/db/m/1.ts") && lease_covers(".", "a")
+    assert lease_overlap("src", "src/api") && lease_overlap("src/api/x.ts", "src/api") && !lease_overlap("src/a", "src/b")
+    let alice = WtLease { path: "", owner: "alice", worktree: "/w/a", at_s: 1000u64, note: "auth rewrite" }
+    let bob = WtLease { path: "", owner: "bob", worktree: "/w/b", at_s: 1100u64 }
+    let r1 = WtLeaseReport {}
+    let book = lease_take([], ["src/api/"], alice, 3600u64, false, mut r1)
+    assert r1.ok && book.len() == 1u64 && book[0].path == "src/api" && book[0].until_s == 4600u64
+    let r2 = WtLeaseReport {}
+    let b2 = lease_take(book, ["src/api/users.ts", "docs"], bob, 3600u64, false, mut r2)
+    assert !r2.ok && r2.held.len() == 1u64 && r2.held[0].owner == "alice" && b2.len() == 2u64 && r2.taken[0].path == "docs"
+    let r3 = WtLeaseReport {}
+    let b3 = lease_take(b2, ["src/api/users.ts"], bob, 3600u64, true, mut r3)
+    assert r3.ok && b3.len() == 3u64
+    let r4 = WtLeaseReport {}
+    let b4 = lease_take(b3, ["src/api"], alice, 7200u64, false, mut r4)
+    assert !r4.ok && b4.len() == 3u64
+    let ws = lease_warnings(b3, ["src/api/users.ts", "README.md"], "bob", "/w/b", 1200u64)
+    assert ws.len() == 1u64 && ws[0] == "src/api/users.ts under src/api, leased by alice (/w/a) for 56m more: auth rewrite"
+    assert lease_warnings(b3, ["src/api/users.ts"], "alice", "/w/a", 1200u64).len() == 1u64
+    let live: Set<str> = Set.new()
+    live.insert("/w/b")
+    assert lease_live(WtLeaseBook { leases: b3.clone() }, 1200u64, live).len() == 2u64 && lease_live(WtLeaseBook { leases: b3.clone() }, 99999u64, live).len() == 0u64
+    let r5 = WtLeaseReport {}
+    let b5 = lease_release(b3, [], "bob", "/w/b", mut r5)
+    assert r5.released == 2u64 && b5.len() == 1u64 && b5[0].owner == "alice"
+}
+
+test "wt checkpoint saves staged, unstaged and untracked work without touching HEAD or the index; restore brings it back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-cp-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "a.txt", "one")
+        assert commit_file(repo, "b.txt", "two")
+        let clean = wt_checkpoint(repo, "")
+        assert clean.ok && clean.action == "clean"
+        assert sh_ok(repo, "printf 'staged\\n' > a.txt && git add a.txt && printf 'edit\\n' >> a.txt && rm b.txt && printf 'new\\n' > n.txt && printf 'x\\n' > .gitignore && mkdir -p x && printf 's\\n' > x/ignored")
+        let head = git_rev(repo, "HEAD")
+        let before = px_git_out(repo, ["status", "--porcelain"])
+        let cached = px_git_out(repo, ["diff", "--cached"])
+        let cp = wt_checkpoint(repo, "before refactor")
+        assert cp.ok && cp.action == "saved" && cp.ref_name.starts_with("refs/clot/checkpoints/main/") && cp.head == head
+        assert git_rev(repo, "HEAD") == head && px_git_out(repo, ["status", "--porcelain"]) == before && px_git_out(repo, ["diff", "--cached"]) == cached
+        assert px_git_out(repo, ["stash", "list"]).is_empty()
+        assert px_git_out(repo, ["ls-tree", "-r", "--name-only", cp.ref_name.clone()]) == ".gitignore\na.txt\nn.txt"
+        let list = wt_checkpoints(repo, "main")
+        assert list.len() == 1u64 && list[0].message == "before refactor" && list[0].head == head
+        assert sh_ok(repo, "git reset -q --hard && rm -f n.txt .gitignore && printf 'other\\n' > b.txt")
+        let dry = wt_restore(repo, "latest", true)
+        assert dry.ok && dry.action == "would restore" && dry.detail.contains("checkpoints them first") && read_text_or_empty(std.path.join(repo, "b.txt")) == "other\n"
+        let back = wt_restore(repo, "", false)
+        assert back.ok && back.ref_name == cp.ref_name && back.before.starts_with("refs/clot/checkpoints/main/") && back.before != cp.ref_name
+        assert read_text_or_empty(std.path.join(repo, "a.txt")) == "staged\nedit\n" && read_text_or_empty(std.path.join(repo, "n.txt")) == "new\n"
+        assert !std.sys.Fs.exists(std.path.join(repo, "b.txt"))? && git_rev(repo, "HEAD") == head
+        assert wt_checkpoints(repo, "main")[0].ref_name == back.before
+        assert wt_cp_resolve(repo, glob.drop_bytes(cp.ref_name, 27u64)) == cp.ref_name && wt_restore(repo, "nope-0000", false).detail.contains("no checkpoint or commit")
+    }
+}
+
+test "wt lease is shared across worktrees and warns in pre-commit and wt conflicts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-lease-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "src/api/x.ts", "x")
+        assert sh_ok(repo, "git worktree add -q -b feat-b ../b")
+        let other = std.test.TempDir.join(tmp, "b")?
+        let mine = wt_lease(repo, ["src/api"], "alice", 3600u64, "auth", "take", false)
+        assert mine.ok && mine.taken.len() == 1u64 && mine.leases.len() == 1u64
+        let theirs = wt_lease(other, ["src/api/x.ts"], "bob", 3600u64, "", "take", false)
+        assert !theirs.ok && theirs.held.len() == 1u64 && theirs.held[0].owner == "alice"
+        assert wt_lease(other, [], "", 0u64, "", "list", false).leases.len() == 1u64
+        let ws = lease_warnings_for(other, ["src/api/x.ts"])
+        assert ws.len() == 1u64 && ws[0].contains("leased by alice") && lease_warnings_for(repo, ["src/api/x.ts"]).len() == 0u64
+        assert sh_ok(other, "printf 'y\\n' > src/api/x.ts && git add -A")
+        let hk = hk_run(other, HkOpts { hook: "pre-commit" }, ExtConfig { hooks_gate: false, hooks_import: false })
+        assert hk.ok && hk.warnings.len() == 1u64 && hk_format_text(hk).contains("warning: src/api/x.ts under src/api, leased by alice")
+        let wc = wt_conflicts(other, "main", false)
+        assert wc.leases.len() == 1u64 && format_wt_conflicts_text(wc).contains("lease: src/api/x.ts")
+        let rel = wt_lease(repo, [], "alice", 0u64, "", "release", false)
+        assert rel.released == 1u64 && lease_warnings_for(other, ["src/api/x.ts"]).len() == 0u64
+    }
+}
+
+test "wt sync rebases clean worktrees that are behind, skips dirty ones and aborts conflicts cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-sync-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "shared.txt", "base")
+        assert sh_ok(repo, "git worktree add -q -b feat-a ../a && git worktree add -q -b feat-b ../b && git worktree add -q -b feat-c ../c && git worktree add -q -b feat-d ../d")
+        let a = std.test.TempDir.join(tmp, "a")?
+        let b = std.test.TempDir.join(tmp, "b")?
+        let c = std.test.TempDir.join(tmp, "c")?
+        let d = std.test.TempDir.join(tmp, "d")?
+        assert commit_file(a, "a.txt", "mine")
+        assert sh_ok(b, "printf 'wip\\n' > wip.txt")
+        assert commit_file(c, "shared.txt", "theirs")
+        assert commit_file(repo, "shared.txt", "main moved")
+        assert commit_file(d, "d.txt", "dd") && sh_ok(d, "git rebase -q main")
+        let c_head = git_rev(c, "HEAD")
+        let dry = wt_sync(repo, "main", true, false)
+        assert dry.ok && [it.action.clone() for it in dry.items] == ["skipped: main worktree", "would rebase (1 behind, 1 ahead)", "skipped: 1 uncommitted change(s)", "would rebase (1 behind, 1 ahead)", "up to date"]
+        let rep = wt_sync(repo, "main", false, false)
+        assert !rep.ok && rep.items[1].action.starts_with("rebased") && rep.items[3].action == "conflict: rebase aborted, branch left as it was"
+        assert git_rev(a, "HEAD~1") == git_rev(repo, "main") && git_rev(c, "HEAD") == c_head && wt_busy(c) == "" && wt_dirty_count(c) == 0u64
+        assert read_text_or_empty(std.path.join(b, "wip.txt")) == "wip\n" && wt_sync_skip(WtInfo { path: "/x", branch: "f" }, 0u64, "merge") == "skipped: a merge is in progress"
+        assert !wt_sync(repo, "nope/main", true, false).ok
+    }
+}
+
+test "act inputs, event payloads and masks: defaults, flattening and longest-first hiding" {
+    let doc = yml.parse("on:\n  workflow_dispatch:\n    inputs:\n      env:\n        default: staging\n      dry:\n        type: boolean\n  workflow_call:\n    inputs:\n      env:\n        default: other\n      region:\n        default: eu\n")
+    assert wf_input_defaults(doc) == ["env=staging", "dry=", "region=eu"]
+    let ev = act_event_vars("{\"ref\":\"refs/heads/main\",\"pull_request\":{\"number\":42,\"draft\":false,\"labels\":[{\"name\":\"bug\"},{\"name\":\"ui\"}],\"body\":null}}") ?? []
+    assert ev == ["github.event.ref=refs/heads/main", "github.event.pull_request.number=42", "github.event.pull_request.draft=false", "github.event.pull_request.labels.0.name=bug", "github.event.pull_request.labels.1.name=ui", "github.event.pull_request.body="]
+    assert act_event_vars("[1,2]") is .None && act_event_vars("{oops") is .None && act_event_vars("") is .None
+    assert act_event_json(["env=prod", "note=a \"q\""]) == "{\"inputs\":{\"env\":\"prod\",\"note\":\"a \\\"q\\\"\"}}"
+    let masks = act_mask_values(["A=pass-word-1", "B=x", "C=line-one\nline-two"])
+    assert masks == ["pass-word-1", "line-one\nline-two", "line-one", "line-two"]
+    act_add_masks(mut masks, "hello\n::add-mask::gen-7781\n  ::add-mask:: \n")
+    assert masks.len() == 5u64 && masks[4] == "gen-7781"
+    assert act_mask(masks, "token pass-word-1 and gen-7781; line-one") == "token *** and ***; ***"
+    assert act_mask(["abc", "abcdef"], "abcdef abc") == "*** ***" && act_mask([], "same") == "same"
+}
+
+test "act --input, --eventpath and --secret-file reach steps, and secrets never reach the logs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-acti-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(std.path.join(dir, ".github/workflows"))?
+        assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid")
+        std.sys.write_text(std.path.join(dir, ".github/workflows/deploy.yml"), "on:\n  workflow_dispatch:\n    inputs:\n      env:\n        default: staging\n      region:\n        default: eu\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"env=$${{ inputs.env }} region=$${{ github.event.inputs.region }} pr=$${{ github.event.pull_request.number }}\" > out.txt\n      - run: cp \"$$GITHUB_EVENT_PATH\" event-copy.json\n      - run: |\n          echo \"using $${{ secrets.DEPLOY_KEY }} home=[$${{ secrets.HOME }}]\"\n          gen=\"tok-$$(echo 4242)\"\n          echo \"::add-mask::$$gen\"\n          echo \"made $$gen\"\n")?
+        std.sys.write_text(std.path.join(dir, "event.json"), "{\"pull_request\":{\"number\":7}}")?
+        std.sys.write_text(std.path.join(dir, ".secrets"), "DEPLOY_KEY=kq-91-zzpw-local\n")?
+        let rep = run_act(dir, ActOptions { width: 1u64, event: "workflow_dispatch", inputs: ["env=prod"], event_path: std.path.join(dir, "event.json"), event_vars: act_event_vars("{\"pull_request\":{\"number\":7}}") ?? [], secret_file: true, secrets: parse_env_file("DEPLOY_KEY=kq-91-zzpw-local\n") })
+        assert rep.ok && rep.jobs.len() == 1u64
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "out.txt"))) == "env=prod region=eu pr=7"
+        assert read_text_or_empty(std.path.join(dir, "event-copy.json")) == "{\"pull_request\":{\"number\":7}}"
+        let log = read_text_or_empty(rep.jobs[0].log)
+        assert log.contains("using *** home=[]") && log.contains("made ***") && !log.contains("kq-91-zzpw-local") && !log.contains("tok-4242")
+        let plain = run_act(dir, ActOptions { width: 1u64, event: "workflow_dispatch" })
+        assert plain.ok && std.text.trim(read_text_or_empty(std.path.join(dir, "out.txt"))) == "env=staging region=eu pr="
+        assert read_text_or_empty(std.path.join(dir, "event-copy.json")) == "{\"inputs\":{\"env\":\"staging\",\"region\":\"eu\"}}"
+    }
+}
+
+test "act runs reusable local workflows in place of the calling job, with inputs, mapped secrets and needs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-actc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(std.path.join(dir, ".github/workflows"))?
+        assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid")
+        std.sys.write_text(std.path.join(dir, ".github/workflows/lib.yml"), "on:\n  workflow_call:\n    inputs:\n      target:\n        default: none\n      mode:\n        default: fast\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"build $${{ inputs.target }} $${{ inputs.mode }} [$${{ secrets.TOKEN }}] [$${{ secrets.OTHER }}]\" >> calls.txt\n  test:\n    needs: build\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"test $${{ inputs.target }}\" >> calls.txt\n")?
+        std.sys.write_text(std.path.join(dir, ".github/workflows/ci.yml"), "on: push\njobs:\n  pre:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo pre >> calls.txt\n  call:\n    needs: pre\n    strategy:\n      matrix:\n        t: [web]\n    uses: ./.github/workflows/lib.yml\n    with:\n      target: $${{ matrix.t }}-app\n    secrets:\n      TOKEN: $${{ secrets.MAIN_TOKEN }}\n  post:\n    needs: call\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo post >> calls.txt\n  remote:\n    uses: acme/shared/.github/workflows/x.yml@v1\n  missing:\n    uses: ./.github/workflows/nope.yml\n")?
+        let jobs = act_load_jobs(dir, "", "push", "main")
+        assert [j.key.clone() for j in jobs] == ["pre", "call/build", "call/test", "post", "remote", "missing"]
+        assert jobs[1].needs == ["pre"] && jobs[2].needs == ["call/build"] && jobs[3].needs == ["call/build", "call/test"] && jobs[2].label == "call (web) / test"
+        assert act_load_jobs(dir, "", "workflow_call", "").len() == 2u64
+        let rep = run_act(dir, ActOptions { width: 2u64, secret_file: true, secrets: ["MAIN_TOKEN=mt-55-local-only", "OTHER=nope-not-passed"] })
+        assert !rep.ok
+        assert std.text.trim(read_text_or_empty(std.path.join(dir, "calls.txt"))) == "pre\nbuild web-app fast [mt-55-local-only] []\ntest web-app\npost"
+        assert an_status(rep, "remote").starts_with("skipped|remote reusable workflow") && an_status(rep, "missing") == "fail|no reusable workflow at .github/workflows/nope.yml"
+        assert !read_text_or_empty(rep.jobs[1].log).contains("mt-55-local-only")
+    }
+}
+
+test "a warm task run rewrites a manifest only for a new key or a new pass/fail outcome" {
+    let m = TaskManifest { id: "web#build", key: "k1", status: "passed" }
+    assert task_manifest_stale(.None, "k1", "cached")
+    assert !task_manifest_stale(.Some(m.clone()), "k1", "cached")
+    assert !task_manifest_stale(.Some(m.clone()), "k1", "blocked")
+    assert task_manifest_stale(.Some(m.clone()), "k2", "cached")
+    assert task_manifest_stale(.Some(m.clone()), "k1", "failed")
+    let f = TaskManifest { id: "web#build", key: "k1", status: "failed" }
+    assert task_manifest_stale(.Some(f), "k1", "passed")
+}

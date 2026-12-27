@@ -7,14 +7,14 @@ pub fn is_ext_command(args: [str]) -> bool {
     if args.len() == 0u64 { return false }
     let a = args[0]
     let b = if args.len() > 1u64 { args[1].clone() } else { "" }
-    if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" }
+    if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" || b == "doctor" }
     if a == "queue" { return b == "approve" || b == "train" }
-    if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" }
+    if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" || b == "checkpoint" || b == "restore" || b == "lease" || b == "sync" }
     a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready"
 }
 
 priv fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch"]
 }
 
 priv fn ext_sub_start(first: str) -> u64 {
@@ -127,15 +127,26 @@ priv fn cmd_graph(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
 }
 
 // Changed files for --staged, --changed REF (default: merge-base with origin/main, else HEAD).
-pub fn ext_changed_files(a: ExtArgs, root: str) -> (str, Vec<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn ext_changed_files(a: ExtArgs, root: str) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     if a.has("staged") { return ("index", px_nonempty_lines(px_git_out(root, ["diff", "--cached", "--name-only"]))) }
-    let given = a.get("changed")
-    let base = if !given.is_empty() { given } else { ext_default_base(root) }
+    let base = ext_base(a, root)
     let files = px_nonempty_lines(px_git_out(root, ["diff", "--name-only", base.clone()]))
     for u in px_nonempty_lines(px_git_out(root, ["ls-files", "--others", "--exclude-standard"])) {
         if !files.contains(u) { files.push(u.clone()) }
     }
     (base, files)
+}
+
+// The commit changes are measured from: `--changed REF` or `--base REF`, where `last-green` is the newest
+// first-parent ancestor local CI passed (so a red main does not shrink what counts as changed), else the
+// merge-base with the default branch.
+pub fn ext_base(a: ExtArgs, root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let given = if a.get("changed").is_empty() { a.get("base") } else { a.get("changed") }
+    if given == "last-green" {
+        let g = ci_latest_green(root, resolve_state_dir(root), "HEAD", 200u64)
+        return if g.is_empty() { ext_default_base(root) } else { g }
+    }
+    if given.is_empty() { ext_default_base(root) } else { given }
 }
 
 priv fn ext_default_base(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
@@ -177,6 +188,7 @@ priv fn cmd_wt_ext(a: ExtArgs, sub: str, root: str, ext: ExtConfig) -> u8 needs 
         }
         return 0u8
     }
+    if sub == "checkpoint" || sub == "restore" || sub == "lease" || sub == "sync" { return cmd_wt_more(a, sub, root) }
     if sub == "conflicts" {
         let rep = wt_conflicts(root, a.get("base"), a.has("all"))
         ext_emit(a, std.json.encode(rep), format_wt_conflicts_text(rep))
@@ -198,6 +210,8 @@ priv fn cmd_wt_ext(a: ExtArgs, sub: str, root: str, ext: ExtConfig) -> u8 needs 
 }
 
 priv fn cmd_cache(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let sub = a.word(0u64, "")
+    if sub == "stats" || sub == "prune" { return cmd_cache_admin(a, root, sub) }
     let id = a.word(1u64, "")
     let .Some(cfg) = ext_config_or_emit(a, root) else { return 2u8 }
     for st in cfg.steps {
@@ -227,14 +241,50 @@ priv fn cmd_act_lint(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.St
     if wf_lint_failed(fs, a.has("strict")) { 1u8 } else { 0u8 }
 }
 
+priv fn ext_abs(p: str) -> str needs { std.sys.Env } {
+    if p.starts_with("/") { return p.clone() }
+    std.path.join(std.sys.Env.var("PWD") ?? ".", p)
+}
+
+// Loads --eventpath and --secret-file into opts; false (after an error) when one is unusable.
+priv fn act_opts_files(a: ExtArgs, mut opts: ActOptions) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let ep = a.get("eventpath")
+    if !ep.is_empty() {
+        opts.event_path = ext_abs(ep)
+        let vars = act_event_vars(read_text_or_empty(opts.event_path))
+        if vars is .Some(vs) { opts.event_vars = vs } else {
+            emit_cli_error(ext_format(a), "--eventpath '$ep' is not a JSON object", "The event payload must be a JSON object, as GitHub writes to GITHUB_EVENT_PATH.", "Save one with `echo '{\"ref\":\"refs/heads/main\"}' > event.json`.")
+            return false
+        }
+    }
+    let sf = a.get("secret-file")
+    if sf.is_empty() { return true }
+    let ok = try { std.sys.Fs.stat(sf)?.kind is .File } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        emit_cli_error(ext_format(a), "no secret file at '$sf'", "--secret-file reads NAME=value lines (the .env format).", "Create it, keep it out of git, and run `clot act --secret-file .secrets`.")
+        return false
+    }
+    opts.secret_file = true
+    opts.secrets = parse_env_file(read_text_or_empty(sf))
+    true
+}
+
 priv fn cmd_act(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     if a.word(0u64, "") == "lint" { return cmd_act_lint(a, root) }
     let ev = a.get("event")
+    let inputs = a.all("input")
     let opts = ActOptions {
-        workflow: a.get("workflow"), job: a.get("job"), event: if ev.is_empty() { "push" } else { ev },
+        workflow: a.get("workflow"), job: a.get("job"), event: if !ev.is_empty() { ev } else if inputs.len() > 0u64 { "workflow_dispatch" } else { "push" },
         width: a.num("jobs", std.tasks.Tasks.width()), isolate: a.has("isolate"), list: a.has("list"), force: a.has("force"),
-        failed: a.has("failed"), services: !a.has("no-services")
+        failed: a.has("failed"), services: !a.has("no-services"), inputs
     }
+    for p in opts.inputs {
+        if !p.contains("=") || kv_key(p).is_empty() {
+            emit_cli_error(ext_format(a), "bad --input '$p'", "An input is NAME=value.", "Run `clot act --input env=staging`.")
+            return 2u8
+        }
+    }
+    if !act_opts_files(a, mut opts) { return 2u8 }
     if opts.failed && act_last_run(read_text_or_empty(act_ledger_path(resolve_state_dir(root)))).len() == 0u64 {
         emit_cli_error(ext_format(a), "no earlier act run to re-run", "--failed reads the last run from the act ledger, and there is none yet.", "Run `clot act` once first.")
         return 2u8

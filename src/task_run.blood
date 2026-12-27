@@ -198,12 +198,31 @@ priv fn task_try_hit(root: str, state_dir: str, mut n: TaskNode, opts: TaskOpts)
     true
 }
 
-priv fn task_job(root: str, n: TaskNode) -> PxJob needs { std.sys.Env } {
-    PxJob { id: n.id.clone(), cwd: std.path.join(root, n.dir), script: n.cmd.clone(), env: .Some(px_env_with(["CLOT_PACKAGE=${n.pkg}", "CLOT_PACKAGE_DIR=${n.dir}", "CLOT_TASK=${n.task}", "BLOODGATE_PACKAGE=${n.pkg}", "BLOODGATE_PACKAGE_DIR=${n.dir}", "BLOODGATE_TASK=${n.task}"])) }
+// The environment a strict task gets: the minimal base, its declared and passed-through variables, and
+// the clot task variables. Unset variables stay unset.
+pub fn task_strict_env(n: TaskNode, lookup: (str) -> Option<str>, extra: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let names: Vec<str> = ["PATH", "HOME", "TMPDIR", "LANG", "TERM", "USER", "SHELL"]
+    for v in n.env { names.push(v.clone()) }
+    for v in n.pass_env { names.push(v.clone()) }
+    for v in names {
+        if seen.contains(v) { continue }
+        let _ = seen.insert(v.clone())
+        if lookup(v) is .Some(x) { out.push("$v=$x") }
+    }
+    for e in extra { out.push(e.clone()) }
+    out
 }
 
-priv fn task_finish(root: str, state_dir: str, mut n: TaskNode, r: PxResult) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
-    let log = std.text.trim("${r.out}\n${r.err}")
+priv fn task_job(root: str, n: TaskNode) -> PxJob needs { std.sys.Env } {
+    let extra: Vec<str> = ["CLOT_PACKAGE=${n.pkg}", "CLOT_PACKAGE_DIR=${n.dir}", "CLOT_TASK=${n.task}", "BLOODGATE_PACKAGE=${n.pkg}", "BLOODGATE_PACKAGE_DIR=${n.dir}", "BLOODGATE_TASK=${n.task}"]
+    let env = if n.strict_env { task_strict_env(n, { v: str => std.sys.Env.var(v) }, extra) } else { px_env_with(extra) }
+    PxJob { id: n.id.clone(), cwd: std.path.join(root, n.dir), script: n.cmd.clone(), env: .Some(env) }
+}
+
+priv fn task_finish(root: str, state_dir: str, pack: SecretPack, mut n: TaskNode, r: PxResult) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let log = scrub_secrets(pack, std.text.trim("${r.out}\n${r.err}"))
     n.status = if r.ok { "passed" } else { "failed" }
     n.ms = r.ms
     n.output = log.clone()
@@ -227,7 +246,10 @@ priv fn task_wave(root: str, state_dir: str, mut nodes: Vec<TaskNode>, opts: Tas
         idx.push(k)
     }
     let results = px_run_all(jobs, opts.width)
-    for i in 0u64..idx.len() { task_finish(root, state_dir, mut nodes[idx[i]], results[i]) }
+    if idx.len() == 0u64 { return moved }
+    // One compiled rule pack per wave: compiling it per task cost more than the scrub itself.
+    let pack = secrets_pack()
+    for i in 0u64..idx.len() { task_finish(root, state_dir, pack, mut nodes[idx[i]], results[i]) }
     moved
 }
 
@@ -248,9 +270,10 @@ pub fn run_tasks(root: str, ext: ExtConfig, opts: TaskOpts) -> TaskReport needs 
     }
     let state = resolve_state_dir(root)
     let mans = task_keys(root, w, mut plan, opts.width)
-    for k in 0u64..plan.nodes.len() { plan.nodes[k].reason = task_miss_reason(task_manifest_load(state, plan.nodes[k].id), mans[k]) }
+    let prev: Vec<Option<TaskManifest>> = [task_manifest_load(state, n.id) for n in plan.nodes]
+    for k in 0u64..plan.nodes.len() { plan.nodes[k].reason = task_miss_reason(prev[k], mans[k]) }
     while task_wave(root, state, mut plan.nodes, opts) {}
-    if !opts.dry_run { task_save_manifests(state, plan.nodes, mans) }
+    if !opts.dry_run { task_save_manifests(state, plan.nodes, mans, prev) }
     rep.nodes = plan.nodes
     for n in rep.nodes {
         if n.status == "failed" || n.status == "blocked" { rep.ok = false }
@@ -260,9 +283,17 @@ pub fn run_tasks(root: str, ext: ExtConfig, opts: TaskOpts) -> TaskReport needs 
     rep
 }
 
-priv fn task_save_manifests(state_dir: str, nodes: [TaskNode], mans: [TaskManifest]) needs { std.sys.Fs } {
+// A manifest is rewritten only when it would read differently: a new key, or a new pass/fail outcome
+// (the only part of the status `--explain` reads). A warm run of cached tasks writes nothing.
+pub fn task_manifest_stale(prev: Option<TaskManifest>, key: str, status: str) -> bool {
+    let .Some(p) = prev else { return true }
+    p.key != key || (p.status == "failed") != (status == "failed")
+}
+
+priv fn task_save_manifests(state_dir: str, nodes: [TaskNode], mans: [TaskManifest], prev: [Option<TaskManifest>]) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.make_dir_all(std.path.join(state_dir, "tasks"))?; true } catch { std.sys.IoError { .. } => false }
     for k in 0u64..nodes.len() {
+        if !task_manifest_stale(prev[k], mans[k].key, nodes[k].status) { continue }
         let m = mans[k].clone()
         m.status = nodes[k].status.clone()
         let _ = try { std.sys.write_text(task_manifest_path(state_dir, m.id), std.json.encode(m))?; true } catch { std.sys.IoError { .. } => false }

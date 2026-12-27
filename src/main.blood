@@ -7,9 +7,9 @@ priv fn collect_target_files(p: ParsedArgs, cfg: Config, need_sorted: bool) -> V
     discover_files(p.root, cfg, need_sorted, !p.serial)
 }
 
-priv fn append_extra_findings(p: ParsedArgs, cfg: Config, mut stats: ScanStats) needs { std.sys.Process, std.sys.Env } {
+// `staged_all`: every staged path (ACMR), listed once per check and shared with the file scan.
+priv fn append_extra_findings(p: ParsedArgs, cfg: Config, staged_all: [str], mut stats: ScanStats) needs { std.sys.Process, std.sys.Env } {
     if p.staged {
-        let staged_all = try { discover_staged_paths(p.root)? } catch { std.sys.IoError { .. } => [] }
         let scope_f = check_diff_scope(p.root, "", staged_all, cfg, p.allow_protected, p.max_files_override, p.max_diff_lines_override)
         for f in move scope_f { stats.findings.push(move f) }
         return
@@ -24,9 +24,11 @@ priv fn append_extra_findings(p: ParsedArgs, cfg: Config, mut stats: ScanStats) 
 priv fn run_check_report(p: ParsedArgs, cfg: Config, baseline_opt: Option<Baseline>) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let workers = active_workers(p)
     let t0 = std.sys.Clock.now()
-    let files = collect_target_files(p, cfg, false)?
+    // A staged check lists the index once: the scan and the diff-scope rules read the same list.
+    let staged_all: Vec<str> = if p.staged { discover_staged_paths(p.root)? } else { [] }
+    let files = if p.staged && p.files_list.is_empty() { filter_scannable(staged_all.clone(), cfg) } else { collect_target_files(p, cfg, false)? }
     let stats = run_scan(p.root, files, cfg, workers)
-    append_extra_findings(p, cfg, mut stats)
+    append_extra_findings(p, cfg, staged_all, mut stats)
     build_report(p, move stats, workers, (std.sys.Clock.now() - t0).to_f64() / 1000000.0, baseline_opt)
 }
 

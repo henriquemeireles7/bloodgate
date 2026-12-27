@@ -236,7 +236,7 @@ pub struct HooksReport {
     pub hooks: Vec<HookStatusItem>
 }
 
-priv fn resolve_git_hooks_dir(root: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+pub fn resolve_git_hooks_dir(root: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
     let s = px_git_out(root, ["rev-parse", "--git-path", "hooks"])
     if s.is_empty() { return .None }
     if s.starts_with("/") { .Some(s) } else { .Some(std.path.join(root, s)) }
@@ -260,7 +260,7 @@ priv fn hook_script_for(name: str) -> str {
     "${hook_head()}set -e\nexec \"$$CLOT\" hooks run pre-commit\n"
 }
 
-priv fn is_clot_hook(path: str) -> bool needs { std.sys.Fs } {
+pub fn is_clot_hook(path: str) -> bool needs { std.sys.Fs } {
     try {
         let txt = std.sys.Fs.read_text(path)?
         txt.contains("# managed-by: clot") || txt.contains("# managed-by: bloodgate")

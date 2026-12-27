@@ -21,7 +21,8 @@ priv fn steps_or_emit(p: ParsedArgs, cfg: Config) -> bool needs { std.sys.Stdio 
 pub fn gate_options_from(p: ParsedArgs, cfg: Config) -> GateOptions needs { std.sys.Process, std.sys.Env } {
     let opts = GateOptions {
         use_receipts: !p.no_receipts, jobs: p.workers_override ?? 4u64, only: split_csv(p.only_steps),
-        dry_run: p.dry_run, ttl_s: cfg.receipt_ttl_h * 3600u64, audit_pct: p.audit_override ?? cfg.audit_pct
+        dry_run: p.dry_run, ttl_s: cfg.receipt_ttl_h * 3600u64, audit_pct: p.audit_override ?? cfg.audit_pct,
+        explain: p.explain
     }
     if !p.changed_ref.is_empty() {
         opts.changed = try { discover_all_changed_paths(p.root, p.changed_ref)? } catch { std.sys.IoError { .. } => [] }
@@ -31,6 +32,7 @@ pub fn gate_options_from(p: ParsedArgs, cfg: Config) -> GateOptions needs { std.
 }
 
 pub fn cmd_gate(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    if p.stats { return cmd_gate_stats(p) }
     let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
     if !steps_or_emit(p, cfg) { return 2u8 }
     let rep = run_gate(p.root, cfg.steps, gate_options_from(p, cfg))

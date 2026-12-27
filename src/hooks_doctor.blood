@@ -1,0 +1,129 @@
+namespace clot
+
+// `clot hooks doctor`: why a hook did not run. Checks that the hooks git uses (core.hooksPath included)
+// are clot's, exist and are executable, that a clot binary is on PATH for them, that an old hook kept as a
+// backup is not silently lost, and that every hook job's command can be found.
+
+@derive(std.Json, Eq, Show)
+pub struct HooksDoctorCheck {
+    pub name: str
+    // "ok", "warn" or "fail"
+    pub level: str
+    pub detail: str
+    pub fix: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HooksDoctorReport {
+    pub ok: bool = true
+    pub hooks_dir: str = ""
+    pub checks: Vec<HooksDoctorCheck> = []
+}
+
+priv fn dc(name: str, level: str, detail: str, fix: str) -> HooksDoctorCheck {
+    HooksDoctorCheck { name: name.clone(), level: level.clone(), detail: detail.clone(), fix: fix.clone() }
+}
+
+priv fn sh_true(root: str, script: str, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("sh", root)
+    let all: Vec<str> = ["-c", script.clone(), "doctor"]
+    for x in args { all.push(x.clone()) }
+    cmd.args = all
+    try { std.sys.Process.run_status(cmd)?.status is .Code(0) } catch { std.sys.IoError { .. } => false }
+}
+
+// A hook file: present, ours, executable. Missing hooks are a failure only for the ones clot installs.
+pub fn doctor_hook(name: str, exists: bool, ours: bool, exec: bool, has_backup: bool) -> HooksDoctorCheck {
+    let fix = "Run `clot hooks install .`."
+    if !exists { return dc("hook $name", "fail", "not installed", fix) }
+    if !ours { return dc("hook $name", "warn", "exists but is not managed by clot, so clot does not run from it", fix) }
+    if !exec { return dc("hook $name", "fail", "installed but not executable, so git skips it", "chmod +x the hook, or run `clot hooks install .`.") }
+    if has_backup { return dc("hook $name", "warn", "installed; the hook it replaced is kept as $name.pre-clot.bak (or an older $name.pre-bloodgate.bak) and no longer runs", "Move its commands into hook_jobs (`clot hooks migrate`) or delete the backup.") }
+    dc("hook $name", "ok", "installed and executable", "")
+}
+
+// The first word of a job's command, skipping `VAR=value` prefixes.
+pub fn job_tool(run: str) -> str {
+    for w in std.text.split(run.trim(), " ") {
+        if w.is_empty() || w.contains("=") { continue }
+        return w.clone()
+    }
+    ""
+}
+
+priv fn doctor_hooks_path(root: str, mut rep: HooksDoctorReport) needs { std.sys.Process, std.sys.Env } {
+    let hp = px_git_out(root, ["config", "--get", "core.hooksPath"]).trim()
+    if hp.is_empty() {
+        rep.checks.push(dc("core.hooksPath", "ok", "not set; git runs hooks from ${rep.hooks_dir}", ""))
+    } else {
+        rep.checks.push(dc("core.hooksPath", "warn", "set to $hp, so git runs hooks only from there (husky and other managers set this)", "Unset it (`git config --unset core.hooksPath`) and re-run `clot hooks install .`, or keep it and install there."))
+    }
+}
+
+priv fn doctor_binary(root: str, mut rep: HooksDoctorReport) needs { std.sys.Process, std.sys.Env } {
+    if sh_true(root, "command -v clot >/dev/null 2>&1 || command -v bloodgate >/dev/null 2>&1", []) {
+        rep.checks.push(dc("clot on PATH", "ok", "the hooks can start clot", ""))
+    } else {
+        rep.checks.push(dc("clot on PATH", "fail", "neither clot nor bloodgate is on PATH, so every hook fails to start", "Install clot (see README) or add its directory to PATH."))
+    }
+}
+
+priv fn doctor_jobs(root: str, ext: ExtConfig, mut rep: HooksDoctorReport) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let seen: Set<str> = Set.new()
+    let missing = 0u64
+    for hook in ["pre-commit", "commit-msg", "pre-push"] {
+        for j in hk_load_plan(root, hook, ext).jobs {
+            if !j.builtin.is_empty() { continue }
+            let tool = job_tool(j.run)
+            if tool.is_empty() || seen.contains(tool) { continue }
+            let _ = seen.insert(tool.clone())
+            let found = sh_true(root, "PATH=\"$$PWD/node_modules/.bin:$$PATH\" command -v \"$$1\" >/dev/null 2>&1", [tool.clone()])
+            if !found {
+                missing = missing + 1u64
+                rep.checks.push(dc("job ${j.id}", "fail", "$hook job runs `$tool`, which is not on PATH or in node_modules/.bin", "Install $tool or fix the job's run command."))
+            }
+        }
+    }
+    if seen.len() > 0u64 && missing == 0u64 { rep.checks.push(dc("hook job tools", "ok", "${seen.len()} tool(s) checked", "")) }
+}
+
+pub fn run_hooks_doctor(root: str, ext: ExtConfig) -> HooksDoctorReport needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let rep = HooksDoctorReport {}
+    let .Some(dir) = resolve_git_hooks_dir(root) else {
+        rep.ok = false
+        rep.checks.push(dc("git", "fail", "not a git repository", "Run clot inside a git work tree."))
+        return rep
+    }
+    rep.hooks_dir = dir.clone()
+    doctor_hooks_path(root, mut rep)
+    for name in ["pre-commit", "prepare-commit-msg", "commit-msg", "pre-push"] {
+        let p = std.path.join(dir, name)
+        let exists = std.sys.Fs.exists(p) ?? false
+        let ours = exists && is_clot_hook(p)
+        let exec = exists && sh_true(root, "test -x \"$$1\"", [p.clone()])
+        let bak = (std.sys.Fs.exists("${p}.pre-clot.bak") ?? false) || (std.sys.Fs.exists("${p}.pre-bloodgate.bak") ?? false)
+        rep.checks.push(doctor_hook(name, exists, ours, exec, bak))
+    }
+    doctor_binary(root, mut rep)
+    doctor_jobs(root, ext, mut rep)
+    for c in rep.checks {
+        if c.level == "fail" { rep.ok = false }
+    }
+    rep
+}
+
+pub fn format_hooks_doctor(rep: HooksDoctorReport) -> str {
+    let out = std.text.Builder.new()
+    for c in rep.checks {
+        out.push_line("${c.level.upper()}  ${c.name}: ${c.detail}")
+        if c.level != "ok" && !c.fix.is_empty() { out.push_line("      fix: ${c.fix}") }
+    }
+    out.push_line("hooks doctor: ${if rep.ok { "ok" } else { "problems found" }} (${rep.hooks_dir})")
+    out.finish()
+}
+
+pub fn cmd_hooks_doctor(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    let rep = run_hooks_doctor(root, ext)
+    ext_emit(a, std.json.encode(rep), format_hooks_doctor(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}

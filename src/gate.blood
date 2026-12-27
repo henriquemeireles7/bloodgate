@@ -16,6 +16,8 @@ pub struct StepResult {
     pub tests: u64
     pub detail: str
     pub tail: str
+    // With `--explain`: why a step that ran (or would) could not reuse a receipt.
+    pub why: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -44,6 +46,9 @@ pub struct GateOptions {
     pub ttl_s: u64 = 86400
     // Percent of receipt hits re-run anyway, to catch a receipt that no longer reproduces.
     pub audit_pct: u64 = 0
+    pub explain: bool = false
+    // Set by run_gate: why no step can use a receipt this run (dirty tree, --no-receipts).
+    pub off_why: str = ""
 }
 
 pub struct StepRun {
@@ -109,14 +114,14 @@ pub struct InputIndex {
 
 pub fn empty_input_index() -> InputIndex { InputIndex { ok: false, entries: [] } }
 
-priv fn plain_inputs(inputs: [str]) -> bool {
+pub fn plain_inputs(inputs: [str]) -> bool {
     for p in inputs {
         if p.contains("*") || p.contains("?") || p.contains("[") || p.starts_with(":") || p.starts_with("./") || p.contains("..") { return false }
     }
     true
 }
 
-priv fn input_matches(file: str, inputs: [str]) -> bool {
+pub fn input_matches(file: str, inputs: [str]) -> bool {
     if inputs.len() == 0u64 { return true }
     for p in inputs {
         let q = trim_trailing_slash(p)
@@ -259,7 +264,7 @@ priv fn audit_failed(state_dir: str, step: StepConfig, key: str, now_s: u64) nee
     append_line(std.path.join(state_dir, "audit.jsonl"), "{\"at_s\":$now_s,\"step\":${std.json.encode(step.id)},\"key\":\"$key\",\"verdict\":\"receipt-did-not-reproduce\"}")
 }
 
-priv fn finish_step(root: str, state_dir: str, tk: [u8], step: StepConfig, run: StepRun, key: str, now_s: u64, audited: bool) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+priv fn finish_step(root: str, state_dir: str, tk: [u8], pack: SecretPack, step: StepConfig, run: StepRun, key: str, now_s: u64, audited: bool) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let tests = parse_test_count(run.output)
     let floor_breached = run.ok && step.min_tests > 0u64 && tests < step.min_tests
     let outdig = if run.ok { outputs_digest(root, step.outputs) } else { "" }
@@ -275,16 +280,18 @@ priv fn finish_step(root: str, state_dir: str, tk: [u8], step: StepConfig, run: 
         "exited non-zero"
     }
     let log_dir = std.path.join(state_dir, "logs")
-    let _ = try { std.sys.Fs.make_dir_all(log_dir)?; std.sys.write_text(std.path.join(log_dir, "${step.id}.log"), run.output)?; true } catch { std.sys.IoError { .. } => false }
+    // Stored logs outlive the run and are replayed on cache hits: secrets a step printed never reach disk.
+    let kept = scrub_secrets(pack, run.output)
+    let _ = try { std.sys.Fs.make_dir_all(log_dir)?; std.sys.write_text(std.path.join(log_dir, "${step.id}.log"), kept)?; true } catch { std.sys.IoError { .. } => false }
     if passed && !key.is_empty() {
         write_receipt(tk, state_dir, key, Receipt { at_s: now_s, tests, outputs: outdig.clone() })
-        sc_save(root, state_dir, key, step.outputs, run.output)
+        sc_save(root, state_dir, key, step.outputs, kept)
     }
     if audited && !passed { audit_failed(state_dir, step, key, now_s) }
     StepResult {
         id: step.id.clone(), status: if passed { "pass" } else { "fail" }, elapsed_ms: run.ms, tests,
         detail: if audited && !passed { "audit: a signed receipt said this passed, but it fails now; ${detail}" } else { detail },
-        tail: if passed { "" } else { tail_lines(run.output, 25u64) }
+        tail: if passed { "" } else { tail_lines(kept, 25u64) }
     }
 }
 
@@ -307,6 +314,7 @@ priv fn cached_result(root: str, state_dir: str, tk: [u8], s: StepConfig, key: s
     } else {
         return .None
     }
+    sc_touch(state_dir, key, now_epoch_s())
     let res = step_result(s.id, "cached", detail)
     res.tests = r.tests
     .Some(res)
@@ -320,39 +328,53 @@ priv fn audit_pick(pct: u64) -> bool needs { std.sys.Fs } {
     r.len() == 2u64 && ((r[0].to_u64() * 256u64 + r[1].to_u64()) % 100u64) < pct
 }
 
+// A receipt hit replays the cached result; otherwise the miss says why the step must run:
+// nokey (receipts off or no inputs), noreceipt, audit (spot check) or outputs (cached files gone).
+priv fn receipt_probe(root: str, state_dir: str, tk: [u8], s: StepConfig, key: str, opts: GateOptions, now_s: u64) -> (str, Option<StepResult>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    if key.is_empty() { return ("nokey", .None) }
+    if load_receipt(tk, state_dir, key, now_s, opts.ttl_s) is .Some(r) {
+        if audit_pick(opts.audit_pct) { return ("audit", .None) }
+        if cached_result(root, state_dir, tk, s, key, r) is .Some(c) { return ("", .Some(c)) }
+        return ("outputs", .None)
+    }
+    ("noreceipt", .None)
+}
+
+priv fn dry_run_why(why: str, miss: str) -> str {
+    if !why.is_empty() { return why.clone() }
+    if miss == "audit" { "audit sample" } else { "inputs changed or no valid receipt" }
+}
+
 priv fn run_ready(root: str, state_dir: str, tk: [u8], idx: InputIndex, ready: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
     let out: Vec<StepResult> = []
     let to_run: Vec<StepConfig> = []
     let keys: Vec<str> = []
     let audits: Vec<bool> = []
+    let whys: Vec<str> = []
+    let entries: Vec<Vec<HashedEntry>> = []
     for s in ready {
         let key = receipt_key_for(root, s, use_receipts, idx)
-        let audited = if key.is_empty() { false } else if load_receipt(tk, state_dir, key, now_s, opts.ttl_s) is .Some(r) {
-            if audit_pick(opts.audit_pct) {
-                true
-            } else if cached_result(root, state_dir, tk, s, key, r) is .Some(c) {
-                out.push(c)
-                continue
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-        if opts.dry_run {
-            out.push(step_result(s.id, "would-run", if audited { "audit sample" } else { "inputs changed or no valid receipt" }))
-            continue
-        }
+        let (miss, hit) = receipt_probe(root, state_dir, tk, s, key, opts, now_s)
+        if hit is .Some(c) { out.push(c); continue }
+        let why = if opts.explain { gate_why(root, state_dir, s, idx, miss, opts.off_why) } else { "" }
+        if opts.dry_run { out.push(step_result(s.id, "would-run", dry_run_why(why, miss))); continue }
+        // The manifest a pass leaves is what `--explain` diffs against next time.
+        entries.push(if key.is_empty() { [] } else { gate_step_entries(root, s, idx) })
         to_run.push(s.clone())
+        audits.push(miss == "audit")
         keys.push(move key)
-        audits.push(audited)
+        whys.push(move why)
     }
     let runs = exec_parallel(root, to_run, opts.jobs)
-    let head = if to_run.len() == 0u64 { "" } else { git_rev(root, "HEAD") }
+    if to_run.len() == 0u64 { return out }
+    let head = git_rev(root, "HEAD")
+    let pack = secrets_pack()
     for i in 0..to_run.len() {
         let (run, tries) = flaky_retry(root, to_run[i], runs[i])
-        let r = finish_step(root, state_dir, tk, to_run[i], run, keys[i], now_s, audits[i])
+        let r = finish_step(root, state_dir, tk, pack, to_run[i], run, keys[i], now_s, audits[i])
         flaky_settle(state_dir, to_run[i], mut r, tries, head, now_s)
+        if r.status == "pass" && !keys[i].is_empty() { save_manifest(state_dir, to_run[i], entries[i]) }
+        r.why = whys[i].clone()
         out.push(move r)
     }
     out
@@ -539,7 +561,11 @@ pub fn run_gate(root: str, steps: [StepConfig], opts: GateOptions) -> GateReport
     let use_receipts = opts.use_receipts && clean && tk.len() == 32u64
     let state_dir = facts.state_dir.clone()
     let idx = if use_receipts { move facts.idx } else { empty_input_index() }
-    for r in move schedule_waves(root, state_dir, tk, move idx, selected, use_receipts, opts, now_epoch_s()) { results.push(move r) }
+    let o = opts.clone()
+    if !use_receipts {
+        o.off_why = if !opts.use_receipts { "receipts are off (--no-receipts)" } else if !clean { "the tree is dirty, so receipts are off: commit to reuse them" } else { "no machine trust key, so receipts are off" }
+    }
+    for r in move schedule_waves(root, state_dir, tk, move idx, selected, use_receipts, o, now_epoch_s()) { results.push(move r) }
     let ordered = order_results(steps, results)
     let ran: u64 = 0
     let cached: u64 = 0
@@ -555,7 +581,7 @@ pub fn run_gate(root: str, steps: [StepConfig], opts: GateOptions) -> GateReport
         ran, cached, failed, steps: ordered
     }
     if !opts.dry_run {
-        append_line(std.path.join(state_dir, "gate.jsonl"), "{\"at_s\":${now_epoch_s()},\"head\":\"${rep.head}\",\"ok\":${rep.ok},\"ms\":${rep.elapsed_ms},\"ran\":$ran,\"cached\":$cached,\"failed\":$failed}")
+        append_line(std.path.join(state_dir, "gate.jsonl"), gate_line_json(rep, now_epoch_s()))
     }
     rep
 }
@@ -564,6 +590,7 @@ pub fn format_gate_text(rep: GateReport) -> str {
     let b = std.bytes.Bytes.with_capacity(512)
     for r in rep.steps {
         b.push_str("${r.status.upper()}  ${r.id}  ${r.elapsed_ms.round().to_u64()} ms  (${r.detail})\n")
+        if !r.why.is_empty() && r.status != "would-run" { b.push_str("  why: ${r.why}\n") }
         if !r.tail.is_empty() { b.push_str("${r.tail}\n") }
     }
     let verdict = if rep.ok { "PASS" } else { "FAIL" }

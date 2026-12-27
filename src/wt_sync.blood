@@ -1,0 +1,129 @@
+namespace clot
+
+// `clot wt sync [--base origin/main] [--dry-run] [--no-fetch]`: fetch once, then rebase every
+// clean linked worktree whose branch is behind the base. Dirty, detached and mid-rebase or
+// mid-merge worktrees are skipped; a rebase that conflicts is aborted at once, so the branch is
+// left exactly as it was. The main worktree is never touched.
+
+@derive(std.Json, Eq, Show)
+pub struct WtSyncItem {
+    pub path: str
+    pub branch: str = ""
+    pub behind: u64 = 0
+    pub ahead: u64 = 0
+    pub action: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WtSyncReport {
+    pub ok: bool = true
+    pub base: str = ""
+    pub fetch: str = ""
+    pub items: Vec<WtSyncItem> = []
+    pub ms: u64 = 0
+}
+
+priv fn wt_count(cwd: str, range: str) -> u64 needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out = px_git_out(cwd, ["rev-list", "--count", range.clone()])
+    try { std.num.parse_u64(std.text.trim(out))? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+// "rebase", "merge", "cherry-pick" or "" for a worktree with no operation in progress.
+pub fn wt_busy(wt: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let names: Vec<str> = ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD"]
+    let tags: Vec<str> = ["rebase", "rebase", "merge", "cherry-pick"]
+    let out = px_git_out(wt, ["rev-parse", "--path-format=absolute", "--git-path", names[0].clone(), "--git-path", names[1].clone(), "--git-path", names[2].clone(), "--git-path", names[3].clone()])
+    let ps = std.text.lines(out)
+    for i in 0u64..ps.len() {
+        if i < tags.len() && (std.sys.Fs.exists(std.text.trim(ps[i])) ?? false) { return tags[i].clone() }
+    }
+    ""
+}
+
+// Why a worktree is not rebased, or "" when it may be.
+pub fn wt_sync_skip(w: WtInfo, dirty: u64, busy: str) -> str {
+    if w.main { return "skipped: main worktree" }
+    if w.branch.is_empty() { return "skipped: detached HEAD" }
+    if !busy.is_empty() { return "skipped: a $busy is in progress" }
+    if dirty > 0u64 { return "skipped: $dirty uncommitted change(s)" }
+    ""
+}
+
+priv fn wt_sync_one(w: WtInfo, base: str, dry_run: bool, mut rep: WtSyncReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let it = WtSyncItem { path: w.path.clone(), branch: w.branch.clone() }
+    let skip = if w.main { wt_sync_skip(w, 0u64, "") } else { wt_sync_skip(w, wt_dirty_count(w.path), wt_busy(w.path)) }
+    if !skip.is_empty() {
+        it.action = skip
+        rep.items.push(it)
+        return
+    }
+    it.behind = wt_count(w.path, "HEAD..$base")
+    it.ahead = wt_count(w.path, "$base..HEAD")
+    if it.behind == 0u64 {
+        it.action = "up to date"
+    } else if dry_run {
+        it.action = "would rebase (${it.behind} behind, ${it.ahead} ahead)"
+    } else if px_git(w.path, ["rebase", "--quiet", base.clone()]).ok {
+        it.action = "rebased (${it.behind} new commit(s) under ${it.ahead} of its own)"
+    } else {
+        let _ = px_git(w.path, ["rebase", "--abort"])
+        it.action = "conflict: rebase aborted, branch left as it was"
+        rep.ok = false
+    }
+    rep.items.push(it)
+}
+
+pub fn wt_sync(root: str, base_ref: str, dry_run: bool, fetch: bool) -> WtSyncReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let base = if base_ref.is_empty() { wt_default_base_ref(root) } else { base_ref.clone() }
+    let rep = WtSyncReport { base: base.clone(), fetch: "skipped" }
+    let remote = if base.contains("/") { std.text.split(base, "/")[0].clone() } else { "" }
+    if fetch && !remote.is_empty() && px_git(root, ["remote", "get-url", remote.clone()]).ok {
+        let f = px_git(root, ["fetch", "--quiet", remote.clone()])
+        rep.fetch = if f.ok { "fetched $remote" } else { "fetch failed, using local refs: ${std.text.trim(f.err)}" }
+    }
+    if !px_git(root, ["rev-parse", "-q", "--verify", "${base}^{commit}"]).ok {
+        rep.ok = false
+        rep.fetch = "${rep.fetch}; base $base does not exist"
+        return rep
+    }
+    for w in wt_list_all_light(root) {
+        if w.action == "prunable" || !(std.sys.Fs.exists(w.path) ?? false) { continue }
+        wt_sync_one(w, base, dry_run, mut rep)
+    }
+    rep.ms = ms_since(t0)
+    rep
+}
+
+pub fn format_wt_sync_text(rep: WtSyncReport) -> str {
+    let out = std.text.Builder.new()
+    for it in rep.items {
+        let br = if it.branch.is_empty() { "(detached)" } else { it.branch.clone() }
+        out.push_line("${it.path}  $br  -> ${it.action}")
+    }
+    out.push_line("wt sync: ${rep.items.len()} worktree(s) vs ${rep.base} (${rep.fetch}), ${rep.ms} ms")
+    out.finish()
+}
+
+// Routes checkpoint, restore, lease and sync.
+pub fn cmd_wt_more(a: ExtArgs, sub: str, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let now = now_epoch_s()
+    if sub == "sync" {
+        let rep = wt_sync(root, a.get("base"), a.has("dry-run"), !a.has("no-fetch"))
+        ext_emit(a, std.json.encode(rep), format_wt_sync_text(rep))
+        return if rep.ok { 0u8 } else { 1u8 }
+    }
+    if sub == "lease" {
+        let mode = if a.has("list") { "list" } else if a.has("release") { "release" } else { "take" }
+        if mode == "take" && a.words.len() == 0u64 {
+            emit_cli_error(ext_format(a), "wt lease needs at least one path", "A lease names the files or folders you are about to change.", "Run `clot wt lease src/api --owner agent-1`, or `clot wt lease --list`.")
+            return 2u8
+        }
+        let rep = wt_lease(root, a.words, a.get("owner"), a.num("ttl-h", 24u64) * 3600u64, a.get("note"), mode, a.has("force"))
+        ext_emit(a, std.json.encode(rep), format_wt_lease_text(rep, now))
+        return if rep.ok { 0u8 } else { 1u8 }
+    }
+    let rep = if sub == "restore" { wt_restore(root, a.word(0u64, ""), a.has("dry-run")) } else if a.has("list") { WtSaveReport { action: "list", checkpoints: wt_checkpoints(root, if a.has("all") { "" } else { wt_cp_slug(root) }) } } else { wt_checkpoint(root, a.get("message")) }
+    ext_emit(a, std.json.encode(rep), format_wt_save_text(rep, now))
+    if rep.ok { 0u8 } else { 1u8 }
+}

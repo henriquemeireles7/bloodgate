@@ -1,0 +1,134 @@
+namespace clot
+
+// `clot wt checkpoint` / `clot wt restore`: save every change in a worktree (staged, unstaged and
+// untracked, minus ignored files) as a commit under refs/clot/checkpoints/<branch>/, built through
+// a throwaway index. HEAD, the real index, the stash and the work tree are never touched, so a
+// checkpoint is safe to take in the middle of any work. Restore writes the files back from a
+// checkpoint, again without moving HEAD; a dirty tree is checkpointed first, so nothing is lost.
+
+@derive(std.Json, Eq, Show)
+pub struct WtCheckpoint {
+    pub ref_name: str
+    pub commit: str = ""
+    pub head: str = ""
+    pub at_s: u64 = 0
+    pub message: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WtSaveReport {
+    pub ok: bool = true
+    pub action: str = ""
+    pub ref_name: str = ""
+    pub commit: str = ""
+    pub head: str = ""
+    pub before: str = ""
+    pub detail: str = ""
+    pub checkpoints: Vec<WtCheckpoint> = []
+}
+
+priv fn wt_cp_root() -> str { "refs/clot/checkpoints/" }
+
+// The ref folder for this worktree's checkpoints: its branch, or detached-<sha8>.
+pub fn wt_cp_slug(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let b = current_branch(root)
+    if !b.is_empty() && b != "HEAD" { return b }
+    let h = git_rev(root, "HEAD")
+    if h.len() >= 8u64 { "detached-${h[0u64..8u64]}" } else { "detached" }
+}
+
+priv fn wt_save_script() -> str {
+    "set -e\nidx=$$(mktemp \"$${TMPDIR:-/tmp}/clot-cp.XXXXXX\")\ntrap 'rm -f \"$$idx\"' EXIT\nsrc=$$(git rev-parse --git-path index)\nif [ -f \"$$src\" ]; then cp \"$$src\" \"$$idx\"; else rm -f \"$$idx\"; fi\nGIT_INDEX_FILE=\"$$idx\" git add -A\ntree=$$(GIT_INDEX_FILE=\"$$idx\" git write-tree)\nhead=$$(git rev-parse -q --verify HEAD || true)\nif [ -n \"$$head\" ] && [ \"$$(git rev-parse \"$$head^{tree}\")\" = \"$$tree\" ]; then echo \"clean $$head\"; exit 0; fi\ngit config user.name >/dev/null || export GIT_AUTHOR_NAME=clot GIT_COMMITTER_NAME=clot\ngit config user.email >/dev/null || export GIT_AUTHOR_EMAIL=clot@localhost GIT_COMMITTER_EMAIL=clot@localhost\nif [ -n \"$$head\" ]; then c=$$(git commit-tree \"$$tree\" -p \"$$head\" -m \"$$CLOT_CP_MSG\"); else c=$$(git commit-tree \"$$tree\" -m \"$$CLOT_CP_MSG\"); fi\nn=$$(git for-each-ref --format=x \"refs/clot/checkpoints/$$CLOT_CP_SLUG/$$CLOT_CP_TS-*\" | wc -l | tr -d ' ')\nref=\"refs/clot/checkpoints/$$CLOT_CP_SLUG/$$CLOT_CP_TS-$$(printf %04d $$((n + 1)))\"\ngit update-ref \"$$ref\" \"$$c\" 0000000000000000000000000000000000000000\necho \"saved $$ref $$c $${head:-none}\"\n"
+}
+
+pub fn wt_checkpoint(root: str, message: str) -> WtSaveReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let slug = wt_cp_slug(root)
+    let msg = if message.is_empty() { "clot checkpoint" } else { message.clone() }
+    let ts = now_epoch_s()
+    let env = px_env_with(["CLOT_CP_MSG=$msg", "CLOT_CP_SLUG=$slug", "CLOT_CP_TS=$ts"])
+    let r = px_run(PxJob { id: "checkpoint", cwd: root.clone(), script: wt_save_script(), env: .Some(env), timeout_ms: 120000u64 })
+    if !r.ok { return WtSaveReport { ok: false, action: "checkpoint", detail: "could not save a checkpoint: ${std.text.trim(r.err)}" } }
+    let w = std.text.split(std.text.trim(r.out), " ")
+    if w.len() >= 2u64 && w[0] == "clean" { return WtSaveReport { action: "clean", head: w[1].clone(), detail: "nothing to checkpoint: the work tree matches HEAD" } }
+    if w.len() < 4u64 { return WtSaveReport { ok: false, action: "checkpoint", detail: "unexpected output: ${std.text.trim(r.out)}" } }
+    WtSaveReport { action: "saved", ref_name: w[1].clone(), commit: w[2].clone(), head: if w[3] == "none" { "" } else { w[3].clone() } }
+}
+
+// Parses for-each-ref lines "ref\tcommit\tparent\tts\tsubject"; keeps only refs directly under slug.
+pub fn wt_parse_checkpoints(out: str, slug: str) -> Vec<WtCheckpoint> {
+    let pre = "${wt_cp_root()}$slug/"
+    let cps: Vec<WtCheckpoint> = []
+    for l in std.text.lines(out) {
+        let f = std.text.split(l, "\t")
+        if f.len() < 5u64 { continue }
+        if !slug.is_empty() && (!f[0].starts_with(pre) || glob.drop_bytes(f[0], pre.len()).contains("/")) { continue }
+        let at = try { std.num.parse_u64(f[3])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        cps.push(WtCheckpoint { ref_name: f[0].clone(), commit: f[1].clone(), head: f[2].clone(), at_s: at, message: f[4].clone() })
+    }
+    cps
+}
+
+// Newest first; all worktrees' checkpoints when slug is "".
+pub fn wt_checkpoints(root: str, slug: str) -> Vec<WtCheckpoint> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out = px_git_out(root, ["for-each-ref", "--sort=-refname", "--format=%(refname)%09%(objectname)%09%(parent)%09%(committerdate:unix)%09%(subject)", wt_cp_root()])
+    wt_parse_checkpoints(out, slug)
+}
+
+// "" or latest: this branch's newest checkpoint; else a ref, a name suffix such as 1767000000-0001, or any commit.
+pub fn wt_cp_resolve(root: str, spec: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let mine = wt_checkpoints(root, wt_cp_slug(root))
+    if spec.is_empty() || spec == "latest" { return if mine.len() > 0u64 { mine[0].ref_name.clone() } else { "" } }
+    for c in mine {
+        if c.ref_name.ends_with("/$spec") { return c.ref_name.clone() }
+    }
+    for c in wt_checkpoints(root, "") {
+        if c.ref_name == spec || c.ref_name.ends_with("/$spec") { return c.ref_name.clone() }
+    }
+    if px_git(root, ["rev-parse", "-q", "--verify", "${spec}^{commit}"]).ok { spec.clone() } else { "" }
+}
+
+pub fn wt_restore(root: str, spec: str, dry_run: bool) -> WtSaveReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let target = wt_cp_resolve(root, spec)
+    if target.is_empty() {
+        let what = if spec.is_empty() { "this branch has no checkpoints" } else { "no checkpoint or commit named '$spec'" }
+        return WtSaveReport { ok: false, action: "restore", detail: "$what (see `clot wt checkpoint --list --all`)" }
+    }
+    let rep = WtSaveReport { action: if dry_run { "would restore" } else { "restored" }, ref_name: target.clone(), commit: git_rev(root, "${target}^{commit}") }
+    let cp_head = git_rev(root, "${target}^")
+    let head = git_rev(root, "HEAD")
+    rep.head = head.clone()
+    let notes: Vec<str> = []
+    if !cp_head.is_empty() && cp_head != head { notes.push("taken on ${cp_head[0u64..(if cp_head.len() > 8u64 { 8u64 } else { cp_head.len() })]}, HEAD has moved since; files come back as of the checkpoint") }
+    let dirty = wt_dirty_count(root) > 0u64
+    if dirty && dry_run { notes.push("the work tree has changes; a real restore checkpoints them first") }
+    if dirty && !dry_run {
+        let pre = wt_checkpoint(root, "clot: before restore of $target")
+        if !pre.ok { return WtSaveReport { ok: false, action: "restore", ref_name: target.clone(), detail: "refused: could not checkpoint current changes first (${pre.detail})" } }
+        rep.before = pre.ref_name.clone()
+        notes.push("current changes saved first as ${pre.ref_name}")
+    }
+    if !dry_run {
+        let r = px_git(root, ["restore", "--source=${target}", "--worktree", "--", ":/"])
+        if !r.ok {
+            rep.ok = false
+            notes.push("git restore failed: ${std.text.trim(r.err)}")
+        }
+    }
+    rep.detail = std.text.join(notes, "; ")
+    rep
+}
+
+pub fn format_wt_save_text(rep: WtSaveReport, now: u64) -> str {
+    let out = std.text.Builder.new()
+    for c in rep.checkpoints {
+        let short = if c.commit.len() > 8u64 { "${c.commit[0u64..8u64]}" } else { c.commit.clone() }
+        out.push_line("${c.ref_name}  $short  ${fmt_age(if now > c.at_s { now - c.at_s } else { 0u64 })} ago  ${c.message}")
+    }
+    if rep.action == "list" {
+        out.push_line("wt checkpoint: ${rep.checkpoints.len()} checkpoint(s)")
+        return out.finish()
+    }
+    let head = if rep.ref_name.is_empty() { "wt ${rep.action}" } else { "wt ${rep.action}: ${rep.ref_name}" }
+    out.push_line(if rep.detail.is_empty() { head } else { "$head  (${rep.detail})" })
+    out.finish()
+}

@@ -110,10 +110,12 @@ priv fn act_host(root: str, opts: ActOptions) -> ActHost needs { std.sys.Env, st
     let repo = act_repo_slug(url, root)
     let actor = px_git_out(root, ["config", "user.name"])
     ActHost {
-        root: root.clone(), state_dir: resolve_state_dir(root), env, sha: px_git_out(root, ["rev-parse", "HEAD"]),
+        root: root.clone(), state_dir: resolve_state_dir(root), env: env.clone(), sha: px_git_out(root, ["rev-parse", "HEAD"]),
         branch: px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"]), repository: repo,
         actor: if actor.is_empty() { "local" } else { actor }, event: opts.event.clone(),
-        run_id: "${now_epoch_s() * 1000u64 + (std.sys.Clock.now() / 1000000u64) % 1000u64}", isolate: opts.isolate, force: opts.force, services: opts.services
+        run_id: "${now_epoch_s() * 1000u64 + (std.sys.Clock.now() / 1000000u64) % 1000u64}", isolate: opts.isolate, force: opts.force, services: opts.services,
+        inputs: opts.inputs.clone(), event_path: opts.event_path.clone(), event_vars: opts.event_vars.clone(),
+        secrets: if opts.secret_file { opts.secrets.clone() } else { env.clone() }
     }
 }
 

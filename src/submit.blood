@@ -4,7 +4,8 @@ namespace clot
 // commit messages, pins the head under refs/bloodgate/submit/, records it in `<state>/submit.json` and
 // makes sure the repo's CI watcher runs. The watcher takes every queued branch on its next tick and lands
 // them together through `train` (one gate, a red batch halved), so no agent sits through the gate.
-// `--wait` follows the branch to its verdict; `--status` lists the queue.
+// `--wait` follows the branch to its verdict; `--status` lists the queue with an ETA per branch; `--cancel` takes a
+// queued branch off; `--priority high` puts a hotfix on its own train ahead of the rest.
 
 @derive(std.Json, Eq, Show)
 pub struct SubmitItem {
@@ -16,6 +17,12 @@ pub struct SubmitItem {
     pub detail: str = ""
     pub landed_sha: str = ""
     pub done_at_s: u64 = 0
+    // "high" rides a train of its own ahead of every "normal" branch (a hotfix lane).
+    pub priority: str = "normal"
+    // When the watcher put it on a train, for the ETA of the branches behind it.
+    pub started_s: u64 = 0
+    // Seconds until it should land, filled in by `--status` from recent train times; 0 when unknown.
+    pub eta_s: u64 = 0
 }
 
 @derive(std.Json, Eq, Show)
@@ -46,39 +53,53 @@ pub fn submit_pending(state_dir: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-priv fn enqueue_locked(state_dir: str, branch: str, head: str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn enqueue_locked(state_dir: str, branch: str, head: str, priority: str) needs { std.sys.Fs, std.sys.Clock } {
     let q = load_submits(state_dir)
     let found = false
     for i in 0u64..q.items.len() {
         if q.items[i].branch == branch && q.items[i].status == "queued" {
             q.items[i].head = head.clone()
+            q.items[i].priority = priority.clone()
             found = true
         }
     }
-    if !found { q.items.push(SubmitItem { branch: branch.clone(), head: head.clone(), at_s: now_epoch_s() }) }
+    if !found { q.items.push(SubmitItem { branch: branch.clone(), head: head.clone(), at_s: now_epoch_s(), priority: priority.clone() }) }
     save_submits(state_dir, q)
 }
 
-// Queue `branch` at `head`; a branch already queued only moves to the new head.
-pub fn enqueue_submit(state_dir: str, branch: str, head: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+// Queue `branch` at `head` in lane `priority` (normal | high); a branch already queued only moves to the new head.
+pub fn enqueue_submit(state_dir: str, branch: str, head: str, priority: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     try {
         std.sys.Fs.make_dir_all(state_dir)?
-        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => enqueue_locked(state_dir, branch, head) })?
+        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => enqueue_locked(state_dir, branch, head, priority) })?
         true
     } catch {
         std.sys.IoError { .. } => false
     }
 }
 
+priv fn is_waiting(it: SubmitItem) -> bool { it.status == "queued" || it.status == "running" }
+
+// The lane the next train takes: "high" while any high branch waits, else every waiting branch ("").
+pub fn submit_lane(items: [SubmitItem]) -> str {
+    for it in items {
+        if it.priority == "high" && is_waiting(it) { return "high" }
+    }
+    ""
+}
+
 // Only one watcher drains, so an item still "running" when a drain starts was cut off by a crash: it runs again.
-priv fn take_queued_locked(state_dir: str) -> Vec<SubmitItem> needs { std.sys.Fs } {
+// High-priority branches go first, on a train of their own; the rest wait for the next tick.
+priv fn take_queued_locked(state_dir: str) -> Vec<SubmitItem> needs { std.sys.Fs, std.sys.Clock } {
     let q = load_submits(state_dir)
+    let lane = submit_lane(q.items)
+    let now = now_epoch_s()
     let out: Vec<SubmitItem> = []
     for i in 0u64..q.items.len() {
-        if q.items[i].status == "queued" || q.items[i].status == "running" {
-            q.items[i].status = "running"
-            out.push(q.items[i].clone())
-        }
+        if !is_waiting(q.items[i]) || (!lane.is_empty() && q.items[i].priority != lane) { continue }
+        q.items[i].status = "running"
+        q.items[i].started_s = now
+        out.push(q.items[i].clone())
     }
     if out.len() > 0u64 { save_submits(state_dir, q) }
     out
@@ -142,10 +163,101 @@ priv fn short_sha(s: str) -> str {
     if b.len() <= 10u64 { s.clone() } else { std.text.from_utf8_lossy(b[0u64..10u64]) }
 }
 
+priv fn fmt_secs(s: u64) -> str { if s < 90u64 { "${s}s" } else { "${(s + 30u64) / 60u64}m" } }
+
 pub fn format_submit_item(it: SubmitItem) -> str {
     let landed = if it.landed_sha.is_empty() { "" } else { " -> ${short_sha(it.landed_sha)}" }
     let detail = if it.detail.is_empty() { "" } else { "  ${it.detail}" }
-    "${it.status} ${it.branch} ${short_sha(it.head)}$landed$detail"
+    let lane = if it.priority == "high" { " [high]" } else { "" }
+    let eta = if !is_waiting(it) { "" } else if it.eta_s > 0u64 { "  eta ~${fmt_secs(it.eta_s)}" } else { "  eta unknown" }
+    "${it.status}$lane ${it.branch} ${short_sha(it.head)}$landed$detail$eta"
+}
+
+// Median wall seconds of the last 20 merge trains (else full-gate lands): what one more train costs. 0 when none.
+pub fn submit_train_secs(results: [CiResult]) -> u64 {
+    let xs: Vec<f64> = []
+    for src in ["train", "land"] {
+        if xs.len() > 0u64 { break }
+        for r in results {
+            if r.source == src { xs.push(r.seconds) }
+        }
+    }
+    if xs.len() == 0u64 { return 0u64 }
+    let from = if xs.len() > 20u64 { xs.len() - 20u64 } else { 0u64 }
+    let tail: Vec<f64> = [xs[i] for i in from..xs.len()]
+    std.perf.stats.sort_f64(mut tail)
+    let m = std.perf.stats.median_sorted(tail)
+    if m < 1.0 { 1u64 } else { m.to_u64() }
+}
+
+// Fills eta_s for each waiting branch: what is left of the train running now, the high lane ahead of a normal
+// branch, and its own train.
+pub fn submit_with_eta(q: SubmitQueue, train_s: u64, now: u64) -> SubmitQueue {
+    let out = q.clone()
+    if train_s == 0u64 { return out }
+    let left = 0u64
+    let high_waits = false
+    for it in q.items {
+        if it.status == "running" {
+            let el = if it.started_s > 0u64 && now > it.started_s { now - it.started_s } else { 0u64 }
+            let l = if train_s > el { train_s - el } else { 1u64 }
+            if l > left { left = l }
+        }
+        if it.status == "queued" && it.priority == "high" { high_waits = true }
+    }
+    for i in 0u64..out.items.len() {
+        if out.items[i].status == "running" { out.items[i].eta_s = left }
+        if out.items[i].status != "queued" { continue }
+        let ahead = if out.items[i].priority != "high" && high_waits { train_s } else { 0u64 }
+        out.items[i].eta_s = left + ahead + train_s
+    }
+    out
+}
+
+priv fn cancel_locked(state_dir: str, branch: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let q = load_submits(state_dir)
+    let res = "none"
+    for i in 0u64..q.items.len() {
+        if q.items[i].branch != branch { continue }
+        if q.items[i].status == "running" { res = "running" }
+        if q.items[i].status == "queued" {
+            q.items[i].status = "cancelled"
+            q.items[i].done_at_s = now_epoch_s()
+            res = "cancelled"
+        }
+    }
+    if res == "cancelled" { save_submits(state_dir, q) }
+    res
+}
+
+// Takes a queued branch off the queue: "cancelled", "running" (already on a train, so it cannot be pulled off),
+// "none" (not queued) or "error".
+pub fn cancel_submit(state_dir: str, branch: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => cancel_locked(state_dir, branch) })?
+    } catch {
+        std.sys.IoError { .. } => "error"
+    }
+}
+
+priv fn cmd_submit_cancel(a: ExtArgs, root: str, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let branch = a.word(0u64, git_branch_name(root))
+    let res = cancel_submit(state_dir, branch)
+    if res == "cancelled" {
+        let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(branch)])
+        ext_emit(a, "{\"branch\":${std.json.encode(branch)},\"status\":\"cancelled\"}", "clot submit: cancelled $branch\n")
+        return 0u8
+    }
+    let why = if res == "running" { "$branch is already on a train" } else if res == "none" { "$branch is not queued" } else { "the submit queue in $state_dir is not writable" }
+    let fix = if res == "running" { "It lands or fails on its own; follow it with `clot submit --wait $branch`." } else { "See `clot submit --status`." }
+    emit_cli_error(ext_format(a), "cannot cancel: $why", "Only a queued branch can be taken off the queue.", fix)
+    1u8
+}
+
+priv fn submit_status(a: ExtArgs, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let q = submit_with_eta(load_submits(state_dir), submit_train_secs(load_ci_results(state_dir)), now_epoch_s())
+    ext_emit(a, std.json.encode(q), format_submit_queue(q))
+    0u8
 }
 
 pub fn format_submit_queue(q: SubmitQueue) -> str {
@@ -194,10 +306,12 @@ priv fn submit_refusal(root: str, target: str, branch: str, head: str, base: str
 pub fn cmd_submit(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let state_dir = resolve_state_dir(root)
     let _ = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
-    if a.has("status") {
-        let q = load_submits(state_dir)
-        ext_emit(a, std.json.encode(q), format_submit_queue(q))
-        return 0u8
+    if a.has("status") { return submit_status(a, state_dir) }
+    if a.has("cancel") { return cmd_submit_cancel(a, root, state_dir) }
+    let prio = if a.get("priority").is_empty() { "normal" } else { a.get("priority") }
+    if prio != "normal" && prio != "high" {
+        emit_cli_error(ext_format(a), "unknown priority '$prio'", "--priority takes normal or high.", "Use `clot submit --priority high` for a hotfix.")
+        return 2u8
     }
     let .Some(cfg) = ext_config_or_emit(a, root) else { return 2u8 }
     let branch = a.word(0u64, git_branch_name(root))
@@ -209,7 +323,7 @@ pub fn cmd_submit(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
         return 1u8
     }
     let (pinned, _) = run_git_ok(root, ["update-ref", pin_ref(branch), head.clone()])
-    if !pinned || !enqueue_submit(state_dir, branch, head) {
+    if !pinned || !enqueue_submit(state_dir, branch, head, prio) {
         emit_cli_error(ext_format(a), "could not queue $branch", "The submit queue in $state_dir is not writable.", "Check the git common dir.")
         return 2u8
     }
@@ -218,6 +332,6 @@ pub fn cmd_submit(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
     }
     if a.has("wait") { return wait_submit(a, state_dir, branch) }
     let it = last_for(state_dir, branch) ?? SubmitItem { branch: branch.clone(), head: head.clone(), at_s: 0u64 }
-    ext_emit(a, std.json.encode(it), "clot submit: queued $branch at ${short_sha(head)}; the CI watcher lands it (clot submit --status, --wait)\n")
+    ext_emit(a, std.json.encode(it), "clot submit: queued $branch${if prio == "high" { " [high]" } else { "" }} at ${short_sha(head)}; the CI watcher lands it (clot submit --status, --wait)\n")
     0u8
 }

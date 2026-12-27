@@ -30,6 +30,7 @@ pub struct HkReport {
     pub elapsed_ms: u64 = 0
     pub sources: Vec<str> = []
     pub jobs: Vec<HkJobResult> = []
+    pub warnings: Vec<str> = []
 }
 
 pub struct HkOpts {
@@ -184,6 +185,7 @@ pub fn hk_run(root: str, opts: HkOpts, ext: ExtConfig) -> HkReport needs { std.s
     let plan = hk_load_plan(root, opts.hook, ext)
     let files = hk_input_files(root, opts)
     let rep = HkReport { hook: opts.hook.clone(), files: files.len(), sources: plan.sources.clone() }
+    if opts.hook == "pre-commit" { rep.warnings = lease_warnings_for(root, files) }
     if opts.hook == "pre-commit" && !opts.all_files && !opts.no_stash && opts.files.len() == 0u64 { hk_stash_unstaged(root, mut rep) }
     let restage = ext.hooks_restage && !opts.no_fix
     let parallel_jobs: Vec<PxJob> = []
@@ -199,7 +201,8 @@ pub fn hk_run(root: str, opts: HkOpts, ext: ExtConfig) -> HkReport needs { std.s
         parallel_jobs.push(PxJob { id: j.id.clone(), cwd, script: hk_job_script(j, jf), timeout_ms: j.timeout_ms })
         parallel_meta.push((j.clone(), jf.len()))
     }
-    let before = hk_worktree_changes(root)
+    // Only checker jobs are blamed for edits, so with none there is nothing to diff before or after.
+    let before: Vec<str> = if parallel_jobs.len() == 0u64 { [] } else { hk_worktree_changes(root) }
     for pair in inproc { rep.jobs.push(hk_result(pair.0, hk_exec_one(root, pair.0, pair.1, opts.all_files), pair.1.len())) }
     let tpath = hk_timings_path(resolve_state_dir(root))
     let timings = hk_timings_load(tpath)
@@ -217,6 +220,7 @@ pub fn hk_run(root: str, opts: HkOpts, ext: ExtConfig) -> HkReport needs { std.s
 
 // Runs the checker jobs slowest-first (from recorded timings) and reports them in config order.
 priv fn hk_run_checkers(root: str, timings: HkTimings, hook: str, jobs: [PxJob], meta: [(HkJob, u64)], width: u64, before: [str]) -> Vec<HkJobResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    if jobs.len() == 0u64 { return [] }
     let order = hk_lpt_order(timings, hook, [j.id.clone() for j in jobs])
     let results = px_run_all([jobs[i].clone() for i in order], width)
     let touched = hk_new_changes(before, hk_worktree_changes(root))
@@ -251,6 +255,7 @@ pub fn hk_format_text(rep: HkReport) -> str {
             for l in std.text.lines(j.output) { out.push_line("       $l") }
         }
     }
+    for w in rep.warnings { out.push_line("warning: $w") }
     if rep.restore == "restored-originals" { out.push_line("note: fixes were staged; your unstaged edits were kept as-is in the work tree (git diff shows them)") }
     if rep.restore == "kept-patch" { out.push_line("unstaged changes could not be re-applied; they are saved in ${rep.patch} (apply with: git apply ${rep.patch})") }
     out.push_line(if rep.ok { "ok" } else { "FAILED" })

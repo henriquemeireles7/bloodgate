@@ -51,6 +51,11 @@ pub struct ActOptions {
     pub force: bool = false
     pub failed: bool = false
     pub services: bool = true
+    pub inputs: Vec<str> = []
+    pub event_path: str = ""
+    pub event_vars: Vec<str> = []
+    pub secrets: Vec<str> = []
+    pub secret_file: bool = false
 }
 
 // Facts about the repo and machine shared by every job of one run.
@@ -68,6 +73,10 @@ pub struct ActHost {
     pub isolate: bool = false
     pub force: bool = false
     pub services: bool = true
+    pub inputs: Vec<str> = []
+    pub event_path: str = ""
+    pub event_vars: Vec<str> = []
+    pub secrets: Vec<str> = []
 }
 
 // One job's mutable state while its steps run.
@@ -83,6 +92,9 @@ pub struct ActRun {
     pub n: u64 = 0
     pub notes: Vec<str> = []
     pub services_up: Vec<str> = []
+    pub inputs: Vec<str> = []
+    pub masks: Vec<str> = []
+    pub event_file: str = ""
 }
 
 pub fn runner_os() -> str { if std.os.macos() { "macOS" } else if std.os.windows() { "Windows" } else { "Linux" } }
@@ -145,7 +157,7 @@ priv fn act_init_ctx(mut r: ActRun, needs_results: [str]) {
     for p in pairs { ctx_set(mut r, kv_key(p), kv_val(p)) }
     for p in r.job.matrix { ctx_set(mut r, "matrix.${kv_key(p)}", kv_val(p)) }
     for p in needs_results { ctx_set(mut r, "needs.${kv_key(p)}.result", kv_val(p)) }
-    for p in h.env { ctx_set(mut r, "secrets.${kv_key(p)}", kv_val(p)) }
+    act_ctx_inputs(mut r)
     for p in r.job.env {
         let v = ax_interp(kv_val(p), r.ctx)
         kv_set(mut r.env, kv_key(p), v)
@@ -165,7 +177,8 @@ pub fn act_step_env(mut r: ActRun, step_env: [str], extra: [str]) -> Vec<str> {
         "GITHUB_SHA=${r.host.sha}", "GITHUB_REF=refs/heads/${r.host.branch}", "GITHUB_REF_NAME=${r.host.branch}",
         "GITHUB_EVENT_NAME=${r.host.event}", "GITHUB_REPOSITORY=${r.host.repository}", "GITHUB_ACTOR=${r.host.actor}",
         "GITHUB_RUN_ID=${r.host.run_id}", "GITHUB_JOB=${r.job.key}", "RUNNER_OS=${runner_os()}", "RUNNER_TEMP=${r.tmp}",
-        "GITHUB_ENV=$envf", "GITHUB_OUTPUT=$outf", "GITHUB_PATH=$pathf", "GITHUB_STEP_SUMMARY=$sumf"
+        "GITHUB_ENV=$envf", "GITHUB_OUTPUT=$outf", "GITHUB_PATH=$pathf", "GITHUB_STEP_SUMMARY=$sumf",
+        "GITHUB_EVENT_PATH=${r.event_file}"
     ]
     for p in r.env { e.push(p.clone()) }
     for p in step_env {
@@ -232,14 +245,16 @@ priv fn act_run_script(mut r: ActRun, st: ActStep, name: str) -> ActStepResult n
     let shell = if st.shell.is_empty() { r.job.shell.clone() } else { st.shell.clone() }
     let env = act_step_env(mut r, st.env, [])
     let res = px_run_in(PxJob { id: name.clone(), cwd: act_cwd(r, st.wd), script: act_shell_cmd(shell, file), env: .Some(env), timeout_ms: act_timeout_ms(r, st) }, .None)
-    r.log.push("== $name ==\n${res.out}${res.err}")
+    act_add_masks(mut r.masks, res.out)
+    r.log.push(act_mask(r.masks, "== $name ==\n${res.out}${res.err}"))
+    if r.masks.len() > 0u64 { let _rm = try { std.sys.Fs.remove(file)?; true } catch { std.sys.IoError { .. } => false } }
     let detail = if res.timed_out { "timed out" } else if res.ok { "" } else { "exit ${res.code}" }
     ActStepResult { name: name.clone(), status: if res.ok { "ok" } else { "fail" }, detail, ms: res.ms, code: res.code }
 }
 
 // Runs one step (or a composite action's steps) and appends results; returns false when it failed.
 pub fn act_step(mut r: ActRun, st: ActStep, prefix: str, mut out: Vec<ActStepResult>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let name = "$prefix${ax_interp(act_step_name(st), r.ctx)}"
+    let name = act_mask(r.masks, "$prefix${ax_interp(act_step_name(st), r.ctx)}")
     r.n = r.n + 1u64
     if !ax_cond(st.if_expr, r.ctx) {
         let why = if st.if_expr.is_empty() { "an earlier step failed" } else { "if: ${st.if_expr}" }
@@ -287,6 +302,21 @@ priv fn act_needs_status(j: ActJob, needs_results: [str]) -> str {
     "success"
 }
 
+// A reusable-workflow call that could not be expanded: "skip: ..." skips the job, anything else fails it.
+priv fn act_call_error_job(j: ActJob) -> ActJobResult {
+    let skip = j.call_error.starts_with("skip: ")
+    let res = act_skip_job(j, glob.drop_bytes(j.call_error, if skip { 6u64 } else { 0u64 }))
+    if !skip { res.status = "fail" }
+    res
+}
+
+// `GITHUB_EVENT_PATH`: the --eventpath file as given, else an event.json built from the inputs.
+priv fn act_write_event(mut r: ActRun) needs { std.sys.Fs } {
+    if !r.host.event_path.is_empty() { r.event_file = r.host.event_path.clone(); return }
+    r.event_file = std.path.join(r.tmp, "event.json")
+    let _e = try { std.sys.write_text(r.event_file, act_event_json(r.inputs))?; true } catch { std.sys.IoError { .. } => false }
+}
+
 pub fn act_run_job(host: ActHost, j: ActJob, needs_results: [str]) -> ActJobResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
     let skip = act_runs_on_skip(ax_interp(j.runs_on, AxCtx { vars: matrix_vars(j) }))
@@ -296,9 +326,11 @@ pub fn act_run_job(host: ActHost, j: ActJob, needs_results: [str]) -> ActJobResu
     let r = ActRun { host: host.clone(), job: j.clone(), work: host.root.clone(), tmp: std.path.join(base, slug), ctx: AxCtx { vars: Map.new() } }
     let _m = try { std.sys.Fs.remove_tree(r.tmp)?; true } catch { std.sys.IoError { .. } => false }
     let _d = try { std.sys.Fs.make_dir_all(r.tmp)?; true } catch { std.sys.IoError { .. } => false }
+    if !j.call_error.is_empty() { return act_call_error_job(j) }
     if host.isolate { r.work = act_isolate(host, slug) }
     r.ctx.status = act_needs_status(j, needs_results)
     act_init_ctx(mut r, needs_results)
+    act_write_event(mut r)
     if !ax_cond(j.if_expr, r.ctx) {
         let why = if r.ctx.status != "success" { "a needed job did not succeed" } else { "if: ${j.if_expr}" }
         return act_skip_job(j, why)

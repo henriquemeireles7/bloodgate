@@ -1,0 +1,229 @@
+namespace clot
+
+// `clot cache stats` and `clot cache prune [--max-size 2G] [--max-age-d 14] [--dry-run]`: the step output
+// cache (<state>/cache/<key>) and the lint cache (<state>/lint/<tool>/<key>.json) grow with every new input
+// content. Stats show entries, bytes and age per area; prune drops entries unused for longer than the age
+// limit, then the least recently used ones until the total fits the size limit. A step entry counts as used
+// when it is saved, restored, or backs a cached step (marked at most once an hour, so the warm path stays
+// one stat).
+
+@derive(std.Json, Eq, Show)
+pub struct CacheEntry {
+    pub area: str
+    pub path: str
+    pub bytes: u64 = 0
+    pub used_s: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CacheArea {
+    pub area: str
+    pub entries: u64 = 0
+    pub bytes: u64 = 0
+    pub oldest_s: u64 = 0
+    pub newest_s: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CacheStats {
+    pub state_dir: str = ""
+    pub entries: u64 = 0
+    pub bytes: u64 = 0
+    pub areas: Vec<CacheArea> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CachePrune {
+    pub dry_run: bool = false
+    pub removed: u64 = 0
+    pub freed: u64 = 0
+    pub kept: u64 = 0
+    pub kept_bytes: u64 = 0
+    pub paths: Vec<str> = []
+}
+
+priv fn mtime_s(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.modified.ns <= 0 { 0u64 } else { (st.modified.ns / 1000000000).to_u64() }
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+}
+
+// Bytes under a path, symlinks counted as links (never followed).
+pub fn tree_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return 0u64 } }
+    if st.kind != .Dir { return st.len }
+    let total = 0u64
+    let kids = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => { return 0u64 } }
+    for k in kids {
+        let p = std.path.join(path, k.name)
+        total = total + if k.kind == .Dir { tree_bytes(p) } else { mtime_len(p) }
+    }
+    total
+}
+
+priv fn mtime_len(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+}
+
+// Marks a step entry used; skipped when it was marked within the hour.
+pub fn sc_touch(state_dir: str, key: str, now_s: u64) needs { std.sys.Fs } {
+    let dir = sc_dir(state_dir, key)
+    let used = std.path.join(dir, "used")
+    let last = mtime_s(used)
+    if last > 0u64 && now_s < last + 3600u64 { return }
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    let _ = try { std.sys.write_text(used, "$now_s\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn list_names(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+}
+
+pub fn cache_entries(state_dir: str) -> Vec<CacheEntry> needs { std.sys.Fs } {
+    let out: Vec<CacheEntry> = []
+    let steps = std.path.join(state_dir, "cache")
+    for e in list_names(steps) {
+        if e.kind != .Dir { continue }
+        let p = std.path.join(steps, e.name)
+        let a = mtime_s(std.path.join(p, "log"))
+        let b = mtime_s(std.path.join(p, "used"))
+        out.push(CacheEntry { area: "steps", path: p.clone(), bytes: tree_bytes(p), used_s: if b > a { b } else if a > 0u64 { a } else { mtime_s(p) } })
+    }
+    let lint = std.path.join(state_dir, "lint")
+    for t in list_names(lint) {
+        if t.kind != .Dir { continue }
+        let td = std.path.join(lint, t.name)
+        for f in list_names(td) {
+            if f.kind != .File { continue }
+            let p = std.path.join(td, f.name)
+            out.push(CacheEntry { area: "lint", path: p.clone(), bytes: mtime_len(p), used_s: mtime_s(p) })
+        }
+    }
+    out
+}
+
+pub fn cache_stats_of(state_dir: str, entries: [CacheEntry]) -> CacheStats {
+    let st = CacheStats { state_dir: state_dir.clone() }
+    for name in ["steps", "lint"] {
+        let a = CacheArea { area: name.clone() }
+        for e in entries {
+            if e.area != name { continue }
+            a.entries = a.entries + 1u64
+            a.bytes = a.bytes + e.bytes
+            if a.oldest_s == 0u64 || e.used_s < a.oldest_s { a.oldest_s = e.used_s }
+            if e.used_s > a.newest_s { a.newest_s = e.used_s }
+        }
+        st.entries = st.entries + a.entries
+        st.bytes = st.bytes + a.bytes
+        st.areas.push(move a)
+    }
+    st
+}
+
+// "500M", "2G", "64K", "1T" or plain bytes; .None when it does not parse.
+pub fn parse_size(raw: str) -> Option<u64> {
+    let t = std.text.upper(raw.trim())
+    if t.is_empty() { return .None }
+    let b: [u8] = t
+    let last = b[b.len() - 1u64]
+    let mul = if last == 75u8 { 1024u64 } else if last == 77u8 { 1048576u64 } else if last == 71u8 { 1073741824u64 } else if last == 84u8 { 1099511627776u64 } else { 1u64 }
+    let digits = if mul == 1u64 { t.clone() } else { std.text.from_utf8_lossy(b[0..(b.len() - 1u64)]) }
+    let n = try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    .Some(n * mul)
+}
+
+// Which entries go: older than max_age_s (0 = no limit), then oldest first until the rest fit max_bytes
+// (0 = no limit). Pure, so the policy is testable without a file system.
+pub fn prune_plan(entries: [CacheEntry], max_bytes: u64, max_age_s: u64, now_s: u64) -> (Vec<CacheEntry>, Vec<CacheEntry>) {
+    let sorted: Vec<CacheEntry> = entries.to_vec()
+    sorted.sort_by { (x: CacheEntry, y: CacheEntry) -> std.Ordering => if x.used_s < y.used_s { .Less } else if x.used_s > y.used_s { .Greater } else { std.bytes.cmp(x.path, y.path) } }
+    let total = 0u64
+    for e in sorted { total = total + e.bytes }
+    let drop: Vec<CacheEntry> = []
+    let keep: Vec<CacheEntry> = []
+    for e in sorted {
+        let too_old = max_age_s > 0u64 && now_s > e.used_s + max_age_s
+        let too_big = max_bytes > 0u64 && total > max_bytes
+        if too_old || too_big {
+            total = total - e.bytes
+            drop.push(e.clone())
+        } else {
+            keep.push(e.clone())
+        }
+    }
+    (drop, keep)
+}
+
+pub fn run_cache_prune(state_dir: str, max_bytes: u64, max_age_s: u64, now_s: u64, dry_run: bool) -> CachePrune needs { std.sys.Fs } {
+    let (drop, keep) = prune_plan(cache_entries(state_dir), max_bytes, max_age_s, now_s)
+    let rep = CachePrune { dry_run, kept: keep.len() }
+    for k in keep { rep.kept_bytes = rep.kept_bytes + k.bytes }
+    for e in drop {
+        let gone = dry_run || try {
+            if e.area == "steps" { std.sys.Fs.remove_tree(e.path)? } else { std.sys.Fs.remove(e.path)? }
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !gone { continue }
+        rep.removed = rep.removed + 1u64
+        rep.freed = rep.freed + e.bytes
+        rep.paths.push(e.path.clone())
+    }
+    rep
+}
+
+pub fn fmt_bytes(n: u64) -> str {
+    if n >= 1073741824u64 { return "${n / 1073741824u64}.${(n % 1073741824u64) * 10u64 / 1073741824u64} GiB" }
+    if n >= 1048576u64 { return "${n / 1048576u64}.${(n % 1048576u64) * 10u64 / 1048576u64} MiB" }
+    if n >= 1024u64 { return "${n / 1024u64} KiB" }
+    "$n B"
+}
+
+priv fn ago(now_s: u64, t: u64) -> str { if t == 0u64 || now_s < t { "-" } else { fmt_age(now_s - t) } }
+
+pub fn format_cache_stats(st: CacheStats, now_s: u64) -> str {
+    let out = std.text.Builder.new()
+    for a in st.areas {
+        out.push_line("  ${a.area}  ${a.entries} entries  ${fmt_bytes(a.bytes)}  oldest use ${ago(now_s, a.oldest_s)} ago  newest ${ago(now_s, a.newest_s)} ago")
+    }
+    out.push_line("cache: ${st.entries} entries, ${fmt_bytes(st.bytes)} in ${st.state_dir}")
+    out.finish()
+}
+
+pub fn format_cache_prune(p: CachePrune) -> str {
+    let verb = if p.dry_run { "would remove" } else { "removed" }
+    "cache prune: $verb ${p.removed} entries (${fmt_bytes(p.freed)}); kept ${p.kept} (${fmt_bytes(p.kept_bytes)})\n"
+}
+
+pub fn cmd_cache_admin(a: ExtArgs, root: str, sub: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let state = resolve_state_dir(root)
+    let now = now_epoch_s()
+    if sub == "stats" {
+        let st = cache_stats_of(state, cache_entries(state))
+        ext_emit(a, std.json.encode(st), format_cache_stats(st, now))
+        return 0u8
+    }
+    let size_raw = a.get("max-size")
+    let max_bytes: Option<u64> = if size_raw.is_empty() { .Some(0u64) } else { parse_size(size_raw) }
+    let age_raw = a.get("max-age-d")
+    let age_d: Option<u64> = if age_raw.is_empty() { .Some(0u64) } else { try { Option.Some(std.num.parse_u64(age_raw)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None } }
+    let .Some(mb) = max_bytes else {
+        emit_cli_error(ext_format(a), "invalid --max-size '$size_raw'", "Sizes are bytes or a number with K, M, G or T.", "e.g. `clot cache prune --max-size 2G`.")
+        return 2u8
+    }
+    let .Some(ad) = age_d else {
+        emit_cli_error(ext_format(a), "invalid --max-age-d '$age_raw'", "The age limit is whole days.", "e.g. `clot cache prune --max-age-d 14`.")
+        return 2u8
+    }
+    if mb == 0u64 && ad == 0u64 {
+        emit_cli_error(ext_format(a), "nothing to prune by", "Give --max-size, --max-age-d, or both.", "e.g. `clot cache prune --max-size 2G --max-age-d 14`.")
+        return 2u8
+    }
+    let p = run_cache_prune(state, mb, ad * 86400u64, now, a.has("dry-run"))
+    ext_emit(a, std.json.encode(p), format_cache_prune(p))
+    0u8
+}

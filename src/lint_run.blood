@@ -23,6 +23,10 @@ pub struct LintReport {
     pub ms: u64 = 0
     pub tools: Vec<LintToolRun> = []
     pub findings: Vec<UFinding> = []
+    // Findings dropped by `--new-only` (not on a changed line) and frozen by `--baseline`.
+    pub old_lines: u64 = 0
+    pub frozen: u64 = 0
+    pub baseline: str = ""
 }
 
 pub struct LintOptions {
@@ -194,7 +198,9 @@ pub fn format_lint_text(rep: LintReport) -> str {
         let extra = if t.cached { "  (cached)" } else if t.note.is_empty() { "" } else { "  (${t.note})" }
         out.push_line("  ${t.id}  ${t.status}  ${t.files} files  ${t.findings} findings  ${t.ms} ms$extra")
     }
-    out.push_line("lint: ${rep.findings.len()} finding(s) from ${rep.tools.len()} tools on ${rep.files} files, ${rep.ms} ms")
+    let hid = if rep.old_lines > 0u64 { ", ${rep.old_lines} on unchanged lines hidden (--new-only)" } else { "" }
+    let fro = if rep.frozen > 0u64 { ", ${rep.frozen} frozen by ${rep.baseline}" } else { "" }
+    out.push_line("lint: ${rep.findings.len()} finding(s) from ${rep.tools.len()} tools on ${rep.files} files, ${rep.ms} ms$hid$fro")
     out.finish()
 }
 
@@ -203,6 +209,31 @@ priv fn format_lint_specs(specs: [LintSpec]) -> str {
     for s in specs { out.push_line("${s.id}  ${if s.preset { "preset" } else { "clot.json" }}  dir=${s.dir}  ${s.cmd}") }
     if specs.len() == 0u64 { out.push_line("no linters found; add lint_tools to clot.json or install eslint/oxlint/biome/tsc/ruff in the repo") }
     out.finish()
+}
+
+// `--update-baseline` writes today's findings (all of them pass); `--baseline` keeps only findings beyond it.
+priv fn lint_apply_baseline(a: ExtArgs, root: str, mut rep: LintReport) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let rel = if a.get("baseline").is_empty() { "lint-baseline.json" } else { a.get("baseline") }
+    let path = if rel.starts_with("/") { rel.clone() } else { std.path.join(root, rel) }
+    rep.baseline = rel.clone()
+    if a.has("update-baseline") {
+        let wrote = try { std.sys.write_text(path, "${std.json.encode(lint_baseline_of(rep.findings))}\n")?; true } catch { std.sys.IoError { .. } => false }
+        if !wrote {
+            emit_cli_error(ext_format(a), "cannot write $rel", "The lint baseline could not be written.", "Check the path and permissions.")
+            return 2u8
+        }
+        rep.frozen = rep.findings.len()
+        rep.findings = []
+        return 0u8
+    }
+    let .Some(bl) = parse_lint_baseline(read_text_or_empty(path)) else {
+        emit_cli_error(ext_format(a), "bad baseline $rel", "The lint baseline is not valid JSON.", "Regenerate it with `clot lint --all-files --update-baseline --baseline $rel`.")
+        return 2u8
+    }
+    let (fresh, frozen) = lint_beyond_baseline(rep.findings, bl)
+    rep.findings = fresh
+    rep.frozen = frozen
+    0u8
 }
 
 pub fn cmd_lint(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
@@ -217,6 +248,17 @@ pub fn cmd_lint(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs,
     let files = if a.has("all-files") || paths.len() > 0u64 { sec_worktree_files(root, paths) } else { let (_b, fs) = ext_changed_files(a, root); fs }
     let opts = LintOptions { fix: a.has("fix"), no_cache: a.has("no-cache"), width: a.num("jobs", std.tasks.Tasks.width()) }
     let rep = run_lint(root, specs, files, opts)
+    if a.has("new-only") {
+        let (spans, untracked) = lint_changed_spans(root, if a.has("staged") { "HEAD" } else { ext_base(a, root) })
+        let kept = keep_new_only(rep.findings, spans, untracked)
+        rep.old_lines = rep.findings.len() - kept.len()
+        rep.findings = kept
+    }
+    if a.has("update-baseline") || !a.get("baseline").is_empty() {
+        let code = lint_apply_baseline(a, root, mut rep)
+        if code != 0u8 { return code }
+    }
+    lint_recount(mut rep)
     let kind = ext_output_kind(a)
     if kind == "sarif" { write_stdout("${sarif_encode(rep.findings, [])}\n") }
     else { ext_emit(a, std.json.encode(rep), format_lint_text(rep)) }

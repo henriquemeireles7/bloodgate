@@ -41,6 +41,7 @@ pub struct WtConflictReport {
     pub worktrees: u64 = 0
     pub conflicts: Vec<WtConflict> = []
     pub errors: Vec<str> = []
+    pub leases: Vec<str> = []
     pub ms: u64 = 0
 }
 
@@ -186,6 +187,9 @@ pub fn wt_conflicts(root: str, base_ref: str, all: bool) -> WtConflictReport nee
         if c.kind == "same-lines" { rep.ok = false }
         rep.conflicts.push(c.clone())
     }
+    for s in sets {
+        if s.path == me { rep.leases = lease_warnings_for(root, [f.file.clone() for f in s.files]) }
+    }
     rep.ms = ms_since(t0)
     rep
 }
@@ -223,6 +227,7 @@ pub fn format_wt_conflicts_text(rep: WtConflictReport) -> str {
         out.push_line("${c.file}$at  $tag: ${c.a} <-> ${c.b}")
     }
     for e in rep.errors { out.push_line("skipped: $e") }
+    for l in rep.leases { out.push_line("lease: $l") }
     let n = rep.conflicts.len()
     out.push_line("wt conflicts: $n overlap(s) across ${rep.worktrees} worktree(s) vs ${rep.base}, ${rep.ms} ms")
     out.finish()

@@ -232,14 +232,14 @@ Every release's `SHA256SUMS` is signed twice on the maintainer's own machine, wh
 
 ### How clot tests and releases itself
 
-clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 156 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download, a bad signature or a stripped one is refused.
+clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 183 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download, a bad signature or a stripped one is refused.
 
 - **Landing:** `clot land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
 - **GitHub is a mirror:** we push there for discovery and backup only, so there are no Actions, checks or statuses. Verdicts live in the signed ledger `.git/clot/ci.jsonl` (`clot ci status`). `ci_on_result` runs [`scripts/on-red.sh`](scripts/on-red.sh), which only acts on a red-main bisect.
 - **Releases:** [`scripts/release.sh`](scripts/release.sh) builds a tag only when our CI passed it. It builds Linux x86-64 natively and cross-builds macOS arm64 with zig ([`scripts/zig-cc-macos.sh`](scripts/zig-cc-macos.sh)), stops for `SHA256SUMS` to be signed on the maintainer machine, checks both signatures with the tag's own binary, uploads a signed draft, and installs it through `install.sh` with signatures required. After a smoke test on a real Mac, `--publish` makes it the latest release.
 - **Forks:** pull requests from forks get no automatic CI, so the server never runs untrusted code. A maintainer runs `clot ci run --sha <commit>` after reading the change.
 
-On clot itself, a cold `clot gate .` (check, 156 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
+On clot itself, a cold `clot gate .` (check, 183 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
 
 ## Issues: one local tracker for tasks and commits
 
@@ -388,8 +388,37 @@ clot wt gc --max-disk 20G --dry-run   # removes the oldest clean worktrees until
 
 # Flaky steps: retried, ranked, quarantined while being fixed
 clot flaky                            # --window 50, flaky clear
+
+# Workflows with inputs, an event payload and secrets that never reach the logs
+clot act --input env=prod --eventpath event.json --secret-file .secrets
+
+# Lint only what you changed, or freeze today's findings and fail only on new ones
+clot lint --new-only                  # findings on changed lines only (--staged in pre-commit)
+clot lint --update-baseline && clot lint --baseline lint-baseline.json
+clot hooks doctor                     # why a hook did not run
+
+# Caches: what they hold and how to trim them; diffs from the last green CI run
+clot cache stats
+clot cache prune --max-size 2G --max-age-d 30 --dry-run
+clot affected --base last-green --run "bun test"
+
+# Many agents: save work without stash, claim paths, keep every branch current
+clot wt checkpoint --message "before refactor" && clot wt restore latest
+clot wt lease src/api --owner claude-1 --note "auth rewrite"   # --list, --release
+clot wt sync --dry-run                # rebase clean worktrees that are behind origin/main
+
+# Gate: why each step ran, and how it has done lately
+clot gate --explain
+clot gate --stats
+
+# Merge queue: jump the line, leave it, and see when you land
+clot submit --priority high
+clot submit --cancel
+clot submit --status                  # position and ETA from recent train times
 ```
 
+- **`act --input`** fills `inputs.*` and `github.event.inputs.*` (defaults come from the workflow's `workflow_dispatch` inputs) and switches the event to `workflow_dispatch`. **`--eventpath`** loads a JSON payload into `github.event.*` and `$GITHUB_EVENT_PATH`. **`--secret-file`** reads `NAME=value` lines and is then the only source of `secrets.*`: every secret value, and anything a step prints with `::add-mask::`, shows as `***` in logs, tails and the JSON report (values of 2+ characters). Without it, act keeps mapping your environment to `secrets.*`, unmasked.
+- **Reusable workflows:** a job with `uses: ./.github/workflows/x.yml` runs that workflow's jobs in its place (named `caller / job`), with its `with:` as inputs and only the secrets it maps (or all of them with `secrets: inherit`). A job that `needs:` the caller waits for all of them. A remote reusable workflow needs the network and is skipped. Job `outputs:` are not passed back yet.
 - **`act`** runs `run:` steps natively. `actions/checkout`, `cache`, `upload-artifact`/`download-artifact` and `setup-node`/`python`/`go`/`java` have local stand-ins; any other `uses:` step is reported as skipped, never fetched.
 - **`hooks run`** saves unstaged edits to a patch, runs fixers one at a time and checkers in parallel, then puts the patch back. If the patch conflicts, it keeps the file and prints its path, so no edit is lost. Hooks from remote pre-commit repos run through built-in stand-ins (`trailing-whitespace`, `end-of-file-fixer`, `check-merge-conflict`, `detect-private-key`, `check-added-large-files`, `check-json`). A remote hook without a stand-in is reported as "needs network" and is not run.
 - **`affected`** marks the packages under the changed files plus everything that depends on them. A root lockfile or shared manifest marks every package. `--run` runs a command in each one, in dependency waves, and a failure blocks only its dependents.
@@ -405,6 +434,13 @@ clot flaky                            # --window 50, flaky clear
 - **`dup`** hashes tokens, not lines, so reformatting does not hide a copy. `--renamed` also folds names and literals. Minified and generated files are skipped. A first pass keeps only windows that occur twice, so a 9-million-token repo needs about 120 MB, not 330 MB.
 - **`rules --fix`** applies a rule's `fix` template (`$X` from the match). Overlapping fixes in one file are applied once, then the file is scanned again.
 - **`secrets`** checks the built-in CRC-32 checksum of GitHub and npm tokens. A token whose checksum does not match is a made-up example and is reported as info, not as an error.
+- **`lint --new-only`** keeps findings on lines changed since the base (`--changed`, `--base`, or HEAD with `--staged`), plus all of a new file. **`--update-baseline`** writes today's findings to `lint-baseline.json`; **`--baseline`** then hides those, counted by tool, rule, file and message, so a copy of a known finding still shows.
+- **`hooks doctor`** checks each hook script (installed, ours, executable, a leftover backup), `core.hooksPath`, that the clot binary is on PATH, and that every job's tool can be found. It exits 1 on a failure.
+- **`cache stats`** shows the step and lint caches by size and last use; **`cache prune`** removes entries older than `--max-age-d`, then the least recently used until the rest fits `--max-size`. **`--base last-green`** (affected, task, lint) diffs from the newest commit the local CI ledger marks green.
+- **Strict task env:** `"env_mode": "strict"` runs a task with only PATH, HOME, TMPDIR, LANG, TERM, USER, SHELL, its `env` and `pass_env` names, so an undeclared variable cannot change a cached result.
+- **`gate --explain`** prints why each step ran: the files that changed since its last pass, a new command, no earlier pass, an audit sample, or receipts being off on a dirty tree. **`gate --stats`** reads the last 100 runs: p50/p95 per step and overall, cache-hit rate and failures. Step logs stored in the cache have known-format secrets replaced by `***`.
+- **`submit --priority high`** puts a branch ahead of the normal lane; **`--cancel`** removes your queued branch; **`--status`** shows each queued branch's position and an ETA from the last train times.
+- **`wt checkpoint`** saves staged, unstaged and untracked work as a commit under `refs/clot/checkpoints/<branch>/` through a throwaway index: HEAD, the index and the stash are not touched. **`wt restore`** (latest, a name, or a commit) writes the files back without moving HEAD, and checkpoints a dirty tree first, so nothing is lost. **`wt lease`** records advisory path leases in the shared git dir (TTL `--ttl-h`, default 24); taking a path someone else holds is refused unless `--force`, and `wt conflicts` and the pre-commit hook print a warning when a change touches one. Leases never block. **`wt sync`** fetches once and rebases each clean linked worktree that is behind; dirty, detached and mid-rebase worktrees are skipped, a conflicting rebase is aborted so the branch stays as it was, and the main worktree is never touched.
 - **`wt conflicts`** compares each worktree's changes against its merge base with main, plus untracked files, and exits 1 when another worktree changed the same lines as this one (`--all` for any pair). Two worktrees that end with the same bytes in a file are only a same-file note, since identical changes merge cleanly. **`wt env --isolate-db`** (or `wt_isolate_db: true`) rewrites the database URLs in untracked env files: postgres/mysql get `_wtN`, redis gets its own index, sqlite files get `.wtN`. It does not create the database; run your migrations per worktree. **`wt gc --max-disk`** never removes the main worktree, a dirty one, or one used in the last hour (`--min-idle-h`).
 
 ```json
@@ -420,7 +456,7 @@ clot flaky                            # --window 50, flaky clear
     { "branch": "main", "required": ["test"], "min_tests": 400, "require_review_paths": ["payments/**"] }
   ],
   "tasks": [
-    { "name": "build", "cmd": "bun run build", "depends_on": ["^build"], "inputs": ["src/**"], "outputs": ["dist/"] }
+    { "name": "build", "cmd": "bun run build", "depends_on": ["^build"], "inputs": ["src/**"], "outputs": ["dist/"], "env_mode": "strict", "pass_env": ["NPM_TOKEN"] }
   ],
   "branch_rules": { "patterns": ["feat/*", "fix/*"], "protected": ["main"], "max_length": 60 },
   "commit_rules": { "scopes": ["api", "web"], "subject_max": 72, "no_period": true },
