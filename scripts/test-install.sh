@@ -9,8 +9,9 @@ bin=${1:-./build/clot-next}
 scan=${2:-./build/clot-scan-next}
 issue=${3:-./build/clot-issue-next}
 case "$(uname -s):$(uname -m)" in
-  Linux:x86_64) asset=clot-linux-x86_64.tar.gz ;;
-  Darwin:arm64) asset=clot-macos-arm64.tar.gz ;;
+  Linux:x86_64)              asset=clot-linux-x86_64.tar.gz ;;
+  Linux:aarch64|Linux:arm64) asset=clot-linux-arm64.tar.gz ;;
+  Darwin:arm64)              asset=clot-macos-arm64.tar.gz ;;
   *) echo "test-install: no release asset for this platform, skipped"; exit 0 ;;
 esac
 root=$(pwd)
@@ -93,8 +94,46 @@ CLOT_REQUIRE_SIG=0 inst legacy || { cat "$tmp/legacy.log"; fail "a release with 
 printf '%s  %s\n' da456b3907533f889ec969d37e8103a2f10ab507215b6d30f60a4260034a0e44 bloodgate-linux-x86_64.tar.gz \
   39ee05df63eb4b31559fe74c9318566d7cf5385d6e0821afb61a145097bdea0a bloodgate-macos-arm64.tar.gz > "$tmp/mirror/SHA256SUMS"
 if inst pinned; then fail "a fake archive passed under a pinned SHA256SUMS"; fi
-grep -q 'pinned one of v0.1.0' "$tmp/pinned.log" || { cat "$tmp/pinned.log"; fail "the pinned v0.1.0 SHA256SUMS was not recognised"; }
-grep -q 'SHA-256 mismatch' "$tmp/pinned.log" || fail "a pinned release skipped the archive hash"
-if CLOT_REQUIRE_SIG=1 inst pinned-req; then fail "CLOT_REQUIRE_SIG=1 took a pinned hash for a signature"; fi
-if grep -q 'pinned one' "$tmp/pinned-req.log"; then fail "CLOT_REQUIRE_SIG=1 accepted a pinned hash"; fi
-echo "test-install: install, run, tamper, deleted-signature, old-name and pinned-hash checks ok ($asset); $signed"
+case "$asset" in
+  clot-linux-arm64.tar.gz)
+    grep -q 'no clot-linux-arm64.tar.gz in SHA256SUMS' "$tmp/pinned.log" || { cat "$tmp/pinned.log"; fail "v0.1.0 did not reject missing linux-arm64 asset"; }
+    ;;
+  *)
+    grep -q 'pinned one of v0.1.0' "$tmp/pinned.log" || { cat "$tmp/pinned.log"; fail "the pinned v0.1.0 SHA256SUMS was not recognised"; }
+    grep -q 'SHA-256 mismatch' "$tmp/pinned.log" || fail "a pinned release skipped the archive hash"
+    if CLOT_REQUIRE_SIG=1 inst pinned-req; then fail "CLOT_REQUIRE_SIG=1 took a pinned hash for a signature"; fi
+    if grep -q 'pinned one' "$tmp/pinned-req.log"; then fail "CLOT_REQUIRE_SIG=1 accepted a pinned hash"; fi
+    ;;
+esac
+
+# Linux:aarch64 and Linux:arm64 map to clot-linux-arm64.tar.gz and legacy bloodgate-linux-arm64.tar.gz.
+test_linux_arm64() {
+  arch_val=$1
+  name_prefix=$2
+  tag="linux-$arch_val-$name_prefix"
+  rm -rf "$tmp/mirror" "$tmp/pack" "$tmp/shim"; mkdir -p "$tmp/mirror" "$tmp/pack" "$tmp/shim"
+  cat > "$tmp/shim/uname" <<EOF
+#!/bin/sh
+case "\${1:-}" in
+  -s) echo Linux ;;
+  -m) echo $arch_val ;;
+  *) exec /usr/bin/uname "\$@" ;;
+esac
+EOF
+  chmod 755 "$tmp/shim/uname"
+  if [ "$name_prefix" = clot ]; then
+    cp "$bin" "$tmp/pack/clot"; cp "$scan" "$tmp/pack/clot-scan"; cp "$issue" "$tmp/pack/clot-issue"
+    tar -czf "$tmp/mirror/clot-linux-arm64.tar.gz" -C "$tmp/pack" clot clot-scan clot-issue
+    (cd "$tmp/mirror" && { sha256sum clot-linux-arm64.tar.gz 2>/dev/null || shasum -a 256 clot-linux-arm64.tar.gz; } > SHA256SUMS)
+  else
+    cp "$bin" "$tmp/pack/bloodgate"; cp "$scan" "$tmp/pack/bloodgate-scan"
+    tar -czf "$tmp/mirror/bloodgate-linux-arm64.tar.gz" -C "$tmp/pack" bloodgate bloodgate-scan
+    (cd "$tmp/mirror" && { sha256sum bloodgate-linux-arm64.tar.gz 2>/dev/null || shasum -a 256 bloodgate-linux-arm64.tar.gz; } > SHA256SUMS)
+  fi
+  PATH="$tmp/shim:$PATH" CLOT_REQUIRE_SIG=0 inst "$tag" || { cat "$tmp/$tag.log"; fail "Linux:$arch_val ($name_prefix) did not install"; }
+  grep -q "Downloading ${name_prefix}-linux-arm64.tar.gz" "$tmp/$tag.log" || { cat "$tmp/$tag.log"; fail "Linux:$arch_val did not select ${name_prefix}-linux-arm64.tar.gz"; }
+  "$tmp/$tag/bin/clot" version | grep -q "^clot " || fail "Linux:$arch_val ($name_prefix) installed binary does not run"
+}
+test_linux_arm64 aarch64 clot
+test_linux_arm64 arm64 bloodgate
+echo "test-install: install, run, tamper, deleted-signature, old-name, linux-arm64 and pinned-hash checks ok ($asset); $signed"

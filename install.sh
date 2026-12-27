@@ -24,8 +24,9 @@ done
 OS=$(uname -s)
 ARCH=$(uname -m)
 case "$OS:$ARCH" in
-  Linux:x86_64)   PLAT="linux-x86_64" ;;
-  Darwin:arm64)   PLAT="macos-arm64" ;;
+  Linux:x86_64)               PLAT="linux-x86_64" ;;
+  Linux:aarch64|Linux:arm64)  PLAT="linux-arm64" ;;
+  Darwin:arm64)               PLAT="macos-arm64" ;;
   *)
     echo "clot install: no prebuilt binary for $OS/$ARCH (build from source with Blood 0.0.23)" >&2
     exit 1

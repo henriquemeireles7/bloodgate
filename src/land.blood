@@ -35,6 +35,8 @@ pub struct LandOptions {
     pub gate: GateOptions = GateOptions {}
     // The repo's `ci_on_result` hook, run when a full-gate land records its CI verdict.
     pub ci_hook: str = ""
+    // Optional shell command run in `root` after `rep.status == "landed"`.
+    pub post_land_cmd: str = ""
     // `ci_revert_red`: the watcher lands a revert of the commit a red-main bisect names.
     pub revert_red: bool = false
     // Optional cross-process / cross-clone land slot directory (defaults to state_dir).
@@ -181,6 +183,16 @@ pub fn land_exit_code(status: str) -> u8 {
     1u8
 }
 
+priv fn maybe_run_post_land(root: str, script: str, mut rep: LandReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if rep.status != "landed" || script.is_empty() { return }
+    let res = px_run(PxJob { id: "post_land", cwd: root.clone(), script: script.clone(), timeout_ms: 120000u64 })
+    if res.ok { return }
+    let out = if res.err.is_empty() { res.out.clone() } else { res.err.clone() }
+    let msg = tail_lines(out, 3u64)
+    let warn = if msg.is_empty() { "post_land_cmd warning: exited ${res.code}" } else { "post_land_cmd warning (exit ${res.code}): $msg" }
+    rep.detail = "${rep.detail}; $warn"
+}
+
 pub fn run_land(root: str, steps: [StepConfig], opts: LandOptions) -> LandReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
     let state_dir = resolve_state_dir(root)
@@ -217,6 +229,7 @@ pub fn run_land(root: str, steps: [StepConfig], opts: LandOptions) -> LandReport
         rep.failed_steps = last.failed_steps.clone()
     }
     rep.ok = land_exit_code(rep.status) == 0u8
+    maybe_run_post_land(root, opts.post_land_cmd, mut rep)
     rep.seconds = secs_since(t0)
     append_line(std.path.join(state_dir, "lands.jsonl"), std.json.encode(rep))
     if rep.status == "landed" && full_gate(opts.gate) {

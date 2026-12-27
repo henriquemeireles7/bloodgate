@@ -320,3 +320,41 @@ test "native git lookups match git, and a gate refuses a missing dir or a file" 
         assert resolve_config_or_emit(ParsedArgs { root: repo.clone() }).is_some()
     }
 }
+
+test "post_land_cmd parses from clot.json and flows into LandOptions" {
+    provide { std.sys.Host } {
+        let bare = std.json.decode<Config>("{}")?
+        assert bare.post_land_cmd.is_empty() && default_config().post_land_cmd.is_empty()
+        let parsed = std.json.decode<Config>("{\"post_land_cmd\":\"sh scripts/install-local.sh\"}")?
+        assert parsed.post_land_cmd == "sh scripts/install-local.sh"
+        let opts = land_options_from(ParsedArgs {}, parsed)
+        assert opts.post_land_cmd == "sh scripts/install-local.sh"
+    }
+}
+
+test "post_land_cmd runs only on landed status and warns without failing land on command error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-postland-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        assert land_fixture(base)
+        let alice = std.path.join(base, "alice")
+        let postlog = std.path.join(base, "post.log")
+        let hook = "echo ran >> '$postlog'"
+        let noop = run_land(alice, [step("test", "true", [])], LandOptions { post_land_cmd: hook.clone() })
+        assert noop.ok && noop.status == "noop" && count_lines(postlog) == 0u64
+        std.sys.write_text(std.path.join(alice, "wip.txt"), "x\n")?
+        let dirty = run_land(alice, [step("test", "true", [])], LandOptions { post_land_cmd: hook.clone() })
+        assert dirty.status == "dirty_tree" && count_lines(postlog) == 0u64
+        std.sys.Fs.remove(std.path.join(alice, "wip.txt"))?
+        assert commit_file(alice, "c.txt", "alice")
+        let fail_gate = run_land(alice, [step("test", "exit 1", [])], LandOptions { post_land_cmd: hook.clone() })
+        assert fail_gate.status == "gate_fail" && count_lines(postlog) == 0u64
+        let ok = run_land(alice, [step("test", "true", [])], LandOptions { post_land_cmd: hook.clone() })
+        assert ok.ok && ok.status == "landed" && count_lines(postlog) == 1u64
+        assert commit_file(alice, "d.txt", "alice2")
+        let warned = run_land(alice, [step("test", "true", [])], LandOptions { post_land_cmd: "echo install-boom >&2; exit 7" })
+        assert warned.ok && warned.status == "landed" && origin_main(base) == git_rev(alice, "HEAD")
+        assert warned.detail.contains("post_land_cmd warning") && warned.detail.contains("install-boom")
+    }
+}
