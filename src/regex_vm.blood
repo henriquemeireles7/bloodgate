@@ -1,0 +1,302 @@
+namespace clot.rx
+
+// Memoised backtracking VM and matching entry points for compiled `Regex` programs (regex.blood).
+
+// The first start offset in from..=last worth trying, or UNBOUNDED.
+priv fn rx_next_start(r: Regex, s: [u8], from: u64, last: u64) -> u64 {
+    if r.first_all { return if from <= last { from } else { UNBOUNDED } }
+    let i = from
+    let end = if last < s.len() { last + 1u64 } else { s.len() }
+    while i < end {
+        let c = s[i].to_u64()
+        if ((r.first[c / 64u64] >> (c % 64u64)) & 1u64) == 1u64 { return i }
+        i = i + 1u64
+    }
+    UNBOUNDED
+}
+
+priv fn is_word(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == 95u8
+}
+
+priv fn at_word_boundary(s: [u8], sp: u64) -> bool {
+    let before = sp > 0u64 && is_word(s[sp - 1u64])
+    let after = sp < s.len() && is_word(s[sp])
+    before != after
+}
+
+priv fn class_has(r: Regex, idx: u64, c: u8) -> bool {
+    ((r.classes[idx * 4u64 + c.to_u64() / 64u64] >> (c.to_u64() % 64u64)) & 1u64) == 1u64
+}
+
+priv fn byte_eq(r: Regex, want: u64, c: u8) -> bool {
+    if r.icase { return std.text.ascii_lower(want.to_u8()) == std.text.ascii_lower(c) }
+    want == c.to_u64()
+}
+
+// Returns the next pc for a byte-consuming op, or UNBOUNDED when it fails.
+priv fn step_consume(r: Regex, ins: Inst, pc: u64, s: [u8], sp: u64) -> u64 {
+    if sp >= s.len() { return UNBOUNDED }
+    let c = s[sp]
+    let ok = if ins.op == OP_BYTE { byte_eq(r, ins.a.to_u64(), c) } else if ins.op == OP_ANY { c != 10u8 } else { class_has(r, ins.a.to_u64(), c) }
+    if ok { pc + 1u64 } else { UNBOUNDED }
+}
+
+priv fn rx_rep_hit(r: Regex, ins: Inst, c: u8) -> bool {
+    if ins.op == OP_REP_CLASS { return class_has(r, ins.a.to_u64(), c) }
+    if ins.op == OP_REP_BYTE { return byte_eq(r, ins.a.to_u64(), c) }
+    c != 10u8
+}
+
+// Counts consecutive matching bytes for a single-atom repeat instruction, up to its `hi` cap.
+priv fn rx_rep_count(r: Regex, ins: Inst, s: [u8], sp: u64) -> (u64, u64) {
+    let lo = (ins.b >> 16u32).to_u64()
+    let hi_raw = (ins.b & 65535u32).to_u64()
+    let left = s.len() - sp
+    let cap = if hi_raw == REP_UNBOUNDED || hi_raw > left { left } else { hi_raw }
+    let k = 0u64
+    while k < cap && rx_rep_hit(r, ins, s[sp + k]) { k = k + 1u64 }
+    (lo, k)
+}
+
+priv fn assert_ok(op: u8, s: [u8], sp: u64) -> bool {
+    if op == OP_BOL { return sp == 0u64 }
+    if op == OP_EOL { return sp == s.len() || (sp + 1u64 == s.len() && s[sp] == 10u8) }
+    if op == OP_WORDB { return at_word_boundary(s, sp) }
+    !at_word_boundary(s, sp)
+}
+
+// The search memo: one bit per (offset, instruction) state already tried, over a window of
+// offsets from the current attempt on. The window grows when a search reaches past it and moves
+// forward with the attempts, keeping the states still ahead, so every state is still tried at
+// most once per search, while memory follows how far matches reach, not the input's length.
+priv struct RxMemo {
+    row: u64
+    base: u64
+    span: u64
+    limit: u64
+    words: Vec<u64>
+}
+
+// A memo for a program of `insts` instructions, offsets from `from` up to (not including) `limit`.
+priv fn rx_memo(insts: u64, from: u64, limit: u64) -> RxMemo {
+    let row = (insts + 63u64) / 64u64
+    let span = if limit - from < 256u64 { limit - from } else { 256u64 }
+    RxMemo { row, base: from, span, limit, words: [0u64 for _i in 0u64..(row * span)] }
+}
+
+// Starts the window at `at` once half of it lies behind; offsets before an attempt are never seen again.
+priv fn rx_memo_move(mut m: RxMemo, at: u64) {
+    if at < m.base + m.span / 2u64 { return }
+    // Past the window: nothing ahead is known, so start a small one afresh.
+    if at - m.base >= m.span { m = rx_memo(m.row * 64u64, at, m.limit); return }
+    let n = m.words.len()
+    let drop = (at - m.base) * m.row
+    for i in 0u64..(n - drop) { m.words[i] = m.words[i + drop] }
+    for i in (n - drop)..n { m.words[i] = 0u64 }
+    m.base = at
+}
+
+// True when the state was tried before; either way it is marked tried.
+priv fn rx_memo_tried(mut m: RxMemo, pc: u64, sp: u64) -> bool {
+    if sp >= m.base + m.span { rx_memo_grow(mut m, sp) }
+    let k = (sp - m.base) * m.row + (pc >> 6u64)
+    let bit = 1u64 << (pc & 63u64)
+    if m.words[k] & bit != 0u64 { return true }
+    m.words[k] = m.words[k] | bit
+    false
+}
+
+priv fn rx_memo_grow(mut m: RxMemo, sp: u64) {
+    let span = m.span * 2u64
+    while m.base + span <= sp { span = span * 2u64 }
+    if m.base + span > m.limit { span = m.limit - m.base }
+    for _i in 0u64..((span - m.span) * m.row) { m.words.push(0u64) }
+    m.span = span
+}
+
+priv fn rx_vm_lookahead(r: Regex, ins: Inst, s: [u8], sp: u64) -> bool {
+    let sub_seen = rx_memo((ins.b - ins.a).to_u64(), sp, s.len() + 1u64)
+    let matched = run_vm(r, ins.a.to_u64(), s, sp, mut sub_seen) != UNBOUNDED
+    (ins.op == OP_AHEAD) == matched
+}
+
+priv fn rx_vm_match_step(r: Regex, ins: Inst, pc: u64, s: [u8], sp: u64, mut pcs: Vec<u64>, mut sps: Vec<u64>) {
+    if ins.op >= OP_REP_CLASS {
+        let (lo, k) = rx_rep_count(r, ins, s, sp)
+        if k >= lo { for m in lo..(k + 1u64) { pcs.push(pc + 1u64); sps.push(sp + m) } }
+        return
+    }
+    if ins.op >= OP_BOL {
+        if assert_ok(ins.op, s, sp) { pcs.push(pc + 1u64); sps.push(sp) }
+        return
+    }
+    let next = step_consume(r, ins, pc, s, sp)
+    if next != UNBOUNDED { pcs.push(next); sps.push(sp + 1u64) }
+}
+
+priv fn rx_vm_step(r: Regex, ins: Inst, pc: u64, s: [u8], sp: u64, mut pcs: Vec<u64>, mut sps: Vec<u64>) {
+    if ins.op == OP_SPLIT { pcs.push(ins.b.to_u64()); sps.push(sp); pcs.push(ins.a.to_u64()); sps.push(sp); return }
+    if ins.op == OP_JMP { pcs.push(ins.a.to_u64()); sps.push(sp); return }
+    if ins.op == OP_SAVE { pcs.push(pc + 1u64); sps.push(sp); return }
+    if ins.op == OP_AHEAD || ins.op == OP_NOT_AHEAD {
+        if rx_vm_lookahead(r, ins, s, sp) { pcs.push(ins.b.to_u64()); sps.push(sp) }
+        return
+    }
+    rx_vm_match_step(r, ins, pc, s, sp, mut pcs, mut sps)
+}
+
+// Shared memoised backtracking VM for both top-level matching and sub-program lookahead.
+priv fn run_vm(r: Regex, start_pc: u64, s: [u8], start: u64, mut seen: RxMemo) -> u64 {
+    rx_memo_move(mut seen, start)
+    let pcs: Vec<u64> = [start_pc]
+    let sps: Vec<u64> = [start]
+    while pcs.len() > 0u64 {
+        let pc = pcs.pop() ?? start_pc
+        let sp = sps.pop() ?? 0u64
+        if rx_memo_tried(mut seen, pc - start_pc, sp) { continue }
+        let ins = r.insts[pc]
+        if ins.op == OP_MATCH { return sp }
+        rx_vm_step(r, ins, pc, s, sp, mut pcs, mut sps)
+    }
+    UNBOUNDED
+}
+
+// Python `re.search` semantics: true when the pattern matches anywhere in `text`.
+pub fn Regex.search(r: Regex, text: str) -> bool {
+    r.find(text) is .Some(_)
+}
+
+// The last start offset worth trying: 0 for a pattern anchored with ^.
+priv fn last_start(r: Regex, n: u64) -> u64 {
+    if r.insts.len() > 0u64 && r.insts[0].op == OP_BOL { 0u64 } else { n }
+}
+
+// Leftmost match as (start, end) byte offsets; the end follows the pattern's greedy/lazy preference.
+pub fn Regex.find(r: Regex, text: str) -> Option<(u64, u64)> {
+    r.find_from(text, 0u64)
+}
+
+// (last start worth trying, first candidate start); the start is UNBOUNDED when none can match.
+priv fn rx_begin(r: Regex, s: [u8], from: u64) -> (u64, u64) {
+    if !r.ok || from > s.len() { return (0u64, UNBOUNDED) }
+    let last = last_start(r, s.len())
+    (last, rx_next_start(r, s, from, last))
+}
+
+// The leftmost match starting at or after `from` (a `\b` still sees the byte before `from`).
+pub fn Regex.find_from(r: Regex, text: str, from: u64) -> Option<(u64, u64)> {
+    let s: [u8] = text
+    let (last, start) = rx_begin(r, s, from)
+    if start == UNBOUNDED { return .None }
+    let seen = rx_memo(r.insts.len(), start, s.len() + 1u64)
+    while start != UNBOUNDED {
+        let end = run_vm(r, 0u64, s, start, mut seen)
+        if end != UNBOUNDED { return .Some((start, end)) }
+        start = rx_next_start(r, s, start + 1u64, last)
+    }
+    .None
+}
+
+// The leftmost match at or after `from` with its group bounds: [start, end, g1 start, g1 end, ...];
+// a group that did not take part has UNBOUNDED bounds.
+pub fn Regex.captures_from(r: Regex, text: str, from: u64) -> Option<Vec<u64>> {
+    let s: [u8] = text
+    let (last, start) = rx_begin(r, s, from)
+    if start == UNBOUNDED { return .None }
+    let seen = rx_memo(r.insts.len(), start, s.len() + 1u64)
+    while start != UNBOUNDED {
+        let at = start
+        start = rx_next_start(r, s, start + 1u64, last)
+        let .Some(caps) = run_vm_caps(r, s, at, mut seen) else { continue }
+        // run_vm_caps appends the end of the match after the group bounds.
+        let out: Vec<u64> = [at, caps[caps.len() - 1u64]]
+        for i in 0u64..(caps.len() - 1u64) { out.push(caps[i]) }
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn rx_unset() -> u64 { UNBOUNDED }
+
+// One thread of the capturing search: where it is and the group bounds it has saved.
+priv struct RxThread {
+    pc: u64
+    sp: u64
+    caps: Vec<u64>
+}
+
+priv fn rx_caps_match_step(r: Regex, ins: Inst, move t: RxThread, s: [u8], mut stack: Vec<RxThread>) {
+    if ins.op >= OP_REP_CLASS {
+        let (lo, k) = rx_rep_count(r, ins, s, t.sp)
+        if k >= lo {
+            for m in lo..k { stack.push(RxThread { pc: t.pc + 1u64, sp: t.sp + m, caps: t.caps.clone() }) }
+            stack.push(RxThread { pc: t.pc + 1u64, sp: t.sp + k, caps: t.caps })
+        }
+        return
+    }
+    if ins.op >= OP_BOL {
+        if assert_ok(ins.op, s, t.sp) { stack.push(RxThread { pc: t.pc + 1u64, sp: t.sp, caps: t.caps }) }
+        return
+    }
+    let next = step_consume(r, ins, t.pc, s, t.sp)
+    if next != UNBOUNDED { stack.push(RxThread { pc: next, sp: t.sp + 1u64, caps: t.caps }) }
+}
+
+priv fn rx_caps_step(r: Regex, ins: Inst, move t: RxThread, s: [u8], mut stack: Vec<RxThread>) {
+    if ins.op == OP_SPLIT {
+        stack.push(RxThread { pc: ins.b.to_u64(), sp: t.sp, caps: t.caps.clone() })
+        stack.push(RxThread { pc: ins.a.to_u64(), sp: t.sp, caps: t.caps })
+        return
+    }
+    if ins.op == OP_JMP { stack.push(RxThread { pc: ins.a.to_u64(), sp: t.sp, caps: t.caps }); return }
+    if ins.op == OP_SAVE {
+        let caps = t.caps
+        caps[ins.a.to_u64()] = t.sp
+        stack.push(RxThread { pc: t.pc + 1u64, sp: t.sp, caps })
+        return
+    }
+    if ins.op == OP_AHEAD || ins.op == OP_NOT_AHEAD {
+        if rx_vm_lookahead(r, ins, s, t.sp) { stack.push(RxThread { pc: ins.b.to_u64(), sp: t.sp, caps: t.caps }) }
+        return
+    }
+    rx_caps_match_step(r, ins, move t, s, mut stack)
+}
+
+// The same search as run_vm, carrying group bounds; a (pc, sp) that failed once fails for any captures.
+priv fn run_vm_caps(r: Regex, s: [u8], start: u64, mut seen: RxMemo) -> Option<Vec<u64>> {
+    rx_memo_move(mut seen, start)
+    let stack: Vec<RxThread> = [RxThread { pc: 0u64, sp: start, caps: [UNBOUNDED for _i in 0u64..(2u64 * r.names.len())] }]
+    while stack.len() > 0u64 {
+        let t = stack.pop() ?? RxThread { pc: 0u64, sp: 0u64, caps: [] }
+        if rx_memo_tried(mut seen, t.pc, t.sp) { continue }
+        let ins = r.insts[t.pc]
+        if ins.op == OP_MATCH {
+            let done = t.caps
+            done.push(t.sp)
+            return .Some(done)
+        }
+        rx_caps_step(r, ins, move t, s, mut stack)
+    }
+    .None
+}
+
+// The leftmost match's named groups as name -> text; a group that did not take part is left out.
+// .None when the pattern does not match.
+pub fn Regex.named(r: Regex, text: str) -> Option<Map<str, str>> {
+    if !r.ok { return .None }
+    let s: [u8] = text
+    let seen = rx_memo(r.insts.len(), 0u64, s.len() + 1u64)
+    let last = last_start(r, s.len())
+    for start in 0u64..(last + 1u64) {
+        let .Some(caps) = run_vm_caps(r, s, start, mut seen) else { continue }
+        let out: Map<str, str> = Map.new()
+        for i in 0u64..r.names.len() {
+            let (a, b) = (caps[2u64 * i], caps[2u64 * i + 1u64])
+            if r.names[i].is_empty() || a == UNBOUNDED || b == UNBOUNDED || b < a { continue }
+            out.insert(r.names[i].clone(), std.text.from_utf8_lossy(s[a..b]))
+        }
+        return .Some(out)
+    }
+    .None
+}

@@ -422,7 +422,8 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
         return 2u8
     }
     let root = if takes_plain_words(first) || (first == "wt" && wt_admin_sub(sub)) { ext_root_plain(a) } else { ext_root(mut a) }
-    let cfg_override = a.get("config")
+    // `clot secrets --config FILE` names a gitleaks TOML (secrets_cfg.blood), not clot.json.
+    let cfg_override = if first == "secrets" { "" } else { a.get("config") }
     let ext = match if cfg_override.is_empty() { load_ext_config(root) } else { load_ext_config_path(cfg_override) } {
         .Ok(c) => c
         .Err(msg) => {

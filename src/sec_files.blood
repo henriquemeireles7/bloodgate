@@ -9,6 +9,8 @@ priv fn sec_is_binary(b: [u8]) -> bool {
 }
 
 const SEC_TEXT_MAX: u64 = 4000000u64
+const SEC_SNIFF_MIN: u64 = 65536u64
+const SEC_STREAM_CHUNK: u64 = 65536u64
 
 // One blob: an archive is opened (members named `outer!inner`, down to `adepth` levels), a
 // binary is checked by path only, anything else is scanned as text.
@@ -67,15 +69,99 @@ priv fn sec_scan_vec(pack: SecretPack, file: str, move bytes: Vec<u8>, mut out: 
     for h in sec_scan_hits(pack, file, text, "") { out.push(h.clone()) }
 }
 
+priv fn sec_read_step(fd: std.os.Fd, off: u64, want: u64, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
+    std.sys.Fs.read_at(fd, off, want, mut buf) catch { std.sys.IoError { .. } => 0u64 }
+}
+
+priv fn sec_read_up_to(fd: std.os.Fd, off: u64, target: u64, mut buf: std.bytes.Bytes) -> (u64, bool) needs { std.sys.Fs } {
+    let at = off
+    while buf.len() < target {
+        let got = sec_read_step(fd, at, target - buf.len(), mut buf)
+        if got == 0u64 { return (at, true) }
+        at = at + got
+    }
+    (at, false)
+}
+
+priv fn sec_stream_cut(v: [u8], eof: bool) -> u64 {
+    if eof { return v.len() }
+    match std.bytes.rfind_byte(v, 10u8) { .Some(nl) => nl + 1u64, .None => 0u64 }
+}
+
+// Scans a large plain-text file from an open descriptor in newline-aligned pieces so peak RSS
+// stays bounded; a single line longer than `chunk` is still read whole so no secret is cut.
+priv fn sec_scan_stream(pack: SecretPack, rel: str, fd: std.os.Fd, move head: std.bytes.Bytes, chunk: u64, mut out: Vec<SecHit>) needs { std.sys.Fs } {
+    sec_path_hits(pack, rel, "", mut out)
+    let buf = move head
+    let off = buf.len()
+    let line = 1u64
+    let eof = false
+    loop {
+        if !eof && buf.len() < chunk {
+            let (at, done) = sec_read_up_to(fd, off, chunk, mut buf)
+            off = at
+            eof = done
+        }
+        if buf.len() == 0u64 { break }
+        let cut = sec_stream_cut(buf.view_of(), eof)
+        if cut == 0u64 {
+            let (at, done) = sec_read_up_to(fd, off, buf.len() + chunk, mut buf)
+            off = at
+            eof = done
+            continue
+        }
+        let (nls, tail) = sec_stream_piece(pack, rel, move buf, cut, line, mut out)
+        line = line + nls
+        buf = move tail
+        if eof { break }
+    }
+}
+
+priv fn sec_stream_piece(pack: SecretPack, rel: str, move buf: std.bytes.Bytes, cut: u64, line: u64, mut out: Vec<SecHit>) -> (u64, std.bytes.Bytes) {
+    let v = buf.view_of()
+    let nls = std.bytes.count_byte(v[0..cut], 10u8)
+    let tail = std.bytes.Bytes.new()
+    if cut < v.len() { tail.push_bytes(v[cut..v.len()]) }
+    let text = if cut == v.len() && std.bytes.is_valid_utf8(v) {
+        try { std.Vec.into_str(std.bytes.Bytes.into_vec(move buf))? } catch { std.Malformed { .. } => "" }
+    } else { std.text.from_utf8_lossy(v[0..cut]) }
+    sec_piece_hits(pack, rel, text, "", line, mut out)
+    (nls, tail)
+}
+
+// Large regular file (> 64 KB): sniff its first 8 KB before reading the rest so big binaries
+// cost 8 KB instead of their full size, and large text files stream in bounded pieces.
+priv fn sec_scan_big_file(pack: SecretPack, path: str, rel: str, size: u64, mut out: Vec<SecHit>) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => { return } }
+    let head = std.bytes.Bytes.with_capacity(8000u64)
+    let (off, eof) = sec_read_up_to(fd, 0u64, 8000u64, mut head)
+    let hv = head.view_of()
+    if hv.len() == 0u64 { std.sys.Fs.close_quiet(move fd); return }
+    if pack.archive_depth > 0u64 && size <= SEC_ARCHIVE_MAX && sec_archive_kind(hv) != 0u8 {
+        std.sys.Fs.close_quiet(move fd)
+        sec_scan_bytes(pack, rel, (std.sys.Fs.read(path) ?? []).view_of(), "", pack.archive_depth, mut out)
+        return
+    }
+    if sec_is_binary(hv) { std.sys.Fs.close_quiet(move fd); sec_path_hits(pack, rel, "", mut out); return }
+    let chunk = if pack.has_reqs { SEC_TEXT_MAX } else { SEC_STREAM_CHUNK }
+    if size > chunk {
+        sec_scan_stream(pack, rel, fd, move head, chunk, mut out)
+        std.sys.Fs.close_quiet(move fd)
+        return
+    }
+    if !eof { let _ = sec_read_up_to(fd, off, size + 1u64, mut head) }
+    std.sys.Fs.close_quiet(move fd)
+    sec_scan_vec(pack, rel, std.bytes.Bytes.into_vec(move head), mut out)
+}
+
 priv fn sec_scan_file(pack: SecretPack, root: str, rel: str) -> Vec<SecHit> needs { std.sys.Fs } {
     let out: Vec<SecHit> = []
+    if sec_file_skipped(pack, rel) { return out }
     let path = std.path.join(root, rel)
-    // Only archive-named files are sized first (they may be up to 64 MB); a plain file is read
-    // and dropped by sec_scan_bytes when it is over 4 MB, as before archives existed.
-    if pack.archive_depth > 0u64 && sec_archive_name(rel) {
-        let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
-        if size > SEC_ARCHIVE_MAX { return out }
-    }
+    // lstat: skip symlinks (never follow links outside the repo) and non-regular files (FIFOs/devices).
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return out } }
+    if st.kind != .File || st.len == 0u64 { return out }
+    if st.len > SEC_SNIFF_MIN { sec_scan_big_file(pack, path, rel, st.len, mut out); return out }
     sec_scan_vec(pack, rel, std.sys.Fs.read(path) ?? [], mut out)
     out
 }
@@ -91,33 +177,68 @@ priv fn sec_worker(pack: SecretPack, root: str, files: [str], next_idx: std.sync
     out
 }
 
+priv fn sec_insert_pair(mut pairs: Vec<(u64, Vec<SecHit>)>, move p: (u64, Vec<SecHit>)) {
+    let k = p.0
+    pairs.push(move p)
+    let i = pairs.len() - 1u64
+    while i > 0u64 && pairs[i - 1u64].0 > k {
+        let tmp = pairs[i - 1u64].clone()
+        pairs[i - 1u64] = pairs[i].clone()
+        pairs[i] = tmp
+        i = i - 1u64
+    }
+}
+
+priv fn sec_collect_pairs(pack: SecretPack, root: str, files: [str], w: u64) -> Vec<(u64, Vec<SecHit>)> needs { std.sys.Fs, std.tasks.Tasks } {
+    let next_idx = std.sync.Atomic.new(0u64)
+    if w <= 1u64 { return sec_worker(pack, root, files, next_idx) }
+    let pairs: Vec<(u64, Vec<SecHit>)> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<(u64, Vec<SecHit>)>, std.tasks.NoError>> = []
+        for _wi in 0u64..w { tasks.push(fork { sec_worker(pack, root, files, next_idx) }) }
+        for t in move tasks {
+            for pair in move std.tasks.Task.join_ok(move t) { sec_insert_pair(mut pairs, move pair) }
+        }
+    }
+    pairs
+}
+
 // Findings in file order, then line order, however the workers interleave.
 pub fn sec_scan_file_hits(pack: SecretPack, root: str, files: [str], width: u64) -> Vec<SecHit> needs { std.sys.Fs, std.tasks.Tasks } {
     let w = if width > files.len() / 64u64 + 1u64 { files.len() / 64u64 + 1u64 } else { width }
-    let next_idx = std.sync.Atomic.new(0u64)
-    let slots: Vec<Vec<SecHit>> = [[] for _f in files]
-    if w <= 1u64 {
-        for pair in sec_worker(pack, root, files, next_idx) { slots[pair.0] = pair.1.clone() }
-    } else {
-        scope {
-            let tasks: Vec<std.tasks.Task<Vec<(u64, Vec<SecHit>)>, std.tasks.NoError>> = []
-            for _wi in 0u64..w { tasks.push(fork { sec_worker(pack, root, files, next_idx) }) }
-            for t in move tasks {
-                for pair in move std.tasks.Task.join_ok(move t) { slots[pair.0] = pair.1.clone() }
-            }
-        }
-    }
     let out: Vec<SecHit> = []
-    for s in slots { for f in s { out.push(f.clone()) } }
+    for pair in sec_collect_pairs(pack, root, files, w) {
+        for f in pair.1 { out.push(f.clone()) }
+    }
     out
 }
 
-pub fn sec_scan_staged(pack: SecretPack, root: str, files: [str]) -> Vec<SecHit> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+// Extracts one staged binary/archive blob to a temp file via git checkout-index so raw bytes
+// survive without UTF-8 loss, scans it, and removes the temp file.
+priv fn sec_scan_staged_archive(pack: SecretPack, root: str, f: str, mut out: Vec<SecHit>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let r = px_git(root, ["checkout-index", "--temp", "--", f.clone()])
+    if !r.ok { return }
+    let line = std.text.trim(r.out)
+    let tab = text_find(line, "\t") ?? 0u64
+    if tab == 0u64 { return }
+    let tmp = std.path.join(root, std.text.from_utf8_lossy(std.bytes.of_str(line)[0..tab]))
+    let st = try { std.sys.Fs.stat(tmp)? } catch { std.sys.IoError { .. } => { return } }
+    if st.kind == .File && st.len <= SEC_ARCHIVE_MAX {
+        sec_scan_bytes(pack, f, (std.sys.Fs.read(tmp) ?? []).view_of(), "", pack.archive_depth, mut out)
+    }
+    let _rm = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn sec_scan_staged(pack: SecretPack, root: str, files: [str]) -> Vec<SecHit> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let out: Vec<SecHit> = []
     for f in files {
+        if sec_file_skipped(pack, f) { continue }
+        if pack.archive_depth > 0u64 && sec_archive_name(f) { sec_scan_staged_archive(pack, root, f, mut out); continue }
         let r = px_git(root, ["show", ":$f"])
         let raw: [u8] = r.out
-        if !r.ok || sec_is_binary(raw) { continue }
+        if !r.ok { continue }
+        if sec_is_binary(raw) { sec_path_hits(pack, f, "", mut out); continue }
+        if raw.len() > SEC_TEXT_MAX { sec_scan_large(pack, f, raw, "", mut out); continue }
         for x in sec_scan_hits(pack, f, r.out, "") { out.push(x.clone()) }
     }
     out

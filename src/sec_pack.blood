@@ -12,6 +12,10 @@ pub struct SecretPack {
     pub allows: Vec<Vec<SecAllowRx>> = []
     pub global: Vec<SecAllowRx> = []
     pub reqs: Vec<Vec<SecReqRx>> = []
+    // True when at least one rule has `required` parts, so streaming keeps a 4 MB window.
+    pub has_reqs: bool = false
+    // True when at least one non-builtin rule exists (those scan every line when a keyword hits).
+    pub has_custom: bool = false
     // Per rule: literals its regex cannot match without (one must occur); empty = always run.
     pub need: Vec<Vec<str>> = []
     // Regex rules without a usable keyword: they run on every line.
@@ -81,22 +85,26 @@ priv fn sec_short_keyword(r: SecretRule) -> bool {
     false
 }
 
-priv fn sec_pack_rule(rules: [SecretRule], i: u64, mut pack: SecretPack) {
-    let r = rules[i]
-    let errs = pack.errors.clone()
-    pack.rx.push(if r.pattern.is_empty() { rx.compile("") } else { sec_rx(r.pattern, r.id, mut errs) })
-    let pr: Option<rx.Regex> = if r.path.is_empty() { .None } else { .Some(sec_rx(r.path, r.id, mut errs)) }
-    pack.path_rx.push(pr)
-    pack.need.push(sec_need_of(r.pattern))
-    let allows: Vec<SecAllowRx> = []
-    for a in r.allows { allows.push(sec_allow_rx(a, r.id, mut errs)) }
-    pack.allows.push(allows)
+priv fn sec_pack_reqs(rules: [SecretRule], r: SecretRule, mut errs: Vec<str>) -> Vec<SecReqRx> {
     let reqs: Vec<SecReqRx> = []
     for q in r.required {
         if sec_rule_index(rules, q.id) is .Some(j) { reqs.push(SecReqRx { idx: j, lines: q.within_lines, cols: q.within_columns }) }
         else { errs.push("secrets: ${r.id}: required rule ${q.id} does not exist") }
     }
+    reqs
+}
+
+priv fn sec_pack_rule(rules: [SecretRule], i: u64, mut pack: SecretPack) {
+    let r = rules[i]
+    let errs = pack.errors.clone()
+    pack.rx.push(if r.pattern.is_empty() { rx.compile("") } else { sec_rx(r.pattern, r.id, mut errs) })
+    pack.path_rx.push(if r.path.is_empty() { .None } else { .Some(sec_rx(r.path, r.id, mut errs)) })
+    pack.need.push(sec_need_of(r.pattern))
+    pack.allows.push([sec_allow_rx(a, r.id, mut errs) for a in r.allows])
+    let reqs = sec_pack_reqs(rules, r, mut errs)
+    if reqs.len() > 0u64 { pack.has_reqs = true }
     pack.reqs.push(reqs)
+    if !r.builtin { pack.has_custom = true }
     if !r.builtin && r.pattern.is_empty() && r.path.is_empty() { errs.push("secrets: ${r.id}: a rule needs a regex or a path") }
     if r.pattern.is_empty() && !r.path.is_empty() { pack.path_only.push(i) }
     else if !r.pattern.is_empty() && (r.keywords.len() == 0u64 || sec_short_keyword(r)) { pack.always.push(i) }

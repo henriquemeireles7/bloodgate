@@ -267,12 +267,13 @@ priv fn sec_seen_hit(out: [SecHit], h: SecHit) -> bool {
 }
 
 // Findings that only appear after decoding, tagged with the layer they came from.
-pub fn sec_decoded_hits(pack: SecretPack, file: str, text: str, commit: str, mut out: Vec<SecHit>) {
+// `first` is the 1-based line number of `text`'s first line (1 for a whole file).
+pub fn sec_decoded_hits(pack: SecretPack, file: str, text: str, commit: str, first: u64, mut out: Vec<SecHit>) {
     let cur = sec_decode_once(text)
     let depth = 1u64
     while !cur.is_empty() && depth <= pack.decode_depth {
         let found: Vec<SecHit> = []
-        sec_finish(pack, sec_raws(pack, file, cur, commit), file, commit, depth, mut found)
+        sec_finish(pack, sec_raws_at(pack, file, cur, commit, first), file, commit, depth, mut found)
         for h in found {
             if !std.text.contains(text, h.secret) && !sec_seen_hit(out, h) { out.push(h.clone()) }
         }
