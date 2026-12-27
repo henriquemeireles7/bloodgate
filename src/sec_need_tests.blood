@@ -1,0 +1,165 @@
+namespace clot
+
+// The required-literal prefilter: what it reads out of a regex, and that it never skips a line
+// the regex matches. The soundness check builds a matching line for every built-in rule.
+
+test "secrets need: literals every match must hold, read from the regex" {
+    assert sec_need_of("(?:live|test)_[a-f0-9]{35}") == ["live_", "test_"]
+    assert sec_need_of("(?:sc|ext)_[a-z0-9]{5,30}\\.[a-z0-9]{4,6}\\.acc[_-][a-z]{10}") == [".acc"]
+    assert sec_need_of("(?i)(?:Lob)(?:[ \\t\\w.-]{0,20})[\\s'\"]{0,3}(?:=|:)(test_pub|live_pub)_[a-f0-9]{31}") == ["=test_pub_", "=live_pub_", ":test_pub_", ":live_pub_"]
+    assert sec_need_of("xoxb-[0-9]{10}") == ["xoxb-"]
+    // Repeated at least once: kept, then the run ends.
+    assert sec_need_of("ab(?:cd)+ef") == ["abcd"]
+    assert sec_need_of("abc+def") == ["abc"]
+}
+
+test "secrets need: optional, alternative and unread syntax keeps the regex always on" {
+    assert sec_need_of("") == []
+    assert sec_need_of("abc|def") == []
+    assert sec_need_of("ab?cd") == []
+    assert sec_need_of("(?:abcd)?xy") == []
+    assert sec_need_of("(?:abc|)def") == ["def"]
+    assert sec_need_of("(?:abc|)de") == []
+    assert sec_need_of("(?x) a b c d") == []
+    assert sec_need_of("\\Qabcd\\E") == []
+    assert sec_need_of("(?=abcd)") == []
+    assert sec_need_of("(abcd") == []
+    assert sec_need_of("[abcd]{4}\\d+") == []
+    assert sec_need_of("abcd{0,3}") == ["abc"]
+}
+
+test "secrets need: a line passes when it holds a need in any case, or is not ASCII" {
+    assert sec_need_met([], "anything")
+    assert sec_need_met(["live_"], "key = LIVE_123")
+    assert !sec_need_met(["live_", "test_"], "key = prod_123")
+    assert sec_need_met(["live_"], "clé = prod_123")
+}
+
+// A line the regex should match: each atom at its fewest repeats (one for `+`), alternative
+// `v` of each group, the first member of each class.
+priv fn sn_gen(b: [u8], from: u64, to: u64, v: u64, mut out: Vec<u8>) {
+    let i = from
+    while i < to {
+        let one: Vec<u8> = []
+        let next = sn_atom(b, i, to, v, mut one)
+        let (lo, after) = sn_count(b, next)
+        for _r in 0u64..lo { for c in one { out.push(c) } }
+        i = after
+    }
+}
+
+priv fn sn_atom(b: [u8], i: u64, to: u64, v: u64, mut one: Vec<u8>) -> u64 {
+    let c = b[i]
+    if c == 92u8 { return sn_escape(b, i, mut one) }
+    if c == 91u8 { sn_class(b, i, mut one); return sec_need_class_end(b, i) }
+    if c == 40u8 { return sn_group(b, i, v, mut one) }
+    if c == 46u8 { one.push(97u8) }
+    else if c != 94u8 && c != 36u8 { one.push(c) }
+    i + 1u64
+}
+
+priv fn sn_escape(b: [u8], i: u64, mut one: Vec<u8>) -> u64 {
+    let e = b[i + 1u64]
+    if e == 120u8 { one.push((sn_hex(b[i + 2u64]) * 16u64 + sn_hex(b[i + 3u64])).to_u8()); return i + 4u64 }
+    if e == 100u8 { one.push(48u8) }
+    else if e == 119u8 || e == 112u8 { one.push(97u8) }
+    else if e == 115u8 { one.push(32u8) }
+    else if e == 116u8 { one.push(9u8) }
+    else if !std.text.is_ascii_alnum(e) { one.push(e) }
+    i + 2u64
+}
+
+priv fn sn_hex(c: u8) -> u64 {
+    if std.text.is_ascii_digit(c) { (c - 48u8).to_u64() } else { (to_lower(c) - 87u8).to_u64() }
+}
+
+priv fn sn_class(b: [u8], i: u64, mut one: Vec<u8>) {
+    let k = i + 1u64
+    if b[k] == 94u8 { one.push(81u8); return }
+    if b[k] == 92u8 { let _n = sn_escape(b, k, mut one); return }
+    if b[k] == 91u8 { one.push(97u8); return }
+    one.push(b[k])
+}
+
+priv fn sn_group(b: [u8], i: u64, v: u64, mut one: Vec<u8>) -> u64 {
+    let j = sec_need_close(b, i)
+    let from = i + 1u64
+    if b[from] == 63u8 {
+        from = from + 1u64
+        if b[from] == 80u8 || b[from] == 60u8 { from = std.bytes.find_byte(b, from, j, 62u8) + 1u64 }
+        else {
+            while std.text.is_ascii_alpha(b[from]) || b[from] == 45u8 { from = from + 1u64 }
+            if from == j { return j + 1u64 }
+            from = from + 1u64
+        }
+    }
+    let alts = sn_split(b, from, j)
+    let pick = alts[v % alts.len()]
+    sn_gen(b, pick.0, pick.1, v, mut one)
+    j + 1u64
+}
+
+// The `|`-separated parts of b[from..to] at this level.
+priv fn sn_split(b: [u8], from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start = from
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c == 124u8 { out.push((start, i)); start = i + 1u64; i = i + 1u64 }
+        else if c == 92u8 { i = i + 2u64 }
+        else if c == 91u8 { i = sec_need_class_end(b, i) }
+        else if c == 40u8 { i = sec_need_close(b, i) + 1u64 }
+        else { i = i + 1u64 }
+    }
+    out.push((start, to))
+    out
+}
+
+// (fewest repeats, next): one with no quantifier, none for `?` and `*`, n for `{n,..}`.
+priv fn sn_count(b: [u8], at: u64) -> (u64, u64) {
+    if at >= b.len() { return (1u64, at) }
+    let c = b[at]
+    let r = if c == 63u8 || c == 42u8 { (0u64, at + 1u64) } else if c == 43u8 { (1u64, at + 1u64) } else if c == 123u8 { sn_braces(b, at) } else { (1u64, at) }
+    if r.1 > at && r.1 < b.len() && (b[r.1] == 63u8 || b[r.1] == 43u8) { (r.0, r.1 + 1u64) } else { r }
+}
+
+priv fn sn_braces(b: [u8], at: u64) -> (u64, u64) {
+    let i = at + 1u64
+    let n = 0u64
+    while std.text.is_ascii_digit(b[i]) { n = n * 10u64 + (b[i] - 48u8).to_u64(); i = i + 1u64 }
+    (n, std.bytes.find_byte(b, i, b.len(), 125u8) + 1u64)
+}
+
+priv fn sn_lines(pat: str) -> Vec<str> {
+    let b: [u8] = pat
+    let out: Vec<str> = []
+    for v in 0u64..6u64 {
+        let g: Vec<u8> = []
+        sn_gen(b, 0u64, b.len(), v, mut g)
+        let s = std.text.from_utf8_lossy(g.view_of())
+        out.push("token = \"${s}\" ;")
+        out.push(std.text.ascii_upper_str("k=${s} "))
+    }
+    out
+}
+
+test "secrets need: no built-in rule loses a line its regex matches" {
+    let pack = secrets_pack()
+    assert pack.need.len() == pack.rules.len()
+    let gated = 0u64
+    let proved = 0u64
+    for i in 0u64..pack.rules.len() {
+        if pack.rules[i].pattern.is_empty() { continue }
+        if !pack.need[i].is_empty() { gated = gated + 1u64 }
+        for line in sn_lines(pack.rules[i].pattern) {
+            if pack.rx[i].find_from(line, 0u64) is .Some(_m) {
+                proved = proved + 1u64
+                assert sec_need_met(pack.need[i], line)
+            }
+        }
+    }
+    // Most rules carry a need, and the built lines really match most of them.
+    assert gated >= 150u64
+    assert proved >= 600u64
+}

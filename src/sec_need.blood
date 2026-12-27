@@ -1,0 +1,228 @@
+namespace clot
+
+// Literals a rule's regex cannot match without: one of them must occur in a line (in any case)
+// before the regex runs there. They come from the regex's top-level sequence, where every part
+// must match: plain bytes and groups of plain alternatives, joined. Whatever is optional,
+// repeated, a class or an escape class ends a run. Empty (the regex always runs) when no run of
+// 3+ bytes is certain, or the pattern uses syntax this reader does not follow: `(?x)`, `\Q`,
+// lookarounds, a top-level `|`, an unclosed group.
+
+priv struct SecNeed {
+    cur: Vec<str> = [""]
+    best: Vec<str> = []
+    ok: bool = true
+}
+
+pub fn sec_need_of(pat: str) -> Vec<str> {
+    let b: [u8] = pat
+    if text_find(pat, "\\Q").is_some() || sec_need_alt_at(b, 0u64, b.len()) { return [] }
+    let st = SecNeed {}
+    sec_need_walk(b, 0u64, b.len(), mut st)
+    sec_need_cut(mut st)
+    if st.ok { st.best } else { [] }
+}
+
+// True when the line may hold a match: no needs, a non-ASCII line (whose case folding is the
+// regex's business), or one of the needs occurs in any case.
+pub fn sec_need_met(need: [str], b: [u8]) -> bool {
+    if need.is_empty() || std.bytes.find_non_ascii(b, 0u64, b.len()) != b.len() { return true }
+    for n in need {
+        let nb: [u8] = n
+        if contains_bytes(b, nb, true) { return true }
+    }
+    false
+}
+
+priv fn sec_need_walk(b: [u8], from: u64, to: u64, mut st: SecNeed) {
+    let i = from
+    while i < to && st.ok {
+        let c = b[i]
+        if c == 92u8 { i = sec_need_escape(b, i, mut st) }
+        else if c == 91u8 { i = sec_need_skip_atom(b, sec_need_class_end(b, i), mut st) }
+        else if c == 40u8 { i = sec_need_group(b, i, mut st) }
+        else if c >= 128u8 || sec_need_meta(c) { i = sec_need_skip_atom(b, i + 1u64, mut st) }
+        else { i = sec_need_lit(b, i + 1u64, c, mut st) }
+    }
+}
+
+priv fn sec_need_meta(c: u8) -> bool {
+    c == 46u8 || c == 94u8 || c == 36u8 || c == 63u8 || c == 42u8 || c == 43u8 || c == 123u8 || c == 125u8 || c == 41u8 || c == 93u8 || c == 124u8
+}
+
+// A plain byte: kept unless its quantifier makes it optional; a repeat ends the run after it.
+priv fn sec_need_lit(b: [u8], next: u64, c: u8, mut st: SecNeed) -> u64 {
+    let (k, j) = sec_need_quant(b, next)
+    if k == 1u64 { sec_need_cut(mut st); return j }
+    let one: Vec<u8> = [to_lower(c)]
+    let s = std.text.from_utf8_lossy(one.view_of())
+    st.cur = ["$p$s" for p in st.cur]
+    if k == 2u64 { sec_need_cut(mut st) }
+    j
+}
+
+// Anything that is not a plain byte ends the run; its quantifier is skipped with it.
+priv fn sec_need_skip_atom(b: [u8], next: u64, mut st: SecNeed) -> u64 {
+    sec_need_cut(mut st)
+    sec_need_quant(b, next).1
+}
+
+priv fn sec_need_escape(b: [u8], i: u64, mut st: SecNeed) -> u64 {
+    if i + 1u64 >= b.len() { st.ok = false; return b.len() }
+    let e = b[i + 1u64]
+    if e < 128u8 && !std.text.is_ascii_alnum(e) { return sec_need_lit(b, i + 2u64, e, mut st) }
+    // \x41, \x{41}, \pL, \p{Greek}: one class atom, whatever its length.
+    let end = i + 2u64
+    if (e == 120u8 || e == 112u8 || e == 80u8) && end < b.len() && b[end] == 123u8 { end = std.bytes.find_byte(b, end, b.len(), 125u8) + 1u64 }
+    else if e == 120u8 { end = end + 2u64 }
+    else if e == 112u8 || e == 80u8 { end = end + 1u64 }
+    sec_need_skip_atom(b, end, mut st)
+}
+
+// (kind, next): kind 0 = no quantifier, 1 = may match zero times, 2 = repeats at least once.
+// A `{` that is not a valid count counts as optional and is read again as a meta byte.
+priv fn sec_need_quant(b: [u8], at: u64) -> (u64, u64) {
+    if at >= b.len() { return (0u64, at) }
+    let c = b[at]
+    if c != 63u8 && c != 42u8 && c != 43u8 && c != 123u8 { return (0u64, at) }
+    let r: (u64, u64) = if c == 123u8 { sec_need_count(b, at) } else if c == 43u8 { (2u64, at + 1u64) } else { (1u64, at + 1u64) }
+    if r.1 > at && r.1 < b.len() && (b[r.1] == 63u8 || b[r.1] == 43u8) { return (r.0, r.1 + 1u64) }
+    r
+}
+
+priv fn sec_need_count(b: [u8], at: u64) -> (u64, u64) {
+    let i = at + 1u64
+    let n = 0u64
+    let digits = 0u64
+    while i < b.len() && std.text.is_ascii_digit(b[i]) { n = n * 10u64 + (b[i] - 48u8).to_u64(); digits = digits + 1u64; i = i + 1u64 }
+    while i < b.len() && (std.text.is_ascii_digit(b[i]) || b[i] == 44u8) { i = i + 1u64 }
+    if digits == 0u64 || digits > 6u64 || i >= b.len() || b[i] != 125u8 { return (1u64, at) }
+    (if n == 0u64 { 1u64 } else { 2u64 }, i + 1u64)
+}
+
+priv fn sec_need_group(b: [u8], i: u64, mut st: SecNeed) -> u64 {
+    let j = sec_need_close(b, i)
+    if j >= b.len() { st.ok = false; return b.len() }
+    let from = sec_need_body(b, i, j, mut st)
+    if from > j || !st.ok { return j + 1u64 }
+    let (k, nx) = sec_need_quant(b, j + 1u64)
+    if k == 1u64 { sec_need_cut(mut st); return nx }
+    if !sec_need_alt_at(b, from, j) { sec_need_walk(b, from, j, mut st) }
+    else {
+        let alts = sec_need_alts(b, from, j)
+        if alts.is_empty() { sec_need_cut(mut st) } else { sec_need_join(mut st, alts) }
+    }
+    if k == 2u64 { sec_need_cut(mut st) }
+    nx
+}
+
+// Where a group's content starts: after `(`, `(?:`, `(?P<name>`, `(?<name>` or `(?flags:`.
+// Past `close` for a flags-only group like `(?i)`. Lookarounds and `x` (free-spacing) stop it.
+priv fn sec_need_body(b: [u8], open: u64, close: u64, mut st: SecNeed) -> u64 {
+    if b[open + 1u64] != 63u8 { return open + 1u64 }
+    let k = open + 2u64
+    if k < close && (b[k] == 80u8 || b[k] == 60u8) {
+        if k + 1u64 < close && (b[k + 1u64] == 61u8 || b[k + 1u64] == 33u8) { st.ok = false; return close + 1u64 }
+        return std.bytes.find_byte(b, k, close, 62u8) + 1u64
+    }
+    while k < close && (std.text.is_ascii_alpha(b[k]) || b[k] == 45u8) {
+        if b[k] == 120u8 { st.ok = false }
+        k = k + 1u64
+    }
+    if k == close { return close + 1u64 }
+    if b[k] != 58u8 { st.ok = false }
+    k + 1u64
+}
+
+// The index of the `)` closing the group opened at `open`, or b.len() when it is not closed.
+pub fn sec_need_close(b: [u8], open: u64) -> u64 {
+    let depth = 0u64
+    let i = open
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 { i = i + 2u64; continue }
+        if c == 91u8 { i = sec_need_class_end(b, i); continue }
+        if c == 40u8 { depth = depth + 1u64 }
+        if c == 41u8 {
+            depth = depth - 1u64
+            if depth == 0u64 { return i }
+        }
+        i = i + 1u64
+    }
+    b.len()
+}
+
+// The index just past the `]` closing the class opened at `at` (`[]a]`, `[^]a]` and `[[:alpha:]]` included).
+pub fn sec_need_class_end(b: [u8], at: u64) -> u64 {
+    let i = at + 1u64
+    if i < b.len() && b[i] == 94u8 { i = i + 1u64 }
+    if i < b.len() && b[i] == 93u8 { i = i + 1u64 }
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 { i = i + 2u64 }
+        else if c == 91u8 && i + 1u64 < b.len() && b[i + 1u64] == 58u8 {
+            let close: [u8] = ":]"
+            i = std.bytes.find(b, i + 2u64, b.len(), close) + 2u64
+        }
+        else if c == 93u8 { return i + 1u64 }
+        else { i = i + 1u64 }
+    }
+    b.len()
+}
+
+// True when b[from..to] has a `|` outside every group and class.
+pub fn sec_need_alt_at(b: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c == 124u8 { return true }
+        if c == 92u8 { i = i + 2u64 }
+        else if c == 91u8 { i = sec_need_class_end(b, i) }
+        else if c == 40u8 { i = sec_need_close(b, i) + 1u64 }
+        else { i = i + 1u64 }
+    }
+    false
+}
+
+// The alternatives of b[from..to], lowered, when every one is plain bytes; else empty.
+priv fn sec_need_alts(b: [u8], from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let i = from
+    while i <= to {
+        if i == to || b[i] == 124u8 {
+            if cur.is_empty() { return [] }
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur = []
+            i = i + 1u64
+            continue
+        }
+        let c = b[i]
+        let lit = if c == 92u8 && i + 1u64 < to { b[i + 1u64] } else { c }
+        if c >= 128u8 || lit >= 128u8 || c != 92u8 && (sec_need_meta(c) || c == 40u8 || c == 91u8) || c == 92u8 && std.text.is_ascii_alnum(lit) { return [] }
+        cur.push(to_lower(lit))
+        i = if c == 92u8 { i + 2u64 } else { i + 1u64 }
+    }
+    out
+}
+
+// The run so far, each spelling followed by each alternative; a set over 16 starts afresh.
+priv fn sec_need_join(mut st: SecNeed, alts: [str]) {
+    if st.cur.len() * alts.len() > 16u64 { sec_need_cut(mut st) }
+    let next: Vec<str> = []
+    for p in st.cur { for a in alts { next.push("$p$a") } }
+    st.cur = next
+}
+
+// Ends the run: it becomes the answer when its shortest spelling beats the best so far.
+priv fn sec_need_cut(mut st: SecNeed) {
+    let m = sec_need_min(st.cur)
+    if m >= 3u64 && m > sec_need_min(st.best) { st.best = [s.clone() for s in st.cur] }
+    st.cur = [""]
+}
+
+priv fn sec_need_min(v: [str]) -> u64 {
+    if v.is_empty() { return 0u64 }
+    let m = v[0].len()
+    for s in v { if s.len() < m { m = s.len() } }
+    m
+}

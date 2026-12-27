@@ -12,6 +12,8 @@ pub struct SecretPack {
     pub allows: Vec<Vec<SecAllowRx>> = []
     pub global: Vec<SecAllowRx> = []
     pub reqs: Vec<Vec<SecReqRx>> = []
+    // Per rule: literals its regex cannot match without (one must occur); empty = always run.
+    pub need: Vec<Vec<str>> = []
     // Regex rules without a usable keyword: they run on every line.
     pub always: Vec<u64> = []
     // Rules with a path and no regex: the file itself is the finding.
@@ -85,6 +87,7 @@ priv fn sec_pack_rule(rules: [SecretRule], i: u64, mut pack: SecretPack) {
     pack.rx.push(if r.pattern.is_empty() { rx.compile("") } else { sec_rx(r.pattern, r.id, mut errs) })
     let pr: Option<rx.Regex> = if r.path.is_empty() { .None } else { .Some(sec_rx(r.path, r.id, mut errs)) }
     pack.path_rx.push(pr)
+    pack.need.push(sec_need_of(r.pattern))
     let allows: Vec<SecAllowRx> = []
     for a in r.allows { allows.push(sec_allow_rx(a, r.id, mut errs)) }
     pack.allows.push(allows)
