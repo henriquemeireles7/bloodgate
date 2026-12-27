@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 
-const BIN = process.env.BLOODGATE_BIN ?? "./build/bloodgate";
+const BIN = process.env.CLOT_BIN ?? process.env.BLOODGATE_BIN ?? "./build/clot";
 const TARGET = process.argv[2] ?? ".";
 const FILES_LIST = process.argv[3] ?? "";
 const ROUNDS = Number(process.env.ROUNDS ?? "7");
@@ -30,7 +30,7 @@ function runOnce(args: string[]): {
 	});
 	const wallMs = +(performance.now() - t0).toFixed(2);
 	if (res.status !== 0 && res.status !== 1) {
-		throw new Error(`bloodgate exited ${res.status}: ${res.stderr}`);
+		throw new Error(`clot exited ${res.status}: ${res.stderr}`);
 	}
 	const tm = /__T__ user=([0-9.]+) sys=([0-9.]+) rss=(\d+)/.exec(res.stderr ?? "");
 	let innerMs: number | null = null;

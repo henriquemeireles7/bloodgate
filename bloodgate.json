@@ -63,26 +63,26 @@
     {
       "id": "build",
       "after": ["blood-test"],
-      "cmd": "mkdir -p build && blood build bloodgate.main -o build/bloodgate-next && blood build bloodgate.scan.main -o build/bloodgate-scan-next",
+      "cmd": "mkdir -p build && blood build clot.main -o build/clot-next && blood build clot.scan.main -o build/clot-scan-next",
       "inputs": ["src/", "core/", "scan/", "package.blood", "workspace.blood"],
-      "outputs": ["build/bloodgate-next", "build/bloodgate-scan-next"],
+      "outputs": ["build/clot-next", "build/clot-scan-next"],
       "timeout_s": 900
     },
     {
       "id": "self-check",
-      "cmd": "./build/bloodgate-next check . --strict && ./build/bloodgate-scan-next . --strict && ./build/bloodgate-next secrets . && ./build/bloodgate-next doctor . && ./build/bloodgate-next setup-agent --json >/dev/null",
+      "cmd": "./build/clot-next check . --strict && ./build/clot-scan-next . --strict && ./build/clot-next secrets . && ./build/clot-next doctor . && ./build/clot-next setup-agent --json >/dev/null",
       "after": ["build"],
       "timeout_s": 120
     },
     {
       "id": "perf",
-      "cmd": "sh scripts/perf-gate.sh ./build/bloodgate-next",
+      "cmd": "sh scripts/perf-gate.sh ./build/clot-next",
       "after": ["build"],
       "timeout_s": 60
     },
     {
       "id": "install",
-      "cmd": "sh scripts/test-install.sh ./build/bloodgate-next ./build/bloodgate-scan-next",
+      "cmd": "sh scripts/test-install.sh ./build/clot-next ./build/clot-scan-next",
       "after": ["build"],
       "inputs": ["install.sh", "scripts/test-install.sh", "src/", "core/", "scan/", "package.blood", "workspace.blood"],
       "timeout_s": 60

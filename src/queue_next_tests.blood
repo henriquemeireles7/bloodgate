@@ -1,4 +1,4 @@
-namespace bloodgate
+namespace clot
 
 // Flaky steps, train conflict prediction and stacked branches.
 
@@ -111,7 +111,7 @@ test "stack land: the train lands each parent's commits once, then the child res
         defer std.test.TempDir.close_quiet(move tmp)
         let top = std.test.TempDir.join(tmp, "t")?
         std.sys.Fs.make_dir_all(top)?
-        assert sh_ok(top, "git init -q --bare -b main remote.git && git clone -q remote.git w 2>/dev/null && cd w && git config user.name t && git config user.email t@example.invalid && printf '{\"version\":1,\"steps\":[{\"id\":\"ok\",\"cmd\":\"true\"}]}\\n' > bloodgate.json && git add . && git commit -qm 'chore: init' && git push -q origin main")
+        assert sh_ok(top, "git init -q --bare -b main remote.git && git clone -q remote.git w 2>/dev/null && cd w && git config user.name t && git config user.email t@example.invalid && printf '{\"version\":1,\"steps\":[{\"id\":\"ok\",\"cmd\":\"true\"}]}\\n' > clot.json && git add . && git commit -qm 'chore: init' && git push -q origin main")
         let repo = std.path.join(top, "w")
         assert stack_new(repo, "p1", "").ok && sh_ok(repo, "echo x > x && git add x && GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git commit -qm 'feat: x'")
         assert stack_new(repo, "p2", "").ok && sh_ok(repo, "echo y > y && git add y && GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git commit -qm 'feat: y'")

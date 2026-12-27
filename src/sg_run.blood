@@ -1,6 +1,6 @@
-namespace bloodgate
+namespace clot
 
-// `bloodgate rules`: run structural rules over the worktree, changed files or given paths.
+// `clot rules`: run structural rules over the worktree, changed files or given paths.
 // A `nosemgrep` or `bloodgate-ok` comment on the matched line or the line above silences it.
 
 @derive(std.Json)
@@ -22,12 +22,12 @@ priv fn sg_line_bounds(b: [u8], off: u64) -> (u64, u64) {
 pub fn sg_silenced(b: [u8], off: u64) -> bool {
     let (s, e) = sg_line_bounds(b, off)
     let line = std.text.from_utf8_lossy(b[s..e])
-    if std.text.contains(line, "nosemgrep") || std.text.contains(line, "bloodgate-ok") { return true }
+    if std.text.contains(line, "nosemgrep") || std.text.contains(line, "clot-ok") || std.text.contains(line, "bloodgate-ok") { return true }
     if s == 0u64 { return false }
     let (ps, pe) = sg_line_bounds(b, s - 1u64)
     let prev = std.text.trim(std.text.from_utf8_lossy(b[ps..pe]))
     let comment_only = prev.starts_with("//") || prev.starts_with("#") || prev.starts_with("/*") || prev.starts_with("*") || prev.starts_with("--")
-    comment_only && (std.text.contains(prev, "nosemgrep") || std.text.contains(prev, "bloodgate-ok"))
+    comment_only && (std.text.contains(prev, "nosemgrep") || std.text.contains(prev, "clot-ok") || std.text.contains(prev, "bloodgate-ok"))
 }
 
 // Whole-word search, so `eval` does not send every file with "evaluate" to the tokenizer.
@@ -184,7 +184,7 @@ pub fn cmd_rules(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs
     rep.ms = ms_since(t0)
     let kind = ext_output_kind(a)
     if kind == "sarif" { write_stdout("${sarif_encode(rep.findings, ["${r.id}=${r.message}" for r in set.rules])}\n") }
-    else if set.rules.len() == 0u64 && kind == "text" { write_stdout("rules: none configured; add structural_rules or semgrep_rule_files to bloodgate.json, or pass --pattern\n") }
+    else if set.rules.len() == 0u64 && kind == "text" { write_stdout("rules: none configured; add structural_rules or semgrep_rule_files to clot.json, or pass --pattern\n") }
     else { ext_emit(a, std.json.encode(rep), format_rules_text(rep)) }
     if rep.ok { 0u8 } else { 1u8 }
 }

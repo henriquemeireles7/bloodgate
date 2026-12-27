@@ -2,7 +2,7 @@
 # Speed and memory gate on our own tree: median wall time of 7 `check --strict` runs must stay under 100 ms,
 # peak RSS under 10 MB, and `check --deep` under 35 MB. These are the numbers the README promises.
 set -eu
-bin=${1:-./build/bloodgate-next}
+bin=${1:-./build/clot-next}
 [ -x /usr/bin/time ] || { echo "perf-gate: /usr/bin/time missing, skipped"; exit 0; }
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT

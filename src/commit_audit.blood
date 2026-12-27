@@ -1,9 +1,9 @@
-namespace bloodgate
+namespace clot
 
 // Commits as the target branch and the work board see them:
 // * `commit_message_findings`: the one rule set behind the commit-msg hook, `land`, `train` and `submit`.
 // * `audit_commits`: every commit a land or a train would push, checked against the target branch's own
-//   bloodgate.json (commit_rules.land_check), so `git commit --no-verify` cannot slip a message past it.
+//   clot.json (commit_rules.land_check), so `git commit --no-verify` cannot slip a message past it.
 // * `prepare_commit_msg`: the prepare-commit-msg hook adds the `Task:` trailer of the job in hand.
 // * `changelog`: release notes from Conventional Commit subjects, so a release needs no hosted PR list.
 
@@ -21,9 +21,9 @@ priv struct CommitPolicy {
     rules: CommitRulesCfg = CommitRulesCfg {}
 }
 
-// The commit rules written on `rev` itself; off when `rev` has no bloodgate.json or does not ask for land checks.
+// The commit rules written on `rev` itself; off when `rev` has no clot.json or does not ask for land checks.
 priv fn commit_policy_at(root: str, rev: str) -> CommitPolicy needs { std.sys.Process, std.sys.Env } {
-    let (ok, raw) = run_git_ok(root, ["show", "$rev:bloodgate.json"])
+    let (ok, raw) = git_show_config(root, rev)
     if !ok { return CommitPolicy { cfg: default_config() } }
     let cfg = try { std.json.decode<Config>(raw)? } catch { std.json.Bad { .. } => default_config() }
     let ext = try { std.json.decode<ExtConfig>(raw)? } catch { std.json.Bad { .. } => ExtConfig {} }
@@ -106,17 +106,17 @@ pub fn add_trailer(msg: str, line: str) -> str {
     b.finish()
 }
 
-// The task for a new commit: $BLOODGATE_TASK, else the first line `git config bloodgate.taskCmd` prints
-// within 5 s. The trailer key is `git config bloodgate.taskTrailer` (default Task).
+// The task for a new commit: $CLOT_TASK, else the first line `git config clot.taskCmd` prints
+// within 5 s. The trailer key is `git config clot.taskTrailer` (default Task).
 priv fn task_source(root: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let key = "Task"
     let cmd = ""
-    for l in px_nonempty_lines(px_git_out(root, ["config", "--get-regexp", "^bloodgate\\.task"])) {
+    for l in px_nonempty_lines(px_git_out(root, ["config", "--get-regexp", "^(bloodgate|clot)\\.task"])) {
         let p = try { std.text.split_once(l, " ")? } catch { std.NotFound { .. } => { continue } }
-        if p.before == "bloodgate.tasktrailer" { key = std.text.trim(p.after) }
-        if p.before == "bloodgate.taskcmd" { cmd = std.text.trim(p.after) }
+        if p.before == "clot.tasktrailer" || (p.before == "bloodgate.tasktrailer" && key == "Task") { key = std.text.trim(p.after) }
+        if p.before == "clot.taskcmd" || (p.before == "bloodgate.taskcmd" && cmd.is_empty()) { cmd = std.text.trim(p.after) }
     }
-    let env = std.sys.Env.var_non_empty("BLOODGATE_TASK") ?? ""
+    let env = env_var("TASK") ?? ""
     if !env.is_empty() || cmd.is_empty() { return (key, std.text.trim(env)) }
     let r = px_run(PxJob { id: "task-cmd", cwd: root.clone(), script: cmd, timeout_ms: 5000u64 })
     let lines = if r.ok { px_nonempty_lines(r.out) } else { [] }
@@ -126,11 +126,11 @@ priv fn task_source(root: str) -> (str, str) needs { std.sys.Fs, std.sys.Process
 // Returns what it did, for tests and `--json`; a failure never blocks the commit.
 pub fn prepare_commit_msg(root: str, file: str, source: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     if source == "merge" || source == "squash" { return "skipped: $source commit" }
-    if (std.sys.Env.var_non_empty("BLOODGATE_SKIP_PREPARE") ?? "") == "1" { return "skipped: BLOODGATE_SKIP_PREPARE=1" }
+    if (env_var("SKIP_PREPARE") ?? "") == "1" { return "skipped: CLOT_SKIP_PREPARE=1" }
     let msg = read_text_or_empty(file)
     let (key, task) = task_source(root)
     if has_trailer(msg, key) { return "kept: the message has a $key: trailer" }
-    if task.is_empty() { return "no task: set BLOODGATE_TASK or git config bloodgate.taskCmd" }
+    if task.is_empty() { return "no task: set CLOT_TASK or git config clot.taskCmd" }
     let next = add_trailer(msg, "$key: $task")
     if next == msg { return "kept: the message is empty" }
     let ok = try { std.sys.write_text(file, next)?; true } catch { std.sys.IoError { .. } => false }
@@ -140,7 +140,7 @@ pub fn prepare_commit_msg(root: str, file: str, source: str) -> str needs { std.
 pub fn cmd_prepare_commit_msg(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let file = a.word(0u64, "")
     if file.is_empty() {
-        emit_cli_error(ext_format(a), "prepare-commit-msg needs the message file", "Git passes it as $$1.", "Run `bloodgate hooks install` to wire the hook.")
+        emit_cli_error(ext_format(a), "prepare-commit-msg needs the message file", "Git passes it as $$1.", "Run `clot hooks install` to wire the hook.")
         return 2u8
     }
     let did = prepare_commit_msg(root, file, a.word(1u64, ""))
@@ -217,4 +217,11 @@ pub fn cmd_changelog(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Pr
     let entries = changelog_entries(root, if range.is_empty() { default_changelog_range(root) } else { range })
     ext_emit(a, std.json.encode(entries), format_changelog(entries))
     0u8
+}
+
+// The config file as written on `rev`: clot.json, else the legacy clot.json.
+pub fn git_show_config(root: str, rev: str) -> (bool, str) needs { std.sys.Process, std.sys.Env } {
+    let (ok, raw) = run_git_ok(root, ["show", "$rev:clot.json"])
+    if ok { return (ok, raw) }
+    run_git_ok(root, ["show", "$rev:bloodgate.json"])
 }

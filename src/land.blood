@@ -1,6 +1,6 @@
-namespace bloodgate
+namespace clot
 
-// `bloodgate land`: put the current commit on the remote main without a hosted merge queue.
+// `clot land`: put the current commit on the remote main without a hosted merge queue.
 // 1. fetch main, refuse when CI recorded the tip red (unless --allow-red, for the fix-forward),
 // 2. rebase onto it and run the gate outside the slot, so many agents pre-flight in parallel,
 // 3. take one OS flock slot per clone, refetch, and when main moved, rebase and re-gate in the slot
@@ -229,5 +229,5 @@ pub fn format_land_text(rep: LandReport) -> str {
     let head = if rep.ok { "LANDED" } else { rep.status.upper() }
     let steps = if rep.failed_steps.len() == 0u64 { "" } else { " failed=${std.text.join(rep.failed_steps, ",")}" }
     let sha = if rep.sha.is_empty() { "" } else { " ${rep.sha}" }
-    "bloodgate land: $head${sha} -> ${rep.remote}/${rep.branch} | tries=${rep.tries} gate=${tenths(rep.gate_s)}s wait=${tenths(rep.queue_wait_s)}s total=${tenths(rep.seconds)}s$steps\n  ${rep.detail}\n"
+    "clot land: $head${sha} -> ${rep.remote}/${rep.branch} | tries=${rep.tries} gate=${tenths(rep.gate_s)}s wait=${tenths(rep.queue_wait_s)}s total=${tenths(rep.seconds)}s$steps\n  ${rep.detail}\n"
 }

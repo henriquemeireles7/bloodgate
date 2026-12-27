@@ -1,7 +1,7 @@
-namespace bloodgate
+namespace clot
 
 // Shared CLI plumbing and the pure half of `check`: everything here is Fs/Stdio/Clock/Tasks only, so
-// both `bloodgate` and the process-free `bloodgate-scan` build on it.
+// both `clot` and the process-free `clot-scan` build on it.
 
 pub fn emit_cli_error(fmt: OutputFormat, violation: str, why: str, fix: str) needs { std.sys.Stdio } {
     let msg = if fmt == .Json {
@@ -17,7 +17,7 @@ pub fn write_stdout(s: str) needs { std.sys.Stdio } {
 }
 
 pub fn resolve_config_or_emit(p: ParsedArgs) -> Option<Config> needs { std.sys.Fs, std.sys.Stdio } {
-    let cfg_path = if p.config_path.is_empty() { std.path.join(p.root, "bloodgate.json") } else { p.config_path.clone() }
+    let cfg_path = if p.config_path.is_empty() { config_path_in(p.root) } else { p.config_path.clone() }
     let loaded: Option<Config> = try {
         let c = match load_config_if_exists(cfg_path)? {
             .Some(v) => v
@@ -28,7 +28,7 @@ pub fn resolve_config_or_emit(p: ParsedArgs) -> Option<Config> needs { std.sys.F
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None
     }
     let .Some(cfg) = loaded else {
-        emit_cli_error(p.format, "invalid_config", "Could not read or parse bloodgate.json.", "Fix JSON syntax in bloodgate.json or run `bloodgate init --dry-run`.")
+        emit_cli_error(p.format, "invalid_config", "Could not read or parse clot.json.", "Fix JSON syntax in clot.json or run `clot init --dry-run`.")
         return .None
     }
     if cfg.skip_dirs.len() == 0u64 { cfg.skip_dirs = default_skip_dirs() }
@@ -45,7 +45,7 @@ pub fn load_baseline_or_emit(p: ParsedArgs, base_path: str) -> Result<Option<Bas
         Result.Ok(load_baseline_if_exists(base_path)?)
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
-            emit_cli_error(p.format, "invalid_baseline: $base_path", "Baseline file is malformed JSON.", "Fix $base_path or run `bloodgate ratchet --update --force`.")
+            emit_cli_error(p.format, "invalid_baseline: $base_path", "Baseline file is malformed JSON.", "Fix $base_path or run `clot ratchet --update --force`.")
             Result.Err(())
         }
     }

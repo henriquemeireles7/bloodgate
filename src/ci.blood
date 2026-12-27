@@ -1,7 +1,7 @@
-namespace bloodgate
+namespace clot
 
-// `bloodgate ci`: in-house CI for the main tip. It checks out one commit in a dedicated detached
-// worktree under the git common dir, runs the same `bloodgate gate` steps that commit declares, and
+// `clot ci`: in-house CI for the main tip. It checks out one commit in a dedicated detached
+// worktree under the git common dir, runs the same `clot gate` steps that commit declares, and
 // appends one line per run to `<state>/ci.jsonl`. `status`, `latest-green` and the land breaker read
 // that ledger, so "is main green" is a file read, not a round trip to a hosted CI service.
 
@@ -89,7 +89,7 @@ pub fn watcher_home(abs_root: str, state_dir: str) -> str needs { std.sys.Fs } {
 // Start `ci watch` under a restart loop, detached from this process. Exit 3 (another watcher runs), a vanished
 // checkout or a deleted binary ends the loop; exit 0 (a new binary) restarts at once; a crash restarts 30 s later.
 pub fn ci_start_watcher(root: str, state_dir: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
-    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return .Err("cannot find the bloodgate binary") } }
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return .Err("cannot find the clot binary") } }
     let abs_root = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => { return .Err("cannot resolve $root") } }
     let made = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
     if !made { return .Err("cannot create $state_dir") }
@@ -177,7 +177,7 @@ priv fn ensure_ci_checkout(root: str, dir: str, sha: str) -> Result<(), str> nee
 
 priv fn load_steps_at(dir: str) -> Vec<StepConfig> needs { std.sys.Fs } {
     let cfg: Option<Config> = try {
-        load_config_if_exists(std.path.join(dir, "bloodgate.json"))?
+        load_config_if_exists(config_path_in(dir))?
     } catch {
         std.json.Bad { .. } | std.sys.IoError { .. } | std.Malformed { .. } => Option.None
     }
@@ -217,7 +217,7 @@ priv fn ci_locked(root: str, dir: str, sha: str, use_receipts: bool, jobs: u64, 
         .Ok(_) => {}
     }
     let steps = load_steps_at(dir)
-    if steps.len() == 0u64 { return .Err("no `steps` in bloodgate.json at $sha") }
+    if steps.len() == 0u64 { return .Err("no `steps` in clot.json at $sha") }
     let rep = run_gate(dir, steps, GateOptions { use_receipts, jobs })
     .Ok(CiResult {
         sha: sha.clone(), status: if rep.ok { "pass" } else { "fail" },
@@ -228,5 +228,5 @@ priv fn ci_locked(root: str, dir: str, sha: str, use_receipts: bool, jobs: u64, 
 
 pub fn format_ci_result(r: CiResult) -> str {
     let failed = if r.failed_steps.len() == 0u64 { "" } else { " failed=${std.text.join(r.failed_steps, ",")}" }
-    "bloodgate ci: ${r.status.upper()} ${r.sha} in ${(r.seconds * 10.0).round() / 10.0}s | ran=${r.ran} cached=${r.cached}$failed\n"
+    "clot ci: ${r.status.upper()} ${r.sha} in ${(r.seconds * 10.0).round() / 10.0}s | ran=${r.ran} cached=${r.cached}$failed\n"
 }

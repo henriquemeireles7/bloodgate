@@ -1,6 +1,6 @@
-namespace bloodgate
+namespace clot
 
-// `bloodgate submit [BRANCH]`: hand a branch to the merge queue and walk away. A submit checks the
+// `clot submit [BRANCH]`: hand a branch to the merge queue and walk away. A submit checks the
 // commit messages, pins the head under refs/bloodgate/submit/, records it in `<state>/submit.json` and
 // makes sure the repo's CI watcher runs. The watcher takes every queued branch on its next tick and lands
 // them together through `train` (one gate, a red batch halved), so no agent sits through the gate.
@@ -149,9 +149,9 @@ pub fn format_submit_item(it: SubmitItem) -> str {
 }
 
 pub fn format_submit_queue(q: SubmitQueue) -> str {
-    if q.items.len() == 0u64 { return "bloodgate submit: the queue is empty\n" }
+    if q.items.len() == 0u64 { return "clot submit: the queue is empty\n" }
     let b = std.text.Builder.new()
-    b.push_line("bloodgate submit queue (${q.items.len()}):")
+    b.push_line("clot submit queue (${q.items.len()}):")
     for it in q.items { b.push_line("  ${format_submit_item(it)}") }
     b.finish()
 }
@@ -171,14 +171,14 @@ priv fn wait_submit(a: ExtArgs, state_dir: str, branch: str) -> u8 needs { std.s
     while i < ticks {
         if last_for(state_dir, branch) is .Some(it) {
             if it.status != "queued" && it.status != "running" {
-                ext_emit(a, std.json.encode(it), "bloodgate submit: ${format_submit_item(it)}\n")
+                ext_emit(a, std.json.encode(it), "clot submit: ${format_submit_item(it)}\n")
                 return if it.status == "landed" { 0u8 } else { 1u8 }
             }
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
         i = i + 1u64
     }
-    write_stdout("bloodgate submit: still queued after ${a.num("timeout", 3600u64)}s (bloodgate submit --status)\n")
+    write_stdout("clot submit: still queued after ${a.num("timeout", 3600u64)}s (clot submit --status)\n")
     4u8
 }
 
@@ -214,10 +214,10 @@ pub fn cmd_submit(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
         return 2u8
     }
     if !a.has("no-start") && !ci_watcher_running(state_dir) {
-        if ci_start_watcher(root, state_dir) is .Err(m) { write_stdout("bloodgate submit: watcher not started: $m\n") }
+        if ci_start_watcher(root, state_dir) is .Err(m) { write_stdout("clot submit: watcher not started: $m\n") }
     }
     if a.has("wait") { return wait_submit(a, state_dir, branch) }
     let it = last_for(state_dir, branch) ?? SubmitItem { branch: branch.clone(), head: head.clone(), at_s: 0u64 }
-    ext_emit(a, std.json.encode(it), "bloodgate submit: queued $branch at ${short_sha(head)}; the CI watcher lands it (bloodgate submit --status, --wait)\n")
+    ext_emit(a, std.json.encode(it), "clot submit: queued $branch at ${short_sha(head)}; the CI watcher lands it (clot submit --status, --wait)\n")
     0u8
 }

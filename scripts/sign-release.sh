@@ -4,10 +4,10 @@
 #   scripts/sign-release.sh path/to/SHA256SUMS      writes SHA256SUMS.slh.sig and SHA256SUMS.ed25519.sig
 #   scripts/sign-release.sh --init                  makes the two key pairs once (refuses to overwrite)
 #
-# Keys live in BLOODGATE_RELEASE_KEYS (default ~/.bloodgate-release, mode 0700): slh.pem and ed25519.pem
+# Keys live in CLOT_RELEASE_KEYS (or BLOODGATE_RELEASE_KEYS; default ~/.bloodgate-release, mode 0700): slh.pem and ed25519.pem
 # (private, 0600) plus slh.pub.pem and ed25519.pub.pem. Needs OpenSSL 3.5+ (macOS: brew install openssl).
 set -eu
-keys=${BLOODGATE_RELEASE_KEYS:-$HOME/.bloodgate-release}
+keys=${CLOT_RELEASE_KEYS:-${BLOODGATE_RELEASE_KEYS:-$HOME/.bloodgate-release}}
 O=
 for o in ${OPENSSL:-} /opt/homebrew/bin/openssl /opt/homebrew/opt/openssl@3/bin/openssl openssl; do
   if command -v "$o" >/dev/null 2>&1 && "$o" list -signature-algorithms 2>/dev/null | grep -qi 'slh-dsa-shake-128s'; then O=$o; break; fi

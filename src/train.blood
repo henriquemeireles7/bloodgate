@@ -1,10 +1,10 @@
-namespace bloodgate
+namespace clot
 
-// `bloodgate train <branch>...`: a local merge train. Every car is replayed onto the fetched tip of
+// `clot train <branch>...`: a local merge train. Every car is replayed onto the fetched tip of
 // the target branch in one private worktree, the gate runs on the combined result, and a green batch
 // is pushed fast-forward. A red batch is split in half and each half retried, so one bad branch is
 // found in log2(n) gate runs and the good ones still land. Policies come from the target branch's own
-// bloodgate.json, never from the branch under test, so a car cannot relax the rules it is held to.
+// clot.json, never from the branch under test, so a car cannot relax the rules it is held to.
 
 @derive(std.Json, Eq, Show)
 pub struct TrainCar {
@@ -68,7 +68,7 @@ priv fn tr_fetch(root: str, opts: TrainOptions) -> Result<str, str> needs { std.
 
 // The policy for `target` as written on the target branch itself (last matching entry wins).
 pub fn tr_policy_at(root: str, rev: str, target: str) -> BranchPolicyCfg needs { std.sys.Process, std.sys.Env } {
-    let (ok, raw) = run_git_ok(root, ["show", "$rev:bloodgate.json"])
+    let (ok, raw) = git_show_config(root, rev)
     if !ok { return BranchPolicyCfg {} }
     let ext = try { std.json.decode<ExtConfig>(raw)? } catch { std.json.Bad { .. } => ExtConfig {} }
     let out = BranchPolicyCfg {}
@@ -144,7 +144,7 @@ pub fn tr_hold_reason(root: str, state_dir: str, pol: BranchPolicyCfg, base: str
         if f.is_empty() { continue }
         let reviewed_path = pol.require_review_paths.len() > 0u64 && glob.matches_list(pol.require_review_paths, f)
         if reviewed_path || (!owners.is_empty() && tr_codeowned(owners, f)) {
-            return "needs review: $f (run `bloodgate queue approve ${car.branch}` after review)"
+            return "needs review: $f (run `clot queue approve ${car.branch}` after review)"
         }
     }
     ""
@@ -202,7 +202,7 @@ priv fn tr_apply(ctx: TrainCtx, car: TrainCar, prior: [str]) -> str needs { std.
 
 priv fn tr_gate(mut ctx: TrainCtx) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let steps = load_steps_at(ctx.wt)
-    if steps.len() == 0u64 { return (false, "no gate steps declared in bloodgate.json on the train tip") }
+    if steps.len() == 0u64 { return (false, "no gate steps declared in clot.json on the train tip") }
     ctx.gate_runs = ctx.gate_runs + 1u64
     let rep = run_gate(ctx.wt, steps, ctx.opts.gate)
     if !rep.ok {
@@ -378,7 +378,7 @@ pub fn run_train(root: str, branches: [str], opts: TrainOptions) -> TrainReport 
 pub fn format_train_text(rep: TrainReport) -> str {
     let out = std.text.Builder.new()
     let mode = if rep.dry_run { " (dry run)" } else { "" }
-    out.push_line("bloodgate train -> ${rep.remote}/${rep.target}$mode: ${rep.cars.len()} car(s), ${rep.gate_runs} gate run(s), ${rep.elapsed_ms.round()} ms")
+    out.push_line("clot train -> ${rep.remote}/${rep.target}$mode: ${rep.cars.len()} car(s), ${rep.gate_runs} gate run(s), ${rep.elapsed_ms.round()} ms")
     if !rep.detail.is_empty() { out.push_line("  ${rep.detail}") }
     for c in rep.cars {
         let sha = if c.landed_sha.is_empty() || (c.status != "landed" && c.status != "would-land") { "" } else { " ${c.landed_sha[0..12]}" }

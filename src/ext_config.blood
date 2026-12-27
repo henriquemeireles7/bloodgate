@@ -1,6 +1,6 @@
-namespace bloodgate
+namespace clot
 
-// Config for the parity commands. It lives in the same bloodgate.json as `Config`; JSON decoding
+// Config for the parity commands. It lives in the same clot.json as `Config`; JSON decoding
 // ignores keys a struct does not declare, so each side reads only its own sections.
 
 @derive(std.Json, Eq, Show)
@@ -54,7 +54,7 @@ pub struct BranchPolicyCfg {
     pub required: Vec<str> = []
     // Floor on the sum of tests counted across gate steps.
     pub min_tests: u64 = 0
-    // Changed paths matching these globs hold the branch until `bloodgate queue approve`.
+    // Changed paths matching these globs hold the branch until `clot queue approve`.
     pub require_review_paths: Vec<str> = []
     // Also hold when a changed path has an owner in CODEOWNERS.
     pub require_codeowners: bool = false
@@ -85,8 +85,8 @@ pub struct ExtConfig {
     pub commit_rules: CommitRulesCfg = CommitRulesCfg {}
 }
 
-pub fn ext_config_path(root: str) -> str {
-    std.path.join(root, "bloodgate.json")
+pub fn ext_config_path(root: str) -> str needs { std.sys.Fs } {
+    config_path_in(root)
 }
 
 // Missing file -> defaults. Malformed JSON -> Err with a one-line reason.
@@ -98,7 +98,7 @@ pub fn load_ext_config(root: str) -> Result<ExtConfig, str> needs { std.sys.Fs }
         Result.Ok(std.json.decode<ExtConfig>(raw)?)
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => Result.Err("could not read $path")
-        std.json.Bad { .. } => Result.Err("bloodgate.json is not valid for the parity sections (hook_jobs, structural_rules, lint_tools, queue_policies, wt_*)")
+        std.json.Bad { .. } => Result.Err("clot.json is not valid for the parity sections (hook_jobs, structural_rules, lint_tools, queue_policies, wt_*)")
     }
 }
 

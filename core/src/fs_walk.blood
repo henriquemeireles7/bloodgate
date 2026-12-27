@@ -1,4 +1,4 @@
-namespace bloodgate
+namespace clot
 
 priv fn is_skipped_dir(name: str, skip_dirs: [str]) -> bool {
     for d in skip_dirs {
@@ -60,12 +60,18 @@ priv fn collect_custom_exts(rules: [CustomRule]) -> Vec<str> {
 }
 
 priv fn is_bloodgate_state_file(rel: str) -> bool {
-    rel == ".bloodgate-queue.json"
+    rel == ".clot-queue.json"
+        || rel == ".clot-queue.json.tmp"
+        || rel == ".clot-queue.json.lock"
+        || rel == ".clot-baseline.json"
+        || rel.ends_with("/.clot-queue.json")
+        || rel.ends_with("/.clot-baseline.json")
+        || rel == ".bloodgate-queue.json"
         || rel == ".bloodgate-queue.json.tmp"
         || rel == ".bloodgate-queue.json.lock"
-        || rel == ".bloodgate-baseline.json"
+        || rel == ".clot-baseline.json"
         || rel.ends_with("/.bloodgate-queue.json")
-        || rel.ends_with("/.bloodgate-baseline.json")
+        || rel.ends_with("/.clot-baseline.json")
 }
 
 priv fn should_keep_file(rel: str, custom_exts: [str], use_defaults: bool, hygiene: bool) -> bool {

@@ -1,6 +1,6 @@
-namespace bloodgate
+namespace clot
 
-// `bloodgate affected`: the workspace packages a change touches, plus everything that depends on
+// `clot affected`: the workspace packages a change touches, plus everything that depends on
 // them, in dependency order. `--run CMD` runs CMD inside each affected package, packages whose
 // affected dependencies are done run in parallel, and a failure blocks only its dependents.
 
@@ -154,7 +154,7 @@ pub fn run_affected(root: str, g: WsGraph, mut rep: AffectedReport, cmd: str, wi
                 rep.packages[k].status = "blocked"
             } else if st == .Ready {
                 let p = rep.packages[k]
-                jobs.push(PxJob { id: p.name.clone(), cwd: std.path.join(root, p.dir), script: cmd.clone(), env: .Some(px_env_with(["BLOODGATE_PACKAGE=${p.name}", "BLOODGATE_PACKAGE_DIR=${p.dir}"])) })
+                jobs.push(PxJob { id: p.name.clone(), cwd: std.path.join(root, p.dir), script: cmd.clone(), env: .Some(px_env_with(["CLOT_PACKAGE=${p.name}", "CLOT_PACKAGE_DIR=${p.dir}", "BLOODGATE_PACKAGE=${p.name}", "BLOODGATE_PACKAGE_DIR=${p.dir}"])) })
                 idx.push(k)
             }
         }
@@ -174,7 +174,7 @@ pub fn run_affected(root: str, g: WsGraph, mut rep: AffectedReport, cmd: str, wi
 
 pub fn format_affected_text(rep: AffectedReport, explain: bool) -> str {
     let out = std.text.Builder.new()
-    out.push_line("bloodgate affected: ${rep.packages.len()} of ${rep.total_packages} package(s) from ${rep.changed_files} changed file(s) since ${rep.base}")
+    out.push_line("clot affected: ${rep.packages.len()} of ${rep.total_packages} package(s) from ${rep.changed_files} changed file(s) since ${rep.base}")
     for p in rep.packages {
         let st = if p.status.is_empty() { "" } else { "  ${p.status} ${p.ms} ms" }
         out.push_line("  ${p.name} (${p.dir}) [${p.why}]$st")

@@ -1,13 +1,14 @@
 <div align="center">
 
-<img src="assets/bloodgate-logo.svg" alt="bloodgate" width="340">
+<img src="assets/bloodgate-logo.svg" alt="clot" width="340">
 
 <p><strong>GitHub CI breaks when AI agents ship 100 commits an hour.</strong><br>
 The sub-100 ms local gate, anti-cheat linter, warm worktree pool, and serialized merge queue.<br>
-Written in <a href="https://blood-lang.org">Blood</a>. No package grants <code>.Net</code>, and the 0.8 MB <code>bloodgate-scan</code> cannot even start a process: the compiler proves both.</p>
+Written in <a href="https://blood-lang.org">Blood</a>. No package grants <code>.Net</code>, and the 0.8 MB <code>clot-scan</code> cannot even start a process: the compiler proves both.</p>
+<p><em>clot was called bloodgate up to 0.6. The <code>bloodgate</code> command, <code>bloodgate.json</code>, <code>BLOODGATE_*</code> variables and <code>bloodgate-ok:</code> tags all keep working.</em></p>
 
 <p>
-  <a href="https://github.com/henriquemeireles7/bloodgate/commits/main"><img alt="CI: self-hosted bloodgate" src="https://img.shields.io/badge/CI-self--hosted%20bloodgate-dc1f3a"></a>
+  <a href="https://github.com/henriquemeireles7/bloodgate/commits/main"><img alt="CI: self-hosted clot" src="https://img.shields.io/badge/CI-self--hosted%20clot-dc1f3a"></a>
   <a href="https://github.com/henriquemeireles7/bloodgate/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/henriquemeireles7/bloodgate?color=dc1f3a&amp;label=release"></a>
   <img alt="Blood 0.0.23" src="https://img.shields.io/badge/Blood-0.0.23-dc1f3a">
   <img alt="No .Net capability" src="https://img.shields.io/badge/.Net%20cap-none-18191b">
@@ -27,24 +28,24 @@ Written in <a href="https://blood-lang.org">Blood</a>. No package grants <code>.
 
 <br>
 
-<img src="assets/demo.svg" alt="bloodgate 0.1.1 scanning 6,607 files in 66.8 ms, opening a warm worktree in 2.6 ms, and hitting a 0.1 ms AVX2 suite receipt" width="820">
+<img src="assets/demo.svg" alt="clot 0.1.1 scanning 6,607 files in 66.8 ms, opening a warm worktree in 2.6 ms, and hitting a 0.1 ms AVX2 suite receipt" width="820">
 
 </div>
 
 GitHub CI was built for humans opening 3 PRs a day. When 5 to 20 AI coding agents (Claude Code, Codex, Gemini, Cursor) ship commits in parallel on one machine, JS/TS linters and duplicate `node_modules` worktrees eat gigabytes of RAM and push the host into swap.
 
-`bloodgate` replaces the entire hot local gate and worktree layer with one compiled Blood binary:
+`clot` replaces the entire hot local gate and worktree layer with one compiled Blood binary:
 
 - **Sub-100 ms full-repo gate.** Scans 6,607 TypeScript files (57.3 MB) in **66.8 ms** using **7.2 MB RAM** (39x faster and 13x less RAM on matched file lists vs. Bun/TS).
 - **AI anti-cheat gate.** Catches agents sneaking in `.skip(`, `.only(`, `xit(`, `t.Skip(`, `#[ignore]`, `@ts-ignore`, `@ts-expect-error`, `eslint-disable`, `oxlint-disable`, `biome-ignore`, or `# noqa` to pass CI.
 - **Anti-slop, repo hygiene, secrets & boundaries.** Catches oversized files, junk-drawer filenames, untracked TODOs, debug prints, swallowed `catch {}` blocks, merge-conflict markers, committed `.env`/`.pem` files, hardcoded + Shannon-entropy secrets, oversized binaries, copy-paste duplication (`--duplication`), unused exports (`--unused-exports`), and forbidden `import` layers.
-- **Broken repo-path & line-budget gates (`paths`, `loc`, `hash`).** Catches AI-hallucinated or stale quoted file paths across thousands of files in **~48 ms** (`bloodgate paths`), counts exact splitlines budgets (`bloodgate loc`), and computes parallel AVX2 SHA-256 file & tree digests (`bloodgate hash`).
+- **Broken repo-path & line-budget gates (`paths`, `loc`, `hash`).** Catches AI-hallucinated or stale quoted file paths across thousands of files in **~48 ms** (`clot paths`), counts exact splitlines budgets (`clot loc`), and computes parallel AVX2 SHA-256 file & tree digests (`clot hash`).
 - **Diff blast-radius, protected paths & commit gates.** Blocks runaway edits over N files/lines, guards `payments/`/`auth/`/`.github/workflows/` on all file types, checks `--staged` files in <20 ms, enforces Conventional Commits + required trailers + `--max-chars`, and installs `pre-commit`/`commit-msg`/`pre-push` hooks in one command.
-- **Instant warm worktree pool (`bloodgate wt`).** Recycles clean worktrees under OS `flock` in **2.6 ms** on Linux `ext4` (with content-addressed `bun.lock` -> `node_modules` symlink caching for 0 extra dependency bytes) and supports macOS APFS.
+- **Instant warm worktree pool (`clot wt`).** Recycles clean worktrees under OS `flock` in **2.6 ms** on Linux `ext4` (with content-addressed `bun.lock` -> `node_modules` symlink caching for 0 extra dependency bytes) and supports macOS APFS.
 - **Serialized merge queue & affected suites (`queue` / `run`).** Runs affected test suites serially, verifies test-count floors so agents cannot delete tests, and reuses AVX2 SHA-256 receipts in **0.1 ms**.
-- **Self-hosted gate, land and CI (`gate` / `land` / `ci`).** Declared steps run in parallel waves and are skipped when git says their inputs did not change; `land` rebases, gates, takes one `flock` slot and fast-forwards main; `ci` keeps a per-commit ledger so "is main green" is a file read. bloodgate's own CI is `bloodgate gate`.
-- **No network capability, scoped honestly.** No package in [`workspace.blood`](workspace.blood) grants `.Net`, so bloodgate's own code cannot open a socket. The full `bloodgate` binary does hold `.Process`: it runs `git`, and `gate`, `land`, `ci`, `run` and `queue --cmd` run the commands *you* declare. Those commands (`bun install`, a test suite) can use the network; bloodgate cannot vouch for them.
-- **`bloodgate-scan`: the scanner with no process access, by proof.** It is built from the [`core`](core/package.blood) and [`scan`](scan/package.blood) packages, whose caps leave out `.Process` and `.Net`. If any code reachable from it could spawn a program or open a socket, `blood check` refuses to build it. Use it where you only want scanning: untrusted PRs, sandboxes, pre-receive hooks.
+- **Self-hosted gate, land and CI (`gate` / `land` / `ci`).** Declared steps run in parallel waves and are skipped when git says their inputs did not change; `land` rebases, gates, takes one `flock` slot and fast-forwards main; `ci` keeps a per-commit ledger so "is main green" is a file read. clot's own CI is `clot gate`.
+- **No network capability, scoped honestly.** No package in [`workspace.blood`](workspace.blood) grants `.Net`, so clot's own code cannot open a socket. The full `clot` binary does hold `.Process`: it runs `git`, and `gate`, `land`, `ci`, `run` and `queue --cmd` run the commands *you* declare. Those commands (`bun install`, a test suite) can use the network; clot cannot vouch for them.
+- **`clot-scan`: the scanner with no process access, by proof.** It is built from the [`core`](core/package.blood) and [`scan`](scan/package.blood) packages, whose caps leave out `.Process` and `.Net`. If any code reachable from it could spawn a program or open a socket, `blood check` refuses to build it. Use it where you only want scanning: untrusted PRs, sandboxes, pre-receive hooks.
 
 ## Quickstart
 
@@ -53,7 +54,7 @@ GitHub CI was built for humans opening 3 PRs a day. When 5 to 20 AI coding agent
 **AGENT** (paste straight into Claude Code, Codex, Gemini, or Cursor):
 
 ```text
-Install bloodgate from https://github.com/henriquemeireles7/bloodgate, run `bloodgate hooks install .`, and run `bloodgate check . --format json` before every commit.
+Install clot from https://github.com/henriquemeireles7/bloodgate, run `clot hooks install .`, and run `clot check . --format json` before every commit.
 ```
 
 **TERMINAL** (prebuilt binary for Linux x86-64 and macOS Apple Silicon, SHA-256 verified, no Blood/Clang needed):
@@ -65,10 +66,10 @@ curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodgate/main/in
 Zero-config check on any repo:
 
 ```sh
-bloodgate doctor .
-bloodgate check .
-bloodgate check . --deep --format json
-bloodgate setup-agent
+clot doctor .
+clot check .
+clot check . --deep --format json
+clot setup-agent
 ```
 
 <details>
@@ -76,12 +77,12 @@ bloodgate setup-agent
 
 ```sh
 git clone https://github.com/henriquemeireles7/bloodgate.git
-cd bloodgate
+cd clot
 blood check
 blood test
-blood build bloodgate.main -o build/bloodgate
-blood build bloodgate.scan.main -o build/bloodgate-scan
-./build/bloodgate gate .   # what CI runs: check, test, bandage, build, self-check
+blood build clot.main -o build/clot
+blood build clot.scan.main -o build/clot-scan
+./build/clot gate .   # what CI runs: check, test, bandage, build, self-check
 ```
 
 </details>
@@ -93,43 +94,43 @@ Measured across 7 rounds on a real 6,607-file (57.32 MB) TypeScript monorepo on 
 | Workload | Files / Size | Wall p50 | Wall Min | CPU | Peak RAM |
 |---|---:|---:|---:|---:|---:|
 | Baseline JS/TS linter (Bun, v0.1 parity set) | 5,687 files (52.6 MB) | 1,242.0 ms | | 1.75 s | 82.8 MB |
-| **`bloodgate check .`** (anti-slop + anti-cheat + hygiene + entropy) | 6,607 files (57.3 MB) | **66.8 ms** | **53.2 ms** | **0.34 s** | **7.2 MB** |
-| **`bloodgate check . --duplication`** (O(1) Rabin-Karp) | 6,607 files (57.3 MB) | **122.0 ms** | **101.8 ms** | **0.43 s** | **29.8 MB** |
-| **`bloodgate check . --unused-exports`** (zero-alloc u64 pass) | 6,607 files (57.3 MB) | **133.9 ms** | **114.1 ms** | **0.71 s** | **13.8 MB** |
-| **`bloodgate check . --deep`** (all rules + dup + unused exports) | 6,607 files (57.3 MB) | **176.7 ms** | **163.9 ms** | **0.85 s** | **33.8 MB** |
-| **`bloodgate queue enqueue --dry-run`** (parallel AVX2 SHA-256) | 6,607 files (57.3 MB) | **44.8 ms** | **38.6 ms** | **0.14 s** | **8.1 MB** |
-| **`bloodgate wt open`** (warm recycled pool slot, Linux ext4) | isolated checkout | **2.6 ms** | **2.6 ms** | **<0.01 s** | **~4 MB** |
+| **`clot check .`** (anti-slop + anti-cheat + hygiene + entropy) | 6,607 files (57.3 MB) | **66.8 ms** | **53.2 ms** | **0.34 s** | **7.2 MB** |
+| **`clot check . --duplication`** (O(1) Rabin-Karp) | 6,607 files (57.3 MB) | **122.0 ms** | **101.8 ms** | **0.43 s** | **29.8 MB** |
+| **`clot check . --unused-exports`** (zero-alloc u64 pass) | 6,607 files (57.3 MB) | **133.9 ms** | **114.1 ms** | **0.71 s** | **13.8 MB** |
+| **`clot check . --deep`** (all rules + dup + unused exports) | 6,607 files (57.3 MB) | **176.7 ms** | **163.9 ms** | **0.85 s** | **33.8 MB** |
+| **`clot queue enqueue --dry-run`** (parallel AVX2 SHA-256) | 6,607 files (57.3 MB) | **44.8 ms** | **38.6 ms** | **0.14 s** | **8.1 MB** |
+| **`clot wt open`** (warm recycled pool slot, Linux ext4) | isolated checkout | **2.6 ms** | **2.6 ms** | **<0.01 s** | **~4 MB** |
 
 Run the benchmark on your own repo:
 
 ```sh
-BLOODGATE_BIN=./build/bloodgate bun benchmarks/bench.ts /path/to/your/repo
+CLOT_BIN=./build/clot bun benchmarks/bench.ts /path/to/your/repo
 ```
 
 ## What it catches
 
 | Rule | Severity | What it catches | Escapable? |
 |---|---|---|---|
-| `guard/test-tamper` | error | `.skip(`, `.only(`, `xit(`, `xdescribe(`, `t.Skip(`, `#[ignore]`, `@ts-ignore`, `@ts-expect-error`, `eslint-disable`, `oxlint-disable`, `biome-ignore`, `# noqa` | `bloodgate-ok:` |
+| `guard/test-tamper` | error | `.skip(`, `.only(`, `xit(`, `xdescribe(`, `t.Skip(`, `#[ignore]`, `@ts-ignore`, `@ts-expect-error`, `eslint-disable`, `oxlint-disable`, `biome-ignore`, `# noqa` | `clot-ok:` |
 | `security/hardcoded-secret` | error | PEM private keys, Stripe live keys, GitHub/Slack tokens, AWS `AKIA` keys | **No** |
-| `security/high-entropy` | error | Shannon-entropy >= 4.5 secret/token/Bearer values (24 to 128 chars) | `bloodgate-ok:` |
+| `security/high-entropy` | error | Shannon-entropy >= 4.5 secret/token/Bearer values (24 to 128 chars) | `clot-ok:` |
 | `hygiene/conflict-marker` | error | Unresolved `<<<<<<<`, `=======`, `>>>>>>>` merge conflict markers | **No** |
 | `hygiene/sensitive-file` | error | Committed `.env`, `.env.local`, `.pem`, `.p12`, `.pfx`, `.key`, `id_rsa` (allows `.env.example`) | **No** |
 | `hygiene/oversized-binary` | warn | Binary files over `max_binary_bytes` (default 1 MB) | Config |
 | `guard/protected-path` | error | Diffs touching `protected_paths` (checked on all git paths, including binaries) | `--allow-protected` |
 | `guard/blast-radius-*` | error | Diffs exceeding `max_changed_files` or `max_changed_lines` | Config / CLI |
 | `commit/*` | error | Non-conventional subjects, `WIP`/`fixup!` commits, subjects > 100 chars, missing trailers | Config |
-| `deslop/swallowed-error` | error | Empty `catch (e) {}` blocks in JS/TS | `bloodgate-ok:` |
-| `deslop/untracked-todo` | warn | `TODO`, `FIXME`, `XXX`, `HACK` comments without `#123` / `PROJ-1` / `issues/1` | `bloodgate-ok:` |
-| `deslop/debug-output` | warn | `console.debug(`, `breakpoint()`, `pdb.set_trace(`, `console.log("debug"\|"here"\|"xxx")` | `bloodgate-ok:` |
+| `deslop/swallowed-error` | error | Empty `catch (e) {}` blocks in JS/TS | `clot-ok:` |
+| `deslop/untracked-todo` | warn | `TODO`, `FIXME`, `XXX`, `HACK` comments without `#123` / `PROJ-1` / `issues/1` | `clot-ok:` |
+| `deslop/debug-output` | warn | `console.debug(`, `breakpoint()`, `pdb.set_trace(`, `console.log("debug"\|"here"\|"xxx")` | `clot-ok:` |
 | `deslop/junk-drawer-file` | warn | `util(s)`, `helper(s)`, `misc`, `common`, `stuff` filenames | Config |
 | `size/file-lines` | warn | Files over 800 lines (exact LF, CRLF, and Unicode line breaks) | Config (`--max-lines`) |
 | `deslop/duplication` | warn | Copy-pasted 12+ line blocks across files (`--duplication` or `--deep`) | Config (`--dup-lines`) |
-| `deslop/unused-export` | warn | Exported functions/types/consts never referenced in another file (`--unused-exports` or `--deep`) | `bloodgate-ok:` |
-| `drift/missing-path` | warn | Quoted repo paths naming no tracked file (`bloodgate paths`; test files are skipped unless named in `--files`) | `bloodgate-ok:` |
-| Custom `pattern` & `arch` | custom | Literal/case-insensitive rules or forbidden `import`/`require(` layer boundaries in `bloodgate.json` | Configurable |
+| `deslop/unused-export` | warn | Exported functions/types/consts never referenced in another file (`--unused-exports` or `--deep`) | `clot-ok:` |
+| `drift/missing-path` | warn | Quoted repo paths naming no tracked file (`clot paths`; test files are skipped unless named in `--files`) | `clot-ok:` |
+| Custom `pattern` & `arch` | custom | Literal/case-insensitive rules or forbidden `import`/`require(` layer boundaries in `clot.json` | Configurable |
 
-Inline escapes require a reason of at least 8 characters: `// bloodgate-ok: intentional benchmark fixture` (also accepts `deslop-ok:`).
+Inline escapes require a reason of at least 8 characters: `// clot-ok: intentional benchmark fixture` (also accepts `deslop-ok:`).
 
 ## Fast Worktrees (`wt`)
 
@@ -137,21 +138,21 @@ Keep a warm pool of clean worktrees with content-addressed `bun.lock` -> `node_m
 
 ```sh
 # Pre-warm 4 clean worktrees + shared node_modules cache
-bloodgate wt pool . --size 4
+clot wt pool . --size 4
 
 # Claim a warm worktree in ~3 ms (instant if SHA matches; resets cleanly if SHA moved)
-bloodgate wt open . --name feat-payments --json
+clot wt open . --name feat-payments --json
 
 # Recycle back to the warm pool when finished (refuses if dirty or pointed at main repo root)
-bloodgate wt finish /path/to/worktree --recycle
+clot wt finish /path/to/worktree --recycle
 
 # Reap stale clean worktrees automatically
-bloodgate wt pool . --prune --max-age-min 60
+clot wt pool . --prune --max-age-min 60
 ```
 
 ## Gate, Land & CI
 
-Declare the steps that must pass before code reaches main once, in `bloodgate.json`. Laptops, `land` and `ci` all run the same list.
+Declare the steps that must pass before code reaches main once, in `clot.json`. Laptops, `land` and `ci` all run the same list.
 
 ```json
 {
@@ -165,94 +166,94 @@ Declare the steps that must pass before code reaches main once, in `bloodgate.js
 ```
 
 - **`inputs`** are git paths. A step that passed on the same content of its inputs (SHA-256 of every tracked file under them, or the whole tree when empty) is not run again. The receipt lives in the git common dir, so every worktree of a clone shares it. A dirty tree never reads or writes receipts.
-- **`after`** orders steps; independent steps run in parallel (`--workers N`, default 4). A failed step blocks the steps after it. Chain steps that share one tool's cache or lock (bloodgate chains `blood check`, `blood test` and `blood build`, which share Blood's build cache).
+- **`after`** orders steps; independent steps run in parallel (`--workers N`, default 4). A failed step blocks the steps after it. Chain steps that share one tool's cache or lock (clot chains `blood check`, `blood test` and `blood build`, which share Blood's build cache).
 - **`min_tests`** refuses a pass when the suite shrank below the floor; **`outputs`** must exist after a pass.
 
 ```sh
-bloodgate gate .                     # all steps; --only test,types; --changed origin/main; --no-receipts; --json
-bloodgate land .                     # rebase on origin/main, gate, take the slot, fast-forward push
-bloodgate land . --allow-red         # the fix-forward when CI recorded main red
-bloodgate ci run .                   # gate the origin/main tip in its own worktree, append to the ledger
-bloodgate ci watch . --interval 15   # keep doing that for every new tip
-bloodgate ci alive . --start         # is a watcher running? start one in the background if not
-bloodgate ci status .                # exit 0 green, 1 red, 3 never ran
-bloodgate ci latest-green .          # newest green first-parent commit: what to deploy
+clot gate .                     # all steps; --only test,types; --changed origin/main; --no-receipts; --json
+clot land .                     # rebase on origin/main, gate, take the slot, fast-forward push
+clot land . --allow-red         # the fix-forward when CI recorded main red
+clot ci run .                   # gate the origin/main tip in its own worktree, append to the ledger
+clot ci watch . --interval 15   # keep doing that for every new tip
+clot ci alive . --start         # is a watcher running? start one in the background if not
+clot ci status .                # exit 0 green, 1 red, 3 never ran
+clot ci latest-green .          # newest green first-parent commit: what to deploy
 ```
 
-`land` runs the gate *before* taking the slot, so many agents pre-flight in parallel. Inside the slot it refetches; when main moved it rebases and re-gates, and unaffected steps come back from receipts. A lost push race goes round again (`--tries N`, then exit 4). Every attempt is one line in `<git-common-dir>/bloodgate/lands.jsonl`; CI verdicts go to `ci.jsonl` next to it.
+`land` runs the gate *before* taking the slot, so many agents pre-flight in parallel. Inside the slot it refetches; when main moved it rebases and re-gates, and unaffected steps come back from receipts. A lost push race goes round again (`--tries N`, then exit 4). Every attempt is one line in `<git-common-dir>/clot/lands.jsonl`; CI verdicts go to `ci.jsonl` next to it.
 
 **Each commit is tested once.** A full-gate `land` already ran every step on the exact commit it pushed, so it records that commit green in `ci.jsonl` and the watcher skips it. The watcher only runs commits that reached main some other way, such as a plain `git push` or a partial `--only` gate.
 
 - **One watcher per clone.** `ci watch` holds `ci-watch.lock`; a second one exits 3. `ci alive --start` runs it under a restart loop, detached, logging to `ci-watch.log`.
-- **Upgrades hand over.** When the bloodgate binary changes on disk, the watcher exits and the loop starts the new one.
-- **`ci_autostart: true`** in `bloodgate.json` makes every `land` start the watcher when none runs, so it self-heals without cron.
+- **Upgrades hand over.** When the clot binary changes on disk, the watcher exits and the loop starts the new one.
+- **`ci_autostart: true`** in `clot.json` makes every `land` start the watcher when none runs, so it self-heals without cron.
 - **`ci_on_result`** is a shell hook run after each verdict with `$1` sha, `$2` pass|fail, `$3` seconds, `$4` failed steps, `$5` ci|land|train|bisect, `$6` the culprit of a bisect. To pass them on to a script, write `"sh my-hook.sh \"$@\""`. A failing hook never changes the verdict.
 - **Red main is traced.** When the watcher sees a red tip it bisects the first-parent commits since the newest green one, then runs the first red commit again so a flaky step is not blamed. The verdict goes to `bisect.jsonl` and to the hook (`$5` = bisect). With **`ci_revert_red: true`** it also lands `git revert <culprit>` through the merge train, so the gate proves main is green again.
 
 ### The agent loop: task, commit, queue
 
 ```sh
-git config bloodgate.taskCmd 'my-board current-task'   # per clone: prints the job in hand
-bloodgate hooks install .           # prepare-commit-msg adds `Task: <job>`, commit-msg checks the rules
+git config clot.taskCmd 'my-board current-task'   # per clone: prints the job in hand
+clot hooks install .           # prepare-commit-msg adds `Task: <job>`, commit-msg checks the rules
 git commit -m 'feat: x' -m 'Why: ...'
-bloodgate submit                    # queue this branch; the CI watcher lands it, so the agent moves on
-bloodgate submit --wait             # or follow it to landed / failed (exit 0 / 1)
-bloodgate submit --status           # the queue and recent verdicts
-bloodgate changelog v0.5.0..HEAD    # release notes from Conventional Commit subjects
+clot submit                    # queue this branch; the CI watcher lands it, so the agent moves on
+clot submit --wait             # or follow it to landed / failed (exit 0 / 1)
+clot submit --status           # the queue and recent verdicts
+clot changelog v0.5.0..HEAD    # release notes from Conventional Commit subjects
 ```
 
-- **Task trailers fill themselves.** `prepare-commit-msg` adds `Task: <id>` from `$BLOODGATE_TASK` or the first line `git config bloodgate.taskCmd` prints (5 s cap), before any `Co-authored-by:` line. It never blocks a commit; `BLOODGATE_SKIP_PREPARE=1` turns it off. `git config bloodgate.taskTrailer Ticket` renames the key.
+- **Task trailers fill themselves.** `prepare-commit-msg` adds `Task: <id>` from `$CLOT_TASK` or the first line `git config clot.taskCmd` prints (5 s cap), before any `Co-authored-by:` line. It never blocks a commit; `CLOT_SKIP_PREPARE=1` turns it off. `git config clot.taskTrailer Ticket` renames the key.
 - **`--no-verify` does not get past the rules.** With `commit_rules.land_check: true`, `land`, `train` and `submit` check every commit they would push against the target branch's own rules (`required_trailers`, `commit_rules.ticket`, `commit_rules.max_chars`, ...) and refuse with the commit and the reason.
 - **`submit` is the merge queue.** It checks the commits, pins the head under `refs/bloodgate/submit/`, and makes sure the watcher runs. On its next tick (it wakes within 0.1 s of a submit) the watcher puts every queued branch on one train: one gate for all of them, a red batch halved until the bad branch is found, a green tip recorded in `ci.jsonl` as source `train`.
 
 ### What makes a cached pass trustworthy
 
-A cache that skips work is only as good as its proof that the work was done. bloodgate signs that proof.
+A cache that skips work is only as good as its proof that the work was done. clot signs that proof.
 
-- **Signed receipts.** Each receipt carries an HMAC-SHA-256 tag under a 256-bit machine key in `~/.local/state/bloodgate/trust.key` (mode 0600, outside every repo; `BLOODGATE_KEY_FILE` moves it). The tag covers the receipt's own key, time, test count and output digest, so an edited test count, a hand-written receipt or one copied from another step is ignored and the step runs.
+- **Signed receipts.** Each receipt carries an HMAC-SHA-256 tag under a 256-bit machine key in `~/.local/state/clot/trust.key` (mode 0600, outside every repo; `CLOT_KEY_FILE` moves it). The tag covers the receipt's own key, time, test count and output digest, so an edited test count, a hand-written receipt or one copied from another step is ignored and the step runs.
 - **Outputs are hashed, not just found.** A cached step needs outputs that hash to the digest its receipt signed. A stale or swapped binary is replaced from the cache, never trusted in place.
 - **Verified restores.** Each cache entry has a signed SHA-256 manifest. A restore that does not hash back to it is deleted and the step runs.
 - **Signed CI ledger.** Every `ci.jsonl` line is tagged the same way. An unsigned or edited "pass" is ignored, so it cannot turn main green or unlock a release.
 - **Spot audits.** `--audit 5` (or `"audit_pct": 5`) re-runs 5% of receipt hits. A hit that no longer passes fails the gate, loses its receipt and cache entry, and is logged in `audit.jsonl`.
-- **Hash-only, so post-quantum.** Fingerprints are bloodgate's own SHA-256 of file contents, not git's SHA-1 object ids, and the tags are HMAC-SHA-256. A quantum computer leaves both with 128-bit security.
+- **Hash-only, so post-quantum.** Fingerprints are clot's own SHA-256 of file contents, not git's SHA-1 object ids, and the tags are HMAC-SHA-256. A quantum computer leaves both with 128-bit security.
 - **The honest limit.** Any process running as your OS user can read the key. This stops agents and scripts from faking passes through the repo and catches corruption. It does not stop someone who already runs code as you. For that boundary, run the CI watcher as its own OS user.
 
 ### Signed, post-quantum releases
 
 Every release's `SHA256SUMS` is signed twice on the maintainer's own machine, where the private keys stay: once with **SLH-DSA-SHAKE-128s** (FIPS 205, built only from hashes, so a quantum computer does not break it) and once with **Ed25519**. Both must verify.
 
-- **`install.sh` checks both** with OpenSSL 3.5+ when one is installed (macOS: `brew install openssl`), else with a bloodgate already on the machine. A bad signature always stops the install. An unsigned release only warns, for the older tags; set `BLOODGATE_REQUIRE_SIG=1` to refuse it.
-- **`bloodgate verify-release DIR`** checks a downloaded release with its own SLH-DSA verifier, written in Blood and tested against OpenSSL, and the public keys compiled into it. It then checks every file in the folder against the signed `SHA256SUMS`.
+- **`install.sh` checks both** with OpenSSL 3.5+ when one is installed (macOS: `brew install openssl`), else with a clot already on the machine. A bad signature always stops the install. An unsigned release only warns, for the older tags; set `CLOT_REQUIRE_SIG=1` to refuse it.
+- **`clot verify-release DIR`** checks a downloaded release with its own SLH-DSA verifier, written in Blood and tested against OpenSSL, and the public keys compiled into it. It then checks every file in the folder against the signed `SHA256SUMS`.
 - **Public keys** are in [`keys/`](keys), in `install.sh` and in [`src/release_sig.blood`](src/release_sig.blood). Maintainers sign with [`scripts/sign-release.sh`](scripts/sign-release.sh).
 - **What stays classical, honestly.** GitHub's TLS certificates, SSH host keys and git's SHA-1 object ids are GitHub's to change. A quantum attacker who could forge those still cannot forge a release that passes both signatures. Pushes over SSH already agree keys with ML-KEM (`mlkem768x25519-sha256`).
 
-### How bloodgate tests and releases itself
+### How clot tests and releases itself
 
-bloodgate runs no GitHub Actions. Its own `bloodgate.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 134 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download or a bad signature is refused.
+clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 134 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download or a bad signature is refused.
 
-- **Landing:** `bloodgate land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
-- **GitHub is a mirror:** we push there for discovery and backup only, so there are no Actions, checks or statuses. Verdicts live in the signed ledger `.git/bloodgate/ci.jsonl` (`bloodgate ci status`). `ci_on_result` runs [`scripts/on-red.sh`](scripts/on-red.sh), which only acts on a red-main bisect.
+- **Landing:** `clot land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
+- **GitHub is a mirror:** we push there for discovery and backup only, so there are no Actions, checks or statuses. Verdicts live in the signed ledger `.git/bloodgate/ci.jsonl` (`clot ci status`). `ci_on_result` runs [`scripts/on-red.sh`](scripts/on-red.sh), which only acts on a red-main bisect.
 - **Releases:** [`scripts/release.sh`](scripts/release.sh) builds a tag only when our CI passed it. It builds Linux x86-64 natively and cross-builds macOS arm64 with zig ([`scripts/zig-cc-macos.sh`](scripts/zig-cc-macos.sh)), stops for `SHA256SUMS` to be signed on the maintainer machine, checks both signatures with the tag's own binary, uploads a signed draft, and installs it through `install.sh` with signatures required. After a smoke test on a real Mac, `--publish` makes it the latest release.
-- **Forks:** pull requests from forks get no automatic CI, so the server never runs untrusted code. A maintainer runs `bloodgate ci run --sha <commit>` after reading the change.
+- **Forks:** pull requests from forks get no automatic CI, so the server never runs untrusted code. A maintainer runs `clot ci run --sha <commit>` after reading the change.
 
-On bloodgate itself, a cold `bloodgate gate .` (check, 134 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
+On clot itself, a cold `clot gate .` (check, 134 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
 
 ## Merge Queue & Affected Suites
 
 ```sh
 # Install pre-commit, prepare-commit-msg, commit-msg, and pre-push git hooks (backs up existing hooks)
-bloodgate hooks install .
+clot hooks install .
 
 # Validate a commit message and required trailers
-bloodgate commit-msg .git/COMMIT_EDITMSG
+clot commit-msg .git/COMMIT_EDITMSG
 
 # Run only affected test suites, enforce test-count floors, and reuse 0.1 ms AVX2 receipts
-bloodgate run . --changed origin/main --json
+clot run . --changed origin/main --json
 
 # Enqueue agent branches into the flock-serialized local merge queue
-bloodgate queue enqueue . --branch feat/payments --cmd "bun test"
-bloodgate queue run .
-bloodgate queue status . --json
+clot queue enqueue . --branch feat/payments --cmd "bun test"
+clot queue run .
+clot queue status . --json
 ```
 
 ## Parity Toolkit
@@ -261,84 +262,84 @@ The jobs teams usually spread over `act`, pre-commit/lefthook, Turborepo/Nx, git
 
 ```sh
 # GitHub Actions on this machine: needs order, matrix, if:, GITHUB_ENV/OUTPUT, no Docker
-bloodgate act --list
-bloodgate act --workflow ci --job test --event push
+clot act --list
+clot act --workflow ci --job test --event push
 
 # Your existing .pre-commit-config.yaml or lefthook.yml, run on the staged snapshot
-bloodgate hooks run pre-commit            # --all-files, --no-fix, --no-stash, --jobs N
-bloodgate hooks list
+clot hooks run pre-commit            # --all-files, --no-fix, --no-stash, --jobs N
+clot hooks list
 
 # Workspace graph and affected packages (package.json, pnpm, tsconfig references, workspace.blood)
-bloodgate graph --dot
-bloodgate affected --changed origin/main --run "bun test"
-bloodgate cache log test                  # replay the log of a cached gate step
+clot graph --dot
+clot affected --changed origin/main --run "bun test"
+clot cache log test                  # replay the log of a cached gate step
 
 # Secrets: gitleaks-level rule pack, entropy, git history, baseline and .gitleaksignore
-bloodgate secrets                         # --staged, --changed, PATHS
-bloodgate secrets --history --since v0.2.0 --update-baseline
+clot secrets                         # --staged, --changed, PATHS
+clot secrets --history --since v0.2.0 --update-baseline
 
 # Structural rules: Semgrep-style patterns with $X metavariables and ... ellipses
-bloodgate rules --pattern 'eval(...)' --lang ts
-bloodgate rules list
+clot rules --pattern 'eval(...)' --lang ts
+clot rules list
 
 # The repo's own linters (eslint, oxlint, biome, tsc, ruff), changed files, one finding format
-bloodgate lint                            # --all-files, --tool oxlint,tsc, --fix, --no-cache
-bloodgate lint list
+clot lint                            # --all-files, --tool oxlint,tsc, --fix, --no-cache
+clot lint list
 
 # Worktrees for many agents: own ports + .env, listing, safe cleanup, copy-on-write outputs
-bloodgate wt env . --owner claude-1 --task payments && set -a && . ./.bloodgate-wt.env && set +a
-bloodgate wt list
-bloodgate wt gc --max-age-h 24 --dry-run
-bloodgate wt cow                          # node_modules, dist, ... from the main worktree
+clot wt env . --owner claude-1 --task payments && set -a && . ./.clot-wt.env && set +a
+clot wt list
+clot wt gc --max-age-h 24 --dry-run
+clot wt cow                          # node_modules, dist, ... from the main worktree
 
 # Merge train: gate branches together, bisect a red batch, fast-forward the green ones
-bloodgate train feat/a feat/b feat/c --batch 4
-bloodgate train feat/a feat/b --predict      # which queued branches clash (git merge-tree), lands nothing
-bloodgate queue approve feat/a --by alice
+clot train feat/a feat/b feat/c --batch 4
+clot train feat/a feat/b --predict      # which queued branches clash (git merge-tree), lands nothing
+clot queue approve feat/a --by alice
 
 # Stacked branches: each one on top of the last, restacked and landed in order
-bloodgate stack new feat/part-2            # --parent feat/part-1
-bloodgate stack list
-bloodgate stack restack                    # after a parent moved: rebase --onto, parents first
-bloodgate stack land                       # the current branch and the ones under it, through the train
+clot stack new feat/part-2            # --parent feat/part-1
+clot stack list
+clot stack restack                    # after a parent moved: rebase --onto, parents first
+clot stack land                       # the current branch and the ones under it, through the train
 
 # Workflows: lint them, re-run only what failed, real services: containers
-bloodgate act lint                         # keys, expressions, contexts, needs cycles, unpinned actions
-bloodgate act --failed                     # failed jobs from the last run plus their dependents
+clot act lint                         # keys, expressions, contexts, needs cycles, unpinned actions
+clot act --failed                     # failed jobs from the last run plus their dependents
 
 # Hooks: move off pre-commit, lefthook or husky, see which job is slow
-bloodgate hooks migrate --dry-run
-bloodgate hooks stats
-bloodgate branch-check                     # branch_rules: naming pattern, protected names, length
+clot hooks migrate --dry-run
+clot hooks stats
+clot branch-check                     # branch_rules: naming pattern, protected names, length
 
 # Tasks across workspace packages, cached by inputs, ^build runs dependencies first
-bloodgate task build test --affected --explain
+clot task build test --affected --explain
 
 # Copy-paste by tokens (formatting-proof), and structural rules that repair
-bloodgate dup --renamed --threshold 3      # also matches renamed variables; fails over 3%
-bloodgate rules --fix --dry-run
+clot dup --renamed --threshold 3      # also matches renamed variables; fails over 3%
+clot rules --fix --dry-run
 
 # Many agents at once: clashing edits, their own database, a disk budget
-bloodgate wt conflicts                     # same file or same lines changed in two worktrees
-bloodgate wt env --isolate-db              # DATABASE_URL, REDIS_URL, ... get this worktree's own db
-bloodgate wt gc --max-disk 20G --dry-run   # removes the oldest clean worktrees until under budget
+clot wt conflicts                     # same file or same lines changed in two worktrees
+clot wt env --isolate-db              # DATABASE_URL, REDIS_URL, ... get this worktree's own db
+clot wt gc --max-disk 20G --dry-run   # removes the oldest clean worktrees until under budget
 
 # Flaky steps: retried, ranked, quarantined while being fixed
-bloodgate flaky                            # --window 50, flaky clear
+clot flaky                            # --window 50, flaky clear
 ```
 
 - **`act`** runs `run:` steps natively. `actions/checkout`, `cache`, `upload-artifact`/`download-artifact` and `setup-node`/`python`/`go`/`java` have local stand-ins; any other `uses:` step is reported as skipped, never fetched.
 - **`hooks run`** saves unstaged edits to a patch, runs fixers one at a time and checkers in parallel, then puts the patch back. If the patch conflicts, it keeps the file and prints its path, so no edit is lost. Hooks from remote pre-commit repos run through built-in stand-ins (`trailing-whitespace`, `end-of-file-fixer`, `check-merge-conflict`, `detect-private-key`, `check-added-large-files`, `check-json`). A remote hook without a stand-in is reported as "needs network" and is not run.
 - **`affected`** marks the packages under the changed files plus everything that depends on them. A root lockfile or shared manifest marks every package. `--run` runs a command in each one, in dependency waves, and a failure blocks only its dependents.
 - **`secrets`** skips placeholders, code expressions and test fixtures in its generic entropy rule. Known-format tokens (cloud keys, GitHub/Stripe/Slack tokens, private keys) still fire everywhere.
-- **`rules`** reads `structural_rules` from `bloodgate.json` and Semgrep YAML files listed in `semgrep_rule_files`. A rule that uses a Semgrep feature bloodgate does not support, such as `pattern-inside` or more than one positive pattern, is skipped and listed with the reason. It is never half-applied. Silence one hit with `nosemgrep` or `bloodgate-ok:` on the line or the line above.
+- **`rules`** reads `structural_rules` from `clot.json` and Semgrep YAML files listed in `semgrep_rule_files`. A rule that uses a Semgrep feature clot does not support, such as `pattern-inside` or more than one positive pattern, is skipped and listed with the reason. It is never half-applied. Silence one hit with `nosemgrep` or `clot-ok:` on the line or the line above.
 - **`lint`** finds each linter by its config file and its binary in `node_modules/.bin` or `.venv/bin`, and it never installs anything. It caches results by the content of the files and config, so an unchanged tree returns in about 0.1 s. A linter that crashes or is missing shows up as a `tool-failed` finding; it does not count as a pass.
 - **`train`** reads the policy of the target branch (`queue_policies`: required steps, test floor, review paths, CODEOWNERS) from the target branch, never from the branch under test. Before it gates, it merges every pair of queued branches in memory and lands the ones that clash with the fewest others first (`--no-reorder` keeps queue order). A branch that contains an earlier car's commits, such as a stacked one, lands only its own.
 - **`stack`** keeps each branch's parent in git config (`branch.NAME.bgParent`), so plain git keeps working. `restack` replays only a branch's own commits onto its parent's new tip. A branch checked out in a worktree with uncommitted changes is skipped, not touched. After `stack land`, the children move onto the trunk; run `stack restack` to rebase them.
-- **Flaky steps:** a step with `"retries": 2` that fails is run again; a later pass is reported as `flaky` and still passes. `"quarantine": true` reports a failing step without failing the gate, but a `queue_policies` entry that requires the step still blocks. Every run is appended to `flaky.jsonl` in the state dir; `bloodgate flaky` ranks steps by flake rate.
+- **Flaky steps:** a step with `"retries": 2` that fails is run again; a later pass is reported as `flaky` and still passes. `"quarantine": true` reports a failing step without failing the gate, but a `queue_policies` entry that requires the step still blocks. Every run is appended to `flaky.jsonl` in the state dir; `clot flaky` ranks steps by flake rate.
 - **`act lint`** exits 1 on errors (`--strict` also on warnings). **`act --failed`** reads the last run from the act ledger. **`services:`** start with docker or podman when one is installed, wait for their health check, and are always removed; without either, the job runs without them and the report says so.
-- **`hooks migrate`** writes your existing hooks into `hook_jobs` in `bloodgate.json`. Remote pre-commit hooks without a built-in stand-in are listed, not dropped silently. `hooks run --jobs auto` starts the slowest jobs first, from the timings `hooks stats` shows.
-- **`task`** reads `tasks` from `bloodgate.json`. A task's key hashes its command, input files, `env` values, root lockfiles and its dependencies' keys. A hit restores `outputs` copy-on-write and replays the log. `--explain` names the file or dependency that caused each miss.
+- **`hooks migrate`** writes your existing hooks into `hook_jobs` in `clot.json`. Remote pre-commit hooks without a built-in stand-in are listed, not dropped silently. `hooks run --jobs auto` starts the slowest jobs first, from the timings `hooks stats` shows.
+- **`task`** reads `tasks` from `clot.json`. A task's key hashes its command, input files, `env` values, root lockfiles and its dependencies' keys. A hit restores `outputs` copy-on-write and replays the log. `--explain` names the file or dependency that caused each miss.
 - **`dup`** hashes tokens, not lines, so reformatting does not hide a copy. `--renamed` also folds names and literals. Minified and generated files are skipped.
 - **`rules --fix`** applies a rule's `fix` template (`$X` from the match). Overlapping fixes in one file are applied once, then the file is scanned again.
 - **`secrets`** checks the built-in CRC-32 checksum of GitHub and npm tokens. A token whose checksum does not match is a made-up example and is reported as info, not as an error.
@@ -369,25 +370,25 @@ bloodgate flaky                            # --window 50, flaky clear
 
 ## Configuration
 
-Generate a starter config with `bloodgate init .` or copy [`examples/bloodgate.json`](examples/bloodgate.json).
+Generate a starter config with `clot init .` or copy [`examples/clot.json`](examples/clot.json).
 
 ## In GitHub Actions or any other CI
 
 ```yaml
-- name: Run bloodgate
+- name: Run clot
   run: |
     curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodgate/main/install.sh | sh
-    ~/.local/bin/bloodgate check . --format sarif > bloodgate.sarif
-    ~/.local/bin/bloodgate gate . --no-receipts   # your declared steps, same as local
+    ~/.local/bin/clot check . --format sarif > clot.sarif
+    ~/.local/bin/clot gate . --no-receipts   # your declared steps, same as local
 ```
 
-bloodgate itself does not use Actions: see [How bloodgate tests and releases itself](#how-bloodgate-tests-and-releases-itself).
+clot itself does not use Actions: see [How clot tests and releases itself](#how-clot-tests-and-releases-itself).
 
 ## Good to know
 
-`bloodgate` is v0.6 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
+`clot` is v0.6 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
 
-- **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already do deep AST and type checks. `bloodgate lint` runs them on the right files and caches their results; it does not reimplement them.
+- **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already do deep AST and type checks. `clot lint` runs them on the right files and caches their results; it does not reimplement them.
 - **Token patterns, not a full parser.** `check` custom rules use SIMD literal matching. `rules` matches tokens with bracket balancing, so it handles the common Semgrep patterns. It has no type information and no `pattern-inside`, and it says which rules it skipped. Its regexes run in linear time.
 - **`act` is not a container runner.** Jobs run on this machine with its tools. `container:` jobs run here with a note, `services:` are not started and Docker actions are skipped, all reported in the run.
 - **Platform floor.** Prebuilt binaries target Linux x86-64 (AVX2, glibc 2.28+) and macOS 15+ Apple Silicon.

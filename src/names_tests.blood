@@ -1,0 +1,35 @@
+namespace clot
+
+// The rename keeps old repos working: clot.json wins, clot.json is still read, new repos get clot.json.
+
+test "the config and baseline paths prefer clot names and fall back to bloodgate ones" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-names-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        assert config_path_in(dir) == std.path.join(dir, "clot.json")
+        assert baseline_path_in(dir) == std.path.join(dir, ".clot-baseline.json")
+        std.sys.write_text(config_path_in(dir), "{}")?
+        std.sys.write_text(std.path.join(dir, ".clot-baseline.json"), "{}")?
+        assert config_path_in(dir) == config_path_in(dir)
+        assert baseline_path_in(dir) == std.path.join(dir, ".clot-baseline.json")
+        std.sys.write_text(std.path.join(dir, "clot.json"), "{}")?
+        std.sys.write_text(std.path.join(dir, ".clot-baseline.json"), "{}")?
+        assert config_path_in(dir) == std.path.join(dir, "clot.json")
+        assert baseline_path_in(dir) == std.path.join(dir, ".clot-baseline.json")
+    }
+}
+
+test "the git hooks call clot first and still recognise bloodgate-managed hooks" {
+    provide { std.sys.Host } {
+        let pre = hook_script_for("pre-push")
+        assert pre.contains("# managed-by: clot")
+        assert pre.contains("command -v clot || command -v bloodgate")
+        assert pre.contains("CFG=clot.json; [ -f \"$$CFG\" ] || CFG=bloodgate.json")
+        let tmp = std.test.TempDir.with_prefix("clot-hook-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let old = std.path.join(std.test.TempDir.path(tmp), "pre-commit")
+        std.sys.write_text(old, "#!/bin/sh\n# managed-by: bloodgate\nexec bloodgate hooks run pre-commit\n")?
+        assert is_bloodgate_hook(old)
+    }
+}

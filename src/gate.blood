@@ -1,11 +1,11 @@
-namespace bloodgate
+namespace clot
 
-// `bloodgate gate`: the steps declared in bloodgate.json, run in dependency waves with a parallel cap.
+// `clot gate`: the steps declared in clot.json, run in dependency waves with a parallel cap.
 // A step that passed on the same content of its inputs (SHA-256 of every tracked input file) is not run
 // again: its receipt, HMAC-signed under the machine key (trust.blood), lives in the git common dir and is
 // shared by every worktree of the clone. A cached step also needs outputs that hash to what the receipt
 // signed. A dirty tree never reads or writes receipts.
-// The same command runs on a laptop, in `bloodgate land` and in `bloodgate ci`, so the gate an agent
+// The same command runs on a laptop, in `clot land` and in `clot ci`, so the gate an agent
 // passes is the gate main is held to.
 
 @derive(std.Json, Eq, Show)
@@ -53,7 +53,7 @@ pub struct StepRun {
 }
 
 pub fn resolve_state_dir(root: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
-    if std.sys.Env.var_non_empty("BLOODGATE_STATE_DIR") is .Some(v) { return v }
+    if env_var("STATE_DIR") is .Some(v) { return v }
     let common = git_common_dir_native(git_dir_native(root))
     if !common.is_empty() { return std.path.join(common, "bloodgate") }
     let (ok, out) = run_git_ok(root, ["rev-parse", "--git-common-dir"])
@@ -474,7 +474,7 @@ priv struct GitFacts {
 }
 
 priv fn gate_git_facts(root: str, want_listing: bool, tk: [u8]) -> GitFacts needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
-    let env_state = std.sys.Env.var_non_empty("BLOODGATE_STATE_DIR")
+    let env_state = env_var("STATE_DIR")
     let gd = git_dir_native(root)
     let common = git_common_dir_native(gd)
     let need_common = common.is_empty() && !(env_state is .Some(_))
@@ -552,6 +552,6 @@ pub fn format_gate_text(rep: GateReport) -> str {
     }
     let verdict = if rep.ok { "PASS" } else { "FAIL" }
     let note = if rep.receipts { "" } else if rep.clean { " receipts=off" } else { " receipts=off(dirty tree)" }
-    b.push_str("bloodgate gate: $verdict | ran=${rep.ran} cached=${rep.cached} failed=${rep.failed} in ${rep.elapsed_ms.round().to_u64()} ms$note\n")
+    b.push_str("clot gate: $verdict | ran=${rep.ran} cached=${rep.cached} failed=${rep.failed} in ${rep.elapsed_ms.round().to_u64()} ms$note\n")
     std.text.from_utf8_lossy(b.view_of())
 }

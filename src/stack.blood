@@ -1,4 +1,4 @@
-namespace bloodgate
+namespace clot
 
 // Stacked branches, kept in git config so plain git keeps working:
 //   branch.<name>.bgParent  the branch it is stacked on
@@ -105,7 +105,7 @@ pub fn stack_load(root: str, remote: str) -> StackReport needs { std.sys.Process
     let parents = st_parents(root)
     if rep.current.is_empty() || (st_parent_of(parents, rep.current) is .None && !st_is_parent(parents, rep.current)) {
         rep.ok = false
-        rep.detail = "the current branch is not part of a stack; start one with `bloodgate stack new NAME`"
+        rep.detail = "the current branch is not part of a stack; start one with `clot stack new NAME`"
         return rep
     }
     let all = st_order(parents, rep.current)
@@ -290,12 +290,12 @@ pub fn cmd_stack(a: ExtArgs, sub: str, root: str) -> u8 needs { std.sys.Fs, std.
     let rep = if sub == "new" {
         let name = a.word(0u64, "")
         if name.is_empty() {
-            emit_cli_error(ext_format(a), "stack new needs a branch name", "Nothing to create.", "Run `bloodgate stack new feat/part-2 [--parent feat/part-1]`.")
+            emit_cli_error(ext_format(a), "stack new needs a branch name", "Nothing to create.", "Run `clot stack new feat/part-2 [--parent feat/part-1]`.")
             return 2u8
         }
         stack_new(root, name, a.get("parent"))
     } else if sub == "restack" { stack_restack(root, remote) } else if sub == "list" || sub.is_empty() { stack_load(root, remote) } else {
-        emit_cli_error(ext_format(a), "unknown stack command '$sub'", "Use new, list, restack or land.", "Run `bloodgate stack list`.")
+        emit_cli_error(ext_format(a), "unknown stack command '$sub'", "Use new, list, restack or land.", "Run `clot stack list`.")
         return 2u8
     }
     ext_emit(a, std.json.encode(rep), format_stack_text(rep))

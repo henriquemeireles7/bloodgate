@@ -1,4 +1,4 @@
-namespace bloodgate
+namespace clot
 
 // Task graph, cache keys and explanations; the last test runs real tasks in a temp workspace.
 
@@ -69,7 +69,7 @@ test "task cache: hit, output restore, explain and failure blocking" {
         let dir = std.test.TempDir.join(tmp, "repo")?
         std.sys.Fs.make_dir_all(dir)?
         assert sh_ok(dir, "mkdir -p a/src b && git init -q -b main . && git config user.name t && git config user.email t@example.invalid && printf '{\"name\":\"r\",\"workspaces\":[\"a\",\"b\"]}' > package.json && printf '{\"name\":\"a\"}' > a/package.json && printf '{\"name\":\"b\",\"dependencies\":{\"a\":\"*\"}}' > b/package.json && echo 1 > a/src/x && echo dist/ > .gitignore && git add -A && git commit -qm init")
-        let ext = ExtConfig { tasks: [TaskCfg { name: "build", cmd: "mkdir -p dist && cat ../a/src/x > dist/out && echo built $$BLOODGATE_PACKAGE | tee -a ../runs", depends_on: ["^build"], outputs: ["dist/"] }] }
+        let ext = ExtConfig { tasks: [TaskCfg { name: "build", cmd: "mkdir -p dist && cat ../a/src/x > dist/out && echo built $$CLOT_PACKAGE | tee -a ../runs", depends_on: ["^build"], outputs: ["dist/"] }] }
         let opts = TaskOpts { tasks: ["build"], width: 2u64 }
         let r1 = run_tasks(dir, ext, opts)
         assert r1.ok && tt_status(r1) == "passed,passed"
@@ -88,7 +88,7 @@ test "task cache: hit, output restore, explain and failure blocking" {
         let r4 = run_tasks(dir, ext, opts)
         assert tt_status(r4) == "passed,passed"
         assert r4.nodes[1].reason == "dependency a#build changed"
-        let bad = ExtConfig { tasks: [TaskCfg { name: "build", cmd: "test $$BLOODGATE_PACKAGE = b", depends_on: ["^build"] }] }
+        let bad = ExtConfig { tasks: [TaskCfg { name: "build", cmd: "test $$CLOT_PACKAGE = b", depends_on: ["^build"] }] }
         let r5 = run_tasks(dir, bad, opts)
         assert !r5.ok && tt_status(r5) == "failed,blocked"
         let none = run_tasks(dir, ExtConfig {}, TaskOpts { tasks: ["lint"] })

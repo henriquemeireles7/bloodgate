@@ -1,6 +1,6 @@
-namespace bloodgate
+namespace clot
 
-// `services:` for `bloodgate act`: when docker or podman is on PATH, each service container starts
+// `services:` for `clot act`: when docker or podman is on PATH, each service container starts
 // before the job's steps (`run -d` with its ports, env and options), the job waits until a
 // `--health-cmd` reports healthy, and `job.services.<id>.ports[<port>]` gives the host port, as on
 // GitHub. Containers are removed when the job ends, pass or fail. Without an engine, or with
@@ -27,9 +27,9 @@ pub fn parse_services(n: yml.Node) -> Vec<ActService> {
     out
 }
 
-// The container engine: $BLOODGATE_CONTAINER_ENGINE, else docker, else podman on PATH; "" if none.
+// The container engine: $CLOT_CONTAINER_ENGINE, else docker, else podman on PATH; "" if none.
 pub fn svc_engine(env: [str]) -> str needs { std.sys.Fs } {
-    let forced = kv_get(env, "BLOODGATE_CONTAINER_ENGINE") ?? ""
+    let forced = kv_get(env, "CLOT_CONTAINER_ENGINE") ?? (kv_get(env, "BLOODGATE_CONTAINER_ENGINE") ?? "")
     if !forced.is_empty() { return forced }
     let dirs = std.text.split(kv_get(env, "PATH") ?? "/usr/bin:/bin", ":")
     for name in ["docker", "podman"] {

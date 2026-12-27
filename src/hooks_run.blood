@@ -1,6 +1,6 @@
-namespace bloodgate
+namespace clot
 
-// `bloodgate hooks run <hook>`: run every configured job on the staged snapshot.
+// `clot hooks run <hook>`: run every configured job on the staged snapshot.
 // 1. Unstaged edits are saved to a patch under the git dir and removed from the work tree, so jobs
 //    see exactly what will be committed. 2. Fixers run one at a time; their edits are re-staged
 //    (or fail the job, pre-commit style, when re-staging is off). 3. Checkers run in parallel.
@@ -243,7 +243,7 @@ priv fn hk_status_tag(s: str) -> str {
 
 pub fn hk_format_text(rep: HkReport) -> str {
     let out = std.text.Builder.new()
-    out.push_line("bloodgate hooks run ${rep.hook}: ${rep.jobs.len()} jobs, ${rep.files} files, ${rep.elapsed_ms} ms")
+    out.push_line("clot hooks run ${rep.hook}: ${rep.jobs.len()} jobs, ${rep.files} files, ${rep.elapsed_ms} ms")
     for j in rep.jobs {
         let extra = if j.status == "skipped" { "  (${j.output})" } else if j.modified.len() > 0u64 { "  re-staged: ${std.text.join(j.modified, ", ")}" } else { "" }
         out.push_line("  ${hk_status_tag(j.status)} ${j.id}  ${j.ms} ms$extra")

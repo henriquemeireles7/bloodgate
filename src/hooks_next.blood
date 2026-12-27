@@ -1,8 +1,8 @@
-namespace bloodgate
+namespace clot
 
-// `bloodgate hooks migrate` writes the jobs of .pre-commit-config.yaml, lefthook.yml and .husky/
-// into bloodgate.json `hook_jobs` (and sets `hooks_import: false`, so nothing runs twice).
-// `bloodgate hooks stats` reads the per-job timings every `hooks run` keeps (last 20 runs per job),
+// `clot hooks migrate` writes the jobs of .pre-commit-config.yaml, lefthook.yml and .husky/
+// into clot.json `hook_jobs` (and sets `hooks_import: false`, so nothing runs twice).
+// `clot hooks stats` reads the per-job timings every `hooks run` keeps (last 20 runs per job),
 // which `hooks run` also uses to start the slowest jobs first.
 
 priv fn hk_migrate_hooks() -> Vec<str> { ["pre-commit", "pre-push", "commit-msg"] }
@@ -56,7 +56,7 @@ pub fn hk_migrate_texts(precommit: str, lefthook: str, husky: [str]) -> HkMigrat
         let hook = kv_key(h)
         let body = hk_husky_body(kv_val(h))
         if body.is_empty() { continue }
-        if hook == "commit-msg" { m.skipped.push("husky commit-msg: use `bloodgate hooks install` (it wires bloodgate commit-msg)"); continue }
+        if hook == "commit-msg" { m.skipped.push("husky commit-msg: use `clot hooks install` (it wires clot commit-msg)"); continue }
         m.jobs.push(HookJobCfg { id: "husky-$hook", hook: hook.clone(), run: body, always_run: true })
     }
     m
@@ -78,14 +78,14 @@ pub fn hk_migrate_read(root: str) -> HkMigration needs { std.sys.Fs } {
     m
 }
 
-// bloodgate.json text with `hook_jobs` and `hooks_import: false` added after the opening brace.
+// clot.json text with `hook_jobs` and `hooks_import: false` added after the opening brace.
 pub fn hk_migrate_apply(config: str, jobs: [HookJobCfg]) -> Result<str, str> {
     let lines: Vec<str> = ["    ${std.json.encode(j)}" for j in jobs]
     let block = "  \"hook_jobs\": [\n${std.text.join(lines, ",\n")}\n  ],\n  \"hooks_import\": false"
     let t = std.text.trim(config)
     if t.is_empty() { return .Ok("{\n$block\n}\n") }
-    if std.text.contains(config, "\"hook_jobs\"") { return .Err("bloodgate.json already has hook_jobs; merge by hand or remove it first") }
-    let Some(open) = text_find(config, "{") else { return .Err("bloodgate.json is not a JSON object") }
+    if std.text.contains(config, "\"hook_jobs\"") { return .Err("clot.json already has hook_jobs; merge by hand or remove it first") }
+    let Some(open) = text_find(config, "{") else { return .Err("clot.json is not a JSON object") }
     let b: [u8] = config
     let rest = std.text.from_utf8_lossy(b[(open + 1u64)..b.len()])
     let empty = std.text.trim(rest).starts_with("}")
@@ -162,7 +162,7 @@ pub fn hk_auto_width(njobs: u64, cores: u64) -> u64 {
 
 pub fn hk_format_stats(t: HkTimings) -> str {
     let out = std.text.Builder.new()
-    if t.jobs.len() == 0u64 { out.push_line("no hook timings yet; they are recorded by `bloodgate hooks run`"); return out.finish() }
+    if t.jobs.len() == 0u64 { out.push_line("no hook timings yet; they are recorded by `clot hooks run`"); return out.finish() }
     out.push_line("hook        job                         runs   p50 ms   p90 ms   fails")
     for j in t.jobs {
         out.push_line("${pad_right(j.hook, 11u64)} ${pad_right(j.id, 27u64)} ${pad_left("${j.runs}", 4u64)} ${pad_left("${pct_u64(j.ms, 50u64)}", 8u64)} ${pad_left("${pct_u64(j.ms, 90u64)}", 8u64)} ${pad_left("${j.fails}", 7u64)}")

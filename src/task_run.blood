@@ -1,4 +1,4 @@
-namespace bloodgate
+namespace clot
 
 // Loading, hashing, explaining and running the task graph built in tasks.blood.
 
@@ -199,7 +199,7 @@ priv fn task_try_hit(root: str, state_dir: str, mut n: TaskNode, opts: TaskOpts)
 }
 
 priv fn task_job(root: str, n: TaskNode) -> PxJob needs { std.sys.Env } {
-    PxJob { id: n.id.clone(), cwd: std.path.join(root, n.dir), script: n.cmd.clone(), env: .Some(px_env_with(["BLOODGATE_PACKAGE=${n.pkg}", "BLOODGATE_PACKAGE_DIR=${n.dir}", "BLOODGATE_TASK=${n.task}"])) }
+    PxJob { id: n.id.clone(), cwd: std.path.join(root, n.dir), script: n.cmd.clone(), env: .Some(px_env_with(["CLOT_PACKAGE=${n.pkg}", "CLOT_PACKAGE_DIR=${n.dir}", "CLOT_TASK=${n.task}", "BLOODGATE_PACKAGE=${n.pkg}", "BLOODGATE_PACKAGE_DIR=${n.dir}", "BLOODGATE_TASK=${n.task}"])) }
 }
 
 priv fn task_finish(root: str, state_dir: str, mut n: TaskNode, r: PxResult) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
@@ -240,7 +240,7 @@ pub fn run_tasks(root: str, ext: ExtConfig, opts: TaskOpts) -> TaskReport needs 
         if !task_cfg(ext.tasks, t).cmd.is_empty() { continue }
         let any = false
         for i in 0u64..w.pkgs.len() { if task_cmd(w, i, t) != "" { any = true } }
-        if !any { rep.errors.push("no package has a '$t' script and bloodgate.json tasks gives it no cmd") }
+        if !any { rep.errors.push("no package has a '$t' script and clot.json tasks gives it no cmd") }
     }
     if plan.nodes.len() == 0u64 {
         rep.ok = false
@@ -280,7 +280,7 @@ priv fn task_count(rep: TaskReport, status: str) -> u64 {
 pub fn format_task_text(rep: TaskReport, explain: bool, logs: bool) -> str {
     let out = std.text.Builder.new()
     let ran = if rep.dry_run { "${task_count(rep, "would-run")} would run" } else { "${task_count(rep, "passed") + task_count(rep, "failed")} ran" }
-    out.push_line("bloodgate task ${std.text.join(rep.tasks.clone(), " ")}: ${rep.nodes.len()} task(s), ${task_count(rep, "cached")} cached, $ran, ${task_count(rep, "failed")} failed, ${task_count(rep, "blocked")} blocked in ${rep.ms} ms")
+    out.push_line("clot task ${std.text.join(rep.tasks.clone(), " ")}: ${rep.nodes.len()} task(s), ${task_count(rep, "cached")} cached, $ran, ${task_count(rep, "failed")} failed, ${task_count(rep, "blocked")} blocked in ${rep.ms} ms")
     for e in rep.errors { out.push_line("  error: $e") }
     for n in rep.nodes {
         let why = if explain || n.status == "would-run" { "  (${n.reason})" } else { "" }
@@ -294,7 +294,7 @@ pub fn format_task_text(rep: TaskReport, explain: bool, logs: bool) -> str {
 
 pub fn cmd_task(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     if a.words.len() == 0u64 {
-        emit_cli_error(ext_format(a), "task needs a task name", "Nothing to run.", "Run `bloodgate task build [test ...] [--affected] [--filter PKG]`.")
+        emit_cli_error(ext_format(a), "task needs a task name", "Nothing to run.", "Run `clot task build [test ...] [--affected] [--filter PKG]`.")
         return 2u8
     }
     let opts = TaskOpts {

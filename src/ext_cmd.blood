@@ -1,4 +1,4 @@
-namespace bloodgate
+namespace clot
 
 // Entry point for the parity commands. They parse their own flags (ext_args.blood), so the core
 // CLI only needs one route: `CommandKind.Ext`.
@@ -92,7 +92,7 @@ pub fn train_opts(a: ExtArgs, cfg: Config) -> TrainOptions {
 
 priv fn cmd_train(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     if a.words.len() == 0u64 {
-        emit_cli_error(ext_format(a), "train needs at least one branch", "Nothing to land.", "Run `bloodgate train feat/a feat/b [--batch N] [--dry-run]`.")
+        emit_cli_error(ext_format(a), "train needs at least one branch", "Nothing to land.", "Run `clot train feat/a feat/b [--batch N] [--dry-run]`.")
         return 2u8
     }
     let .Some(cfg) = ext_config_or_emit(a, root) else { return 2u8 }
@@ -104,7 +104,7 @@ priv fn cmd_train(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
 priv fn cmd_queue_approve(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let branch = a.word(0u64, "")
     if branch.is_empty() {
-        emit_cli_error(ext_format(a), "queue approve needs a branch", "Nothing to approve.", "Run `bloodgate queue approve feat/a [--by name]`.")
+        emit_cli_error(ext_format(a), "queue approve needs a branch", "Nothing to approve.", "Run `clot queue approve feat/a [--by name]`.")
         return 2u8
     }
     match record_approval(root, branch, a.get("by")) {
@@ -164,7 +164,7 @@ priv fn cmd_affected(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Pr
 
 priv fn cmd_wt_ext(a: ExtArgs, sub: str, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     if sub == "env" {
-        let owner = if a.has("owner") { a.get("owner") } else { std.sys.Env.var_non_empty("BLOODGATE_OWNER") ?? "" }
+        let owner = if a.has("owner") { a.get("owner") } else { env_var("OWNER") ?? "" }
         let rep = wt_env(root, owner, a.get("task"), ext, a.has("isolate-db"))
         ext_emit(a, std.json.encode(rep), format_wt_env_text(rep))
         return if rep.ok { 0u8 } else { 1u8 }
@@ -185,7 +185,7 @@ priv fn cmd_wt_ext(a: ExtArgs, sub: str, root: str, ext: ExtConfig) -> u8 needs 
     if sub == "gc" && !a.get("max-disk").is_empty() {
         let limit = wt_parse_size_kb(a.get("max-disk"))
         if limit == 0u64 {
-            emit_cli_error(ext_format(a), "bad --max-disk '${a.get("max-disk")}'", "Use a size such as 20G, 500M or 4096K.", "Run `bloodgate wt gc --max-disk 20G --dry-run`.")
+            emit_cli_error(ext_format(a), "bad --max-disk '${a.get("max-disk")}'", "Use a size such as 20G, 500M or 4096K.", "Run `clot wt gc --max-disk 20G --dry-run`.")
             return 2u8
         }
         let rep = wt_gc_disk(root, limit, a.num("min-idle-h", 1u64) * 3600u64, a.has("dry-run"))
@@ -205,13 +205,13 @@ priv fn cmd_cache(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
         let key = receipt_key_for(root, st, true, empty_input_index())
         let log = if key.is_empty() { "" } else { sc_log(resolve_state_dir(root), key) }
         if log.is_empty() {
-            emit_cli_error(ext_format(a), "no cached log for step '$id' at this commit", "The step has not passed on these inputs yet.", "Run `bloodgate gate` first.")
+            emit_cli_error(ext_format(a), "no cached log for step '$id' at this commit", "The step has not passed on these inputs yet.", "Run `clot gate` first.")
             return 1u8
         }
         write_stdout(log)
         return 0u8
     }
-    emit_cli_error(ext_format(a), "unknown step '$id'", "No such step in bloodgate.json.", "Run `bloodgate cache log <step-id>`.")
+    emit_cli_error(ext_format(a), "unknown step '$id'", "No such step in clot.json.", "Run `clot cache log <step-id>`.")
     2u8
 }
 
@@ -236,11 +236,11 @@ priv fn cmd_act(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process
         failed: a.has("failed"), services: !a.has("no-services")
     }
     if opts.failed && act_last_run(read_text_or_empty(act_ledger_path(resolve_state_dir(root)))).len() == 0u64 {
-        emit_cli_error(ext_format(a), "no earlier act run to re-run", "--failed reads the last run from the act ledger, and there is none yet.", "Run `bloodgate act` once first.")
+        emit_cli_error(ext_format(a), "no earlier act run to re-run", "--failed reads the last run from the act ledger, and there is none yet.", "Run `clot act` once first.")
         return 2u8
     }
     if !opts.workflow.is_empty() && wf_files(root, opts.workflow).len() == 0u64 {
-        emit_cli_error(ext_format(a), "no workflow matches '${opts.workflow}'", "Nothing under .github/workflows has that name.", "Run `bloodgate act --list`.")
+        emit_cli_error(ext_format(a), "no workflow matches '${opts.workflow}'", "Nothing under .github/workflows has that name.", "Run `clot act --list`.")
         return 2u8
     }
     if opts.list {
@@ -276,7 +276,7 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     let sub = if args.len() > 1u64 { args[1].clone() } else { "" }
     let a = parse_ext_args(args, ext_sub_start(first), ext_bool_flags())
     if !a.error.is_empty() {
-        emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `bloodgate --help` to see valid commands and flags.")
+        emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `clot --help` to see valid commands and flags.")
         return 2u8
     }
     if first == "verify-release" { return cmd_verify_release(a) }
@@ -284,7 +284,7 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     let ext = match load_ext_config(root) {
         .Ok(c) => c
         .Err(msg) => {
-            emit_cli_error(ext_format(a), "invalid_config", msg, "Fix bloodgate.json (see README: parity sections).")
+            emit_cli_error(ext_format(a), "invalid_config", msg, "Fix clot.json (see README: parity sections).")
             return 2u8
         }
     }
@@ -310,6 +310,6 @@ priv fn cmd_ext_tools(first: str, sub: str, a: ExtArgs, root: str, ext: ExtConfi
     if first == "dup" { return cmd_dup(a, root) }
     if first == "flaky" { return cmd_flaky(a, root) }
     if first == "stack" { return cmd_stack(a, sub, root) }
-    emit_cli_error(ext_format(a), "unknown command '$first $sub'", "This command is not available.", "Run `bloodgate --help`.")
+    emit_cli_error(ext_format(a), "unknown command '$first $sub'", "This command is not available.", "Run `clot --help`.")
     2u8
 }

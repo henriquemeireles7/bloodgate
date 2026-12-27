@@ -1,4 +1,4 @@
-namespace bloodgate
+namespace clot
 
 // Fast multi-agent worktree engine:
 // - Warm recycled worktree pool (~3 ms instant open on Linux ext4, ~30-50 ms on SHA reset)
@@ -94,7 +94,7 @@ priv fn home_dir() -> str needs { std.sys.Env } {
 
 pub fn resolve_wt_pool_dir(repo_root: str, override_dir: str) -> str needs { std.sys.Env } {
     if !override_dir.is_empty() { return override_dir.clone() }
-    let base = match std.sys.Env.var_non_empty("BLOODGATE_WT_HOME") {
+    let base = match env_var("WT_HOME") {
         .Some(v) => v
         .None => std.path.join(home_dir(), ".cache/bloodgate-wt")
     }
@@ -103,7 +103,7 @@ pub fn resolve_wt_pool_dir(repo_root: str, override_dir: str) -> str needs { std
 }
 
 pub fn resolve_wt_deps_dir() -> str needs { std.sys.Env } {
-    match std.sys.Env.var_non_empty("BLOODGATE_DEPS_HOME") {
+    match env_var("DEPS_HOME") {
         .Some(v) => v
         .None => std.path.join(home_dir(), ".cache/bloodgate-deps")
     }

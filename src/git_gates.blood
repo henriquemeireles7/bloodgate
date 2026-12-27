@@ -1,4 +1,4 @@
-namespace bloodgate
+namespace clot
 
 // Git-native gates: commit-msg validation, diff blast-radius & protected paths,
 // one-command git hooks installer, and affected-suite runner with test-count floor.
@@ -242,23 +242,28 @@ priv fn resolve_git_hooks_dir(root: str) -> Option<str> needs { std.sys.Process,
     if s.starts_with("/") { .Some(s) } else { .Some(std.path.join(root, s)) }
 }
 
+// Prefer the clot binary; the legacy clot name still works on older installs.
+priv fn hook_head() -> str {
+    "#!/bin/sh\n# managed-by: clot\nCLOT=\"$$(command -v clot || command -v bloodgate || echo clot)\"\n"
+}
+
 priv fn hook_script_for(name: str) -> str {
     if name == "prepare-commit-msg" {
-        return "#!/bin/sh\n# managed-by: bloodgate\nexec bloodgate prepare-commit-msg \"$1\" \"$2\"\n"
+        return "${hook_head()}exec \"$$CLOT\" prepare-commit-msg \"$1\" \"$2\"\n"
     }
     if name == "commit-msg" {
-        return "#!/bin/sh\n# managed-by: bloodgate\nset -e\nexec bloodgate commit-msg \"$1\"\n"
+        return "${hook_head()}set -e\nexec \"$$CLOT\" commit-msg \"$1\"\n"
     }
     if name == "pre-push" {
-        return "#!/bin/sh\n# managed-by: bloodgate\nset -e\nbloodgate check . --changed origin/main\nif [ -f bloodgate.json ] && grep -q '\"steps\"' bloodgate.json; then exec bloodgate gate .; fi\n"
+        return "${hook_head()}set -e\n\"$$CLOT\" check . --changed origin/main\nCFG=clot.json; [ -f \"$$CFG\" ] || CFG=bloodgate.json\nif [ -f \"$$CFG\" ] && grep -q '\"steps\"' \"$$CFG\"; then exec \"$$CLOT\" gate .; fi\n"
     }
-    "#!/bin/sh\n# managed-by: bloodgate\nset -e\nexec bloodgate hooks run pre-commit\n"
+    "${hook_head()}set -e\nexec \"$$CLOT\" hooks run pre-commit\n"
 }
 
 priv fn is_bloodgate_hook(path: str) -> bool needs { std.sys.Fs } {
     try {
         let txt = std.sys.Fs.read_text(path)?
-        txt.contains("# managed-by: bloodgate")
+        txt.contains("# managed-by: clot") || txt.contains("# managed-by: bloodgate")
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => false
     }

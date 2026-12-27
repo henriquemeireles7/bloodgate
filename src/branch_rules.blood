@@ -1,13 +1,13 @@
-namespace bloodgate
+namespace clot
 
-// Branch-name and commit-message rules from bloodgate.json:
+// Branch-name and commit-message rules from clot.json:
 //   "branch_rules": { "patterns": ["feat/*", "fix/*"], "protected": ["main"], "max_length": 60 }
 //   "commit_rules": { "types": ["feat", "fix"], "scopes": ["act"], "require_scope": false,
 //                     "subject_max": 72, "subject_lowercase": true, "no_period": true,
 //                     "require_body": false, "ticket": "[A-Z]+-[0-9]+", "max_chars": 1500,
 //                     "land_check": true }
 // Branch rules run as the built-in `branch-name` hook job (added to pre-commit and pre-push when
-// configured) and as `bloodgate branch-check [NAME]`; commit rules run inside `bloodgate commit-msg`.
+// configured) and as `clot branch-check [NAME]`; commit rules run inside `clot commit-msg`.
 
 @derive(std.Json, Eq, Show)
 pub struct BranchRulesCfg {
@@ -129,7 +129,7 @@ pub fn commit_violations(msg: str, r: CommitRulesCfg) -> Vec<str> {
 pub fn commit_rule_findings(msg: str, r: CommitRulesCfg) -> Vec<Finding> {
     let out: Vec<Finding> = []
     for v in commit_violations(msg, r) {
-        out.push(Finding { rule: "commit/rules", file: "COMMIT_EDITMSG", line: 1, severity: severity_str(.Error), violation: v.clone(), why: "bloodgate.json commit_rules sets the shape of commit messages here.", fix: "Rewrite the message to follow commit_rules." })
+        out.push(Finding { rule: "commit/rules", file: "COMMIT_EDITMSG", line: 1, severity: severity_str(.Error), violation: v.clone(), why: "clot.json commit_rules sets the shape of commit messages here.", fix: "Rewrite the message to follow commit_rules." })
     }
     out
 }

@@ -1,4 +1,4 @@
-namespace bloodgate
+namespace clot
 
 // Worktree isolation and safe cleanup for many agents on one clone:
 // - `wt env`: a private port block, TMPDIR and copied .env files per worktree, written to
@@ -173,8 +173,8 @@ pub fn wt_env(root: str, owner: str, task: str, ext: ExtConfig, isolate: bool) -
     let _ = try { std.sys.Fs.make_dir_all(rep.tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
     rep.copied_env = wt_copy_env_files(wt_main_path(root), wt, ext.wt_copy_env)
     rep.vars = [
-        "PORT=${rep.port_base}", "BLOODGATE_PORT_BASE=${rep.port_base}", "BLOODGATE_PORT_END=${rep.port_end}",
-        "TMPDIR=${rep.tmp_dir}", "BLOODGATE_WT=$wt"
+        "PORT=${rep.port_base}", "CLOT_PORT_BASE=${rep.port_base}", "CLOT_PORT_END=${rep.port_end}", "BLOODGATE_PORT_BASE=${rep.port_base}", "BLOODGATE_PORT_END=${rep.port_end}",
+        "TMPDIR=${rep.tmp_dir}", "CLOT_WT=$wt", "BLOODGATE_WT=$wt"
     ]
     if (isolate || ext.wt_isolate_db) && wt_main_path(root) != wt {
         for v in wt_isolate_services(wt, wt_slot(rep.port_base, ext), ext) { rep.vars.push(v.clone()) }

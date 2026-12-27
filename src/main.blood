@@ -1,4 +1,4 @@
-namespace bloodgate
+namespace clot
 
 priv fn collect_target_files(p: ParsedArgs, cfg: Config, need_sorted: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     if !p.files_list.is_empty() { return load_files_from_list(p.files_list)? }
@@ -46,8 +46,8 @@ priv struct DoctorReport {
 }
 
 priv fn cmd_doctor(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    let cfg_path = if p.config_path.is_empty() { std.path.join(p.root, "bloodgate.json") } else { p.config_path.clone() }
-    let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
+    let cfg_path = if p.config_path.is_empty() { config_path_in(p.root) } else { p.config_path.clone() }
+    let base_path = if p.baseline_path.is_empty() { baseline_path_in(p.root) } else { p.baseline_path.clone() }
     let root_ok = try { std.sys.Fs.exists(p.root)? } catch { std.sys.IoError { .. } => false }
     let cfg_ok = try { std.sys.Fs.exists(cfg_path)? } catch { std.sys.IoError { .. } => false }
     let base_ok = try { std.sys.Fs.exists(base_path)? } catch { std.sys.IoError { .. } => false }
@@ -60,19 +60,19 @@ priv fn cmd_doctor(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
     let out = if p.format == .Json {
         "${std.json.encode(doc)}\n"
     } else {
-        "bloodgate doctor (${VERSION})\n  root: ${doc.root} (exists=${doc.root_exists})\n  config: ${doc.config_path} (exists=${doc.config_exists})\n  baseline: ${doc.baseline_path} (exists=${doc.baseline_exists})\n  workers: ${doc.workers_available}\n  platform: ${doc.platform}\n  network: ${doc.network_access}\n"
+        "clot doctor (${VERSION})\n  root: ${doc.root} (exists=${doc.root_exists})\n  config: ${doc.config_path} (exists=${doc.config_exists})\n  baseline: ${doc.baseline_path} (exists=${doc.baseline_exists})\n  workers: ${doc.workers_available}\n  platform: ${doc.platform}\n  network: ${doc.network_access}\n"
     }
     write_stdout(out)
     if root_ok { 0u8 } else { 1u8 }
 }
 
 priv fn cmd_init(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let cfg_path = if p.config_path.is_empty() { std.path.join(p.root, "bloodgate.json") } else { p.config_path.clone() }
+    let cfg_path = if p.config_path.is_empty() { config_path_in(p.root) } else { p.config_path.clone() }
     let content = starter_config_json()
     if p.dry_run { write_stdout(content); return 0u8 }
     let exists = try { std.sys.Fs.exists(cfg_path)? } catch { std.sys.IoError { .. } => false }
     if exists {
-        emit_cli_error(p.format, "config_already_exists: $cfg_path", "Refusing to overwrite an existing bloodgate.json.", "Pass --dry-run to preview or remove $cfg_path first.")
+        emit_cli_error(p.format, "config_already_exists: $cfg_path", "Refusing to overwrite an existing clot.json.", "Pass --dry-run to preview or remove $cfg_path first.")
         return 2u8
     }
     let written = try { std.sys.write_text(cfg_path, content)?; true } catch { std.sys.IoError { .. } => false }
@@ -101,7 +101,7 @@ priv fn write_updated_baseline(p: ParsedArgs, base_path: str, existing: Baseline
 
 priv fn cmd_ratchet(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
-    let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
+    let base_path = if p.baseline_path.is_empty() { baseline_path_in(p.root) } else { p.baseline_path.clone() }
     let .Ok(base_opt) = load_baseline_or_emit(p, base_path) else { return 2u8 }
     let existing = base_opt ?? Baseline {}
     let rep = try {
@@ -120,7 +120,7 @@ priv fn cmd_ratchet(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, st
 
 priv fn cmd_check(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
-    let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
+    let base_path = if p.baseline_path.is_empty() { baseline_path_in(p.root) } else { p.baseline_path.clone() }
     let .Ok(baseline_opt) = load_baseline_or_emit(p, base_path) else { return 2u8 }
     let rep = try {
         run_check_report(p, cfg, baseline_opt)?
@@ -150,7 +150,7 @@ priv fn cmd_hooks(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
                 write_stdout("${std.json.encode(rep)}\n")
             } else {
                 let b = std.bytes.Bytes.with_capacity(256)
-                b.push_str("bloodgate hooks ${rep.action} (${rep.hooks_dir}):\n")
+                b.push_str("clot hooks ${rep.action} (${rep.hooks_dir}):\n")
                 for h in rep.hooks {
                     let st = if h.installed { "installed" } else { "not_installed" }
                     b.push_str("  ${h.hook}: $st (backup=${h.has_backup})\n")
@@ -184,10 +184,10 @@ priv fn build_required_trailers(cfg: Config, p: ParsedArgs) -> Vec<str> {
 
 priv fn cmd_commit_msg(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if p.root == "." {
-        emit_cli_error(p.format, "missing_commit_msg_file", "Provide the commit message file path.", "Usage: `bloodgate commit-msg .git/COMMIT_EDITMSG`")
+        emit_cli_error(p.format, "missing_commit_msg_file", "Provide the commit message file path.", "Usage: `clot commit-msg .git/COMMIT_EDITMSG`")
         return 2u8
     }
-    let cfg_path = if p.config_path.is_empty() { "bloodgate.json" } else { p.config_path.clone() }
+    let cfg_path = if p.config_path.is_empty() { config_path_in(".") } else { p.config_path.clone() }
     let cfg = try {
         match load_config_if_exists(cfg_path)? {
             .Some(v) => v
@@ -265,7 +265,7 @@ priv fn cmd_loc(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     let out = if p.format == .Json {
         "${std.json.encode(rep)}\n"
     } else {
-        "bloodgate loc: ${rep.total_lines} lines across ${rep.files_counted} files (${rep.elapsed_ms} ms, ${rep.workers} workers)\n"
+        "clot loc: ${rep.total_lines} lines across ${rep.files_counted} files (${rep.elapsed_ms} ms, ${rep.workers} workers)\n"
     }
     write_stdout(out)
     0u8
@@ -294,7 +294,7 @@ priv fn cmd_hash(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
     let out = if p.format == .Json {
         "${std.json.encode(rep)}\n"
     } else {
-        "bloodgate hash: ${rep.tree_hash} (${rep.files_hashed} files in ${rep.elapsed_ms} ms, ${rep.workers} workers)\n"
+        "clot hash: ${rep.tree_hash} (${rep.files_hashed} files in ${rep.elapsed_ms} ms, ${rep.workers} workers)\n"
     }
     write_stdout(out)
     0u8
@@ -302,7 +302,7 @@ priv fn cmd_hash(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
 
 priv fn cmd_run(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
-    let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
+    let base_path = if p.baseline_path.is_empty() { baseline_path_in(p.root) } else { p.baseline_path.clone() }
     let qpath = if p.queue_path.is_empty() { std.path.join(p.root, ".bloodgate-queue.json") } else { p.queue_path.clone() }
     let base = try { (load_baseline_if_exists(base_path)?) ?? Baseline {} } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Baseline {} }
     let changed: Vec<str> = if p.changed_ref.is_empty() {
@@ -320,7 +320,7 @@ priv fn cmd_run(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
             let tag = if !r.passed { "FAIL" } else if r.cached { "CACHED" } else { "PASS" }
             b.push_str("$tag  ${r.id}  tests=${r.tests_executed}  ${r.elapsed_ms}ms  (${r.detail})\n")
         }
-        if rep.results.len() == 0u64 { b.push_str("bloodgate run: 0 affected suites\n") }
+        if rep.results.len() == 0u64 { b.push_str("clot run: 0 affected suites\n") }
         write_stdout(std.text.from_utf8_lossy(b.view_of()))
     }
     if rep.ok { 0u8 } else { 1u8 }
@@ -413,7 +413,7 @@ priv fn cmd_queue_status(p: ParsedArgs, qpath: str, store: QueueStore) -> u8 nee
     let out = if p.format == .Json {
         "${std.json.encode(st)}\n"
     } else {
-        "bloodgate queue (${st.queue_path}): pending=${st.pending} passed=${st.passed} failed=${st.failed} cached_hits=${st.cached_hits}\n"
+        "clot queue (${st.queue_path}): pending=${st.pending} passed=${st.passed} failed=${st.failed} cached_hits=${st.cached_hits}\n"
     }
     write_stdout(out)
     0u8
@@ -468,7 +468,7 @@ priv fn process_one_queue_item(p: ParsedArgs, cfg: Config, baseline_opt: Option<
         std.sys.IoError { .. } | std.Malformed { .. } => false
     }
     let (cmd_ok, cmd_detail) = if !rep_ok {
-        (false, "bloodgate check failed")
+        (false, "clot check failed")
     } else if p.dry_run {
         (true, "dry-run skipped shell command")
     } else {
@@ -484,7 +484,7 @@ priv fn process_one_queue_item(p: ParsedArgs, cfg: Config, baseline_opt: Option<
 
 priv fn format_queue_run(fmt: OutputFormat, processed: Vec<QueueReceipt>) -> str {
     if fmt == .Json { return "${std.json.encode(processed)}\n" }
-    if processed.len() == 0u64 { return "bloodgate queue: 0 pending items\n" }
+    if processed.len() == 0u64 { return "clot queue: 0 pending items\n" }
     let b = std.bytes.Bytes.with_capacity(512)
     for r in processed {
         let tag = if !r.passed { "FAIL" } else if r.cached { "CACHED" } else { "PASS" }
@@ -494,7 +494,7 @@ priv fn format_queue_run(fmt: OutputFormat, processed: Vec<QueueReceipt>) -> str
 }
 
 priv fn cmd_queue_run(p: ParsedArgs, qpath: str, cfg: Config, mut store: QueueStore) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
-    let base_path = if p.baseline_path.is_empty() { std.path.join(p.root, ".bloodgate-baseline.json") } else { p.baseline_path.clone() }
+    let base_path = if p.baseline_path.is_empty() { baseline_path_in(p.root) } else { p.baseline_path.clone() }
     let baseline_opt: Option<Baseline> = try { load_baseline_if_exists(base_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None }
     let any_failed = false
     let processed: Vec<QueueReceipt> = []
@@ -548,12 +548,12 @@ pub fn main() {
         if is_ext_command(std.os.args()) { let ec = cmd_ext(std.os.args()); if ec != 0u8 { std.sys.Process.exit(ec) }; return }
         let p = parse_args(std.os.args())
         if !p.error_msg.is_empty() {
-            emit_cli_error(p.format, p.error_msg, "Invalid command-line usage.", "Run `bloodgate --help` to see valid commands and flags.")
+            emit_cli_error(p.format, p.error_msg, "Invalid command-line usage.", "Run `clot --help` to see valid commands and flags.")
             std.sys.Process.exit(2u8)
         }
         let code = match p.cmd {
             .Help => { write_stdout(help_text()); 0u8 }
-            .Version => { write_stdout("bloodgate ${VERSION}\n"); 0u8 }
+            .Version => { write_stdout("clot ${VERSION}\n"); 0u8 }
             .SetupAgent => { write_stdout(format_setup_agent(p.format)); 0u8 }
             .Doctor => cmd_doctor(p)
             .Init => cmd_init(p)

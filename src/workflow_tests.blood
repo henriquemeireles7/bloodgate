@@ -1,12 +1,12 @@
-namespace bloodgate
+namespace clot
 
 // The agent workflow end to end on throwaway repos: Task auto-fill, commit audits at land and train time,
 // the submit queue drained by the watcher, red-main bisect with auto-revert, and the changelog.
 
-// origin.git with main holding `rules` as bloodgate.json, pushed from alice. The remote is a relative path, which
+// origin.git with main holding `rules` as clot.json, pushed from alice. The remote is a relative path, which
 // only resolves from alice itself: the train must push from the repo root, not from its private worktree.
 priv fn wf_fixture(base: str, rules: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let ok = sh_ok(base, "git init -q --bare -b main origin.git && git init -q -b main alice && cd alice && git remote add origin ../origin.git && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && printf '%s\\n' '$rules' > bloodgate.json && git add -A && git commit -qm 'feat: seed' -m 'Task: j_000001' && git push -q origin HEAD:main")
+    let ok = sh_ok(base, "git init -q --bare -b main origin.git && git init -q -b main alice && cd alice && git remote add origin ../origin.git && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && printf '%s\\n' '$rules' > clot.json && git add -A && git commit -qm 'feat: seed' -m 'Task: j_000001' && git push -q origin HEAD:main")
     if ok { std.path.join(base, "alice") } else { "" }
 }
 
@@ -25,22 +25,22 @@ test "add_trailer puts the task before Co-authored-by and git comments, once" {
     assert has_trailer("feat: x\n\nTask: j_9\n", "Task") && !has_trailer("feat: Task", "Task")
 }
 
-test "prepare-commit-msg fills Task from git config bloodgate.taskCmd and keeps one already written" {
+test "prepare-commit-msg fills Task from git config clot.taskCmd and keeps one already written" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("bg-prep-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let repo = std.test.TempDir.join(tmp, "repo")?
         std.sys.Fs.make_dir_all(repo)?
-        assert sh_ok(repo, "git init -q -b main . && git config bloodgate.taskCmd 'echo j_abc123; echo ignored'")
+        assert sh_ok(repo, "git init -q -b main . && git config clot.taskCmd 'echo j_abc123; echo ignored'")
         let file = std.path.join(repo, "MSG")
         std.sys.write_text(file, "feat: x\n")?
         assert prepare_commit_msg(repo, file, "message") == "added Task: j_abc123"
         assert std.sys.Fs.read_text(file)? == "feat: x\n\nTask: j_abc123\n"
         assert prepare_commit_msg(repo, file, "message").starts_with("kept")
         assert prepare_commit_msg(repo, file, "merge").starts_with("skipped")
-        assert sh_ok(repo, "git config bloodgate.taskTrailer Ticket")
+        assert sh_ok(repo, "git config clot.taskTrailer Ticket")
         assert prepare_commit_msg(repo, file, "") == "added Ticket: j_abc123"
-        assert hook_script_for("prepare-commit-msg").contains("bloodgate prepare-commit-msg")
+        assert hook_script_for("prepare-commit-msg").contains("\"$$CLOT\" prepare-commit-msg")
     }
 }
 

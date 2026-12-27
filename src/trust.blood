@@ -1,4 +1,4 @@
-namespace bloodgate
+namespace clot
 
 // Tamper-evident local trust. Gate receipts, cache manifests and CI ledger lines carry an HMAC-SHA-256 tag
 // under a 256-bit key that lives outside every repo, in an owner-only file. HMAC-SHA-256 is hash-only,
@@ -8,7 +8,7 @@ namespace bloodgate
 // OS user for that boundary.
 
 pub fn trust_key_path() -> str needs { std.sys.Env } {
-    if std.sys.Env.var_non_empty("BLOODGATE_KEY_FILE") is .Some(v) { return v }
+    if env_var("KEY_FILE") is .Some(v) { return v }
     let base = if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(x) {
         x
     } else if std.sys.Env.var_non_empty("HOME") is .Some(h) {

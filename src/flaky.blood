@@ -1,9 +1,9 @@
-namespace bloodgate
+namespace clot
 
 // Flaky steps. A step with `"retries": N` that fails is re-run up to N times; a later pass is
 // reported as FLAKY (it passes, and the flake is recorded). `"quarantine": true` reports a failing
 // step as QUARANTINED without failing the gate; a branch policy that requires the step still holds
-// it. Every real run is appended to state/flaky.jsonl, and `bloodgate flaky` ranks steps by flake
+// it. Every real run is appended to state/flaky.jsonl, and `clot flaky` ranks steps by flake
 // rate, so a flaky step is fixed instead of silently retried forever.
 
 @derive(std.Json, Eq, Show)
@@ -122,7 +122,7 @@ priv fn flaky_stat_of(runs: [FlakyRun], id: str, window: u64) -> FlakyStat {
 
 pub fn format_flaky_text(stats: [FlakyStat]) -> str {
     let out = std.text.Builder.new()
-    if stats.len() == 0u64 { out.push_line("flaky: no step runs recorded yet (bloodgate gate records them)") }
+    if stats.len() == 0u64 { out.push_line("flaky: no step runs recorded yet (clot gate records them)") }
     for s in stats { out.push_line("${pad_right(s.step, 20u64)} runs=${s.runs} fails=${s.fails} flakes=${s.flakes} (${std.text.fmt_f64_fixed(s.rate, 1u64)}%)  ${s.advice}") }
     out.finish()
 }
