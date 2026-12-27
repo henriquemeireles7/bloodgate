@@ -1,0 +1,107 @@
+namespace clot
+
+priv fn vt_write(dir: str, rel: str, text: str) needs { std.sys.Fs } {
+    let full = std.path.join(dir, rel)
+    let parent = try { std.path.parent(full)? } catch { std.NotFound { .. } => dir.clone() }
+    let _ = try { std.sys.Fs.make_dir_all(parent)?; std.sys.write_text(full, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn vt_find_check(rep: VerifyReport, id: str) -> Option<VerifyCheck> {
+    for c in rep.checks {
+        if c.id == id { return .Some(c.clone()) }
+    }
+    .None
+}
+
+test "verify validates --only check names and rejects unknown checks" {
+    assert verify_validate_only(["doctor", "check", "secrets", "graph", "bandage", "blood", "steps"]).is_empty()
+    assert verify_validate_only([]).is_empty()
+    assert verify_validate_only(["bogus"]).contains("unknown check 'bogus'")
+}
+
+test "verify detects capabilities and skips non-applicable checks honestly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-verify-empty-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        vt_write(root, "hello.txt", "clean file\n")
+        let caps = verify_detect_caps_and_bins(root).0
+        assert !caps.has_workspace_blood && !caps.has_package_blood && !caps.has_clot_json && !caps.has_package_json
+        let rep = run_verify(root, VerifyOpts { quick: true, strict: true })
+        assert rep.ok && rep.failed == 0u64 && rep.passed >= 3u64 && rep.skipped >= 3u64
+        assert (vt_find_check(rep, "doctor") ?? VerifyCheck { id: "", status: "" }).status == "pass"
+        assert (vt_find_check(rep, "check") ?? VerifyCheck { id: "", status: "" }).status == "pass"
+        assert (vt_find_check(rep, "secrets") ?? VerifyCheck { id: "", status: "" }).status == "pass"
+        assert (vt_find_check(rep, "graph") ?? VerifyCheck { id: "", status: "" }).status == "skipped"
+        assert (vt_find_check(rep, "bandage") ?? VerifyCheck { id: "", status: "" }).status == "skipped"
+        assert (vt_find_check(rep, "blood") ?? VerifyCheck { id: "", status: "" }).status == "skipped"
+        let text = format_verify_text(rep)
+        assert text.contains("clot verify: PASS")
+    }
+}
+
+test "verify fails closed on missing root, malformed clot.json, and forbidden .Net cap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let missing = run_verify("/tmp/clot-verify-does-not-exist-999999", VerifyOpts { only: ["doctor"] })
+        assert !missing.ok && missing.failed == 1u64
+
+        let tmp = std.test.TempDir.with_prefix("clot-verify-bad-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        vt_write(root, "clot.json", "{ not valid json")
+        let bad_cfg = run_verify(root, VerifyOpts { only: ["doctor", "check"] })
+        assert !bad_cfg.ok && bad_cfg.failed == 1u64
+
+        vt_write(root, "clot.json", "{\"version\":1,\"steps\":[{\"id\":\"caps\",\"cmd\":\"true\"}]}")
+        vt_write(root, "package.blood", "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    caps: [.Fs, .Net]\n}\n")
+        let bad_cap = run_verify(root, VerifyOpts { only: ["doctor"] })
+        assert !bad_cap.ok && bad_cap.failed == 1u64
+        let d = vt_find_check(bad_cap, "doctor") ?? VerifyCheck { id: "", status: "" }
+        assert d.detail.contains(".Net")
+    }
+}
+
+test "verify --quick skips blood check explicitly and --only steps runs gate steps with test count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-verify-steps-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let _ = px_git(root, ["init", "-q"])
+        vt_write(root, "package.blood", "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    caps: [.Fs]\n}\n")
+        vt_write(root, "clot.json", "{\"version\":1,\"steps\":[{\"id\":\"unit\",\"cmd\":\"echo '12 passed, 0 failed'\",\"timeout_s\":10}]}")
+        let qrep = run_verify(root, VerifyOpts { only: ["doctor", "blood"], quick: true })
+        assert qrep.ok
+        let bchk = vt_find_check(qrep, "blood") ?? VerifyCheck { id: "", status: "" }
+        assert bchk.status == "skipped" && bchk.detail.contains("--quick")
+
+        let srep = run_verify(root, VerifyOpts { only: ["steps"], no_cache: true })
+        assert srep.ok && srep.tests_executed == 12u64
+        let schk = vt_find_check(srep, "steps") ?? VerifyCheck { id: "", status: "" }
+        assert schk.status == "pass" && schk.tests == 12u64
+    }
+}
+
+test "verify graph check fails on workspace dependency cycles" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-verify-cyc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let _ = px_git(root, ["init", "-q"])
+        vt_write(root, "workspace.blood", "Workspace {\n    members: [\"a\", \"b\"]\n}\n")
+        vt_write(root, "a/package.blood", "Package {\n    name: \"pkg.a\"\n    deps: [Dep { name: \"pkg.b\" }]\n}\n")
+        vt_write(root, "b/package.blood", "Package {\n    name: \"pkg.b\"\n    deps: [Dep { name: \"pkg.a\" }]\n}\n")
+        let _ = px_git(root, ["add", "."])
+        let rep = run_verify(root, VerifyOpts { only: ["graph"] })
+        assert !rep.ok && rep.failed == 1u64
+        let g = vt_find_check(rep, "graph") ?? VerifyCheck { id: "", status: "" }
+        assert g.status == "fail" && g.tail.contains("pkg.a") && g.tail.contains("pkg.b")
+        assert ws_load_graph_fast(root) == ws_load_graph(root)
+    }
+}
+
+test "vrd_resolve_root fails closed on nonexistent directory instead of falling back to cwd" {
+    provide { std.sys.Host } {
+        let a = parse_ext_args(["verify", "/tmp/clot-definitely-missing-dir-888888"], 1u64, ["json"])
+        assert vrd_resolve_root(a) is .Err(_)
+    }
+}

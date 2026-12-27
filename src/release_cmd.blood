@@ -1,0 +1,539 @@
+namespace clot
+
+// `clot release <status|notes|package|verify> [TAG|DIR] [OPTS]`
+// Zero-network local release status, Conventional Commit release notes, cross-platform artifact
+// packaging with native AVX2 SHA-256 checksums, and hybrid SLH-DSA + Ed25519 verification.
+
+@derive(std.Json, Eq, Show)
+pub struct ReleaseToolState {
+    pub name: str
+    pub available: bool = false
+    pub path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReleaseStatusReport {
+    pub ok: bool = true
+    pub root: str = ""
+    pub head: str = ""
+    pub clean: bool = false
+    pub package_version: str = ""
+    pub tag: str = ""
+    pub tag_valid: bool = false
+    pub tag_sha: str = ""
+    pub version_match: bool = false
+    pub ci_status: str = "none"
+    pub latest_green: str = ""
+    pub tools: Vec<ReleaseToolState> = []
+    pub assets_dir: str = ""
+    pub artifacts: Vec<str> = []
+    pub has_sha256sums: bool = false
+    pub has_slh_sig: bool = false
+    pub has_ed25519_sig: bool = false
+    pub ready_to_package: bool = false
+    pub ready_to_publish: bool = false
+    pub problems: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReleaseNotesReport {
+    pub ok: bool = true
+    pub range: str = ""
+    pub count: u64 = 0
+    pub entries: Vec<ChangeEntry> = []
+    pub markdown: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReleaseTargetPlan {
+    pub name: str
+    pub triple: str
+    pub cc: str
+    pub tarball: str
+    pub binaries: Vec<str> = []
+    pub built: bool = false
+    pub sha256: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReleasePackageReport {
+    pub ok: bool = false
+    pub dry_run: bool = false
+    pub force: bool = false
+    pub root: str = ""
+    pub tag: str = ""
+    pub version: str = ""
+    pub package_version: str = ""
+    pub version_match: bool = false
+    pub sha: str = ""
+    pub ci_status: str = "none"
+    pub out_dir: str = ""
+    pub assets_dir: str = ""
+    pub checksum_file: str = ""
+    pub required_signatures: Vec<str> = []
+    pub signing_status: str = "planned"
+    pub targets: Vec<ReleaseTargetPlan> = []
+    pub problems: Vec<str> = []
+}
+
+priv fn rel_is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+priv fn rel_is_prerelease_char(c: u8) -> bool {
+    rel_is_digit(c) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 46u8
+}
+
+priv fn rel_digits_only(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 { return false }
+    for c in b {
+        if !rel_is_digit(c) { return false }
+    }
+    true
+}
+
+// Strict semver tag check: `vMAJOR.MINOR.PATCH` with optional `-prerelease`, zero shell metachars.
+pub fn release_valid_tag(tag: str) -> bool {
+    if !tag.starts_with("v") || tag.len() < 6u64 || tag.len() > 64u64 { return false }
+    if tag.contains("..") || tag.contains("/") || tag.contains("\\") { return false }
+    let body = tag[1u64..tag.len()].clone()
+    let split: Option<std.text.Pair> = try { Option.Some(std.text.split_once(body, "-")?) } catch { std.NotFound { .. } => Option.None }
+    let (core, pre) = match split {
+        .Some(p) => (p.before, p.after)
+        .None => (body, "")
+    }
+    let parts = std.text.split(core, ".")
+    if parts.len() != 3u64 { return false }
+    if !rel_digits_only(parts[0]) || !rel_digits_only(parts[1]) || !rel_digits_only(parts[2]) { return false }
+    if pre.is_empty() { return !tag.ends_with("-") }
+    let pb: [u8] = pre
+    for c in pb {
+        if !rel_is_prerelease_char(c) { return false }
+    }
+    true
+}
+
+pub fn release_tag_version(tag: str) -> str {
+    if tag.starts_with("v") { tag[1u64..tag.len()].clone() } else { tag.clone() }
+}
+
+// Parses `version: "X.Y.Z"` from `<root>/package.blood` without spawning a subprocess.
+pub fn release_package_version(root: str) -> str needs { std.sys.Fs } {
+    let text = read_text_or_empty(std.path.join(root, "package.blood"))
+    for line in std.text.lines(text) {
+        let t = std.text.trim(line)
+        if !t.starts_with("version:") { continue }
+        let rest = std.text.trim(t[8u64..t.len()].clone())
+        let q1 = std.bytes.find_byte(rest, 0u64, rest.len(), 34u8)
+        let q2 = std.bytes.find_byte(rest, q1 + 1u64, rest.len(), 34u8)
+        if q2 < rest.len() { return rest[(q1 + 1u64)..q2].clone() }
+    }
+    ""
+}
+
+priv fn rel_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rel_tool_state(name: str, env_key: str) -> ReleaseToolState needs { std.sys.Fs, std.sys.Env } {
+    let from_env = if env_key.is_empty() { "" } else { std.sys.Env.var_non_empty(env_key) ?? "" }
+    let p = if !from_env.is_empty() { from_env } else { x_which(name) }
+    ReleaseToolState { name: name.clone(), available: !p.is_empty(), path: p }
+}
+
+priv fn rel_local_tools() -> Vec<ReleaseToolState> needs { std.sys.Fs, std.sys.Env } {
+    [
+        rel_tool_state("blood", "CLOT_BLOOD"),
+        rel_tool_state("zig", "ZIG"),
+        rel_tool_state("tar", "")
+    ]
+}
+
+priv fn rel_list_tarballs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { return out } }
+    for e in entries {
+        if e.kind == .File && e.name.ends_with(".tar.gz") { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn rel_git_status_and_head_env(root: str, genv: Option<Vec<str>>) -> (bool, str) needs { std.sys.Process } {
+    let (ok, out) = run_git_env(root, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=normal"], genv)
+    status_v2_facts(ok, out)
+}
+
+priv fn rel_tag_sha_env(root: str, tag: str, common: str, genv: Option<Vec<str>>) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !release_valid_tag(tag) { return "" }
+    if !common.is_empty() {
+        let loose_path = std.path.join(common, "refs/tags/$tag")
+        if !(std.sys.Fs.exists(loose_path) ?? true) {
+            let peeled = rel_packed_tag_commit(common, "refs/tags/$tag")
+            if !peeled.is_empty() { return peeled }
+        }
+    }
+    let (ok, out) = run_git_env(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$tag^{commit}"], genv)
+    if ok { std.text.trim(out) } else { "" }
+}
+
+// Resolves a tag to its peeled commit SHA (handles annotated tags properly via `^<sha>` in packed-refs or git).
+priv fn rel_tag_sha(root: str, tag: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (_gd, common) = git_files_common(root)
+    rel_tag_sha_env(root, tag, common, px_git_env())
+}
+
+priv fn rel_packed_tag_commit(common: str, full_ref: str) -> str needs { std.sys.Fs } {
+    let lines = std.text.lines(read_text_or_empty(std.path.join(common, "packed-refs")))
+    for i in 0u64..lines.len() {
+        let l = lines[i]
+        if l.starts_with("#") || l.starts_with("^") { continue }
+        let sp = std.bytes.find_byte(l, 0u64, l.len(), 32u8)
+        if sp < l.len() && l[(sp + 1u64)..l.len()] == full_ref && git_is_oid(l[0u64..sp]) {
+            if i + 1u64 < lines.len() && lines[i + 1u64].starts_with("^") {
+                let p = std.text.trim(lines[i + 1u64][1u64..lines[i + 1u64].len()].clone())
+                if git_is_oid(p) { return p }
+            }
+            return l[0u64..sp].clone()
+        }
+    }
+    ""
+}
+
+priv fn rel_ci_summary(root: str, state_dir: str, sha: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let results = load_ci_results(state_dir)
+    if results.len() == 0u64 { return ("none", "") }
+    let st = if sha.is_empty() { "" } else { ci_status_in(results, sha) }
+    let label = if st.is_empty() { "none" } else { st }
+    let green = if label == "pass" { sha.clone() } else { ci_latest_green(root, state_dir, "HEAD", 200u64) }
+    (label, green)
+}
+
+pub fn run_release_status(root: str, tag_arg: str) -> ReleaseStatusReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let pkg_ver = release_package_version(root)
+    let tag = if !tag_arg.is_empty() { tag_arg.clone() } else if !pkg_ver.is_empty() { "v$pkg_ver" } else { "" }
+    let tag_valid = release_valid_tag(tag)
+    let (_gd, common) = git_files_common(root)
+    let genv = px_git_env()
+    let clean = false
+    let head = ""
+    let tag_sha = ""
+    scope {
+        let ts = fork { rel_git_status_and_head_env(root, genv) }
+        let tt = fork { if tag_valid { rel_tag_sha_env(root, tag, common, genv) } else { "" } }
+        let (c, h) = std.tasks.Task.join_ok(move ts)
+        clean = c
+        head = h
+        tag_sha = std.tasks.Task.join_ok(move tt)
+    }
+    if head.is_empty() { head = git_rev(root, "HEAD") }
+    let check_sha = if !tag_sha.is_empty() { tag_sha.clone() } else { head.clone() }
+    let (ci_status, latest_green) = rel_ci_summary(root, resolve_state_dir(root), check_sha)
+    let tools = rel_local_tools()
+    let assets_dir = if tag_valid { std.path.join(std.path.join(std.path.join(root, "build/release"), tag), "assets") } else { "" }
+    let artifacts = if assets_dir.is_empty() { [] } else { rel_list_tarballs(assets_dir) }
+    let has_sums = !assets_dir.is_empty() && rel_file_exists(std.path.join(assets_dir, "SHA256SUMS"))
+    let has_slh = !assets_dir.is_empty() && rel_file_exists(std.path.join(assets_dir, "SHA256SUMS.slh.sig"))
+    let has_ed = !assets_dir.is_empty() && rel_file_exists(std.path.join(assets_dir, "SHA256SUMS.ed25519.sig"))
+    let ver_match = !pkg_ver.is_empty() && tag_valid && release_tag_version(tag) == pkg_ver
+    let problems: Vec<str> = []
+    if !clean { problems.push("working tree is dirty") }
+    if !tag_valid { problems.push("no valid release tag (expected vX.Y.Z)") }
+    if !pkg_ver.is_empty() && tag_valid && !ver_match { problems.push("package.blood version ($pkg_ver) != tag ($tag)") }
+    if ci_status != "pass" { problems.push("local CI has no green pass for ${if check_sha.is_empty() { "HEAD" } else { check_sha }} (status=$ci_status)") }
+    let ready_pkg = clean && tag_valid && ver_match && ci_status == "pass" && tools[0].available && tools[2].available
+    let ready_pub = ready_pkg && artifacts.len() > 0u64 && has_sums && has_slh && has_ed
+    ReleaseStatusReport {
+        ok: true,
+        root: root.clone(),
+        head,
+        clean,
+        package_version: pkg_ver,
+        tag,
+        tag_valid,
+        tag_sha,
+        version_match: ver_match,
+        ci_status,
+        latest_green,
+        tools,
+        assets_dir,
+        artifacts,
+        has_sha256sums: has_sums,
+        has_slh_sig: has_slh,
+        has_ed25519_sig: has_ed,
+        ready_to_package: ready_pkg,
+        ready_to_publish: ready_pub,
+        problems
+    }
+}
+
+pub fn format_release_status(r: ReleaseStatusReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("clot release status (${r.root})")
+    b.push_line("  head:            ${if r.head.is_empty() { "(none)" } else { r.head }} (${if r.clean { "clean" } else { "dirty" }})")
+    b.push_line("  package.blood:   ${if r.package_version.is_empty() { "(none)" } else { r.package_version }}")
+    b.push_line("  tag:             ${if r.tag.is_empty() { "(none)" } else { r.tag }} (valid=${r.tag_valid}, version_match=${r.version_match})")
+    b.push_line("  local CI:        ${r.ci_status} (latest_green=${if r.latest_green.is_empty() { "none" } else { r.latest_green }})")
+    let tool_strs: Vec<str> = ["${t.name}=${if t.available { "ok" } else { "missing" }}" for t in r.tools]
+    b.push_line("  tools:           ${std.text.join(tool_strs, ", ")}")
+    b.push_line("  assets:          ${if r.assets_dir.is_empty() { "(none)" } else { r.assets_dir }} (${r.artifacts.len()} tarball(s), SHA256SUMS=${r.has_sha256sums}, slh.sig=${r.has_slh_sig}, ed25519.sig=${r.has_ed25519_sig})")
+    b.push_line("  ready:           package=${r.ready_to_package} publish=${r.ready_to_publish}")
+    for p in r.problems { b.push_line("  note: $p") }
+    b.finish()
+}
+
+pub fn run_release_notes(root: str, range_arg: str, group_by: str) -> ReleaseNotesReport needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let r = if range_arg.is_empty() { default_changelog_range(root) } else { range_arg.clone() }
+    let entries = if group_by.is_empty() { changelog_entries(root, r) } else { changelog_entries_grouped(root, r, group_by) }
+    let md = if group_by.is_empty() { format_changelog(entries) } else { format_changelog_grouped(entries) }
+    ReleaseNotesReport { ok: true, range: r, count: entries.len(), entries, markdown: md }
+}
+
+pub fn release_valid_targets(targets: [str]) -> str {
+    for t in targets {
+        if t != "linux-x86_64" && t != "macos-arm64" {
+            return "unknown release target '$t' (expected linux-x86_64 or macos-arm64)"
+        }
+    }
+    ""
+}
+
+priv fn rel_target_plan(root: str, name: str) -> ReleaseTargetPlan needs { std.sys.Env } {
+    if name == "macos-arm64" {
+        return ReleaseTargetPlan {
+            name: "macos-arm64",
+            triple: "aarch64-apple-darwin",
+            cc: std.path.join(root, "scripts/zig-cc-macos.sh"),
+            tarball: "clot-macos-arm64.tar.gz",
+            binaries: ["clot", "clot-scan", "clot-issue"]
+        }
+    }
+    let cc = std.sys.Env.var_non_empty("BLOOD_CC_LINUX") ?? (std.sys.Env.var_non_empty("BLOOD_CC") ?? "clang")
+    ReleaseTargetPlan {
+        name: "linux-x86_64",
+        triple: "x86_64-unknown-linux-gnu",
+        cc,
+        tarball: "clot-linux-x86_64.tar.gz",
+        binaries: ["clot", "clot-scan", "clot-issue"]
+    }
+}
+
+// Computes sorted "<64-hex>  <filename>\n" lines for files in `dir` using native Blood AVX2 SHA-256.
+pub fn release_compute_sha256sums(dir: str, filenames: [str]) -> Result<(str, Map<str, str>), str> needs { std.sys.Fs } {
+    let names = [n.clone() for n in filenames]
+    names.sort()
+    let hashes: Map<str, str> = Map.new()
+    let b = std.text.Builder.new()
+    for name in names {
+        if name.contains("/") || name.contains("\\") || name == ".." {
+            return .Err("unsafe artifact filename: $name")
+        }
+        let data = try { std.sys.Fs.read(std.path.join(dir, name))? } catch { std.sys.IoError { .. } => { return .Err("could not read artifact $name") } }
+        let digest = sha256_hex(data.view_of())
+        hashes.insert(name.clone(), digest.clone())
+        b.push_line("$digest  $name")
+    }
+    .Ok((b.finish(), hashes))
+}
+
+priv fn rel_build_one_bin(root: str, blood_bin: str, mod_name: str, out_path: str, extra_args: [str], cc_override: str) -> Result<(), str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let argv: Vec<str> = ["build", mod_name.clone(), "-o", out_path.clone()]
+    for x in extra_args { argv.push(x.clone()) }
+    let env: Option<Vec<str>> = if cc_override.is_empty() { px_child_env() } else { .Some(px_env_with(["BLOOD_CC=$cc_override"])) }
+    let cmd = px_command_env(blood_bin, root, env)
+    cmd.args = move argv
+    let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => { return .Err("failed to spawn $blood_bin for $mod_name") } }
+    if res.status is .Code(0) { return .Ok(()) }
+    .Err("build failed for $mod_name: ${tail_lines("${res.stdout}\n${res.stderr}", 8u64)}")
+}
+
+priv fn rel_build_target(root: str, out_dir: str, assets_dir: str, blood_bin: str, tar_bin: str, plan: ReleaseTargetPlan) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let dist_dir = std.path.join(std.path.join(out_dir, "dist"), plan.name)
+    let made = try { std.sys.Fs.make_dir_all(dist_dir)?; std.sys.Fs.make_dir_all(assets_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return .Err("could not create build directories under $out_dir") }
+    let is_mac = plan.name == "macos-arm64"
+    let base_args: Vec<str> = if is_mac { ["--target", "aarch64-apple-darwin"] } else { [] }
+    let issue_args: Vec<str> = if is_mac { ["--opt", "z", "--target", "aarch64-apple-darwin"] } else { ["--opt", "z"] }
+    let cc = if is_mac { plan.cc.clone() } else { "" }
+    match rel_build_one_bin(root, blood_bin, "clot.main", std.path.join(dist_dir, "clot"), base_args, cc) { .Err(e) => { return .Err(e) }, .Ok(_) => {} }
+    match rel_build_one_bin(root, blood_bin, "clot.scan.main", std.path.join(dist_dir, "clot-scan"), base_args, cc) { .Err(e) => { return .Err(e) }, .Ok(_) => {} }
+    match rel_build_one_bin(root, blood_bin, "clot.issue.main", std.path.join(dist_dir, "clot-issue"), issue_args, cc) { .Err(e) => { return .Err(e) }, .Ok(_) => {} }
+    let tarball = std.path.join(assets_dir, plan.tarball)
+    let r = px_argv(root, tar_bin, ["-czf", tarball, "-C", dist_dir, "clot", "clot-scan", "clot-issue"])
+    if !r.ok { return .Err("tar failed for ${plan.name}: ${tail_lines("${r.out}\n${r.err}", 8u64)}") }
+    .Ok(())
+}
+
+priv fn rel_check_package_prereqs(targets: [str], dry_run: bool, force: bool, ver_match: bool, ci_status: str, pkg_ver: str, tag: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let problems: Vec<str> = []
+    if !ver_match && !force {
+        problems.push("package.blood version '${if pkg_ver.is_empty() { "(missing)" } else { pkg_ver }}' does not match tag $tag (pass --force to override)")
+    }
+    if !dry_run && !force && ci_status != "pass" {
+        problems.push("local CI has no green pass for this commit (status=$ci_status; pass --force to override)")
+    }
+    if !dry_run {
+        if x_blood().is_empty() { problems.push("blood compiler not found on PATH") }
+        if x_which("tar").is_empty() { problems.push("tar not found on PATH") }
+        if list_has(targets, "macos-arm64") && (std.sys.Env.var_non_empty("ZIG") ?? x_which("zig")).is_empty() {
+            problems.push("zig not found on PATH (needed for macos-arm64 cross-build)")
+        }
+    }
+    problems
+}
+
+pub fn run_release_package(root: str, tag: str, targets: [str], out_override: str, dry_run: bool, force: bool) -> ReleasePackageReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let ver = release_tag_version(tag)
+    let pkg_ver = release_package_version(root)
+    let ver_match = !pkg_ver.is_empty() && pkg_ver == ver
+    let tag_sha = rel_tag_sha(root, tag)
+    let sha = if !tag_sha.is_empty() { tag_sha } else { git_rev(root, "HEAD") }
+    let (ci_status, _) = rel_ci_summary(root, resolve_state_dir(root), sha)
+    let out_dir = if out_override.is_empty() { std.path.join(std.path.join(root, "build/release"), tag) } else if out_override.starts_with("/") { out_override.clone() } else { std.path.join(root, out_override) }
+    let assets_dir = std.path.join(out_dir, "assets")
+    let sums_path = std.path.join(assets_dir, "SHA256SUMS")
+    let plans: Vec<ReleaseTargetPlan> = [rel_target_plan(root, t) for t in targets]
+    let problems = rel_check_package_prereqs(targets, dry_run, force, ver_match, ci_status, pkg_ver, tag)
+    let rep = ReleasePackageReport {
+        ok: problems.len() == 0u64,
+        dry_run,
+        force,
+        root: root.clone(),
+        tag: tag.clone(),
+        version: ver,
+        package_version: pkg_ver,
+        version_match: ver_match,
+        sha,
+        ci_status,
+        out_dir: out_dir.clone(),
+        assets_dir: assets_dir.clone(),
+        checksum_file: sums_path.clone(),
+        required_signatures: ["SHA256SUMS.slh.sig", "SHA256SUMS.ed25519.sig"],
+        signing_status: "planned",
+        targets: plans,
+        problems
+    }
+    if dry_run || !rep.ok { return rep }
+    rel_execute_package(root, mut rep)
+    rep
+}
+
+priv fn rel_execute_package(root: str, mut rep: ReleasePackageReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let blood_bin = x_blood()
+    let tar_bin = x_which("tar")
+    let built_names: Vec<str> = []
+    for i in 0u64..rep.targets.len() {
+        match rel_build_target(root, rep.out_dir, rep.assets_dir, blood_bin, tar_bin, rep.targets[i]) {
+            .Ok(_) => {
+                rep.targets[i].built = true
+                built_names.push(rep.targets[i].tarball.clone())
+            }
+            .Err(msg) => {
+                rep.problems.push(msg)
+                rep.ok = false
+                return
+            }
+        }
+    }
+    match release_compute_sha256sums(rep.assets_dir, built_names) {
+        .Err(msg) => { rep.problems.push(msg); rep.ok = false; return }
+        .Ok((sums_text, hashes)) => {
+            let wrote = try { std.sys.Fs.write_atomic(rep.checksum_file, std.bytes.of_str(sums_text))?; true } catch { std.sys.IoError { .. } => false }
+            if !wrote { rep.problems.push("failed to write ${rep.checksum_file}"); rep.ok = false; return }
+            for i in 0u64..rep.targets.len() {
+                rep.targets[i].sha256 = hashes.get_cloned(rep.targets[i].tarball) ?? ""
+            }
+        }
+    }
+    let has_slh = rel_file_exists(std.path.join(rep.assets_dir, "SHA256SUMS.slh.sig"))
+    let has_ed = rel_file_exists(std.path.join(rep.assets_dir, "SHA256SUMS.ed25519.sig"))
+    rep.signing_status = if has_slh && has_ed { "signed" } else { "needs-signing" }
+    rep.ok = true
+}
+
+pub fn format_release_package(r: ReleasePackageReport) -> str {
+    let b = std.text.Builder.new()
+    let mode = if r.dry_run { "dry-run plan" } else { "package" }
+    b.push_line("clot release $mode ${r.tag} (version=${r.version}, package.blood=${r.package_version}, ci=${r.ci_status})")
+    b.push_line("  out:        ${r.assets_dir}")
+    b.push_line("  checksums:  ${r.checksum_file} (native Blood AVX2 SHA-256)")
+    b.push_line("  signatures: ${std.text.join(r.required_signatures, ", ")} [${r.signing_status}]")
+    for t in r.targets {
+        let hash_note = if t.sha256.is_empty() { "" } else { " sha256=${t.sha256[0u64..16u64]}..." }
+        b.push_line("  target ${t.name}: triple=${t.triple} cc=${t.cc} -> ${t.tarball}$hash_note")
+    }
+    for p in r.problems { b.push_line("  problem: $p") }
+    if r.ok && r.signing_status == "needs-signing" {
+        b.push_line("next: sign ${r.checksum_file} with scripts/sign-release.sh and place SHA256SUMS.slh.sig + SHA256SUMS.ed25519.sig in ${r.assets_dir}")
+    }
+    b.finish()
+}
+
+pub fn release_verify_forward_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = ["verify-release"]
+    for i in 2u64..args.len() { out.push(args[i].clone()) }
+    out
+}
+
+priv fn cmd_release_status(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let tag_arg = a.get("tag")
+    if !tag_arg.is_empty() && !release_valid_tag(tag_arg) {
+        emit_cli_error(ext_format(a), "invalid tag '$tag_arg'", "Release tags must match vX.Y.Z (optional -prerelease) with no shell characters.", "Pass e.g. `--tag v0.9.0`.")
+        return 2u8
+    }
+    let root = match vrd_resolve_root(a) {
+        .Ok(r) => r
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Target directory does not exist.", "Pass an existing repository directory.")
+            return 2u8
+        }
+    }
+    let rep = run_release_status(root, tag_arg)
+    ext_emit(a, std.json.encode(rep), format_release_status(rep))
+    0u8
+}
+
+priv fn cmd_release_notes(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let range = a.word(0u64, "")
+    if range.starts_with("-") {
+        emit_cli_error(ext_format(a), "invalid git range '$range'", "Range must not start with '-'.", "Pass e.g. `clot release notes v0.8.0..HEAD`.")
+        return 2u8
+    }
+    let root = ext_root_plain(a)
+    let rep = run_release_notes(root, range, a.get("group-by"))
+    ext_emit(a, std.json.encode(rep), rep.markdown)
+    0u8
+}
+
+priv fn cmd_release_package(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let tag = a.word(0u64, "")
+    if !release_valid_tag(tag) {
+        emit_cli_error(ext_format(a), "invalid or missing tag '$tag'", "Release tag must match vX.Y.Z (optional -prerelease).", "Run `clot release package v0.9.0 --dry-run`.")
+        return 2u8
+    }
+    let raw_targets = a.get("targets")
+    let targets: Vec<str> = if raw_targets.is_empty() { ["linux-x86_64", "macos-arm64"] } else { parse_csv_list(raw_targets) }
+    let bad_t = release_valid_targets(targets)
+    if targets.len() == 0u64 || !bad_t.is_empty() {
+        emit_cli_error(ext_format(a), if bad_t.is_empty() { "empty --targets" } else { bad_t }, "Unsupported target list.", "Use `--targets linux-x86_64,macos-arm64`.")
+        return 2u8
+    }
+    let root = ext_root_plain(a)
+    let rep = run_release_package(root, tag, targets, a.get("out"), a.has("dry-run"), a.has("force"))
+    ext_emit(a, std.json.encode(rep), format_release_package(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_release(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let sub = if args.len() > 1u64 { args[1].clone() } else { "status" }
+    if sub == "verify" { return cmd_issue_exec(release_verify_forward_args(args)) }
+    let a = parse_ext_args(args, if args.len() > 1u64 { 2u64 } else { 1u64 }, ["json", "dry-run", "force"])
+    if !a.error.is_empty() {
+        emit_cli_error(ext_format(a), a.error, "Invalid release usage.", "Run `clot release <status|notes|package|verify> [OPTS]`.")
+        return 2u8
+    }
+    if sub == "status" { return cmd_release_status(a) }
+    if sub == "notes" { return cmd_release_notes(a) }
+    if sub == "package" { return cmd_release_package(a) }
+    emit_cli_error(ext_format(a), "unknown release subcommand '$sub'", "Expected status, notes, package, or verify.", "Run `clot release status`.")
+    2u8
+}

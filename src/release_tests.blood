@@ -1,0 +1,101 @@
+namespace clot
+
+priv fn rt_write(dir: str, rel: str, text: str) needs { std.sys.Fs } {
+    let full = std.path.join(dir, rel)
+    let parent = try { std.path.parent(full)? } catch { std.NotFound { .. } => dir.clone() }
+    let _ = try { std.sys.Fs.make_dir_all(parent)?; std.sys.write_text(full, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rt_git_init(root: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let _ = px_git(root, ["init", "-q"])
+    let _ = px_git(root, ["config", "user.email", "test@example.com"])
+    let _ = px_git(root, ["config", "user.name", "Test"])
+}
+
+test "release tag validation accepts strict semver and rejects shell injection" {
+    assert release_valid_tag("v0.9.0")
+    assert release_valid_tag("v1.23.456")
+    assert release_valid_tag("v1.0.0-rc.1")
+    assert !release_valid_tag("")
+    assert !release_valid_tag("0.9.0")
+    assert !release_valid_tag("v1.2")
+    assert !release_valid_tag("v1.0.0-")
+    assert !release_valid_tag("v1.0.0; rm -rf /")
+    assert !release_valid_tag("v1.0.0$(id)")
+    assert !release_valid_tag("v1.0.0/../etc")
+    assert !release_valid_tag("--help")
+    assert release_tag_version("v0.9.0") == "0.9.0"
+    assert release_valid_targets(["linux-x86_64", "macos-arm64"]).is_empty()
+    assert !release_valid_targets(["windows-arm64"]).is_empty()
+    assert release_verify_forward_args(["release", "verify", "/tmp/rel", "--json"]) == ["verify-release", "/tmp/rel", "--json"]
+}
+
+test "release computes native AVX2 SHA256SUMS and refuses path traversal names" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-rel-sha-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.path.normalize(std.test.TempDir.path(tmp))
+        rt_write(dir, "b.tar.gz", "beta")
+        rt_write(dir, "a.tar.gz", "alpha")
+        match release_compute_sha256sums(dir, ["b.tar.gz", "a.tar.gz"]) {
+            .Ok((sums, hashes)) => {
+                let lines = px_nonempty_lines(sums)
+                assert lines.len() == 2u64
+                assert lines[0].ends_with("  a.tar.gz")
+                assert lines[1].ends_with("  b.tar.gz")
+                assert (hashes.get_cloned("a.tar.gz") ?? "").len() == 64u64
+                assert (hashes.get_cloned("a.tar.gz") ?? "") == sha256_hex(std.bytes.of_str("alpha"))
+            }
+            .Err(_) => { assert false }
+        }
+        assert release_compute_sha256sums(dir, ["../evil.tar.gz"]) is .Err(_)
+    }
+}
+
+test "release status, notes, and dry-run package plan work end-to-end on a git repo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-rel-e2e-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        rt_git_init(root)
+        rt_write(root, "package.blood", "Package {\n    name: \"demo\"\n    version: \"0.9.0\"\n    caps: [.Fs]\n}\n")
+        let _ = px_git(root, ["add", "."])
+        let _ = px_git(root, ["commit", "-q", "-m", "feat(core): add release runner"])
+        rt_write(root, "README.md", "demo\n")
+        let _ = px_git(root, ["add", "."])
+        let _ = px_git(root, ["commit", "-q", "-m", "fix(cli): tighten tag check"])
+        let head = git_rev(root, "HEAD")
+        assert release_package_version(root) == "0.9.0"
+
+        // Before CI pass: status reports ci_status=none and ready_to_package=false.
+        let st0 = run_release_status(root, "v0.9.0")
+        assert st0.ok && st0.clean && st0.version_match && st0.ci_status == "none" && !st0.ready_to_package
+
+        // Record signed CI pass for HEAD and create an annotated tag -> tag peels to commit SHA and matches CI pass.
+        let _ = px_git(root, ["tag", "-a", "v0.9.0", "-m", "release v0.9.0"])
+        append_ci_result(resolve_state_dir(root), CiResult { sha: head.clone(), status: "pass", seconds: 1.0, at_s: now_epoch_s(), ran: 1, cached: 0 })
+        let st1 = run_release_status(root, "v0.9.0")
+        assert st1.tag_sha == head && st1.ci_status == "pass" && st1.latest_green == head && st1.version_match
+        let st_txt = format_release_status(st1)
+        assert st_txt.contains("local CI:        pass")
+
+        // Release notes from Conventional Commits.
+        let notes = run_release_notes(root, "HEAD", "")
+        assert notes.ok && notes.count == 2u64
+        assert notes.markdown.contains("## Features") && notes.markdown.contains("add release runner")
+        assert notes.markdown.contains("## Fixes") && notes.markdown.contains("tighten tag check")
+
+        // Dry-run package plan: version match passes, mismatch fails unless --force.
+        let plan = run_release_package(root, "v0.9.0", ["linux-x86_64", "macos-arm64"], "", true, false)
+        assert plan.ok && plan.dry_run && plan.version_match && plan.targets.len() == 2u64
+        assert plan.targets[0].triple == "x86_64-unknown-linux-gnu" && plan.targets[0].tarball == "clot-linux-x86_64.tar.gz"
+        assert plan.targets[1].triple == "aarch64-apple-darwin" && plan.targets[1].cc.ends_with("scripts/zig-cc-macos.sh")
+        let ptxt = format_release_package(plan)
+        assert ptxt.contains("SHA256SUMS.slh.sig") && ptxt.contains("SHA256SUMS.ed25519.sig")
+
+        let bad_ver = run_release_package(root, "v9.9.9", ["linux-x86_64"], "", true, false)
+        assert !bad_ver.ok && !bad_ver.version_match
+        let forced = run_release_package(root, "v9.9.9", ["linux-x86_64"], "", true, true)
+        assert forced.ok
+    }
+}

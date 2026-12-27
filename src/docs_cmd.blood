@@ -1,0 +1,454 @@
+namespace clot
+
+// `clot docs [generate|check] [DIR] [--out DIR] [--only cli,arch] [--check] [--dry-run] [--json]`
+// Zero-drift Markdown documentation generator & checker from live command metadata and manifests.
+
+@derive(std.Json, Eq, Show)
+pub struct DocFileReport {
+    pub id: str
+    pub filename: str
+    pub path: str
+    pub status: str
+    pub bytes: u64 = 0
+    pub existing_bytes: u64 = 0
+    pub first_diff_line: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DocsReport {
+    pub ok: bool = true
+    pub mode: str = "generate"
+    pub dry_run: bool = false
+    pub root: str = ""
+    pub out_dir: str = ""
+    pub files: Vec<DocFileReport> = []
+    pub drifted: Vec<str> = []
+}
+
+priv struct CliCmdEntry {
+    cat: str
+    usage: str
+    desc: str
+}
+
+priv struct ArchPkgRow {
+    name: str
+    dir: str
+    manifest: str
+    caps: Vec<str> = []
+    deps: Vec<str> = []
+}
+
+pub fn docs_valid_targets(only: [str]) -> str {
+    for t in only {
+        if t != "cli" && t != "arch" {
+            return "unknown docs target '$t' (expected cli or arch)"
+        }
+    }
+    ""
+}
+
+priv fn docs_split_usage_line(line: str) -> Option<(str, str)> {
+    let t = std.text.trim(line)
+    if !t.starts_with("clot ") { return .None }
+    let b: [u8] = t
+    let i = 5u64
+    while i + 1u64 < b.len() {
+        if b[i] == 32u8 && b[i + 1u64] == 32u8 {
+            let usage = std.text.trim(t[0u64..i].clone())
+            let desc = std.text.trim(t[i..b.len()].clone())
+            return .Some((usage, desc))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn docs_cmd_category(usage: str) -> str {
+    if usage.starts_with("clot wt") || usage.starts_with("clot stack") { return "Worktrees" }
+    if usage.starts_with("clot graph") || usage.starts_with("clot affected") || usage.starts_with("clot task") || usage.starts_with("clot ls") || usage.starts_with("clot prune") || usage.starts_with("clot boundaries") || usage.starts_with("clot arch") {
+        return "Monorepo Graph & Tasks"
+    }
+    if usage.starts_with("clot secrets") || usage.starts_with("clot rules") || usage.starts_with("clot lint") || usage.starts_with("clot dup") || usage.starts_with("clot tools") || usage.starts_with("clot coverage") || usage.starts_with("clot test") || usage.starts_with("clot x ") {
+        return "Security & Quality"
+    }
+    if usage.starts_with("clot release") || usage.starts_with("clot verify-release") || usage.starts_with("clot changelog") || usage.starts_with("clot docs") || usage.starts_with("clot issue") || usage.starts_with("clot ready") {
+        return "Release & Automation"
+    }
+    if usage.starts_with("clot submit") || usage.starts_with("clot land") || usage.starts_with("clot queue") || usage.starts_with("clot train") || usage.starts_with("clot ci") || usage.starts_with("clot hooks") || usage.starts_with("clot commit-msg") || usage.starts_with("clot prepare-commit-msg") || usage.starts_with("clot branch-check") || usage.starts_with("clot act") || usage.starts_with("clot cache") || usage.starts_with("clot flaky") || usage.starts_with("clot pulse") {
+        return "Merge Queue & CI"
+    }
+    "Core Gate"
+}
+
+priv fn docs_md_escape(s: str) -> str {
+    std.text.replace(std.text.replace(s, "|", "\\|"), "\n", " ")
+}
+
+priv fn docs_parse_cli_catalog() -> (Vec<CliCmdEntry>, Vec<(str, str)>) {
+    let cmds: Vec<CliCmdEntry> = []
+    let opts: Vec<(str, str)> = []
+    let section = ""
+    for line in std.text.lines(help_text()) {
+        let t = std.text.trim(line)
+        if t == "Usage:" { section = "usage"; continue }
+        if t == "Key Options:" { section = "options"; continue }
+        if t.starts_with("Exit codes:") { section = "exit"; continue }
+        if section == "usage" {
+            if docs_split_usage_line(line) is .Some((u, d)) {
+                cmds.push(CliCmdEntry { cat: docs_cmd_category(u), usage: u, desc: d })
+            }
+        } else if section == "options" && t.starts_with("--") {
+            let b: [u8] = t
+            let i = 2u64
+            while i + 1u64 < b.len() {
+                if b[i] == 32u8 && b[i + 1u64] == 32u8 {
+                    opts.push((std.text.trim(t[0u64..i].clone()), std.text.trim(t[i..b.len()].clone())))
+                    break
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    // Include verify, release, and docs in the live catalog so CLI.md is always complete.
+    cmds.push(CliCmdEntry { cat: "Core Gate", usage: "clot verify [DIR] [--only CHECKS] [--quick] [--strict] [--json]", desc: "Unified headless verification runner (doctor, check, secrets, graph, bandage, blood, steps)" })
+    cmds.push(CliCmdEntry { cat: "Release & Automation", usage: "clot release <status|notes|package|verify> [TAG] [OPTS]", desc: "Local release readiness, Conventional Commit notes, cross-build packaging + AVX2 SHA256SUMS, and PQ signature verification" })
+    cmds.push(CliCmdEntry { cat: "Release & Automation", usage: "clot docs [generate|check] [DIR] [--out DIR] [--only cli,arch]", desc: "Generate or drift-check CLI.md and ARCHITECTURE.md directly from live commands and manifests" })
+    (cmds, opts)
+}
+
+priv fn docs_category_example(cat: str) -> str {
+    if cat == "Core Gate" { return "clot verify . --quick --strict\nclot check . --strict --json" }
+    if cat == "Worktrees" { return "clot wt open --name feat-auth\nclot wt finish /path/to/wt" }
+    if cat == "Merge Queue & CI" { return "clot submit --wait\nclot ci status ." }
+    if cat == "Monorepo Graph & Tasks" { return "clot graph --json\nclot affected --run 'blood test'" }
+    if cat == "Security & Quality" { return "clot secrets .\nclot lint ." }
+    "clot release status --json\nclot docs check --out docs"
+}
+
+pub fn render_cli_docs() -> str {
+    let (cmds, opts) = docs_parse_cli_catalog()
+    let b = std.text.Builder.new()
+    b.push_line("# clot CLI Reference")
+    b.push_line("")
+    b.push_line("Generated directly from `clot` v${VERSION} live command metadata. Zero network capabilities (`.Net` absent at compile time).")
+    b.push_line("")
+    let cats: Vec<str> = [
+        "Core Gate",
+        "Worktrees",
+        "Merge Queue & CI",
+        "Monorepo Graph & Tasks",
+        "Security & Quality",
+        "Release & Automation"
+    ]
+    for cat in cats {
+        b.push_line("## $cat")
+        b.push_line("")
+        b.push_line("| Command | Description |")
+        b.push_line("|---|---|")
+        for c in cmds {
+            if c.cat != cat { continue }
+            b.push_line("| `${docs_md_escape(c.usage)}` | ${docs_md_escape(c.desc)} |")
+        }
+        b.push_line("")
+        b.push_line("```sh")
+        b.push_line(docs_category_example(cat))
+        b.push_line("```")
+        b.push_line("")
+    }
+    b.push_line("## Key Options")
+    b.push_line("")
+    b.push_line("| Flag | Effect |")
+    b.push_line("|---|---|")
+    for o in opts {
+        b.push_line("| `${docs_md_escape(o.0)}` | ${docs_md_escape(o.1)} |")
+    }
+    b.push_line("")
+    b.push_line("## Exit Codes")
+    b.push_line("")
+    b.push_line("- `0`: pass / clean / up to date")
+    b.push_line("- `1`: blocking findings, gate failure, or documentation drift")
+    b.push_line("- `2`: invalid CLI usage or malformed config")
+    b.push_line("- `3`: CI never ran for commit or watcher already running")
+    b.push_line("- `4`: merge land gave up after retries")
+    b.finish()
+}
+
+priv fn docs_parse_blood_caps(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.lines(src) {
+        let t = std.text.trim(line)
+        if !t.starts_with("caps:") { continue }
+        let open = std.bytes.find_byte(t, 0u64, t.len(), 91u8)
+        let close = std.bytes.find_byte(t, open, t.len(), 93u8)
+        if close >= t.len() { break }
+        let inner = t[(open + 1u64)..close].clone()
+        for part in std.text.split(inner, ",") {
+            let cap = std.text.trim(part)
+            if !cap.is_empty() && !out.contains(cap) { out.push(cap) }
+        }
+        break
+    }
+    out
+}
+
+priv fn docs_parse_blood_name(src: str, fallback: str) -> str {
+    let at = text_find(src, "name:")
+    if at is .Some(i) {
+        let line = std.text.lines(glob.drop_bytes(src, i + 5u64))[0]
+        let n = std.text.trim(std.text.replace(line, "\"", ""))
+        if !n.is_empty() { return n }
+    }
+    fallback.clone()
+}
+
+priv fn docs_parse_blood_deps(src: str, self_name: str) -> Vec<str> {
+    let deps: Vec<str> = []
+    let parts = std.text.split(src, "Dep {")
+    for idx in 1u64..parts.len() {
+        let part = parts[idx]
+        if text_find(part, "name:") is .Some(i) {
+            let rest = glob.drop_bytes(part, i + 5u64)
+            let q1 = std.bytes.find_byte(rest, 0u64, rest.len(), 34u8)
+            let q2 = std.bytes.find_byte(rest, q1 + 1u64, rest.len(), 34u8)
+            if q2 < rest.len() {
+                let n = rest[(q1 + 1u64)..q2].clone()
+                if !n.is_empty() && n != self_name && !deps.contains(n) { deps.push(n) }
+            }
+        }
+    }
+    deps.sort()
+    deps
+}
+
+priv fn docs_arch_rows(root: str, g: WsGraph) -> Vec<ArchPkgRow> needs { std.sys.Fs } {
+    let rows: Vec<ArchPkgRow> = []
+    let root_pb = read_text_or_empty(std.path.join(root, "package.blood"))
+    if !root_pb.is_empty() {
+        let name = docs_parse_blood_name(root_pb, ".")
+        rows.push(ArchPkgRow {
+            name: name.clone(),
+            dir: ".",
+            manifest: "package.blood",
+            caps: docs_parse_blood_caps(root_pb),
+            deps: docs_parse_blood_deps(root_pb, name)
+        })
+    }
+    for p in g.packages {
+        let caps: Vec<str> = if p.manifest.ends_with("package.blood") {
+            docs_parse_blood_caps(read_text_or_empty(std.path.join(root, p.manifest)))
+        } else { [] }
+        rows.push(ArchPkgRow {
+            name: p.name.clone(),
+            dir: p.dir.clone(),
+            manifest: p.manifest.clone(),
+            caps,
+            deps: p.deps.clone()
+        })
+    }
+    rows
+}
+
+priv fn docs_mermaid_label(s: str) -> str {
+    std.text.replace(std.text.replace(s, "\"", "'"), "\n", " ")
+}
+
+priv fn docs_append_mermaid(rows: [ArchPkgRow], mut b: std.text.Builder) {
+    b.push_line("## Dependency Graph")
+    b.push_line("")
+    if rows.len() == 0u64 {
+        b.push_line("No workspace packages detected.")
+        b.push_line("")
+        return
+    }
+    let idx_by_name: Map<str, u64> = Map.new()
+    for i in 0u64..rows.len() { idx_by_name.insert(rows[i].name.clone(), i) }
+    b.push_line("```mermaid")
+    b.push_line("flowchart LR")
+    for i in 0u64..rows.len() {
+        let lbl = docs_mermaid_label("${rows[i].name} (${rows[i].dir})")
+        b.push_line("  p$i[\"$lbl\"]")
+    }
+    for i in 0u64..rows.len() {
+        for d in rows[i].deps {
+            if idx_by_name.get_cloned(d) is .Some(j) {
+                b.push_line("  p$i --> p$j")
+            }
+        }
+    }
+    b.push_line("```")
+    b.push_line("")
+}
+
+priv fn docs_append_gate_and_policies(cfg: Config, ext: ExtConfig, mut b: std.text.Builder) {
+    b.push_line("## Gate Steps")
+    b.push_line("")
+    if cfg.steps.len() == 0u64 {
+        b.push_line("No custom `steps` configured in `clot.json`.")
+        b.push_line("")
+    } else {
+        b.push_line("| Step | After | Timeout (s) | Min Tests | Command |")
+        b.push_line("|---|---|---|---|---|")
+        for s in cfg.steps {
+            let after = if s.after.len() == 0u64 { "-" } else { std.text.join(s.after, ", ") }
+            b.push_line("| `${docs_md_escape(s.id)}` | ${docs_md_escape(after)} | ${s.timeout_s} | ${s.min_tests} | `${docs_md_escape(s.cmd)}` |")
+        }
+        b.push_line("")
+    }
+    b.push_line("## Policies & Guardrails")
+    b.push_line("")
+    b.push_line("| Policy | Value |")
+    b.push_line("|---|---|")
+    b.push_line("| `max_file_lines` | ${cfg.max_file_lines} |")
+    b.push_line("| `max_changed_files` | ${cfg.max_changed_files} |")
+    b.push_line("| `max_changed_lines` | ${cfg.max_changed_lines} |")
+    b.push_line("| `anti_cheat` | ${cfg.anti_cheat} |")
+    b.push_line("| `entropy_secrets` | ${cfg.entropy_secrets} |")
+    b.push_line("| `commit_conventional` | ${cfg.commit_conventional} |")
+    let trailers = if cfg.required_trailers.len() == 0u64 { "-" } else { std.text.join(cfg.required_trailers, ", ") }
+    b.push_line("| `required_trailers` | ${docs_md_escape(trailers)} |")
+    let prot = if cfg.protected_paths.len() == 0u64 { "-" } else { std.text.join(cfg.protected_paths, ", ") }
+    b.push_line("| `protected_paths` | ${docs_md_escape(prot)} |")
+    b.push_line("| `land_branch` | `${docs_md_escape(cfg.land_branch)}` |")
+    b.push_line("| `queue_policies` | ${ext.queue_policies.len()} policy rule(s) |")
+    b.push_line("")
+}
+
+priv fn docs_load_configs_once(root: str) -> (Config, ExtConfig) needs { std.sys.Fs } {
+    let raw = read_text_or_empty(config_path_in(root))
+    if raw.is_empty() { return (default_config(), ExtConfig {}) }
+    let cfg = try { std.json.decode<Config>(raw)? } catch { std.json.Bad { .. } => default_config() }
+    let ext = try { std.json.decode<ExtConfig>(raw)? } catch { std.json.Bad { .. } => ExtConfig {} }
+    (cfg, ext)
+}
+
+pub fn render_arch_docs(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let g = ws_load_graph_fast(root)
+    let rows = docs_arch_rows(root, g)
+    let (cfg, ext) = docs_load_configs_once(root)
+    let repo_name = try { std.path.file_name(std.path.normalize(root))? } catch { std.NotFound { .. } => root.clone() }
+    let b = std.text.Builder.new()
+    b.push_line("# Architecture: $repo_name")
+    b.push_line("")
+    let srcs = if g.sources.len() == 0u64 { "single package" } else { std.text.join(g.sources, ", ") }
+    b.push_line("Generated directly from workspace manifests ($srcs) and `clot.json`.")
+    b.push_line("")
+    b.push_line("- **Packages:** ${rows.len()}")
+    b.push_line("- **Dependency cycles:** ${g.cycles.len()}")
+    if g.cycles.len() > 0u64 { b.push_line("- **Cycle members:** ${std.text.join(g.cycles, ", ")}") }
+    b.push_line("")
+    b.push_line("## Packages")
+    b.push_line("")
+    if rows.len() == 0u64 {
+        b.push_line("No workspace packages detected.")
+        b.push_line("")
+    } else {
+        b.push_line("| Package | Directory | Manifest | Capabilities | Dependencies |")
+        b.push_line("|---|---|---|---|---|")
+        for r in rows {
+            let caps = if r.caps.len() == 0u64 { "-" } else { std.text.join(r.caps, ", ") }
+            let deps = if r.deps.len() == 0u64 { "-" } else { std.text.join(r.deps, ", ") }
+            b.push_line("| `${docs_md_escape(r.name)}` | `${docs_md_escape(r.dir)}` | `${docs_md_escape(r.manifest)}` | ${docs_md_escape(caps)} | ${docs_md_escape(deps)} |")
+        }
+        b.push_line("")
+    }
+    docs_append_mermaid(rows, mut b)
+    docs_append_gate_and_policies(cfg, ext, mut b)
+    b.finish()
+}
+
+pub fn docs_first_diff_line(a: str, b: str) -> u64 {
+    if a == b { return 0u64 }
+    let la = std.text.lines(a)
+    let lb = std.text.lines(b)
+    let n = if la.len() < lb.len() { la.len() } else { lb.len() }
+    for i in 0u64..n {
+        if la[i] != lb[i] { return i + 1u64 }
+    }
+    n + 1u64
+}
+
+priv fn docs_process_one(id: str, filename: str, content: str, out_dir: str, check_only: bool, dry_run: bool, mut rep: DocsReport) needs { std.sys.Fs } {
+    let path = std.path.join(out_dir, filename)
+    let exists = try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false }
+    let existing = if exists { read_text_or_empty(path) } else { "" }
+    let same = exists && existing == content
+    let diff_line = if same { 0u64 } else if !exists { 1u64 } else { docs_first_diff_line(existing, content) }
+    if check_only {
+        let st = if same { "ok" } else if !exists { "missing" } else { "drifted" }
+        if !same { rep.ok = false; rep.drifted.push("$filename ($st at line $diff_line)") }
+        rep.files.push(DocFileReport { id: id.clone(), filename: filename.clone(), path, status: st, bytes: content.len(), existing_bytes: existing.len(), first_diff_line: diff_line })
+        return
+    }
+    if dry_run {
+        let st = if same { "unchanged" } else if !exists { "would-create" } else { "would-update" }
+        rep.files.push(DocFileReport { id: id.clone(), filename: filename.clone(), path, status: st, bytes: content.len(), existing_bytes: existing.len(), first_diff_line: diff_line })
+        return
+    }
+    if same {
+        rep.files.push(DocFileReport { id: id.clone(), filename: filename.clone(), path, status: "unchanged", bytes: content.len(), existing_bytes: existing.len(), first_diff_line: 0u64 })
+        return
+    }
+    let wrote = try { std.sys.Fs.make_dir_all(out_dir)?; std.sys.Fs.write_atomic(path, std.bytes.of_str(content))?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { rep.ok = false; rep.drifted.push("$filename (write failed)") }
+    rep.files.push(DocFileReport { id: id.clone(), filename: filename.clone(), path, status: if wrote { "written" } else { "error" }, bytes: content.len(), existing_bytes: existing.len(), first_diff_line: diff_line })
+}
+
+pub fn run_docs(root: str, out_override: str, only: [str], check_only: bool, dry_run: bool) -> DocsReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out_dir = if out_override.is_empty() { std.path.join(root, "docs") } else if out_override.starts_with("/") { out_override.clone() } else { std.path.join(root, out_override) }
+    let rep = DocsReport {
+        ok: true,
+        mode: if check_only { "check" } else { "generate" },
+        dry_run,
+        root: root.clone(),
+        out_dir: out_dir.clone()
+    }
+    let targets: Vec<str> = if only.len() == 0u64 { ["cli", "arch"] } else { [t.clone() for t in only] }
+    for t in targets {
+        if t == "cli" { docs_process_one("cli", "CLI.md", render_cli_docs(), out_dir, check_only, dry_run, mut rep) }
+        else if t == "arch" { docs_process_one("arch", "ARCHITECTURE.md", render_arch_docs(root), out_dir, check_only, dry_run, mut rep) }
+    }
+    rep
+}
+
+pub fn format_docs_text(rep: DocsReport) -> str {
+    let b = std.text.Builder.new()
+    for f in rep.files {
+        let diff = if f.first_diff_line > 0u64 && f.status != "ok" { " (diff@L${f.first_diff_line})" } else { "" }
+        b.push_line("${f.status.upper()}  ${f.filename}  ${f.bytes} B$diff  -> ${f.path}")
+    }
+    let verdict = if rep.ok { "PASS" } else { "DRIFT" }
+    b.push_line("clot docs ${rep.mode}: $verdict | ${rep.files.len()} file(s), ${rep.drifted.len()} drifted")
+    b.finish()
+}
+
+pub fn cmd_docs(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let a = parse_ext_args(args, 1u64, ["json", "check", "dry-run"])
+    if !a.error.is_empty() {
+        emit_cli_error(ext_format(a), a.error, "Invalid docs usage.", "Run `clot docs [generate|check] [DIR] [--out DIR] [--only cli,arch] [--dry-run] [--json]`.")
+        return 2u8
+    }
+    let check_only = a.has("check")
+    let first_w = a.word(0u64, "")
+    if first_w == "check" || first_w == "generate" {
+        if first_w == "check" { check_only = true }
+        let rest: Vec<str> = [a.words[i].clone() for i in 1u64..a.words.len()]
+        a.words = rest
+    }
+    let only = if a.get("only").is_empty() { [] } else { parse_csv_list(a.get("only")) }
+    let bad = docs_valid_targets(only)
+    if !bad.is_empty() {
+        emit_cli_error(ext_format(a), bad, "Unknown docs target.", "Use `--only cli,arch`.")
+        return 2u8
+    }
+    let root = match vrd_resolve_root(a) {
+        .Ok(r) => r
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Unknown subcommand or missing target directory.", "Run `clot docs [generate|check] [DIR] [--out DIR] [--only cli,arch]`.")
+            return 2u8
+        }
+    }
+    let rep = run_docs(root, a.get("out"), only, check_only, a.has("dry-run"))
+    ext_emit(a, std.json.encode(rep), format_docs_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}

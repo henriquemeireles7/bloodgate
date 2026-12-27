@@ -1,0 +1,75 @@
+namespace clot
+
+priv fn dt_write(dir: str, rel: str, text: str) needs { std.sys.Fs } {
+    let full = std.path.join(dir, rel)
+    let parent = try { std.path.parent(full)? } catch { std.NotFound { .. } => dir.clone() }
+    let _ = try { std.sys.Fs.make_dir_all(parent)?; std.sys.write_text(full, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "docs validates --only targets and renders deterministic categorized CLI.md" {
+    assert docs_valid_targets(["cli", "arch"]).is_empty()
+    assert docs_valid_targets(["cli"]).is_empty()
+    assert docs_valid_targets(["bogus"]).contains("unknown docs target")
+
+    let cli1 = render_cli_docs()
+    let cli2 = render_cli_docs()
+    assert cli1 == cli2
+    assert cli1.contains("## Core Gate")
+    assert cli1.contains("## Worktrees")
+    assert cli1.contains("## Merge Queue & CI")
+    assert cli1.contains("## Monorepo Graph & Tasks")
+    assert cli1.contains("## Security & Quality")
+    assert cli1.contains("## Release & Automation")
+    assert cli1.contains("clot verify")
+    assert cli1.contains("clot release")
+    assert cli1.contains("clot docs")
+    assert cli1.contains("## Key Options")
+}
+
+test "docs generates ARCHITECTURE.md with quoted Mermaid labels and detects zero/non-zero drift" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-docs-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let _ = px_git(root, ["init", "-q"])
+        dt_write(root, "workspace.blood", "Workspace {\n    members: [\"core\", \".\"]\n}\n")
+        dt_write(root, "package.blood", "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    caps: [.Fs, .Stdio]\n    deps: [Dep { name: \"demo.core\", caps: [.Fs] }]\n}\n")
+        dt_write(root, "core/package.blood", "Package {\n    name: \"demo.core\"\n    version: \"0.1.0\"\n    caps: [.Fs]\n}\n")
+        dt_write(root, "clot.json", "{\"version\":1,\"max_file_lines\":800,\"steps\":[{\"id\":\"check\",\"cmd\":\"blood check\",\"timeout_s\":60}]}")
+        let _ = px_git(root, ["add", "."])
+
+        let arch = render_arch_docs(root)
+        assert arch.contains("| `demo` | `.` | `package.blood` | .Fs, .Stdio | demo.core |")
+        assert arch.contains("| `demo.core` | `core` | `core/package.blood` | .Fs | - |")
+        assert arch.contains("```mermaid\nflowchart LR")
+        assert arch.contains("p0[\"demo (.)\"]")
+        assert arch.contains("p1[\"demo.core (core)\"]")
+        assert arch.contains("p0 --> p1")
+        assert arch.contains("## Gate Steps") && arch.contains("`check`")
+        assert arch.contains("## Policies & Guardrails")
+
+        // Dry-run does not create files.
+        let out_dir = std.path.join(root, "docs-out")
+        let dry = run_docs(root, out_dir, ["cli", "arch"], false, true)
+        assert dry.ok && dry.files.len() == 2u64
+        assert !(std.sys.Fs.exists(std.path.join(out_dir, "CLI.md")) ?? false)
+
+        // Check before generation reports drift (missing).
+        let chk0 = run_docs(root, out_dir, ["cli", "arch"], true, false)
+        assert !chk0.ok && chk0.drifted.len() == 2u64
+
+        // Generate writes files cleanly; subsequent check passes with zero drift.
+        let gen = run_docs(root, out_dir, ["cli", "arch"], false, false)
+        assert gen.ok && gen.files[0].status == "written" && gen.files[1].status == "written"
+        let chk1 = run_docs(root, out_dir, ["cli", "arch"], true, false)
+        assert chk1.ok && chk1.drifted.len() == 0u64
+
+        // Mutate CLI.md -> check detects exact drift line.
+        dt_write(out_dir, "CLI.md", "# drifted\n")
+        let chk2 = run_docs(root, out_dir, ["cli", "arch"], true, false)
+        assert !chk2.ok && chk2.drifted.len() == 1u64
+        assert chk2.files[0].status == "drifted" && chk2.files[0].first_diff_line == 1u64
+        assert docs_first_diff_line("a\nb\nc", "a\nx\nc") == 2u64
+        assert format_docs_text(chk2).contains("DRIFT")
+    }
+}

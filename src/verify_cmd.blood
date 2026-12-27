@@ -1,0 +1,509 @@
+namespace clot
+
+// `clot verify [DIR] [--only CHECKS] [--quick] [--strict] [--no-cache] [--jobs N] [--json]`
+// Unified headless verification runner that auto-detects repository capabilities and runs a
+// fail-closed, timed verification pipeline in-process wherever possible (zero extra spawns for
+// `check`, `secrets`, `graph`, and `doctor`).
+
+@derive(std.Json, Eq, Show)
+pub struct VerifyCheck {
+    pub id: str
+    pub status: str
+    pub elapsed_ms: f64 = 0.0
+    pub tests: u64 = 0
+    pub detail: str = ""
+    pub tail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VerifyCaps {
+    pub has_workspace_blood: bool = false
+    pub has_package_blood: bool = false
+    pub has_clot_json: bool = false
+    pub has_package_json: bool = false
+    pub has_bandage: bool = false
+    pub has_blood: bool = false
+    pub has_blood_files: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VerifyReport {
+    pub ok: bool = false
+    pub version: str = ""
+    pub root: str = ""
+    pub quick: bool = false
+    pub strict: bool = false
+    pub elapsed_ms: f64 = 0.0
+    pub passed: u64 = 0
+    pub failed: u64 = 0
+    pub skipped: u64 = 0
+    pub tests_executed: u64 = 0
+    pub capabilities: VerifyCaps = VerifyCaps {}
+    pub checks: Vec<VerifyCheck> = []
+}
+
+@derive(Eq, Show)
+pub struct VerifyOpts {
+    pub only: Vec<str> = []
+    pub step_ids: Vec<str> = []
+    pub quick: bool = false
+    pub strict: bool = false
+    pub no_cache: bool = false
+    pub jobs: u64 = 0
+}
+
+priv fn v_file_exists(root: str, rel: str) -> bool needs { std.sys.Fs } {
+    let p = std.path.join(root, rel)
+    try { std.sys.Fs.stat(p)?.kind == .File } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn v_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn v_elapsed_ms(t0: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+}
+
+pub fn verify_valid_checks() -> Vec<str> {
+    ["doctor", "check", "secrets", "graph", "bandage", "blood", "steps"]
+}
+
+pub fn verify_validate_only(only: [str]) -> str {
+    let valid = verify_valid_checks()
+    for id in only {
+        if !list_has(valid, id) {
+            return "unknown check '$id' (expected one of: ${std.text.join(valid, ", ")})"
+        }
+    }
+    ""
+}
+
+pub struct VerifyBins {
+    pub bandage: str = ""
+    pub blood: str = ""
+}
+
+pub fn verify_detect_caps_and_bins(root: str) -> (VerifyCaps, VerifyBins) needs { std.sys.Fs, std.sys.Env } {
+    let has_ws = v_file_exists(root, "workspace.blood")
+    let has_pkg = v_file_exists(root, "package.blood")
+    let has_clot = v_file_exists(root, "clot.json") || v_file_exists(root, "bloodgate.json")
+    let has_npm = v_file_exists(root, "package.json")
+    let bandage_bin = x_which("bandage")
+    let blood_bin = x_blood()
+    let caps = VerifyCaps {
+        has_workspace_blood: has_ws,
+        has_package_blood: has_pkg,
+        has_clot_json: has_clot,
+        has_package_json: has_npm,
+        has_bandage: !bandage_bin.is_empty(),
+        has_blood: !blood_bin.is_empty(),
+        has_blood_files: has_ws || has_pkg
+    }
+    (caps, VerifyBins { bandage: bandage_bin, blood: blood_bin })
+}
+
+priv fn v_plain_member_dir(m: str) -> bool {
+    !m.is_empty() && !m.contains("*") && !m.contains("?") && !m.contains("[") && !m.starts_with("!") && !m.contains("..")
+}
+
+// Fast workspace graph loader: pure Blood workspaces with literal members resolve via direct
+// Fs.stat (zero `git ls-files` subprocess spawn); all other workspaces fall back to ws_load_graph.
+pub fn ws_load_graph_fast(root: str) -> WsGraph needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let only_blood = v_file_exists(root, "workspace.blood") && !v_file_exists(root, "package.json") && !v_file_exists(root, "pnpm-workspace.yaml") && !v_file_exists(root, "tsconfig.json")
+    if !only_blood { return ws_load_graph(root) }
+    if load_ext_config(root) is .Ok(ext) && ext.workspaces.len() > 0u64 { return ws_load_graph(root) }
+    let members = ws_blood_members(read_text_or_empty(std.path.join(root, "workspace.blood")))
+    if members.len() == 0u64 { return ws_load_graph(root) }
+    let listed: Vec<str> = []
+    for m in members {
+        if !v_plain_member_dir(m) { return ws_load_graph(root) }
+        if m == "." { continue }
+        let rel = std.path.join(m, "package.blood")
+        if v_file_exists(root, rel) { listed.push(rel) }
+    }
+    if listed.len() == 0u64 { return ws_load_graph(root) }
+    ws_load_graph_docs(root, listed).0
+}
+
+priv fn v_has_net_cap(manifest_text: str) -> bool {
+    for line in std.text.lines(manifest_text) {
+        let t = std.text.trim(line)
+        if t.starts_with("//") { continue }
+        if t.contains("caps:") && t.contains(".Net") { return true }
+    }
+    false
+}
+
+priv fn v_has_caps_step(cfg: Config) -> bool {
+    for s in cfg.steps {
+        if s.id == "caps" { return true }
+    }
+    false
+}
+
+priv fn v_check_blood_caps(root: str, caps: VerifyCaps, cfg: Config) -> (bool, str) needs { std.sys.Fs } {
+    let enforce = v_has_caps_step(cfg)
+    if !caps.has_package_blood && !enforce { return (true, "") }
+    let bad: Vec<str> = []
+    if caps.has_package_blood {
+        let raw = read_text_or_empty(std.path.join(root, "package.blood"))
+        if v_has_net_cap(raw) { bad.push("package.blood") }
+    }
+    if enforce && caps.has_workspace_blood {
+        let ws_raw = read_text_or_empty(std.path.join(root, "workspace.blood"))
+        for m in ws_blood_members(ws_raw) {
+            if m == "." { continue }
+            let rel = std.path.join(m, "package.blood")
+            if v_has_net_cap(read_text_or_empty(std.path.join(root, rel))) { bad.push(rel) }
+        }
+    }
+    if bad.len() > 0u64 {
+        if enforce { return (false, "forbidden .Net capability in: ${std.text.join(bad, ", ")}") }
+        return (true, "root package.blood uses .Net")
+    }
+    (true, "zero-network caps verified (no .Net)")
+}
+
+priv fn v_run_doctor(root: str, caps: VerifyCaps) -> (VerifyCheck, Option<Config>, Option<ExtConfig>) needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    if !v_dir_exists(root) {
+        return (VerifyCheck { id: "doctor", status: "fail", elapsed_ms: v_elapsed_ms(t0), detail: "root directory does not exist: $root" }, .None, .None)
+    }
+    let cfg_path = config_path_in(root)
+    let cfg_opt: Option<Config> = try {
+        Option.Some((load_config_if_exists(cfg_path)?) ?? default_config())
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None
+    }
+    let .Some(cfg) = cfg_opt else {
+        return (VerifyCheck { id: "doctor", status: "fail", elapsed_ms: v_elapsed_ms(t0), detail: "invalid or unreadable clot.json at $cfg_path" }, .None, .None)
+    }
+    let ext_opt: Option<ExtConfig> = match load_ext_config(root) {
+        .Ok(e) => .Some(e)
+        .Err(msg) => {
+            return (VerifyCheck { id: "doctor", status: "fail", elapsed_ms: v_elapsed_ms(t0), detail: msg }, .Some(cfg), .None)
+        }
+    }
+    let (caps_ok, caps_note) = v_check_blood_caps(root, caps, cfg)
+    let cfg_note = if caps.has_clot_json { "clot.json ok" } else { "default config (no clot.json)" }
+    let detail = if caps_note.is_empty() { cfg_note } else { "$cfg_note; $caps_note" }
+    let chk = VerifyCheck {
+        id: "doctor",
+        status: if caps_ok { "pass" } else { "fail" },
+        elapsed_ms: v_elapsed_ms(t0),
+        detail
+    }
+    (chk, .Some(cfg), ext_opt)
+}
+
+priv fn v_run_check(root: str, cfg: Config, opts: VerifyOpts, cap_workers: u64) -> VerifyCheck needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let eff_jobs = if opts.jobs > 0u64 { opts.jobs } else { cap_workers }
+    let p = ParsedArgs {
+        cmd: .Check,
+        root: root.clone(),
+        strict: opts.strict,
+        workers_override: if eff_jobs > 0u64 { .Some(eff_jobs) } else { .None }
+    }
+    let c = cfg.clone()
+    if c.skip_dirs.len() == 0u64 { c.skip_dirs = default_skip_dirs() }
+    let base_opt: Option<Baseline> = try {
+        load_baseline_if_exists(baseline_path_in(root))?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            return VerifyCheck { id: "check", status: "fail", elapsed_ms: v_elapsed_ms(t0), detail: "malformed baseline JSON" }
+        }
+    }
+    let rep = try {
+        run_check_report(p, c, base_opt)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            return VerifyCheck { id: "check", status: "fail", elapsed_ms: v_elapsed_ms(t0), detail: "in-process check failed to read files" }
+        }
+    }
+    let detail = "${rep.files_scanned} files, ${rep.errors} errors, ${rep.warnings} warnings"
+    let tail = if rep.ok { "" } else { tail_lines(format_text_report(rep), 20u64) }
+    VerifyCheck { id: "check", status: if rep.ok { "pass" } else { "fail" }, elapsed_ms: v_elapsed_ms(t0), detail, tail }
+}
+
+priv fn v_run_secrets(root: str, ext: ExtConfig, opts: VerifyOpts, cap_workers: u64) -> VerifyCheck needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let width = if opts.jobs > 0u64 { opts.jobs } else if cap_workers > 0u64 { cap_workers } else { std.tasks.Tasks.width() }
+    let rep = run_secrets(root, SecretsOptions { width }, ext)
+    let ok = rep.ok && rep.errors.len() == 0u64
+    let detail = "${rep.findings.len()} finding(s) in ${rep.scanned} files, ${rep.rules} rules"
+    let tail = if ok { "" } else { tail_lines(format_secrets_text(rep, false), 20u64) }
+    VerifyCheck { id: "secrets", status: if ok { "pass" } else { "fail" }, elapsed_ms: v_elapsed_ms(t0), detail, tail }
+}
+
+priv fn v_run_graph(root: str) -> VerifyCheck needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let g = ws_load_graph_fast(root)
+    if g.sources.len() == 0u64 && g.packages.len() == 0u64 {
+        return VerifyCheck { id: "graph", status: "skipped", elapsed_ms: v_elapsed_ms(t0), detail: "no workspace manifest found" }
+    }
+    let ok = g.cycles.len() == 0u64
+    let detail = "${g.packages.len()} package(s), ${g.cycles.len()} cycle(s)"
+    let tail = if ok { "" } else { "cycles: ${std.text.join(g.cycles, ", ")}" }
+    VerifyCheck { id: "graph", status: if ok { "pass" } else { "fail" }, elapsed_ms: v_elapsed_ms(t0), detail, tail }
+}
+
+priv fn v_exec_argv_env(root: str, bin: str, move args: Vec<str>, env: Option<Vec<str>>) -> PxResult needs { std.sys.Process, std.sys.Clock } {
+    let cmd = px_command_env(bin, root, env)
+    cmd.args = move args
+    let t0 = std.sys.Clock.now()
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        let code = match res.status {
+            .Code(c) => c.to_u64()
+            .Signal(n) => 128u64 + n.to_u64()
+            _ => 255u64
+        }
+        PxResult { id: bin.clone(), ok: code == 0u64 && !res.timed_out, code, out: res.stdout.clone(), err: res.stderr.clone(), ms: res.elapsed_ms, timed_out: res.timed_out }
+    } catch {
+        std.sys.IoError { .. } => PxResult { id: bin.clone(), ok: false, code: 127u64, err: "could not start $bin", ms: ms_since(t0), spawned: false }
+    }
+}
+
+priv fn v_finish_bandage(t0: u64, r1: PxResult, r2: PxResult) -> VerifyCheck needs { std.sys.Clock } {
+    if !r1.ok {
+        return VerifyCheck { id: "bandage", status: "fail", elapsed_ms: v_elapsed_ms(t0), detail: "bandage . failed (exit ${r1.code})", tail: tail_lines("${r1.out}\n${r1.err}", 20u64) }
+    }
+    if !r2.ok {
+        return VerifyCheck { id: "bandage", status: "fail", elapsed_ms: v_elapsed_ms(t0), detail: "bandage complexity . failed (exit ${r2.code})", tail: tail_lines("${r2.out}\n${r2.err}", 20u64) }
+    }
+    VerifyCheck { id: "bandage", status: "pass", elapsed_ms: v_elapsed_ms(t0), detail: "bandage . && bandage complexity . clean" }
+}
+
+priv fn v_run_bandage(root: str, caps: VerifyCaps, bin: str) -> VerifyCheck needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    if !caps.has_blood_files {
+        return VerifyCheck { id: "bandage", status: "skipped", elapsed_ms: v_elapsed_ms(t0), detail: "no Blood manifest detected" }
+    }
+    if bin.is_empty() {
+        return VerifyCheck { id: "bandage", status: "skipped", elapsed_ms: v_elapsed_ms(t0), detail: "bandage not found on PATH" }
+    }
+    let env = px_child_env()
+    let r1 = PxResult {}
+    let r2 = PxResult {}
+    scope {
+        let t1 = fork { v_exec_argv_env(root, bin, ["."], env) }
+        let t2 = fork { v_exec_argv_env(root, bin, ["complexity", "."], env) }
+        r1 = std.tasks.Task.join_ok(move t1)
+        r2 = std.tasks.Task.join_ok(move t2)
+    }
+    v_finish_bandage(t0, r1, r2)
+}
+
+priv fn v_run_blood(root: str, caps: VerifyCaps, opts: VerifyOpts, bin: str) -> VerifyCheck needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    if !caps.has_blood_files {
+        return VerifyCheck { id: "blood", status: "skipped", elapsed_ms: v_elapsed_ms(t0), detail: "no package.blood or workspace.blood" }
+    }
+    if opts.quick {
+        return VerifyCheck { id: "blood", status: "skipped", elapsed_ms: v_elapsed_ms(t0), detail: "skipped by --quick" }
+    }
+    if bin.is_empty() {
+        return VerifyCheck { id: "blood", status: "skipped", elapsed_ms: v_elapsed_ms(t0), detail: "blood not found on PATH" }
+    }
+    let rc = px_argv(root, bin, ["check"])
+    if !rc.ok {
+        return VerifyCheck { id: "blood", status: "fail", elapsed_ms: v_elapsed_ms(t0), detail: "blood check failed (exit ${rc.code})", tail: tail_lines("${rc.out}\n${rc.err}", 20u64) }
+    }
+    let rt = px_argv(root, bin, ["test"])
+    let combined = "${rt.out}\n${rt.err}"
+    let tests = parse_test_count(combined)
+    if !rt.ok {
+        return VerifyCheck { id: "blood", status: "fail", elapsed_ms: v_elapsed_ms(t0), tests, detail: "blood test failed (exit ${rt.code})", tail: tail_lines(combined, 20u64) }
+    }
+    VerifyCheck { id: "blood", status: "pass", elapsed_ms: v_elapsed_ms(t0), tests, detail: "blood check + blood test passed ($tests tests)" }
+}
+
+priv fn v_run_steps(root: str, cfg: Config, opts: VerifyOpts) -> VerifyCheck needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    if cfg.steps.len() == 0u64 {
+        return VerifyCheck { id: "steps", status: "skipped", elapsed_ms: v_elapsed_ms(t0), detail: "no steps configured in clot.json" }
+    }
+    let jobs = if opts.jobs > 0u64 { opts.jobs } else { 4u64 }
+    let gopts = GateOptions {
+        use_receipts: !opts.no_cache,
+        jobs,
+        only: opts.step_ids.clone(),
+        ttl_s: cfg.receipt_ttl_h * 3600u64,
+        max_load: cfg.gate_max_load,
+        offload_cmd: cfg.gate_offload_cmd.clone(),
+        min_free_mb: cfg.gate_min_free_mb
+    }
+    let rep = run_gate(root, cfg.steps, gopts)
+    let tests = 0u64
+    let failed_tails: Vec<str> = []
+    for s in rep.steps {
+        tests = tests + s.tests
+        if !s.tail.is_empty() { failed_tails.push("[${s.id}]\n${s.tail}") }
+    }
+    let detail = "ran=${rep.ran} cached=${rep.cached} failed=${rep.failed}"
+    VerifyCheck {
+        id: "steps",
+        status: if rep.ok { "pass" } else { "fail" },
+        elapsed_ms: v_elapsed_ms(t0),
+        tests,
+        detail,
+        tail: if rep.ok { "" } else { tail_lines(std.text.join(failed_tails, "\n"), 25u64) }
+    }
+}
+
+priv fn v_selected_checks(opts: VerifyOpts) -> Vec<str> {
+    if opts.only.len() > 0u64 { return opts.only.clone() }
+    let list: Vec<str> = ["doctor", "check", "secrets", "graph", "bandage", "blood"]
+    if opts.step_ids.len() > 0u64 { list.push("steps") }
+    list
+}
+
+priv fn v_push_check(mut rep: VerifyReport, chk: VerifyCheck) {
+    if chk.status == "pass" { rep.passed = rep.passed + 1u64 }
+    else if chk.status == "fail" { rep.failed = rep.failed + 1u64 }
+    else { rep.skipped = rep.skipped + 1u64 }
+    rep.tests_executed = rep.tests_executed + chk.tests
+    rep.checks.push(chk.clone())
+}
+
+priv fn v_run_selected(root: str, selected: [str], caps: VerifyCaps, bins: VerifyBins, cfg: Config, ext: ExtConfig, opts: VerifyOpts, mut rep: VerifyReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let run_bg = list_has(selected, "bandage") && caps.has_blood_files && !bins.bandage.is_empty()
+    let env: Option<Vec<str>> = if run_bg { px_child_env() } else { .None }
+    let t_bg = std.sys.Clock.now()
+    let done: Map<str, VerifyCheck> = Map.new()
+    if run_bg {
+        let bbin = bins.bandage.clone()
+        let half = std.tasks.Tasks.width() / 2u64
+        let cap_w = if half > 0u64 { half } else { 1u64 }
+        scope {
+            let t1 = fork { v_exec_argv_env(root, bbin, ["."], env) }
+            let t2 = fork { v_exec_argv_env(root, bbin, ["complexity", "."], env) }
+            for id in selected {
+                if id == "doctor" || id == "bandage" { continue }
+                done.insert(id.clone(), v_run_one(root, id, caps, bins, cfg, ext, opts, cap_w))
+            }
+            let r1 = std.tasks.Task.join_ok(move t1)
+            let r2 = std.tasks.Task.join_ok(move t2)
+            done.insert("bandage", v_finish_bandage(t_bg, r1, r2))
+        }
+    } else {
+        for id in selected {
+            if id == "doctor" { continue }
+            done.insert(id.clone(), v_run_one(root, id, caps, bins, cfg, ext, opts, 0u64))
+        }
+    }
+    for id in selected {
+        if id == "doctor" { continue }
+        if done.get_cloned(id) is .Some(chk) { v_push_check(mut rep, chk) }
+    }
+}
+
+priv fn v_run_one(root: str, id: str, caps: VerifyCaps, bins: VerifyBins, cfg: Config, ext: ExtConfig, opts: VerifyOpts, cap_w: u64) -> VerifyCheck needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    if id == "check" { return v_run_check(root, cfg, opts, cap_w) }
+    if id == "secrets" { return v_run_secrets(root, ext, opts, cap_w) }
+    if id == "graph" { return v_run_graph(root) }
+    if id == "bandage" { return v_run_bandage(root, caps, bins.bandage) }
+    if id == "blood" { return v_run_blood(root, caps, opts, bins.blood) }
+    v_run_steps(root, cfg, opts)
+}
+
+pub fn run_verify(root: str, opts: VerifyOpts) -> VerifyReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let (caps, bins) = verify_detect_caps_and_bins(root)
+    let selected = v_selected_checks(opts)
+    let rep = VerifyReport {
+        version: VERSION,
+        root: root.clone(),
+        quick: opts.quick,
+        strict: opts.strict,
+        capabilities: caps.clone()
+    }
+    let (doc_chk, cfg_opt, ext_opt) = v_run_doctor(root, caps)
+    if list_has(selected, "doctor") { v_push_check(mut rep, doc_chk.clone()) }
+    if cfg_opt is .None || ext_opt is .None {
+        if !list_has(selected, "doctor") { v_push_check(mut rep, doc_chk) }
+        rep.elapsed_ms = v_elapsed_ms(t0)
+        rep.ok = false
+        return rep
+    }
+    let cfg = cfg_opt ?? default_config()
+    let ext = ext_opt ?? ExtConfig {}
+    v_run_selected(root, selected, caps, bins, cfg, ext, opts, mut rep)
+    rep.elapsed_ms = v_elapsed_ms(t0)
+    rep.ok = rep.failed == 0u64
+    rep
+}
+
+pub fn format_verify_text(rep: VerifyReport) -> str {
+    let b = std.text.Builder.new()
+    for c in rep.checks {
+        let ms = c.elapsed_ms.round().to_u64()
+        let tnote = if c.tests > 0u64 { " [tests=${c.tests}]" } else { "" }
+        b.push_line("${c.status.upper()}  ${c.id}  ${ms} ms$tnote  (${c.detail})")
+        if !c.tail.is_empty() { b.push_line(c.tail) }
+    }
+    let verdict = if rep.ok { "PASS" } else { "FAIL" }
+    let total_ms = rep.elapsed_ms.round().to_u64()
+    b.push_line("clot verify: $verdict | passed=${rep.passed} failed=${rep.failed} skipped=${rep.skipped} tests=${rep.tests_executed} in ${total_ms} ms")
+    b.finish()
+}
+
+// Resolves explicit positional DIR or --root fail-closed (never silently falls back to `.` on a typo'd path).
+pub fn vrd_resolve_root(a: ExtArgs) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let given = a.get("root")
+    if !given.is_empty() {
+        if !v_dir_exists(given) { return .Err("no such directory: $given") }
+        let top = git_toplevel_native(given)
+        return .Ok(if !top.is_empty() { top } else { given })
+    }
+    if a.words.len() > 0u64 {
+        let w = a.words[0].clone()
+        if !v_dir_exists(w) { return .Err("no such directory: $w") }
+        let top = git_toplevel_native(w)
+        return .Ok(if !top.is_empty() { top } else { w })
+    }
+    .Ok(ext_root_plain(a))
+}
+
+pub fn cmd_verify(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let a = parse_ext_args(args, 1u64, ["json", "quick", "strict", "no-cache"])
+    if !a.error.is_empty() {
+        emit_cli_error(ext_format(a), a.error, "Invalid verify usage.", "Run `clot verify [DIR] [--only CHECKS] [--quick] [--strict] [--json]`.")
+        return 2u8
+    }
+    let only = if a.get("only").is_empty() { [] } else { parse_csv_list(a.get("only")) }
+    let bad_only = verify_validate_only(only)
+    if !bad_only.is_empty() {
+        emit_cli_error(ext_format(a), bad_only, "Unknown check requested via --only.", "Valid checks: doctor, check, secrets, graph, bandage, blood, steps.")
+        return 2u8
+    }
+    let step_ids = if a.get("steps").is_empty() { [] } else { parse_csv_list(a.get("steps")) }
+    let root = match vrd_resolve_root(a) {
+        .Ok(r) => r
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Target directory does not exist.", "Pass an existing repository directory.")
+            return 2u8
+        }
+    }
+    let opts = VerifyOpts {
+        only,
+        step_ids,
+        quick: a.has("quick"),
+        strict: a.has("strict"),
+        no_cache: a.has("no-cache"),
+        jobs: a.num("jobs", 0u64)
+    }
+    let rep = run_verify(root, opts)
+    ext_emit(a, std.json.encode(rep), format_verify_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+// Single minimal dispatcher for Deliverable 5 commands (`verify`, `release`, `docs`) so
+// `src/ext_cmd.blood` only needs two lines.
+pub fn cmd_vrd(first: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    if first == "verify" { return cmd_verify(args) }
+    if first == "release" { return cmd_release(args) }
+    cmd_docs(args)
+}
