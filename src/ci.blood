@@ -24,13 +24,16 @@ priv fn ci_watch_lock_path(state_dir: str) -> str { std.path.join(state_dir, "ci
 
 pub fn ci_watch_log_path(state_dir: str) -> str { std.path.join(state_dir, "ci-watch.log") }
 
-// Run the repo's `ci_on_result` hook for one verdict. A failing or missing hook never changes the verdict.
+// Start the repo's `ci_on_result` hook for one verdict in the background, so land and the watcher never
+// wait on it (a GitHub status post takes ~0.4 s). It gets 60 s; a failing or missing hook never changes the verdict.
+priv const NOTIFY: str = "T=; command -v timeout >/dev/null 2>&1 && T=\"timeout 60\"; ($$T sh -c \"$$1\" bloodgate-ci \"$$2\" \"$$3\" \"$$4\" \"$$5\" \"$$6\" >/dev/null 2>&1 </dev/null &)"
+
 pub fn ci_notify(root: str, hook: str, r: CiResult) needs { std.sys.Process } {
     if hook.is_empty() { return }
     let cmd = std.sys.command("sh")
-    cmd.args = ["-c", hook.clone(), "bloodgate-ci", r.sha.clone(), r.status.clone(), std.text.fmt_f64_fixed(r.seconds, 1u64), std.text.join(r.failed_steps, ","), r.source.clone()]
+    cmd.args = ["-c", NOTIFY, "bloodgate-notify", hook.clone(), r.sha.clone(), r.status.clone(), std.text.fmt_f64_fixed(r.seconds, 1u64), std.text.join(r.failed_steps, ","), r.source.clone()]
     cmd.cwd = root.clone()
-    cmd.timeout_ns = 60000000000u64
+    cmd.timeout_ns = 10000000000u64
     let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
 }
 

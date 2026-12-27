@@ -211,6 +211,18 @@ test "a failed dependency blocks a step whatever order its dependencies finish i
     }
 }
 
+// The result hook runs in the background: poll for its output for up to 5 s.
+priv fn wait_for_text(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let tries = 0u64
+    while tries < 50u64 {
+        let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        if !text.is_empty() { return text }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
+        tries = tries + 1u64
+    }
+    ""
+}
+
 test "a full-gate land records a CI pass so the watcher skips that commit, and calls the result hook" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("bg-landci-")?
@@ -231,7 +243,7 @@ test "a full-gate land records a CI pass so the watcher skips that commit, and c
         assert ci_status_of(state, rep.sha) == "pass"
         let all = load_ci_results(state)
         assert all.len() == 1u64 && all[0].source == "land"
-        let logged = std.sys.Fs.read_text(hooklog)?
+        let logged = wait_for_text(hooklog)
         assert logged == "${rep.sha} pass land\n"
         assert !full_gate(GateOptions { dry_run: true }) && !full_gate(GateOptions { filter_changed: true }) && full_gate(GateOptions {})
     }
