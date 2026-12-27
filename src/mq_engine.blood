@@ -485,33 +485,89 @@ priv fn mq_gate_all(mut ctx: TrainCtx, mut slots: Vec<MqSlot>) needs { std.sys.F
     for i in 0u64..todo.len() { slots[todo[i]].gate = mq_gate_child(res[i], ctx.policy) }
 }
 
-// The tip a new group of `chain` builds on, and the heads it must skip: the chain's last slot, else the train tip.
-priv fn mq_chain_start(ctx: TrainCtx, cars: [TrainCar], slots: [MqSlot], chain: u64) -> (str, Vec<str>) {
-    let start = ctx.base.clone()
-    let prior = ctx.landed.clone()
-    for s in slots {
-        if s.group.chain != chain { continue }
-        start = s.tip.clone()
-        for i in s.applied { prior.push(cars[i].head.clone()) }
+// Creates the window's missing worktrees one by one (git worktree add is not safe side by side), checked
+// out clean at the train tip and recorded in `fresh`; returns the first that could not be made, or n.
+priv fn mq_ensure_wts(ctx: TrainCtx, n: u64, mut fresh: Vec<u64>) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let pruned = false
+    for k in 0u64..n {
+        let wt = mq_wt_path(ctx.state_dir, k)
+        if std.sys.Fs.exists(std.path.join(wt, ".git")) ?? false { continue }
+        if !pruned {
+            let _ = run_git_ok(ctx.root, ["worktree", "prune"])
+            pruned = true
+        }
+        let (ok, _) = run_git_ok(ctx.root, ["worktree", "add", "--detach", "--force", wt.clone(), ctx.base.clone()])
+        if !ok { return k }
+        fresh.push(k)
     }
-    (start, prior)
+    n
 }
 
-priv fn mq_build(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, win: [MqGroup]) -> Vec<MqSlot> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let slots: Vec<MqSlot> = []
-    for k in 0u64..win.len() {
-        let (start, prior) = mq_chain_start(ctx, cars, slots, win[k].chain)
-        let slot = MqSlot { group: win[k].clone(), wt: mq_wt_path(ctx.state_dir, k), start: start.clone(), tip: start.clone() }
-        if !mq_prepare_wt(ctx.root, slot.wt, start) {
-            tr_mark(mut cars, win[k].cars, "failed", "could not prepare the train worktree ${slot.wt}")
-            ctx.stop = true
-            return slots
-        }
-        let (applied, tip) = mq_apply_group(ctx, slot.wt, mut cars, win[k].cars, prior, start)
-        slot.applied = applied
-        slot.tip = tip
-        slots.push(move slot)
+// Applies every slot of one chain in turn in the chain's last worktree, each slot starting on the tip
+// before it. False when that worktree cannot be reset.
+priv fn mq_build_chain(ctx: TrainCtx, mut cars: Vec<TrainCar>, mut slots: Vec<MqSlot>, seq: [u64], fresh: [u64]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let last = seq[seq.len() - 1u64]
+    let wt = slots[last].wt.clone()
+    if mq_index_of(fresh, last) == fresh.len() && !mq_prepare_wt(ctx.root, wt, ctx.base) { return false }
+    let tip = ctx.base.clone()
+    let prior = ctx.landed.clone()
+    for k in seq {
+        let (applied, t) = mq_apply_group(ctx, wt, mut cars, slots[k].group.cars, prior, tip)
+        slots[k].start = tip.clone()
+        slots[k].tip = t.clone()
+        for i in applied { prior.push(cars[i].head.clone()) }
+        slots[k].applied = applied
+        tip = t
     }
+    true
+}
+
+priv fn mq_sync_script(wt: str, tip: str) -> str needs { std.sys.Fs } {
+    let abort = if mq_op_pending(wt) { "git cherry-pick --abort >/dev/null 2>&1; " } else { "" }
+    "${abort}git reset --hard --quiet ${sh_quote(tip)} && git clean -ffdq -e build/ -e node_modules/"
+}
+
+// Moves every other slot's worktree to its tip, side by side; returns the first that failed, or slots.len().
+priv fn mq_sync_slots(slots: [MqSlot], builders: [u64]) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let todo: Vec<u64> = []
+    for k in 0u64..slots.len() {
+        if mq_index_of(builders, k) == builders.len() && slots[k].applied.len() > 0u64 { todo.push(k) }
+    }
+    if todo.len() == 0u64 { return slots.len() }
+    let jobs: Vec<PxJob> = [PxJob { id: slots[k].wt.clone(), cwd: slots[k].wt.clone(), script: mq_sync_script(slots[k].wt, slots[k].tip), timeout_ms: 120000u64 } for k in todo]
+    let res = px_run_all(jobs, jobs.len())
+    for x in 0u64..res.len() {
+        if !res[x].ok { return todo[x] }
+    }
+    slots.len()
+}
+
+// A window slot could not get its worktree: its cars fail, nothing in the window is gated, the train stops.
+priv fn mq_build_failed(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, slots: [MqSlot], bad: u64) -> Vec<MqSlot> {
+    for s in slots { mq_reset(mut cars, s.applied) }
+    tr_mark(mut cars, slots[bad].group.cars, "failed", "could not prepare the train worktree ${slots[bad].wt}")
+    ctx.stop = true
+    []
+}
+
+// Builds the window: each chain's slots are applied in one worktree, then the other slots' worktrees are
+// moved to their tips at once, so only the picks themselves run one after another.
+priv fn mq_build(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, win: [MqGroup]) -> Vec<MqSlot> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let slots: Vec<MqSlot> = [MqSlot { group: win[k].clone(), wt: mq_wt_path(ctx.state_dir, k), start: ctx.base.clone(), tip: ctx.base.clone() } for k in 0u64..win.len()]
+    let fresh: Vec<u64> = []
+    let made = mq_ensure_wts(ctx, slots.len(), mut fresh)
+    if made < slots.len() { return mq_build_failed(mut ctx, mut cars, slots, made) }
+    let builders: Vec<u64> = []
+    for c in mq_chain_ids(slots) {
+        let seq: Vec<u64> = []
+        for k in 0u64..slots.len() {
+            if slots[k].group.chain == c { seq.push(k) }
+        }
+        builders.push(seq[seq.len() - 1u64])
+        if !mq_build_chain(ctx, mut cars, mut slots, seq, fresh) { return mq_build_failed(mut ctx, mut cars, slots, seq[seq.len() - 1u64]) }
+    }
+    let bad = mq_sync_slots(slots, builders)
+    if bad < slots.len() { return mq_build_failed(mut ctx, mut cars, slots, bad) }
     slots
 }
 
