@@ -311,6 +311,14 @@ pub fn tc_run(o: TcOpts) -> TcReport needs { std.sys.Fs, std.sys.Process, std.sy
         results[i].tests = r.tests
     }
     tc_run_misses(o, dir, tk, keys, hit, can_trace, mut results, mut frags)
+    tc_tally(mut rep, results)
+    if !o.junit_out.is_empty() { tc_write_junit(o.junit_out, frags, results) }
+    rep.results = move results
+    rep.ms = ms_since(t0)
+    rep
+}
+
+priv fn tc_tally(mut rep: TcReport, results: [TcResult]) {
     for r in results {
         if r.hit { rep.cached = rep.cached + 1u64 }
         if r.status != "cached" { rep.ran = rep.ran + 1u64 }
@@ -319,10 +327,6 @@ pub fn tc_run(o: TcOpts) -> TcReport needs { std.sys.Fs, std.sys.Process, std.sy
         if r.recorded { rep.recorded = rep.recorded + 1u64 }
         if r.unsound { rep.unsound = rep.unsound + 1u64 }
     }
-    if !o.junit_out.is_empty() { tc_write_junit(o.junit_out, frags, results) }
-    rep.results = move results
-    rep.ms = ms_since(t0)
-    rep
 }
 
 priv fn tc_tmp_base() -> str needs { std.sys.Fs, std.sys.Env } {

@@ -33,19 +33,31 @@ priv struct TtSpec {
 
 priv const NONE: u64 = 99u64
 
+// Calls that create, change or remove the path they name (kind 4).
+priv fn tt_spec_write(name: str) -> Option<TtSpec> {
+    if name == "creat" || name == "unlink" || name == "rmdir" || name == "mkdir" || name == "truncate" || name == "chmod" || name == "chown" || name == "lchown" || name == "utime" || name == "utimes" || name == "mknod" || name == "setxattr" || name == "lsetxattr" || name == "removexattr" || name == "lremovexattr" { return .Some(TtSpec { kind: 4u8, p: 0u64 }) }
+    if name == "unlinkat" || name == "mkdirat" || name == "fchmodat" || name == "fchmodat2" || name == "fchownat" || name == "futimesat" || name == "utimensat" || name == "mknodat" { return .Some(TtSpec { kind: 4u8, fd: 0u64, p: 1u64 }) }
+    if name == "symlink" { return .Some(TtSpec { kind: 4u8, p: 1u64 }) }
+    if name == "symlinkat" { return .Some(TtSpec { kind: 4u8, fd: 1u64, p: 2u64 }) }
+    .None
+}
+
+// Calls that only look at the path they name (kind 1).
+priv fn tt_spec_look(name: str) -> Option<TtSpec> {
+    if name == "stat" || name == "lstat" || name == "stat64" || name == "lstat64" || name == "access" || name == "readlink" || name == "getxattr" || name == "lgetxattr" || name == "listxattr" || name == "llistxattr" || name == "statfs" || name == "inotify_add_watch" { return .Some(TtSpec { kind: 1u8, p: if name == "inotify_add_watch" { 1u64 } else { 0u64 } }) }
+    if name == "newfstatat" || name == "fstatat64" || name == "statx" || name == "faccessat" || name == "faccessat2" || name == "readlinkat" || name == "name_to_handle_at" { return .Some(TtSpec { kind: 1u8, fd: 0u64, p: 1u64 }) }
+    .None
+}
+
 priv fn tt_spec(name: str) -> TtSpec {
     if name == "openat" || name == "openat2" { return TtSpec { kind: 2u8, fd: 0u64, p: 1u64 } }
     if name == "open" { return TtSpec { kind: 2u8, p: 0u64 } }
-    if name == "creat" || name == "unlink" || name == "rmdir" || name == "mkdir" || name == "truncate" || name == "chmod" || name == "chown" || name == "lchown" || name == "utime" || name == "utimes" || name == "mknod" || name == "setxattr" || name == "lsetxattr" || name == "removexattr" || name == "lremovexattr" { return TtSpec { kind: 4u8, p: 0u64 } }
-    if name == "unlinkat" || name == "mkdirat" || name == "fchmodat" || name == "fchmodat2" || name == "fchownat" || name == "futimesat" || name == "utimensat" || name == "mknodat" { return TtSpec { kind: 4u8, fd: 0u64, p: 1u64 } }
+    if tt_spec_write(name) is .Some(s) { return s }
     if name == "rename" { return TtSpec { kind: 7u8, p: 0u64, p2: 1u64 } }
     if name == "renameat" || name == "renameat2" { return TtSpec { kind: 7u8, fd: 0u64, p: 1u64, fd2: 2u64, p2: 3u64 } }
     if name == "link" { return TtSpec { kind: 8u8, p: 0u64, p2: 1u64 } }
     if name == "linkat" { return TtSpec { kind: 8u8, fd: 0u64, p: 1u64, fd2: 2u64, p2: 3u64 } }
-    if name == "symlink" { return TtSpec { kind: 4u8, p: 1u64 } }
-    if name == "symlinkat" { return TtSpec { kind: 4u8, fd: 1u64, p: 2u64 } }
-    if name == "stat" || name == "lstat" || name == "stat64" || name == "lstat64" || name == "access" || name == "readlink" || name == "getxattr" || name == "lgetxattr" || name == "listxattr" || name == "llistxattr" || name == "statfs" || name == "inotify_add_watch" { return TtSpec { kind: 1u8, p: if name == "inotify_add_watch" { 1u64 } else { 0u64 } } }
-    if name == "newfstatat" || name == "fstatat64" || name == "statx" || name == "faccessat" || name == "faccessat2" || name == "readlinkat" || name == "name_to_handle_at" { return TtSpec { kind: 1u8, fd: 0u64, p: 1u64 } }
+    if tt_spec_look(name) is .Some(s) { return s }
     if name == "execve" { return TtSpec { kind: 3u8, p: 0u64 } }
     if name == "execveat" { return TtSpec { kind: 3u8, fd: 0u64, p: 1u64 } }
     if name == "chdir" { return TtSpec { kind: 5u8, p: 0u64 } }
@@ -192,31 +204,32 @@ priv fn tt_paths_at(args: [str], fi: u64, i: u64, cwds: [str], mut bad: bool) ->
     tt_resolve(fd_tok, p, cwds, mut bad)
 }
 
+// getdents (kind 9) lists the directory an fd names; fchdir (kind 6) moves into it.
+priv fn tt_call_fd(kind: u8, args: [str], ok: bool, cwds: [str], mut acc: Map<str, TtTouch>, mut bad: bool) -> Vec<str> {
+    if kind == 6u8 && !ok { return tt_vec(cwds) }
+    let d = if args.len() > 0u64 { tt_fd_path(args[0]) } else { "" }
+    if d.is_empty() || d == "." { bad = true; return tt_vec(cwds) }
+    if kind == 6u8 { return [d] }
+    tt_add(mut acc, std.path.normalize(d), true, false)
+    tt_vec(cwds)
+}
+
+priv fn tt_call_chdir(args: [str], ok: bool, move ps: Vec<str>, cwds: [str], mut acc: Map<str, TtTouch>, mut bad: bool) -> Vec<str> {
+    // A relative chdir that worked: another process may inherit a cwd no candidate list names.
+    if ok && args.len() > 0u64 && !(tt_unquote(args[0]) ?? "/").starts_with("/") { bad = true; return tt_vec(cwds) }
+    for p in ps { tt_add(mut acc, p, false, false) }
+    if ok && ps.len() > 0u64 { ps } else { tt_vec(cwds) }
+}
+
 // Folds one call into `acc`; returns the new cwd list (unchanged unless it was a successful chdir).
 priv fn tt_call(name: str, argtext: str, ret: str, cwds: [str], mut acc: Map<str, TtTouch>, mut bad: bool) -> Vec<str> {
     let sp = tt_spec(name)
     if sp.kind == 0u8 { return tt_vec(cwds) }
     let args = tt_args(argtext)
     let ok = !ret.starts_with("-1")
-    if sp.kind == 9u8 {
-        let d = if args.len() > 0u64 { tt_fd_path(args[0]) } else { "" }
-        if d.is_empty() || d == "." { bad = true; return tt_vec(cwds) }
-        tt_add(mut acc, std.path.normalize(d), true, false)
-        return tt_vec(cwds)
-    }
-    if sp.kind == 6u8 {
-        if !ok { return tt_vec(cwds) }
-        let d = if args.len() > 0u64 { tt_fd_path(args[0]) } else { "" }
-        if d.is_empty() || d == "." { bad = true; return tt_vec(cwds) }
-        return [d]
-    }
+    if sp.kind == 9u8 || sp.kind == 6u8 { return tt_call_fd(sp.kind, args, ok, cwds, mut acc, mut bad) }
     let ps = tt_paths_at(args, sp.fd, sp.p, cwds, mut bad)
-    if sp.kind == 5u8 {
-        // A relative chdir that worked: another process may inherit a cwd no candidate list names.
-        if ok && args.len() > 0u64 && !(tt_unquote(args[0]) ?? "/").starts_with("/") { bad = true; return tt_vec(cwds) }
-        for p in ps { tt_add(mut acc, p, false, false) }
-        return if ok && ps.len() > 0u64 { ps } else { tt_vec(cwds) }
-    }
+    if sp.kind == 5u8 { return tt_call_chdir(args, ok, move ps, cwds, mut acc, mut bad) }
     let flags = if sp.kind == 2u8 && sp.p + 1u64 < args.len() { args[sp.p + 1u64].clone() } else { "" }
     let first_writes = ok && (sp.kind == 4u8 || sp.kind == 7u8 || (sp.kind == 2u8 && tt_open_writes(flags)))
     for p in ps { tt_add(mut acc, p, false, first_writes) }

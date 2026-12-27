@@ -15,17 +15,25 @@ pub struct XOpts {
 }
 
 // Flags come before the script; everything after it belongs to the script.
+priv fn x_arg(b: std.bytes.Bytes) -> str { try { b.to_str()? } catch { std.Malformed { .. } => "" } }
+
+// Sets one leading flag; false when `a` is not a flag x knows.
+priv fn x_flag(mut o: XOpts, a: str) -> bool {
+    if a == "--dev" { o.dev = true } else if a == "--release" { o.dev = false } else if a == "--rebuild" { o.rebuild = true } else if a == "--where" { o.where_only = true } else { return false }
+    true
+}
+
 pub fn x_parse(args: [std.bytes.Bytes]) -> XOpts {
     let o = XOpts {}
     let i = 1u64
     while i < args.len() {
-        let a = try { args[i].to_str()? } catch { std.Malformed { .. } => "" }
+        let a = x_arg(args[i])
         i = i + 1u64
-        if a == "--dev" { o.dev = true; continue }
-        if a == "--release" { o.dev = false; continue }
-        if a == "--rebuild" { o.rebuild = true; continue }
-        if a == "--where" { o.where_only = true; continue }
-        if a == "--" { if i < args.len() { o.file = try { args[i].to_str()? } catch { std.Malformed { .. } => "" }; i = i + 1u64 }; break }
+        if x_flag(mut o, a) { continue }
+        if a == "--" {
+            if i < args.len() { o.file = x_arg(args[i]); i = i + 1u64 }
+            break
+        }
         if a.starts_with("-") && a != "-" { o.error = "unknown flag $a (flags go before the script)"; return o }
         if a.is_empty() { o.error = "the script path is not UTF-8"; return o }
         o.file = a
