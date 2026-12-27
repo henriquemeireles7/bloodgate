@@ -1,0 +1,46 @@
+namespace bloodgate
+
+// Token copy-paste detection: windows, growth, self-overlap, renamed mode and a real repo scan.
+
+priv fn dt_seq(xs: [u64]) -> Vec<u64> { [x for x in xs] }
+
+test "dup_find grows a copy and ignores short or self-overlapping runs" {
+    let a = dt_seq([1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64])
+    let b = dt_seq([9u64, 2u64, 3u64, 4u64, 5u64, 6u64, 8u64])
+    let all: Vec<Vec<u64>> = [a, b]
+    let hits = dup_find(all, 3u64)
+    assert hits.len() == 1u64
+    assert hits[0].fa == 0u64 && hits[0].pa == 1u64 && hits[0].fb == 1u64 && hits[0].pb == 1u64 && hits[0].len == 5u64
+    assert dup_find(all, 6u64).len() == 0u64
+    let runs: Vec<Vec<u64>> = [dt_seq([5u64, 5u64, 5u64, 5u64, 5u64, 5u64])]
+    for h in dup_find(runs, 3u64) { assert h.pa + h.len <= h.pb }
+}
+
+priv fn dt_body(name: str, o: str, v: str) -> str {
+    "export function $name(items, limit) {\n  const $o = []\n  for (const it of items) {\n    if (it.size > $v && it.ready) {\n      $o.push({ id: it.id, size: it.size, tag: 'big' })\n    }\n    if ($o.length >= limit) break\n  }\n  return $o.sort((a, b) => a.size - b.size)\n}\n"
+}
+
+test "dup scan finds an exact copy, and a renamed one only with --renamed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-dup-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "src"))?
+        std.sys.write_text(std.path.join(dir, "src/a.ts"), "// first\n${dt_body("pick", "out", "10")}")?
+        std.sys.write_text(std.path.join(dir, "src/b.ts"), "import x from 'y'\n\n${dt_body("pick", "out", "10")}")?
+        std.sys.write_text(std.path.join(dir, "src/c.ts"), dt_body("choose", "res", "99"))?
+        std.sys.write_text(std.path.join(dir, "notes.md"), dt_body("pick", "out", "10"))?
+        assert tt_sh(dir, "git init -q -b main . && git add -A")
+        let exact = run_dup(dir, [], DupOpts { min_tokens: 40u64 })
+        assert !exact.ok && exact.files == 3u64 && exact.clones.len() == 1u64
+        let c = exact.clones[0]
+        assert c.file == "src/b.ts" && c.start == 3u64 && c.end == 12u64 && c.other == "src/a.ts" && c.other_start == 2u64
+        assert dup_findings(exact)[0].message.ends_with("copy src/a.ts:2-11")
+        let renamed = run_dup(dir, [], DupOpts { min_tokens: 40u64, renamed: true })
+        assert renamed.clones.len() == 2u64
+        let only_c = run_dup(dir, ["src/c.ts"], DupOpts { min_tokens: 40u64 })
+        assert only_c.ok && only_c.files == 1u64
+        let lenient = run_dup(dir, [], DupOpts { min_tokens: 40u64, threshold: 50.0 })
+        assert lenient.ok && lenient.percent > 0.0
+    }
+}

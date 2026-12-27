@@ -1,0 +1,28 @@
+namespace bloodgate
+
+// Vectors from Bun.hash.crc32; tokens are built at run time so no token-shaped literal sits in the tree.
+
+test "crc32 and base62 match the reference" {
+    assert crc32("aBcDeFgHiJkLmNoPqRsTuVwXyZ0123") == 4142570816u64
+    assert crc32("000000000000000000000000000000") == 2011552642u64
+    assert base62(4142570816u64, 6u64) == "4WLnuK"
+    assert base62(2353176657u64, 6u64) == "2ZFgkD"
+    assert base62(0u64, 6u64) == "000000"
+}
+
+test "token checksums: verified, fake and not applicable" {
+    let gh = "gh"
+    let np = "np"
+    let good = "${gh}p_R7kQ2mZp9LxV4cTn8WbY3sHd6FjG1e1qSHuf"
+    let bad = "${gh}p_R7kQ2mZp9LxV4cTn8WbY3sHd6FjG1e1qSHug"
+    assert sec_token_checksum("${gh}p_aBcDeFgHiJkLmNoPqRsTuVwXyZ01234WLnuK") == .Some(true)
+    assert sec_token_checksum(good) == .Some(true)
+    assert sec_token_checksum(bad) == .Some(false)
+    assert sec_token_checksum("${np}m_0000000000000000000000000000002C8GjS") == .Some(true)
+    assert sec_token_checksum("ghp_short") is .None
+    let pack = secrets_pack()
+    let real = sec_scan_text(pack, "a.ts", "const t = \"$good\"\n", "")
+    assert real.len() == 1u64 && real[0].severity == "error" && std.text.contains(real[0].message, "checksum verified")
+    let fake = sec_scan_text(pack, "a.ts", "const t = \"$bad\"\n", "")
+    assert fake.len() == 1u64 && fake[0].severity == "info" && std.text.contains(fake[0].message, "checksum fails")
+}

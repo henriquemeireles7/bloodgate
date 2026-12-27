@@ -55,3 +55,14 @@ test "rules: scanning honours pattern-not, silencing comments and regex columns"
     assert fs[0].rule == "log" && fs[0].line == 1u64 && fs[0].fingerprint == "src/a.js:log:1"
     assert sg_scan_text(set.rules, rxs, "img/a.png", code).len() == 1u64
 }
+
+test "rules --fix: source-text binds, silenced lines, overlaps and nots" {
+    let set = sg_rule_yaml("  - id: eq\n    languages: [typescript]\n    message: loose\n    fix: $$A === $$B\n    patterns:\n      - pattern: $$A == $$B\n      - pattern-not: $$A == null\n  - id: log\n    languages: [typescript]\n    message: no log\n    fix: logger.info($$X)\n    pattern: console.log($$X)\n")
+    assert set.rules.len() == 2u64
+    let code = "if (a.b  ==  f( 1, 2 )) {}\nif (x == null) {}\nconsole.log(a == b)\nif (q == r) {} // bloodgate-ok: kept on purpose\n"
+    let edits = sg_fix_edits(set.rules, "src/x.ts", code)
+    assert sg_scan_text(set.rules, [rx.compile(""), rx.compile("")], "src/x.ts", code)[0].message == "loose (fix: a.b === f(1,2))"
+    assert [e.rule.clone() for e in edits] == ["eq", "log"]
+    assert sg_apply_edits(code, edits) == "if (a.b === f( 1, 2 )) {}\nif (x == null) {}\nlogger.info(a == b)\nif (q == r) {} // bloodgate-ok: kept on purpose\n"
+    assert sg_fix_edits(set.rules, "src/x.py", code).len() == 0u64
+}

@@ -1,0 +1,53 @@
+namespace bloodgate
+
+// Offline checksums for token formats that carry one. GitHub tokens (ghp_, gho_, ghu_, ghs_, ghr_)
+// and npm tokens (npm_) are a prefix, 30 random characters and 6 more that encode the CRC-32 of
+// those 30 in base62. A token whose checksum fails was typed by hand (an example, a test value) and
+// cannot be live, so its finding drops to `info`; one that passes is marked verified. Nothing is
+// ever suppressed and nothing leaves the machine.
+
+priv fn crc32_table_entry(n: u64) -> u64 {
+    let c = n
+    for _ in 0u64..8u64 { c = if (c & 1u64) == 1u64 { 3988292384u64 ^ (c >> 1u64) } else { c >> 1u64 } }
+    c
+}
+
+pub fn crc32(data: [u8]) -> u64 {
+    let c = 4294967295u64
+    for b in data { c = crc32_table_entry((c ^ b.to_u64()) & 255u64) ^ (c >> 8u64) }
+    c ^ 4294967295u64
+}
+
+// Base62 (0-9A-Za-z), most significant digit first, left-padded with '0' to `width`.
+pub fn base62(n: u64, width: u64) -> str {
+    let alpha: [u8] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    let digits: Vec<u8> = []
+    let v = n
+    while v > 0u64 { digits.push(alpha[v % 62u64]); v = v / 62u64 }
+    while digits.len() < width { digits.push(48u8) }
+    let out = std.bytes.Bytes.with_capacity(digits.len())
+    for i in 0u64..digits.len() { out.push_byte(digits[digits.len() - 1u64 - i]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn sec_checksum_rule(rule: str) -> bool {
+    list_has(["github-pat", "github-oauth", "github-app-token", "github-refresh-token", "npm-token"], rule)
+}
+
+// .Some(true) when the checksum holds, .Some(false) when it fails, .None when it does not apply.
+pub fn sec_token_checksum(token: str) -> Option<bool> {
+    let b: [u8] = token
+    let us = std.bytes.find_byte(b, 0u64, b.len(), 95u8)
+    if us >= b.len() || b.len() - us - 1u64 != 36u64 { return .None }
+    let body = b[(us + 1u64)..b.len()]
+    .Some(base62(crc32(body[0u64..30u64]), 6u64) == std.text.from_utf8_lossy(body[30u64..36u64]))
+}
+
+pub fn sec_apply_checksum(mut f: UFinding, secret: str) {
+    if !sec_checksum_rule(f.rule) { return }
+    match sec_token_checksum(secret) {
+        .Some(true) => { f.message = "${f.message} (checksum verified: a real token format)" }
+        .Some(false) => { f.severity = "info"; f.message = "${f.message} (checksum fails: likely a fake or example token)" }
+        .None => {}
+    }
+}

@@ -1,0 +1,131 @@
+namespace bloodgate
+
+// `bloodgate rules --fix`: rewrite every match of a rule that has `fix:`. `$X` in the fix becomes
+// the source text it matched, spacing kept. Edits apply from the end of the file backwards, and
+// an edit that overlaps an earlier one is left for the next run, so a file is never garbled.
+
+@derive(Eq, Show)
+pub struct SgEdit {
+    pub start: u64
+    pub end: u64
+    pub text: str
+    pub rule: str
+    pub line: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SgFixReport {
+    pub files: u64 = 0
+    pub edits: u64 = 0
+    pub changes: Vec<str> = []
+    pub errors: Vec<str> = []
+}
+
+// Source text a metavariable matched: binds carry "$X@=from:to" token spans next to "$X=norm".
+priv fn sg_src_binds(src: SgSrc, text: [u8], binds: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in binds {
+        let k = kv_key(b)
+        if k.ends_with("@") { continue }
+        let span = kv_get(binds, "${k}@") ?? ""
+        let parts = std.text.split(span, ":")
+        if parts.len() != 2u64 { out.push(b.clone()); continue }
+        let from = try { std.num.parse_u64(parts[0])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        let to = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        if to <= from || to > src.toks.len() { out.push(b.clone()); continue }
+        out.push("$k=${std.text.from_utf8_lossy(text[src.toks[from].off..sg_tok_end(src, to - 1u64)])}")
+    }
+    out
+}
+
+priv fn sg_tok_end(src: SgSrc, k: u64) -> u64 {
+    src.toks[k].off + src.toks[k].text.len()
+}
+
+priv fn sg_rule_edits(r: SgRule, src: SgSrc, b: [u8], mut out: Vec<SgEdit>) {
+    for p in r.any {
+        for h in sg_find_all(p, src) {
+            if h.end <= h.start { continue }
+            let off = src.toks[h.start].off
+            if sg_not_at(r, src, h.start) || sg_silenced(b, off) { continue }
+            let fix = sg_interp(r.fix, sg_src_binds(src, b, h.binds))
+            out.push(SgEdit { start: off, end: sg_tok_end(src, h.end - 1u64), text: fix, rule: r.id.clone(), line: sg_line_of(b, off) })
+        }
+    }
+}
+
+// Every fix edit for one file, sorted by start, overlaps dropped (the first rule wins).
+pub fn sg_fix_edits(rules: [SgRule], path: str, text: str) -> Vec<SgEdit> {
+    let ext = sg_file_ext(path)
+    let b: [u8] = text
+    let all: Vec<SgEdit> = []
+    let src = SgSrc { toks: [], jump: [] }
+    let lexed = false
+    for r in rules {
+        if r.fix.is_empty() || r.any.len() == 0u64 || !sg_applies(r, path, ext) { continue }
+        let any_kw = false
+        for kws in r.keywords {
+            if sg_keywords_in(text, kws) { any_kw = true }
+        }
+        if !any_kw { continue }
+        if !lexed { src = sg_src(sg_lex(text, sg_hash_comments(ext), false)); lexed = true }
+        sg_rule_edits(r, src, b, mut all)
+    }
+    let order: Vec<u64> = [(all[i].start << 24u64) | i for i in 0u64..all.len()]
+    order.sort()
+    let out: Vec<SgEdit> = []
+    let last_end = 0u64
+    for o in order {
+        let e = all[o & 16777215u64]
+        if out.len() > 0u64 && e.start < last_end { continue }
+        last_end = e.end
+        out.push(e.clone())
+    }
+    out
+}
+
+pub fn sg_apply_edits(text: str, edits: [SgEdit]) -> str {
+    let b: [u8] = text
+    let out = std.text.Builder.new()
+    let at = 0u64
+    for e in edits {
+        out.push_str(std.text.from_utf8_lossy(b[at..e.start]))
+        out.push_str(e.text)
+        at = e.end
+    }
+    out.push_str(std.text.from_utf8_lossy(b[at..b.len()]))
+    out.finish()
+}
+
+priv fn sg_one_line(s: str) -> str {
+    let t = std.text.replace(s, "\n", "\\n")
+    if t.len() > 80u64 { "${std.text.from_utf8_lossy(t[0..77])}..." } else { t }
+}
+
+pub fn sg_fix_files(rules: [SgRule], root: str, files: [str], dry_run: bool) -> SgFixReport needs { std.sys.Fs } {
+    let rep = SgFixReport {}
+    for rel in files {
+        let full = std.path.join(root, rel)
+        let bytes = std.sys.Fs.read(full) ?? []
+        if bytes.len() == 0u64 || bytes.len() > 2000000u64 || sec_is_binary(bytes) { continue }
+        let text = std.text.from_utf8_lossy(bytes)
+        let edits = sg_fix_edits(rules, rel, text)
+        if edits.len() == 0u64 { continue }
+        let tb: [u8] = text
+        for e in edits { rep.changes.push("$rel:${e.line}  ${e.rule}  ${sg_one_line(std.text.from_utf8_lossy(tb[e.start..e.end]))} -> ${sg_one_line(e.text)}") }
+        rep.files = rep.files + 1u64
+        rep.edits = rep.edits + edits.len()
+        if dry_run { continue }
+        try { std.sys.write_text(full, sg_apply_edits(text, edits))? } catch { std.sys.IoError { .. } => rep.errors.push("$rel: could not write the fix") }
+    }
+    rep
+}
+
+pub fn format_fix_text(rep: SgFixReport, dry_run: bool) -> str {
+    let out = std.text.Builder.new()
+    for c in rep.changes { out.push_line(c) }
+    for e in rep.errors { out.push_line("error: $e") }
+    let verb = if dry_run { "would fix" } else { "fixed" }
+    out.push_line("rules --fix: $verb ${rep.edits} match(es) in ${rep.files} file(s)")
+    out.finish()
+}

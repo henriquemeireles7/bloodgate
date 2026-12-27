@@ -1,0 +1,230 @@
+namespace bloodgate
+
+// `bloodgate dup [PATH...] [--min-tokens N] [--min-lines N] [--renamed] [--threshold PCT]`:
+// copy-paste detection on tokens, so reformatting and comments do not hide a copy. Every window of
+// N tokens gets a rolling hash (two 31-bit moduli, so nothing overflows); the first place each
+// window appears is kept, and a later hit is checked token by token and grown as far as the copy
+// goes. `--renamed` also treats renamed identifiers and changed literals as the same code.
+
+@derive(std.Json, Eq, Show)
+pub struct DupClone {
+    pub file: str
+    pub start: u64
+    pub end: u64
+    pub other: str
+    pub other_start: u64
+    pub other_end: u64
+    pub tokens: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DupReport {
+    pub ok: bool = true
+    pub files: u64 = 0
+    pub tokens: u64 = 0
+    pub dup_tokens: u64 = 0
+    pub percent: f64 = 0.0
+    pub clones: Vec<DupClone> = []
+    pub ms: u64 = 0
+}
+
+pub struct DupOpts {
+    pub min_tokens: u64 = 50
+    pub min_lines: u64 = 5
+    pub renamed: bool = false
+    pub threshold: f64 = -1.0  // percent; below 0 means any copy fails
+}
+
+priv fn dup_p1() -> u64 { 2147483647u64 }
+priv fn dup_p2() -> u64 { 2147483629u64 }
+
+pub fn dup_code_file(f: str) -> bool {
+    let exts: Vec<str> = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rs", "java", "kt", "swift", "rb", "php", "c", "h", "cc", "cpp", "hpp", "cs", "blood", "scala", "dart", "vue", "svelte"]
+    let skip: Vec<str> = ["node_modules/", "dist/", "build/", "vendor/", ".min.", "generated", "__snapshots__/"]
+    for s in skip {
+        if std.text.contains(f, s) { return false }
+    }
+    list_has(exts, sg_file_ext(f))
+}
+
+priv fn dup_keyword(s: str) -> bool {
+    list_has(["if", "else", "for", "while", "do", "return", "const", "let", "var", "function", "class", "import", "export", "from", "new", "await", "async", "def", "fn", "pub", "priv", "match", "try", "catch", "throw", "break", "continue", "switch", "case", "default", "yield", "in", "of", "typeof", "true", "false", "null", "undefined", "None", "True", "False", "self", "this", "struct", "enum", "interface", "type", "impl"], s)
+}
+
+// FNV-1a over the token text, reduced below the first modulus; renamed mode folds names and literals.
+pub fn dup_tok_hash(t: SgTok, renamed: bool) -> u64 {
+    if renamed && t.kind == 1u8 && !dup_keyword(t.text) { return 11u64 }
+    if renamed && (t.kind == 2u8 || t.kind == 3u8) { return 13u64 + t.kind.to_u64() }
+    let h = 2166136261u64
+    let b: [u8] = t.text
+    for c in b { h = ((h ^ c.to_u64()) * 16777619u64) & 4294967295u64 }
+    (h ^ (t.kind.to_u64() << 24u64)) % dup_p1()
+}
+
+priv fn dup_minified(text: str) -> bool {
+    let b: [u8] = text
+    let at = 0u64
+    while at < b.len() {
+        let e = std.bytes.find_byte(b, at, b.len(), 10u8)
+        if e - at > 1000u64 { return true }
+        at = e + 1u64
+    }
+    false
+}
+
+priv fn dup_pow(base: u64, n: u64, p: u64) -> u64 {
+    let r = 1u64
+    for _ in 0u64..n { r = (r * base) % p }
+    r
+}
+
+// Window hash of toks[at..at+w] under both moduli, packed into one key.
+priv fn dup_window(toks: [u64], at: u64, w: u64) -> (u64, u64) {
+    let a = 0u64
+    let b = 0u64
+    for k in at..(at + w) {
+        a = (a * 131u64 + toks[k]) % dup_p1()
+        b = (b * 137u64 + toks[k] % dup_p2()) % dup_p2()
+    }
+    (a, b)
+}
+
+priv fn dup_roll(h: (u64, u64), out_tok: u64, in_tok: u64, pw: (u64, u64)) -> (u64, u64) {
+    let p1 = dup_p1()
+    let p2 = dup_p2()
+    let a = (h.0 + p1 - (out_tok * pw.0) % p1) % p1
+    let b = (h.1 + p2 - ((out_tok % p2) * pw.1) % p2) % p2
+    ((a * 131u64 + in_tok) % p1, (b * 137u64 + in_tok % p2) % p2)
+}
+
+// Length of the common run from (fa, pa) and (fb, pb); a copy inside one file may not overlap itself.
+priv fn dup_extend(all: [Vec<u64>], fa: u64, pa: u64, fb: u64, pb: u64) -> u64 {
+    let a = all[fa]
+    let b = all[fb]
+    let n = 0u64
+    while pa + n < a.len() && pb + n < b.len() && a[pa + n] == b[pb + n] {
+        if fa == fb && pa + n >= pb { break }
+        n = n + 1u64
+    }
+    n
+}
+
+pub struct DupHit {
+    pub fa: u64
+    pub pa: u64
+    pub fb: u64
+    pub pb: u64
+    pub len: u64
+}
+
+priv fn dup_scan_file(all: [Vec<u64>], fi: u64, w: u64, pw: (u64, u64), mut seen: Map<u64, u64>, mut hits: Vec<DupHit>) {
+    let toks = all[fi]
+    if toks.len() < w { return }
+    let j = 0u64
+    let h = dup_window(toks, 0u64, w)
+    while j + w <= toks.len() {
+        let key = (h.0 << 31u64) | h.1
+        let found = seen.get_cloned(key)
+        let len = if found is .Some(v) { dup_extend(all, v >> 32u64, v & 4294967295u64, fi, j) } else { 0u64 }
+        if len >= w {
+            let v = found ?? 0u64
+            hits.push(DupHit { fa: v >> 32u64, pa: v & 4294967295u64, fb: fi, pb: j, len })
+            j = j + len
+            if j + w <= toks.len() { h = dup_window(toks, j, w) }
+            continue
+        }
+        if found is .None { seen.insert(key, (fi << 32u64) | j) }
+        if j + w < toks.len() { h = dup_roll(h, toks[j], toks[j + w], pw) }
+        j = j + 1u64
+    }
+}
+
+// All copies of at least `w` tokens across `all` (token hashes per file).
+pub fn dup_find(all: [Vec<u64>], w: u64) -> Vec<DupHit> {
+    let seen: Map<u64, u64> = Map.new()
+    let hits: Vec<DupHit> = []
+    if w == 0u64 { return hits }
+    let pw = (dup_pow(131u64, w - 1u64, dup_p1()), dup_pow(137u64, w - 1u64, dup_p2()))
+    for fi in 0u64..all.len() { dup_scan_file(all, fi, w, pw, mut seen, mut hits) }
+    hits
+}
+
+priv fn dup_lines(text: str, toks: [SgTok]) -> Vec<u64> {
+    let b: [u8] = text
+    let out: Vec<u64> = []
+    let line = 1u64
+    let at = 0u64
+    for t in toks {
+        line = line + std.bytes.count_byte(b[at..t.off], 10u8)
+        at = t.off
+        out.push(line)
+    }
+    out
+}
+
+pub fn run_dup(root: str, filters: [str], opts: DupOpts) -> DupReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let files: Vec<str> = []
+    for f in px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard"])) {
+        if dup_code_file(f) && dup_in_filters(f, filters) { files.push(f.clone()) }
+    }
+    files.sort()
+    let all: Vec<Vec<u64>> = []
+    let lines: Vec<Vec<u64>> = []
+    let kept: Vec<str> = []
+    for f in files {
+        let text = read_text_or_empty(std.path.join(root, f))
+        if text.is_empty() || dup_minified(text) { continue }
+        let toks = sg_lex(text, sg_hash_comments(sg_file_ext(f)), false)
+        all.push([dup_tok_hash(t, opts.renamed) for t in toks])
+        lines.push(dup_lines(text, toks))
+        kept.push(f.clone())
+    }
+    let rep = DupReport { files: kept.len() }
+    for t in all { rep.tokens = rep.tokens + t.len() }
+    for h in dup_find(all, opts.min_tokens) { dup_add_clone(mut rep, kept, lines, h, opts.min_lines) }
+    rep.percent = if rep.tokens == 0u64 { 0.0 } else { rep.dup_tokens.to_f64() * 100.0 / rep.tokens.to_f64() }
+    rep.ok = if opts.threshold >= 0.0 { rep.percent <= opts.threshold } else { rep.clones.len() == 0u64 }
+    rep.ms = (std.sys.Clock.now() - t0) / 1000000u64
+    rep
+}
+
+priv fn dup_in_filters(f: str, filters: [str]) -> bool {
+    if filters.len() == 0u64 { return true }
+    for p in filters {
+        if p == "." || f == p || f.starts_with(if p.ends_with("/") { p.clone() } else { "$p/" }) { return true }
+    }
+    false
+}
+
+priv fn dup_add_clone(mut rep: DupReport, files: [str], lines: [Vec<u64>], h: DupHit, min_lines: u64) {
+    let b1 = lines[h.fb][h.pb]
+    let b2 = lines[h.fb][h.pb + h.len - 1u64]
+    if b2 - b1 + 1u64 < min_lines { return }
+    rep.dup_tokens = rep.dup_tokens + h.len
+    rep.clones.push(DupClone {
+        file: files[h.fb].clone(), start: b1, end: b2, other: files[h.fa].clone(),
+        other_start: lines[h.fa][h.pa], other_end: lines[h.fa][h.pa + h.len - 1u64], tokens: h.len
+    })
+}
+
+pub fn dup_findings(rep: DupReport) -> Vec<UFinding> {
+    [UFinding {
+        tool: "bloodgate-dup", rule: "dup/tokens", file: c.file.clone(), line: c.start, severity: "warning",
+        message: "${c.tokens} tokens (lines ${c.start}-${c.end}) copy ${c.other}:${c.other_start}-${c.other_end}",
+        fingerprint: "${c.file}:dup:${c.other}"
+    } for c in rep.clones]
+}
+
+pub fn cmd_dup(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let th = a.get("threshold")
+    let opts = DupOpts {
+        min_tokens: a.num("min-tokens", 50u64), min_lines: a.num("min-lines", 5u64), renamed: a.has("renamed"),
+        threshold: if th.is_empty() { -1.0 } else { a.num("threshold", 0u64).to_f64() }
+    }
+    let rep = run_dup(root, a.words, opts)
+    let fs = dup_findings(rep)
+    let text = "${format_findings_text(fs)}dup: ${rep.clones.len()} copy(ies), ${rep.dup_tokens} of ${rep.tokens} tokens (${std.text.fmt_f64_fixed(rep.percent, 2u64)}%) in ${rep.files} files, ${rep.ms} ms\n"
+    if ext_output_kind(a) == "sarif" { write_stdout("${sarif_encode(fs, [])}\n") } else { ext_emit(a, std.json.encode(rep), text) }
+    if rep.ok { 0u8 } else { 1u8 }
+}

@@ -19,7 +19,7 @@ priv fn sg_line_bounds(b: [u8], off: u64) -> (u64, u64) {
     (s, std.bytes.find_byte(b, off, b.len(), 10u8))
 }
 
-priv fn sg_silenced(b: [u8], off: u64) -> bool {
+pub fn sg_silenced(b: [u8], off: u64) -> bool {
     let (s, e) = sg_line_bounds(b, off)
     let line = std.text.from_utf8_lossy(b[s..e])
     if std.text.contains(line, "nosemgrep") || std.text.contains(line, "bloodgate-ok") { return true }
@@ -44,7 +44,7 @@ priv fn sg_has_word(b: [u8], w: str) -> bool {
     false
 }
 
-priv fn sg_keywords_in(text: str, kws: [str]) -> bool {
+pub fn sg_keywords_in(text: str, kws: [str]) -> bool {
     let b: [u8] = text
     for k in kws {
         if !sg_has_word(b, k) { return false }
@@ -57,7 +57,7 @@ priv fn sg_hit_finding(r: SgRule, path: str, line: u64, col: u64, binds: [str]) 
     UFinding { tool: "bloodgate-rules", rule: r.id.clone(), file: path.clone(), line, col, severity: r.severity.clone(), message: "${sg_interp(r.message, binds)}$fix", fingerprint: "$path:${r.id}:$line" }
 }
 
-priv fn sg_not_at(r: SgRule, src: SgSrc, at: u64) -> bool {
+pub fn sg_not_at(r: SgRule, src: SgSrc, at: u64) -> bool {
     for n in r.nots {
         if sg_match_at(n, src, at) is .Some(_) { return true }
     }
@@ -170,6 +170,12 @@ pub fn cmd_rules(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs
     }
     let paths: Vec<str> = [w.clone() for w in a.words]
     let files = if a.has("staged") || a.has("changed") { let (_b, fs) = ext_changed_files(a, root); fs } else { sec_worktree_files(root, paths) }
+    if a.has("fix") {
+        let fx = sg_fix_files(set.rules, root, files, a.has("dry-run"))
+        if ext_output_kind(a) == "text" { write_stdout(format_fix_text(fx, a.has("dry-run"))) }
+        if fx.errors.len() > 0u64 { return 1u8 }
+        if a.has("dry-run") { return 0u8 }
+    }
     let rep = RulesReport { rules: set.rules.len(), skipped: [s.clone() for s in set.skipped], scanned: files.len() }
     rep.findings = sg_scan_files(set.rules, root, files, a.num("jobs", std.tasks.Tasks.width()))
     for f in rep.findings {

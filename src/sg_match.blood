@@ -83,7 +83,7 @@ priv fn sg_meta(p: [SgTok], pi: u64, s: SgSrc, si: u64, binds: Vec<str>) -> Opti
         let nb = binds.clone()
         let ok = match bound {
             .Some(v) => v == txt
-            .None => { kv_set(mut nb, name, txt); true }
+            .None => { kv_set(mut nb, name, txt); kv_set(mut nb, "${name}@", "$si:$end"); true }
         }
         if ok {
             let r = sg_m(p, pi + 1u64, s, end, nb)
@@ -98,7 +98,11 @@ priv fn sg_comma(t: SgTok) -> bool {
 }
 
 priv fn sg_m(p: [SgTok], pi: u64, s: SgSrc, si: u64, binds: Vec<str>) -> Option<SgHit> {
-    if pi >= p.len() { return .Some(SgHit { start: 0, end: si, binds: binds.clone() }) }
+    if pi >= p.len() {
+        // A trailing `$X` must take the whole expression (`f(1)`, not `f`), so a short bind backtracks.
+        if p[pi - 1u64].kind == 5u8 && !sg_loose_after(s, si) { return .None }
+        return .Some(SgHit { start: 0, end: si, binds: binds.clone() })
+    }
     let pt = p[pi]
     // `, ...` and `..., ` in argument lists also stand for no arguments at all, commas included.
     if pi + 1u64 < p.len() && ((sg_comma(pt) && p[pi + 1u64].kind == 6u8) || (pt.kind == 6u8 && sg_comma(p[pi + 1u64]))) {
