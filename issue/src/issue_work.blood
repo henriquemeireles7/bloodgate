@@ -84,6 +84,13 @@ pub fn issue_dead(mut db: bsqlite.Database, ctx: IssueCtx) -> Vec<Issue> needs {
     issue_rows(mut db, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND status = 'in_progress' AND lease_ms < ? ORDER BY priority, created_ms", p.view_of())?
 }
 
+// How many claims ran out, counted in SQL: stats need the number, not every card.
+pub fn issue_dead_count(mut db: bsqlite.Database, ctx: IssueCtx) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo), iq_i(ctx.now_ms)]
+    let rs = db.query_params("SELECT count(*) FROM issues WHERE repo = ? AND status = 'in_progress' AND lease_ms < ?", p.view_of())?
+    if rs.rows.is_empty() { 0u64 } else { iq_int(rs.rows[0u64], 0u64).to_u64() }
+}
+
 // Self-healing: each dead claim counts as a failed try, so a card that keeps killing its agent stops instead
 // of looping forever.
 pub fn issue_heal(mut db: bsqlite.Database, ctx: IssueCtx, dead: [Issue]) -> Vec<WorkResult> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -121,7 +128,7 @@ pub struct IssueStats {
 }
 
 pub fn issue_stats(mut db: bsqlite.Database, ctx: IssueCtx, since: i64) -> IssueStats needs { std.sys.Fs } fails { bsqlite.Error } {
-    let s = IssueStats { repo: ctx.repo.clone(), since_ms: since, dead: issue_dead(mut db, ctx)?.len() }
+    let s = IssueStats { repo: ctx.repo.clone(), since_ms: since, dead: issue_dead_count(mut db, ctx)? }
     let rp: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo)]
     for r in db.query_params("SELECT status, count(*) FROM issues WHERE repo = ? GROUP BY status", rp.view_of())?.rows { stats_count_status(mut s, iq_str(r, 0u64), iq_int(r, 1u64).to_u64()) }
     let one = issue_one_repo(mut db, ctx.repo)?

@@ -169,30 +169,35 @@ priv fn issue_must_exist(mut db: bsqlite.Database, id: str) needs { std.sys.Fs }
 
 // --- reading ---
 
-// Walks the open queue in index order a page at a time and checks only those issues' dependencies, so the
-// cost follows `limit`, not the store: one SQL pass over the waiting set read every issue (3 ms vs 0.5 ms on
-// 2,000). bsqlite drops index order for an extra `kind` filter, so epics are skipped here, not in SQL.
+// The first `limit` free cards in queue order: open ones, merged with claims whose lease ran out (a card
+// whose agent died is taken again). Both walks read a page at a time, so the cost follows `limit`, not the
+// store: one SQL pass over the waiting set read every issue (3 ms vs 0.5 ms on 2,000), and 500 lapsed claims
+// read whole cost 37 ms against 3 ms paged.
 pub fn issue_ready(mut db: bsqlite.Database, ctx: IssueCtx, limit: u64) -> Vec<Issue> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let open: Vec<Issue> = []
+    let open = issue_free_paged(mut db, ctx, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND status = 'open' ORDER BY priority, created_ms LIMIT ?", 0, limit)?
+    let lapsed = issue_free_paged(mut db, ctx, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND status = 'in_progress' AND lease_ms < ? ORDER BY priority, created_ms LIMIT ?", ctx.now_ms, limit)?
+    issue_merge_queue(open, lapsed, limit)
+}
+
+// Runs `sql` (repo, [lease bound when `below` > 0], page size) on growing pages and keeps the first `limit`
+// free rows. bsqlite drops index order for an extra `kind` filter, so epics are skipped here, not in SQL.
+priv fn issue_free_paged(mut db: bsqlite.Database, ctx: IssueCtx, sql: str, below: i64, limit: u64) -> Vec<Issue> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Issue> = []
     let seen = 0u64
     let page = std.num.max(limit * 4u64, 16u64)
-    while limit > 0u64 {
-        let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo), iq_i(page.to_i64())]
-        let rows = issue_rows(mut db, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND status = 'open' ORDER BY priority, created_ms LIMIT ?", p.view_of())?
+    while out.len() < limit {
+        let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo)]
+        if below > 0 { p.push(iq_i(below)) }
+        p.push(iq_i(page.to_i64()))
+        let rows = issue_rows(mut db, sql, p.view_of())?
         for i in seen..rows.len() {
-            if open.len() < limit && issue_free(mut db, rows[i])? { open.push(rows[i].clone()) }
+            if out.len() < limit && issue_free(mut db, rows[i])? { out.push(rows[i].clone()) }
         }
         seen = rows.len()
-        if open.len() >= limit || rows.len() < page { break }
+        if rows.len() < page { break }
         page = page * 4u64
     }
-    // Claims whose lease ran out are few: all of them, merged into queue order.
-    let lp: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo), iq_i(ctx.now_ms)]
-    let lapsed: Vec<Issue> = []
-    for it in issue_rows(mut db, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND status = 'in_progress' AND lease_ms < ? ORDER BY priority, created_ms", lp.view_of())? {
-        if issue_free(mut db, it)? { lapsed.push(it.clone()) }
-    }
-    issue_merge_queue(open, lapsed, limit)
+    out
 }
 
 // Not an epic, and neither it nor its parent waits on anything open.

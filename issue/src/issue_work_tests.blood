@@ -178,3 +178,28 @@ test "audit reports every broken rule, in rule order, and nothing on a sound car
         assert found[7u64].detail.contains("cl-void")
     }
 }
+
+test "ready pages through many lapsed claims and keeps queue order across open and lapsed cards" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-work-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.test.TempDir.join(tmp, "issues.db")?
+        let db = issue_open(path)?
+        defer { bsqlite.Database.close(move db) }
+        let ids: Vec<str> = []
+        for i in 0u64..40u64 {
+            let links: Vec<(str, str)> = if i == 5u64 { [("needs", ids[0u64].clone())] } else { [] }
+            ids.push(issue_create(mut db, it_ctx(path, "ann", 1000 + i.to_i64()), NewIssue { title: "card $i", priority: (i % 5u64).to_i64(), links: links })?)
+        }
+        // Three in four are claimed with a lease that runs out at 3000; card 5 waits on card 0, so it stays open.
+        let claimer = it_ctx(path, "bob", 2000)
+        for i in 0u64..40u64 { if i % 4u64 != 0u64 && i != 5u64 { assert issue_claim(mut db, claimer, ids[i], 1000)?.ok } }
+        assert issue_ready(mut db, it_ctx(path, "cy", 2500), 40u64)?.len() == 10u64
+        let later = it_ctx(path, "cy", 9000)
+        let want = [ids[i].clone() for i in [0u64, 10u64, 15u64, 20u64, 25u64, 30u64, 35u64, 1u64, 6u64, 11u64, 16u64, 21u64]]
+        assert it_ids(issue_ready(mut db, later, 12u64)?) == want
+        assert it_ids(issue_ready(mut db, later, 3u64)?) == [ids[0u64].clone(), ids[10u64].clone(), ids[15u64].clone()]
+        assert issue_ready(mut db, later, 100u64)?.len() == 39u64
+        assert issue_stats(mut db, later, 0)?.dead == 29u64 && issue_dead(mut db, later)?.len() == 29u64
+    }
+}
