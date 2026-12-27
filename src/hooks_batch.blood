@@ -49,6 +49,7 @@ priv fn hk_batch_one(root: str, jobs: [(HkJob, Vec<str>)], rel: str, want: [HkWa
         let t0 = std.sys.Clock.now()
         let m: Vec<str> = []
         if hk_builtin_by_name(j.builtin) { hk_builtin_file(root, j.builtin, j.args, rel, mut m) }
+        else if readable && hk_raw_builtin(j.builtin) { hk_raw_check(j.builtin, rel, data, mut m) }
         else if usable { hk_builtin_data(j.builtin, j.args, rel, data, text, mut m) }
         out.ns[w.job] = out.ns[w.job] + (std.sys.Clock.now() - t0)
         if m.len() > 0u64 { out.hits.push(HkBatchHit { job: w.job, pos: w.pos, msgs: m }) }
@@ -120,12 +121,17 @@ pub fn hk_run_batch(root: str, jobs: [(HkJob, Vec<str>)]) -> Vec<PxResult> needs
 
 // In-process jobs in config order; two or more read-only file stand-ins share one pass.
 pub fn hk_run_inproc(root: str, inproc: [(HkJob, Vec<str>)], all_files: bool, known: bool, staged: [str]) -> Vec<HkJobResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
-    let batch: Vec<(HkJob, Vec<str>)> = [p.clone() for p in inproc if hk_batchable(p.0)]
+    let inb = [hk_batchable(p.0) && !hk_merge_skipped(root, p.0) for p in inproc]
+    let batch: Vec<(HkJob, Vec<str>)> = []
+    for i in 0u64..inproc.len() {
+        if inb[i] { batch.push(inproc[i].clone()) }
+    }
     let got: Vec<PxResult> = if batch.len() >= 2u64 { hk_run_batch(root, batch) } else { [] }
     let out: Vec<HkJobResult> = []
     let k = 0u64
-    for pair in inproc {
-        if got.len() > 0u64 && hk_batchable(pair.0) { out.push(hk_result(pair.0, got[k], pair.1.len())); k = k + 1u64; continue }
+    for i in 0u64..inproc.len() {
+        let pair = inproc[i]
+        if got.len() > 0u64 && inb[i] { out.push(hk_result(pair.0, got[k], pair.1.len())); k = k + 1u64; continue }
         out.push(hk_result(pair.0, hk_exec_one(root, pair.0, pair.1, all_files, known, staged), pair.1.len()))
     }
     out

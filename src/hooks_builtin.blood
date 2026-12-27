@@ -34,21 +34,50 @@ pub fn hk_fix_eof(text: str) -> str {
     "${std.text.from_utf8_lossy(b[0..end])}\n"
 }
 
-priv fn hk_conflict_line(l: str) -> bool {
-    l.starts_with("<<<<<<< ") || l == "=======" || l.starts_with(">>>>>>> ")
+// check-merge-conflict: upstream's marker that starts one raw line ("" when none). Lines split on \n only.
+priv fn hk_conflict_marker(line: [u8], has_nl: bool) -> str {
+    if std.bytes.starts_with(line, "<<<<<<< ") { return "<<<<<<<" }
+    if std.bytes.starts_with(line, ">>>>>>> ") { return ">>>>>>>" }
+    let eq: [u8] = "======="
+    if std.bytes.starts_with(line, "======= ") { return "=======" }
+    if has_nl && (line == eq || (line.len() == 8u64 && std.bytes.starts_with(line, eq) && line[7] == 13u8)) { return "=======" }
+    ""
 }
 
-priv fn hk_private_key_line(l: str) -> bool {
-    (l.contains("-----BEGIN ") && l.contains("PRIVATE KEY")) || l.starts_with("PuTTY-User-Key-File")
-}
-
-priv fn hk_check_lines(rel: str, text: str, id: str, mut msgs: Vec<str>) {
+// Every raw line (binary files too, as upstream reads bytes) that starts with a conflict marker.
+priv fn hk_conflict_lines(rel: str, data: [u8], mut msgs: Vec<str>) {
     let n = 0u64
-    for l in std.text.lines(text) {
+    let start = 0u64
+    while start < data.len() {
+        let nl = std.bytes.find_byte(data, start, data.len(), 10u8)
         n = n + 1u64
-        if id == "check-merge-conflict" && hk_conflict_line(l) { msgs.push("$rel:$n: merge conflict marker") }
-        if id == "detect-private-key" && hk_private_key_line(l) { msgs.push("$rel:$n: private key") }
+        let m = hk_conflict_marker(data[start..nl], nl < data.len())
+        if !m.is_empty() { msgs.push("$rel:$n: Merge conflict string '$m' found") }
+        start = nl + 1u64
     }
+}
+
+// detect-private-key: upstream's exact markers anywhere in the bytes, so regex or prose about
+// keys ("BEGIN [A-Z ]* PRIVATE KEY") is not a hit.
+priv fn hk_private_key_markers() -> Vec<str> {
+    let k = " PRIVATE KEY"
+    ["BEGIN RSA$k", "BEGIN DSA$k", "BEGIN EC$k", "BEGIN OPENSSH$k", "BEGIN$k", "PuTTY-User-Key-File-2", "BEGIN SSH2 ENCRYPTED$k", "BEGIN PGP$k BLOCK", "BEGIN ENCRYPTED$k", "BEGIN OpenVPN Static key V1"]
+}
+
+pub fn hk_has_private_key(text: str) -> bool {
+    if !text.contains("BEGIN ") && !text.contains("PuTTY-User-Key-File-2") { return false }
+    for m in hk_private_key_markers() {
+        if text.contains(m) { return true }
+    }
+    false
+}
+
+// The two stand-ins upstream runs on raw bytes, binary files included.
+pub fn hk_raw_builtin(id: str) -> bool { id == "check-merge-conflict" || id == "detect-private-key" }
+
+pub fn hk_raw_check(id: str, rel: str, data: [u8], mut msgs: Vec<str>) {
+    if id == "check-merge-conflict" { hk_conflict_lines(rel, data, mut msgs); return }
+    if hk_has_private_key(std.text.from_utf8_lossy(data)) { msgs.push("Private key found: $rel") }
 }
 
 // Format validators: TOML, XML and YAML.
@@ -70,7 +99,6 @@ priv fn hk_fix_text(id: str, args: [str], rel: str, text: str, mut msgs: Vec<str
 
 // Checkers over one text file.
 priv fn hk_check_text(id: str, args: [str], rel: str, text: str, mut msgs: Vec<str>) {
-    if id == "check-merge-conflict" || id == "detect-private-key" { hk_check_lines(rel, text, id, mut msgs); return }
     if id == "check-byte-order-marker" { if hk_has_bom(text) { msgs.push("$rel: has a UTF-8 BOM") }; return }
     if id == "check-vcs-permalinks" { hk_check_permalinks(text, args, rel, mut msgs); return }
     if id == "debug-statements" { hk_debug_statements(text, rel, mut msgs); return }
@@ -102,6 +130,7 @@ pub fn hk_builtin_file(root: str, id: str, args: [str], rel: str, mut msgs: Vec<
     if hk_builtin_by_name(id) { hk_builtin_name(root, id, args, rel, mut msgs); return }
     let full = std.path.join(root, rel)
     let data = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => return }
+    if hk_raw_builtin(id) { hk_raw_check(id, rel, data, mut msgs); return }
     if hk_is_binary(data) { return }
     let text = std.text.from_utf8_lossy(data)
     if !hk_builtin_is_fixer(id) { hk_builtin_data(id, args, rel, data, text, mut msgs); return }
@@ -162,12 +191,31 @@ priv fn hk_builtin_files(root: str, id: str, args: [str], files: [str], mut msgs
 }
 
 pub fn hk_run_builtin(root: str, j: HkJob, files: [str]) -> PxResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    if hk_merge_skipped(root, j) { return PxResult { id: j.id.clone(), ok: true, code: 0u64 } }
     let t0 = std.sys.Clock.now()
     let msgs: Vec<str> = []
     if hk_git_builtin(j.builtin) { hk_git_check(root, j.builtin, j.args, files, mut msgs) }
     else { hk_builtin_files(root, j.builtin, j.args, files, mut msgs) }
     let ms = ms_since(t0)
     PxResult { id: j.id.clone(), ok: msgs.len() == 0u64, code: if msgs.len() == 0u64 { 0u64 } else { 1u64 }, out: std.text.join(msgs, "\n"), ms }
+}
+
+// check-merge-conflict only looks while a merge or rebase is under way (MERGE_MSG plus MERGE_HEAD,
+// rebase-apply or rebase-merge in the git dir), unless --assume-in-merge, as upstream.
+pub fn hk_merge_skipped(root: str, j: HkJob) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if j.builtin != "check-merge-conflict" || list_has(j.args, "--assume-in-merge") { return false }
+    !hk_in_merge(root)
+}
+
+priv fn hk_git_dir_has(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(dir, name)) ?? false
+}
+
+pub fn hk_in_merge(root: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let gd = px_git_out(root, ["rev-parse", "--git-dir"])
+    if gd.is_empty() { return false }
+    let dir = if std.path.is_abs(gd) { gd } else { std.path.join(root, gd) }
+    hk_git_dir_has(dir, "MERGE_MSG") && (hk_git_dir_has(dir, "MERGE_HEAD") || hk_git_dir_has(dir, "rebase-apply") || hk_git_dir_has(dir, "rebase-merge"))
 }
 
 // Runs `clot check` in-process on the staged snapshot (or the whole tree for --all-files). `known`: `staged`
