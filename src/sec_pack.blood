@@ -128,7 +128,9 @@ priv fn sec_keywords(rules: [SecretRule], icase: bool) -> SecKeywords {
             k.on_fixture.push(!list_has(quiet, r.id))
         }
     }
-    k.lits = multi_lit(kws)
+    // Case-blind keywords match either case in place, so ASCII text needs no lowered copy.
+    let fold: Vec<bool> = [icase for _k in kws]
+    k.lits = multi_lit_folded(kws, fold)
     k
 }
 
