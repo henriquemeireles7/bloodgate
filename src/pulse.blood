@@ -1,0 +1,300 @@
+namespace clot
+
+// `clot pulse`: one health view of a repository's machinery, read from the records clot already keeps:
+// the CI ledger (verdicts, timings), the work board's event log (cards, dead claims, failures), the
+// board audit, the flaky ledger, the step cache, the worktrees, and the Blood compiler caches. Each
+// problem becomes an alert, and the exit code is 1 while any alert stands. `--heal` fixes what is
+// safe to fix without a person (frees dead claims as failed tries, restarts the CI watcher, drops
+// compiler caches of folders that are gone), then reads everything again. `--events N` prints one
+// timeline of CI verdicts and board events, newest first.
+
+@derive(std.Json, Eq, Show)
+pub struct PulseCi {
+    pub watcher: bool = false
+    // pass | fail | "" when CI never ran here
+    pub last: str = ""
+    pub last_sha: str = ""
+    pub last_source: str = ""
+    pub last_at_s: u64 = 0
+    pub runs_7d: u64 = 0
+    pub fails_7d: u64 = 0
+    pub p50_s: u64 = 0
+}
+
+// Mirrors `clot issue stats --json`; fields it does not know are skipped when read.
+@derive(std.Json, Eq, Show)
+pub struct PulseBoard {
+    pub present: bool = false
+    pub open: u64 = 0
+    pub in_progress: u64 = 0
+    pub waiting: u64 = 0
+    pub stopped: u64 = 0
+    pub closed: u64 = 0
+    pub dead: u64 = 0
+    pub failed: u64 = 0
+    pub healed: u64 = 0
+    pub fail_pct: u64 = 0
+    pub cycle_p50_ms: u64 = 0
+    pub audit_hits: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PulseReport {
+    pub at_s: u64 = 0
+    pub ci: PulseCi = PulseCi {}
+    pub board: PulseBoard = PulseBoard {}
+    pub flaky: Vec<FlakyStat> = []
+    pub cache_entries: u64 = 0
+    pub cache_bytes: u64 = 0
+    pub worktrees: u64 = 0
+    pub old_worktrees: u64 = 0
+    pub blood_caches: u64 = 0
+    pub blood_orphans: u64 = 0
+    pub alerts: Vec<str> = []
+    pub healed: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PulseEvent {
+    pub at_ms: u64 = 0
+    // ci | board
+    pub source: str = ""
+    pub what: str = ""
+    pub subject: str = ""
+    pub detail: str = ""
+}
+
+// One row of `clot issue events --json`.
+@derive(std.Json, Eq, Show)
+pub struct PulseIssueEv {
+    pub issue: str = ""
+    pub at_ms: u64 = 0
+    pub actor: str = ""
+    pub kind: str = ""
+    pub detail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PulseHit {
+    pub id: str = ""
+}
+
+priv const PULSE_OLD_WT_S: u64 = 259200u64
+priv const PULSE_FLAKY_ALERT_PCT: u64 = 20u64
+
+// ---- reading ----
+
+pub fn pulse_ci_of(results: [CiResult], watcher: bool, now_s: u64) -> PulseCi {
+    let ci = PulseCi { watcher }
+    let secs: Vec<u64> = []
+    for r in results {
+        ci.last = r.status.clone()
+        ci.last_sha = r.sha.clone()
+        ci.last_source = r.source.clone()
+        ci.last_at_s = r.at_s
+        if r.at_s + 604800u64 < now_s { continue }
+        ci.runs_7d = ci.runs_7d + 1u64
+        if r.status != "pass" { ci.fails_7d = ci.fails_7d + 1u64 }
+        secs.push(if r.seconds > 0.0 { r.seconds.to_u64() } else { 0u64 })
+    }
+    if secs.len() > 0u64 {
+        secs.sort()
+        ci.p50_s = secs[secs.len() / 2u64]
+    }
+    ci
+}
+
+// stdout of `clot-issue ARGS` whatever its exit code (audit exits 1 when it finds breaks).
+priv fn pulse_issue_out(root: str, move args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let bin = issue_bin()
+    if bin.is_empty() { return "" }
+    px_argv(root, bin, move args).out
+}
+
+priv fn pulse_board(root: str) -> PulseBoard needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if !is_file_at(issue_db_path(root)) { return PulseBoard {} }
+    let raw = pulse_issue_out(root, ["issue", "stats", "--json"])
+    let b = try { std.json.decode<PulseBoard>(raw)? } catch { std.json.Bad { .. } => return PulseBoard {} }
+    b.present = true
+    let hits = try { std.json.decode<Vec<PulseHit>>(pulse_issue_out(root, ["issue", "audit", "--json"]))? } catch { std.json.Bad { .. } => [] }
+    b.audit_hits = hits.len()
+    b
+}
+
+// Steps that flaked or failed in the window, worst first, at most three.
+pub fn pulse_flaky_top(stats: [FlakyStat]) -> Vec<FlakyStat> {
+    let bad: Vec<FlakyStat> = []
+    for s in stats {
+        if s.flakes > 0u64 { bad.push(s.clone()) }
+    }
+    bad.sort_by { (a: FlakyStat, b: FlakyStat) -> std.Ordering => b.flakes.cmp(a.flakes) }
+    let out: Vec<FlakyStat> = []
+    for s in bad {
+        if out.len() < 3u64 { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn pulse_blood_caches(mut rep: PulseReport) needs { std.sys.Fs, std.sys.Env } {
+    for (_, origin) in blood_ws_entries(blood_ws_roots()) {
+        rep.blood_caches = rep.blood_caches + 1u64
+        if !(std.sys.Fs.exists(origin) ?? true) { rep.blood_orphans = rep.blood_orphans + 1u64 }
+    }
+}
+
+priv fn pulse_worktrees(root: str, mut rep: PulseReport) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    for w in wt_list_all_light(root) {
+        if w.main { continue }
+        rep.worktrees = rep.worktrees + 1u64
+        if w.age_s >= PULSE_OLD_WT_S { rep.old_worktrees = rep.old_worktrees + 1u64 }
+    }
+}
+
+pub fn pulse_read(root: str) -> PulseReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let state = resolve_state_dir(root)
+    let now_s = now_epoch_s()
+    let rep = PulseReport { at_s: now_s }
+    rep.ci = pulse_ci_of(load_ci_results(state), ci_watcher_running(state), now_s)
+    rep.board = pulse_board(root)
+    rep.flaky = pulse_flaky_top(flaky_stats(std.text.lines(read_text_or_empty(flaky_ledger(state))), 50u64))
+    let st = cache_stats_of(state, cache_entries(state))
+    rep.cache_entries = st.entries
+    rep.cache_bytes = st.bytes
+    pulse_worktrees(root, mut rep)
+    pulse_blood_caches(mut rep)
+    rep.alerts = pulse_alerts(rep)
+    rep
+}
+
+// ---- judging ----
+
+pub fn pulse_alerts(rep: PulseReport) -> Vec<str> {
+    let out: Vec<str> = []
+    let ci = rep.ci
+    if ci.last == "fail" { out.push("CI is red on ${short_sha(ci.last_sha)}: fix main before landing more") }
+    if !ci.last.is_empty() && !ci.watcher { out.push("the CI watcher is not running (heal starts it)") }
+    let b = rep.board
+    if b.dead > 0u64 { out.push("${b.dead} card(s) claimed by a holder whose lease ran out (heal frees them)") }
+    if b.stopped > 0u64 { out.push("${b.stopped} card(s) stopped after their last try: they need a person") }
+    if b.audit_hits > 0u64 { out.push("${b.audit_hits} board rule break(s): see `clot issue audit`") }
+    for s in rep.flaky {
+        if s.runs > 0u64 && s.flakes * 100u64 >= s.runs * PULSE_FLAKY_ALERT_PCT { out.push("step ${s.step} flakes in ${s.flakes} of ${s.runs} runs") }
+    }
+    if rep.blood_orphans > 0u64 { out.push("${rep.blood_orphans} Blood compiler cache(s) for folders that are gone (heal drops them)") }
+    out
+}
+
+// ---- healing ----
+
+pub fn pulse_heal(root: str, rep: PulseReport) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let done: Vec<str> = []
+    if rep.board.dead > 0u64 {
+        let _ = pulse_issue_out(root, ["issue", "watch", "--heal"])
+        done.push("freed ${rep.board.dead} dead claim(s) as failed tries")
+    }
+    if !rep.ci.last.is_empty() && !rep.ci.watcher {
+        match ci_start_watcher(root, resolve_state_dir(root)) {
+            .Ok(_) => done.push("started the CI watcher")
+            .Err(e) => done.push("could not start the CI watcher: $e")
+        }
+    }
+    if rep.blood_orphans > 0u64 {
+        let n = blood_ws_sweep(600u64)
+        done.push("dropped $n Blood compiler cache(s) of removed folders (idle 10+ min)")
+    }
+    done
+}
+
+// ---- one timeline ----
+
+pub fn pulse_timeline(ci: [CiResult], board: [PulseIssueEv], limit: u64) -> Vec<PulseEvent> {
+    let all: Vec<PulseEvent> = []
+    for r in ci {
+        let failed = if r.failed_steps.is_empty() { "" } else { ", failed: ${std.text.join(r.failed_steps, " ")}" }
+        all.push(PulseEvent { at_ms: r.at_s * 1000u64, source: "ci", what: "${r.source} ${r.status}", subject: short_sha(r.sha), detail: "${r.seconds.to_u64()} s, ${r.ran} ran, ${r.cached} cached$failed" })
+    }
+    for e in board {
+        all.push(PulseEvent { at_ms: e.at_ms, source: "board", what: e.kind.clone(), subject: e.issue.clone(), detail: e.detail.clone() })
+    }
+    all.sort_by { (a: PulseEvent, b: PulseEvent) -> std.Ordering => b.at_ms.cmp(a.at_ms) }
+    let out: Vec<PulseEvent> = []
+    for e in all {
+        if out.len() < limit { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn pulse_events(root: str, limit: u64) -> Vec<PulseEvent> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let ci = load_ci_results(resolve_state_dir(root))
+    let board: Vec<PulseIssueEv> = if is_file_at(issue_db_path(root)) {
+        try { std.json.decode<Vec<PulseIssueEv>>(pulse_issue_out(root, ["issue", "events", "--json", "--since", "30d", "--limit", "$limit"]))? } catch { std.json.Bad { .. } => [] }
+    } else { [] }
+    pulse_timeline(ci, board, limit)
+}
+
+// ---- output ----
+
+priv fn pulse_ago(now_s: u64, t: u64) -> str {
+    if t == 0u64 || now_s < t { return "-" }
+    let s = now_s - t
+    if s < 3600u64 { "${s / 60u64} min ago" } else if s < 172800u64 { "${s / 3600u64} h ago" } else { "${s / 86400u64} d ago" }
+}
+
+pub fn format_pulse_text(rep: PulseReport) -> str {
+    let out = std.text.Builder.new()
+    let ci = rep.ci
+    let ci_line = if ci.last.is_empty() { "never ran here" } else { "${ci.last} ${short_sha(ci.last_sha)} (${ci.last_source}, ${pulse_ago(rep.at_s, ci.last_at_s)}); 7 d: ${ci.runs_7d} runs, ${ci.fails_7d} red, p50 ${ci.p50_s} s; watcher ${if ci.watcher { "on" } else { "off" }}" }
+    out.push_line("  ci      $ci_line")
+    let b = rep.board
+    if b.present {
+        out.push_line("  board   ${b.open} open, ${b.in_progress} in progress, ${b.waiting} waiting, ${b.stopped} stopped, ${b.dead} dead; fail rate ${b.fail_pct}%; cycle p50 ${b.cycle_p50_ms / 60000u64} min; ${b.audit_hits} rule breaks")
+    } else {
+        out.push_line("  board   no board here (`clot issue create` starts one)")
+    }
+    let fl = if rep.flaky.is_empty() { "no flaky steps" } else { std.text.join(["${s.step} ${s.flakes}/${s.runs}" for s in rep.flaky], ", ") }
+    out.push_line("  flaky   $fl")
+    out.push_line("  cache   ${rep.cache_entries} entries, ${fmt_bytes(rep.cache_bytes)}")
+    out.push_line("  wt      ${rep.worktrees} worktrees, ${rep.old_worktrees} older than 3 days")
+    out.push_line("  blood   ${rep.blood_caches} compiler caches, ${rep.blood_orphans} for folders that are gone")
+    for h in rep.healed { out.push_line("healed: $h") }
+    for a in rep.alerts { out.push_line("ALERT ${a}") }
+    out.push_line("clot pulse: ${if rep.alerts.is_empty() { "healthy" } else { "${rep.alerts.len()} alert(s)" }}")
+    out.finish()
+}
+
+pub fn format_pulse_events(evs: [PulseEvent]) -> str {
+    let out = std.text.Builder.new()
+    for e in evs {
+        out.push_line("${fmt_utc_min(e.at_ms / 60000u64)}  ${e.source}  ${e.what}  ${e.subject}  ${e.detail}")
+    }
+    out.finish()
+}
+
+pub fn cmd_pulse(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let n = a.num("events", 0u64)
+    if n > 0u64 {
+        let evs = pulse_events(root, n)
+        ext_emit(a, std.json.encode(evs), format_pulse_events(evs))
+        return 0u8
+    }
+    let rep = pulse_read(root)
+    if a.has("heal") && !rep.alerts.is_empty() {
+        let done = pulse_heal(root, rep)
+        rep = pulse_read(root)
+        rep.healed = move done
+    }
+    ext_emit(a, std.json.encode(rep), format_pulse_text(rep))
+    if rep.alerts.is_empty() { 0u8 } else { 1u8 }
+}
+
+// The CI watcher heals the repository every 10 minutes, so dead claims and orphaned compiler caches
+// do not wait for someone to run `clot pulse --heal`. Returns when it last healed.
+pub fn pulse_watch_tick(root: str, last_s: u64) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let now_s = now_epoch_s()
+    if last_s > 0u64 && now_s < last_s + 600u64 { return last_s }
+    let rep = pulse_read(root)
+    if !rep.alerts.is_empty() {
+        for h in pulse_heal(root, rep) { write_stdout("clot ci: pulse $h\n") }
+    }
+    now_s
+}

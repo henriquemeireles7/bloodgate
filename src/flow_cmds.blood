@@ -93,6 +93,7 @@ priv fn ci_watch_loop(p: ParsedArgs, opts: LandOptions, state_dir: str) -> u8 ne
     let stamp = self_binary_stamp()
     let code = 0u8
     let topts = TrainOptions { remote: opts.remote.clone(), target: opts.branch.clone(), gate: opts.gate.clone(), ci_hook: opts.ci_hook.clone() }
+    let healed_s = 0u64
     loop {
         let landed = drain_submits(p.root, state_dir, topts)
         if landed > 0u64 { write_stdout("clot ci: merge queue landed $landed branch(es)\n") }
@@ -102,6 +103,7 @@ priv fn ci_watch_loop(p: ParsedArgs, opts: LandOptions, state_dir: str) -> u8 ne
             if ci_status_of(state_dir, tip) == "fail" { write_stdout(format_bisect(handle_red_tip(p.root, state_dir, tip, opts))) }
         }
         for l in ci_schedule_tick(p.root) { write_stdout("$l\n") }
+        healed_s = pulse_watch_tick(p.root, healed_s)
         if p.once { break }
         idle_until_work(state_dir, interval)
         if self_binary_stamp() != stamp { write_stdout("clot ci: binary changed, handing over to the new one\n"); break }

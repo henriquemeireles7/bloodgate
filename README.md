@@ -298,6 +298,29 @@ clot issue audit                                    # cards that break a rule; e
 - **Fast on a big store.** On 2,000 cards and 6,000 events, `stats`, `events` and `audit` each cost 6 to 10 ms of CPU, about 5 ms of which is process start and store open. The event log walks a time index and a kind index instead of sorting, and `audit` judges every card in one scan.
 - **Upgrade every binary together.** Stores upgrade in place to schema 3 on first open. An older `clot-issue` can still read them, but it would claim waiting or stopped cards.
 
+### One health view: `clot pulse`
+
+Metrics, logs, audit, events, monitoring and self-healing come from one place. `clot pulse` reads the
+records clot already keeps (the CI ledger, the work board's event log and audit, the flaky ledger, the
+step cache, the worktrees and the Blood compiler caches) and prints one view, in about 75 ms:
+
+```text
+  ci      pass f01834c26b (land, 4 min ago); 7 d: 58 runs, 0 red, p50 87 s; watcher on
+  board   0 open, 0 in progress, 0 waiting, 0 stopped, 0 dead; fail rate 0%; cycle p50 55 min; 0 rule breaks
+  flaky   no flaky steps
+  cache   576 entries, 525.6 MiB
+  wt      8 worktrees, 0 older than 3 days
+  blood   13 compiler caches, 2 for folders that are gone
+ALERT 2 Blood compiler cache(s) for folders that are gone (heal drops them)
+clot pulse: 1 alert(s)
+```
+
+- Each problem is an alert, and the exit code is 1 while any alert stands, so a cron line or an agent can watch it.
+- `clot pulse --heal` fixes what needs no person: it frees dead claims as failed tries, starts the CI watcher, and drops compiler caches of removed folders. Then it reads everything again. A red main, stopped cards and audit breaks stay alerts for a person.
+- The CI watcher runs the same heal every 10 minutes, so the repository heals itself while the watcher is on.
+- `clot pulse --events 50` is one timeline of CI verdicts and board events, newest first. `--json` works on both.
+
+
 ## Merge Queue & Affected Suites
 
 ```sh

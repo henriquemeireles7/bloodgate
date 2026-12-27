@@ -1,0 +1,51 @@
+namespace clot
+
+priv fn pu_t_ci(sha: str, status: str, secs: f64, at_s: u64) -> CiResult {
+    CiResult { sha: sha.clone(), status: status.clone(), seconds: secs, at_s, ran: 3u64, cached: 1u64, source: "land" }
+}
+
+test "pulse sums the CI ledger: newest verdict, a 7-day window and its median time" {
+    let now = 1000000u64
+    let ci = pulse_ci_of([pu_t_ci("aaaaaaaaaa1", "fail", 50.0, 1000u64), pu_t_ci("b1", "pass", 90.0, now - 60u64), pu_t_ci("c1", "fail", 10.0, now - 30u64), pu_t_ci("d1", "pass", 30.0, now - 10u64)], true, now)
+    assert ci.last == "pass" && ci.last_sha == "d1" && ci.last_source == "land" && ci.watcher
+    assert ci.runs_7d == 3u64 && ci.fails_7d == 1u64 && ci.p50_s == 30u64
+    let none = pulse_ci_of([], false, now)
+    assert none.last.is_empty() && none.runs_7d == 0u64 && none.p50_s == 0u64
+}
+
+test "every problem becomes one alert and a sound repository has none" {
+    assert pulse_alerts(PulseReport { ci: PulseCi { last: "pass", watcher: true } }).is_empty()
+    assert pulse_alerts(PulseReport {}).is_empty()
+    let bad = PulseReport {
+        ci: PulseCi { last: "fail", last_sha: "0123456789abcdef", watcher: false }
+        board: PulseBoard { present: true, dead: 2u64, stopped: 1u64, audit_hits: 3u64 }
+        flaky: [FlakyStat { step: "test", runs: 10u64, flakes: 2u64 }, FlakyStat { step: "lint", runs: 10u64, flakes: 1u64 }]
+        blood_orphans: 4u64
+    }
+    let al = pulse_alerts(bad)
+    assert al.len() == 7u64
+    assert al[0].contains("red on 0123456789") && al[1].contains("watcher") && al[2].starts_with("2 card") && al[3].starts_with("1 card")
+    assert al[4].starts_with("3 board") && al[5].contains("step test") && al[6].starts_with("4 Blood")
+}
+
+test "flaky steps are ranked worst first and capped at three" {
+    let top = pulse_flaky_top([FlakyStat { step: "a", runs: 9u64, flakes: 1u64 }, FlakyStat { step: "b", runs: 9u64 }, FlakyStat { step: "c", runs: 9u64, flakes: 5u64 }, FlakyStat { step: "d", runs: 9u64, flakes: 2u64 }, FlakyStat { step: "e", runs: 9u64, flakes: 3u64 }])
+    assert top.len() == 3u64 && top[0].step == "c" && top[1].step == "e" && top[2].step == "d"
+}
+
+test "the timeline merges CI verdicts and board events newest first" {
+    let ci = [pu_t_ci("aaaaaaaaaaaa", "pass", 12.0, 100u64), CiResult { sha: "bbbbbbbbbbbb", status: "fail", seconds: 5.0, at_s: 300u64, ran: 1u64, cached: 0u64, failed_steps: ["test", "lint"] }]
+    let board = [PulseIssueEv { issue: "cl-1", at_ms: 200000u64, kind: "claimed" }, PulseIssueEv { issue: "cl-1", at_ms: 400000u64, kind: "closed", detail: "landed" }]
+    let all = pulse_timeline(ci, board, 10u64)
+    assert all.len() == 4u64
+    assert all[0].what == "closed" && all[1].what == "ci fail" && all[2].what == "claimed" && all[3].what == "land pass"
+    assert all[1].detail.contains("failed: test lint") && all[1].subject == "bbbbbbbbbb"
+    assert pulse_timeline(ci, board, 2u64).len() == 2u64
+}
+
+test "the text view names every part and ends with the verdict" {
+    let t = format_pulse_text(PulseReport { ci: PulseCi { last: "pass", last_sha: "abc", watcher: true }, alerts: ["x broke"], healed: ["fixed y"] })
+    assert t.contains("  ci      pass abc") && t.contains("  board   no board here") && t.contains("  blood   ")
+    assert t.contains("healed: fixed y") && t.contains("ALERT x broke") && t.ends_with("clot pulse: 1 alert(s)\n")
+    assert format_pulse_text(PulseReport {}).contains("clot pulse: healthy")
+}
