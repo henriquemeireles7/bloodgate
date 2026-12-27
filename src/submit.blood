@@ -12,7 +12,7 @@ pub struct SubmitItem {
     pub branch: str
     pub head: str
     pub at_s: u64
-    // queued | running | landed | failed | conflict | held | refused | missing | raced
+    // queued | running | landed | would-land | failed | conflict | held | refused | missing | raced | cancelled
     pub status: str = "queued"
     pub detail: str = ""
     pub landed_sha: str = ""
@@ -25,6 +25,30 @@ pub struct SubmitItem {
     pub eta_s: u64 = 0
     // rebase | squash | merge; "" takes the target branch's setting.
     pub method: str = ""
+    // Trains that stopped before deciding it (a push race, a failed fetch): it goes back in line up to SUBMIT_TRIES.
+    pub tries: u64 = 0
+}
+
+priv const SUBMIT_TRIES: u64 = 3u64
+
+// An item after its train: the car's verdict, or back in line (pin kept) when the train raced or stopped
+// before deciding it, until SUBMIT_TRIES trains have; then raced stays raced and an undecided car fails.
+pub fn submit_settle(it: SubmitItem, car: TrainCar, train_detail: str, now: u64) -> SubmitItem {
+    let out = it.clone()
+    let why = if car.detail.is_empty() { train_detail.clone() } else { car.detail.clone() }
+    let undecided = car.status == "queued" || car.status == "raced"
+    if undecided && it.tries + 1u64 < SUBMIT_TRIES {
+        out.status = "queued"
+        out.tries = it.tries + 1u64
+        out.detail = "back in line (try ${out.tries + 1u64} of $SUBMIT_TRIES): ${if why.is_empty() { "the train stopped first" } else { why }}"
+        out.started_s = 0u64
+        return out
+    }
+    out.status = if car.status == "queued" { "failed" } else { car.status.clone() }
+    out.detail = why
+    out.landed_sha = car.landed_sha.clone()
+    out.done_at_s = now
+    out
 }
 
 @derive(std.Json, Eq, Show)
@@ -142,6 +166,13 @@ priv fn take_queued_locked(state_dir: str, cfg: MergeQueueCfg) -> Vec<SubmitItem
     out
 }
 
+priv fn submit_has_newer(items: [SubmitItem], it: SubmitItem) -> bool {
+    for o in items {
+        if o.branch == it.branch && o.status == "queued" && o.at_s >= it.at_s { return true }
+    }
+    false
+}
+
 priv fn finish_locked(state_dir: str, ran: [SubmitItem]) needs { std.sys.Fs, std.sys.Clock } {
     let q = load_submits(state_dir)
     let now = now_epoch_s()
@@ -151,6 +182,12 @@ priv fn finish_locked(state_dir: str, ran: [SubmitItem]) needs { std.sys.Fs, std
         if item.status == "running" {
             for r in ran {
                 if r.branch == item.branch && r.at_s == item.at_s { item = r.clone() }
+            }
+            // Sent back in line while the branch was submitted again: the newer entry lands it.
+            if item.status == "queued" && submit_has_newer(q.items, item) {
+                item.status = "cancelled"
+                item.detail = "superseded by a newer submit of ${item.branch}"
+                item.done_at_s = now
             }
         }
         // Finished entries stay a week for `--status` and `--wait`.
@@ -184,12 +221,9 @@ pub fn drain_submits(root: str, state_dir: str, opts: TrainOptions) -> u64 needs
     let now = now_epoch_s()
     for i in 0u64..items.len() {
         let car = if i < rep.cars.len() { rep.cars[i].clone() } else { TrainCar { branch: items[i].branch.clone(), status: "failed", detail: rep.detail.clone() } }
-        items[i].status = if car.status == "queued" { "failed" } else { car.status.clone() }
-        items[i].detail = if car.detail.is_empty() { rep.detail.clone() } else { car.detail.clone() }
-        items[i].landed_sha = car.landed_sha.clone()
-        items[i].done_at_s = now
+        items[i] = submit_settle(items[i], car, rep.detail, now)
         if car.status == "landed" { landed = landed + 1u64 }
-        let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(items[i].branch), items[i].head.clone()])
+        if items[i].status != "queued" { let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(items[i].branch), items[i].head.clone()]) }
     }
     let _ = try {
         std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => finish_locked(state_dir, items) })?

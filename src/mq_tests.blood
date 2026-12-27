@@ -192,6 +192,47 @@ test "a car that clashes with the train tip is set aside and the rest land with 
     }
 }
 
+test "a car the train raced or never decided goes back in line, up to three trains" {
+    let it = SubmitItem { branch: "b", head: "h", at_s: 1u64, status: "running" }
+    let raced = TrainCar { branch: "b", status: "raced", detail: "push rejected" }
+    let a = submit_settle(it, raced, "", 9u64)
+    assert a.status == "queued" && a.tries == 1u64 && a.done_at_s == 0u64 && a.detail.contains("try 2 of 3")
+    let b = submit_settle(a, TrainCar { branch: "b" }, "fetch failed: x", 9u64)
+    assert b.status == "queued" && b.tries == 2u64 && b.detail.contains("fetch failed")
+    let c = submit_settle(b, TrainCar { branch: "b" }, "fetch failed: x", 9u64)
+    assert c.status == "failed" && c.done_at_s == 9u64 && c.detail == "fetch failed: x"
+    assert submit_settle(b, raced, "", 9u64).status == "raced"
+    let l = submit_settle(it, TrainCar { branch: "b", status: "landed", landed_sha: "s1" }, "", 9u64)
+    assert l.status == "landed" && l.landed_sha == "s1" && l.tries == 0u64
+}
+
+test "a drain whose push loses the race to another pusher lands the branch on the next drain" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-mqrace-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t = std.test.TempDir.path(tmp)
+        let cnt = std.path.join(t, "count")
+        let racer = std.path.join(t, "racer")
+        let origin = std.path.join(t, "origin.git")
+        let script = std.path.join(t, "race.sh")
+        // First gate run only: another pusher moves main while the train is gating.
+        let body = "n=$$(cat '$cnt' 2>/dev/null || echo 0)\necho $$((n+1)) > '$cnt'\nif [ \"$$n\" -eq 0 ]; then unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; git clone -q '$origin' '$racer' && cd '$racer' && git -c user.name=r -c user.email=r@example.invalid commit -q --allow-empty -m 'feat: racer' -m 'Task: j_abcdef' && git push -q origin HEAD:main; fi\ntrue\n"
+        let _ = try { std.sys.write_text(script, body)?; true } catch { std.sys.IoError { .. } => false }
+        let alice = mq_fx(t, "{\"steps\":[{\"id\":\"r\",\"cmd\":\"sh $script\"}]}")
+        assert !alice.is_empty()
+        assert mq_car(alice, "c1", "f1.txt")
+        let state = resolve_state_dir(alice)
+        assert enqueue_submit(state, "c1", git_rev(alice, "refs/heads/c1"), "normal")
+        assert drain_submits(alice, state, TrainOptions {}) == 0u64
+        let q = load_submits(state)
+        assert q.items.len() == 1u64 && q.items[0].status == "queued" && q.items[0].tries == 1u64
+        assert drain_submits(alice, state, TrainOptions {}) == 1u64
+        let q2 = load_submits(state)
+        assert q2.items[0].status == "landed" && q2.items[0].landed_sha == mq_origin(t, "refs/heads/main")
+        assert mq_git_out(origin, ["log", "-1", "--format=%s", "main~1"]) == "feat: racer"
+    }
+}
+
 test "a later green tip clears a flaky red within pending_failure_depth, and retry_red re-gates a lone car" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("bg-mqdepth-")?

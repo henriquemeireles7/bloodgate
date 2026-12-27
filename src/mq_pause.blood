@@ -71,8 +71,10 @@ pub fn cmd_queue_pause(a: ExtArgs, root: str, on: bool) -> u8 needs { std.sys.Fs
     }
     let raw_for = a.get("for")
     let dur: Option<u64> = if raw_for.is_empty() { .Some(0u64) } else { parse_duration_s(raw_for) }
+    // An explicit zero would read as "until resume": refuse it with the rest of the junk.
+    let dur: Option<u64> = if !raw_for.is_empty() && dur is .Some(0u64) { .None } else { dur }
     let .Some(secs) = dur else {
-        emit_cli_error(ext_format(a), "bad --for '$raw_for'", "--for takes a duration like 90s, 15m, 2h or 1d.", "Run `clot queue pause --for 2h --reason release`.")
+        emit_cli_error(ext_format(a), "bad --for '$raw_for'", "--for takes a duration over zero like 90s, 15m, 2h or 1d.", "Run `clot queue pause --for 2h --reason release`.")
         return 2u8
     }
     let who = if a.get("by").is_empty() { git_config_name(root) } else { a.get("by") }
