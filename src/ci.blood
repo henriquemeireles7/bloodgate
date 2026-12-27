@@ -54,20 +54,32 @@ pub fn ci_watcher_running(state_dir: str) -> bool needs { std.sys.Fs } {
 
 priv fn shell_safe(s: str) -> bool { !s.is_empty() && !s.contains("'") && !s.contains("\"") && !s.contains("$") && !s.contains("`") && !s.contains("\\") }
 
-// Start `ci watch` under a restart loop, detached from this process: exit 3 (another watcher) ends the loop,
-// any other exit restarts it 5 s later, which is how a new binary takes over.
+// The checkout a watcher runs from: the main working tree when the state lives in its `.git`, so a watcher
+// started from a linked worktree outlives `wt finish` of that worktree.
+pub fn watcher_home(abs_root: str, state_dir: str) -> str needs { std.sys.Fs } {
+    try {
+        let common = std.path.parent(std.sys.Fs.resolve(state_dir)?)?
+        if std.path.file_name(common)? == ".git" { std.path.parent(common)? } else { abs_root.clone() }
+    } catch {
+        std.sys.IoError { .. } | std.NotFound { .. } => abs_root.clone()
+    }
+}
+
+// Start `ci watch` under a restart loop, detached from this process. Exit 3 (another watcher runs), a vanished
+// checkout or a deleted binary ends the loop; exit 0 (a new binary) restarts at once; a crash restarts 30 s later.
 pub fn ci_start_watcher(root: str, state_dir: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
     let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return .Err("cannot find the bloodgate binary") } }
     let abs_root = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => { return .Err("cannot resolve $root") } }
     let made = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
     if !made { return .Err("cannot create $state_dir") }
-    let log = ci_watch_log_path(state_dir)
-    if !shell_safe(exe) || !shell_safe(abs_root) || !shell_safe(log) { return .Err("paths with quotes or \\$ are not supported for the watcher") }
-    let lp = "while :; do \"$exe\" ci watch \"$abs_root\"; [ $$? -eq 3 ] && break; sleep 5; done"
+    let home = watcher_home(abs_root, state_dir)
+    let log = try { std.path.join(std.sys.Fs.resolve(state_dir)?, "ci-watch.log") } catch { std.sys.IoError { .. } => ci_watch_log_path(state_dir) }
+    if !shell_safe(exe) || !shell_safe(home) || !shell_safe(log) { return .Err("paths with quotes or \\$ are not supported for the watcher") }
+    let lp = "while [ -d \"$home\" ] && [ -x \"$exe\" ]; do \"$exe\" ci watch \"$home\"; c=$$?; [ $$c -eq 3 ] && break; if [ $$c -eq 0 ]; then sleep 1; else sleep 30; fi; done"
     let line = "S=; command -v setsid >/dev/null 2>&1 && S=setsid; $$S nohup sh -c '$lp' >>\"$log\" 2>&1 </dev/null &"
     let cmd = std.sys.command("sh")
     cmd.args = ["-c", line]
-    cmd.cwd = abs_root.clone()
+    cmd.cwd = home.clone()
     try {
         let res = std.sys.Process.run_status(cmd)?
         match res.status {

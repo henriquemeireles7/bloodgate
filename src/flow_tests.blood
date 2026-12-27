@@ -269,3 +269,20 @@ test "only one CI watcher holds the repo lock" {
         assert a.error_msg.is_empty() && a.ci_action == .Alive && a.start && a.format == .Json
     }
 }
+
+test "a watcher started from a linked worktree runs from the main checkout" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-home-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "a.txt", "one")
+        assert sh_ok(repo, "git worktree add -q --detach ../wt HEAD")
+        let wt = std.sys.Fs.resolve(std.test.TempDir.join(tmp, "wt")?)?
+        let main = std.sys.Fs.resolve(repo)?
+        assert watcher_home(wt, resolve_state_dir(wt)) == main
+        assert watcher_home(main, resolve_state_dir(main)) == main
+        assert watcher_home(main, std.test.TempDir.join(tmp, "elsewhere")?) == main
+    }
+}
