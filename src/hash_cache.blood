@@ -10,15 +10,8 @@ priv const HC_RACY_NS: i64 = 2000000000
 
 // The cache sits in the worktree's own git dir, so it is removed together with the worktree.
 pub fn hash_cache_path(root: str, purpose: str) -> str needs { std.sys.Fs } {
-    let dotgit = std.path.join(root, ".git")
-    let st = try { std.sys.Fs.stat(dotgit)? } catch { std.sys.IoError { .. } => { return "" } }
-    if st.kind == .Dir { return std.path.join(dotgit, "bloodgate-hashcache-$purpose") }
-    let line = std.text.trim(read_text_or_empty(dotgit))
-    if !line.starts_with("gitdir: ") { return "" }
-    let dir = line[8u64..line.len()].clone()
-    if dir.is_empty() || dir.contains("\n") { return "" }
-    let abs = if std.path.is_abs(dir) { dir } else { std.path.join(root, dir) }
-    std.path.join(abs, "bloodgate-hashcache-$purpose")
+    let gd = git_dir_native(root)
+    if gd.is_empty() { "" } else { std.path.join(gd, "bloodgate-hashcache-$purpose") }
 }
 
 priv fn hc_sig(st: std.sys.Stat) -> str {

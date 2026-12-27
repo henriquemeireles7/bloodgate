@@ -52,8 +52,10 @@ pub struct StepRun {
     pub ms: f64
 }
 
-pub fn resolve_state_dir(root: str) -> str needs { std.sys.Env, std.sys.Process } {
+pub fn resolve_state_dir(root: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     if std.sys.Env.var_non_empty("BLOODGATE_STATE_DIR") is .Some(v) { return v }
+    let common = git_common_dir_native(git_dir_native(root))
+    if !common.is_empty() { return std.path.join(common, "bloodgate") }
     let (ok, out) = run_git_ok(root, ["rev-parse", "--git-common-dir"])
     state_dir_from(root, ok, out)
 }
@@ -460,8 +462,9 @@ priv fn schedule_waves(root: str, state_dir: str, tk: [u8], move first: InputInd
 }
 
 
-// The gate's git questions are independent, so they run at once: is the tree clean, where does state
-// live, what is HEAD, and (only when receipts may be used) the tracked file list for the input index.
+// The gate's git questions: is the tree clean, what is HEAD, where does state live, and (only when
+// receipts may be used) the tracked file list for the input index. One `git status --porcelain=v2
+// --branch` answers the first two; the git dir and a signed listing cache usually answer the rest.
 priv struct GitFacts {
     clean: bool
     state_dir: str
@@ -470,32 +473,47 @@ priv struct GitFacts {
     listing: str
 }
 
-priv fn gate_git_facts(root: str, want_listing: bool) -> GitFacts needs { std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+priv fn gate_git_facts(root: str, want_listing: bool, tk: [u8]) -> GitFacts needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let env_state = std.sys.Env.var_non_empty("BLOODGATE_STATE_DIR")
+    let gd = git_dir_native(root)
+    let common = git_common_dir_native(gd)
+    let need_common = common.is_empty() && !(env_state is .Some(_))
+    let sig = if want_listing { listing_cache_sig(gd) } else { "" }
+    let cached = load_listing_cache(tk, gd, root, sig)
+    let need_listing = want_listing && !(cached is .Some(_))
     let genv = px_git_env()
     let facts = GitFacts { clean: false, state_dir: "", head: "", listing_ok: false, listing: "" }
     scope {
-        let ts = fork { run_git_env(root, ["status", "--porcelain", "--untracked-files=normal"], genv) }
-        let tc = fork { if env_state is .Some(_) { (true, "") } else { run_git_env(root, ["rev-parse", "--git-common-dir"], genv) } }
-        let th = fork { run_git_env(root, ["rev-parse", "--verify", "--quiet", "HEAD"], genv) }
-        let tl = fork { if want_listing { run_git_env(root, ["ls-files", "-z"], genv) } else { (false, "") } }
+        let ts = fork { run_git_env(root, ["status", "--porcelain=v2", "--branch", "--untracked-files=normal"], genv) }
+        let tc = fork { if need_common { run_git_env(root, ["rev-parse", "--git-common-dir"], genv) } else { (false, "") } }
+        let tl = fork { if need_listing { run_git_env(root, ["ls-files", "-z"], genv) } else { (false, "") } }
         let (sok, sout) = std.tasks.Task.join_ok(move ts)
-        facts.clean = sok && sout.is_empty()
+        let (clean, head) = status_v2_facts(sok, sout)
+        facts.clean = clean
+        facts.head = head
         let (cok, cout) = std.tasks.Task.join_ok(move tc)
-        facts.state_dir = match env_state { .Some(v) => v, .None => state_dir_from(root, cok, cout) }
-        let (hok, hout) = std.tasks.Task.join_ok(move th)
-        facts.head = if hok { hout } else { "" }
+        facts.state_dir = match env_state {
+            .Some(v) => v,
+            .None => if common.is_empty() { state_dir_from(root, cok, cout) } else { std.path.join(common, "bloodgate") }
+        }
         let (lok, lout) = std.tasks.Task.join_ok(move tl)
         facts.listing_ok = lok
         facts.listing = lout
+    }
+    if cached is .Some(l) {
+        facts.listing_ok = true
+        facts.listing = l
+    } else if need_listing && facts.listing_ok {
+        save_listing_cache(tk, gd, root, sig, facts.listing)
     }
     facts
 }
 pub fn run_gate(root: str, steps: [StepConfig], opts: GateOptions) -> GateReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
-    let facts = gate_git_facts(root, opts.use_receipts)
+    let key: Vec<u8> = if opts.use_receipts { trust_key() } else { [] }
+    let facts = gate_git_facts(root, opts.use_receipts, key)
     let clean = facts.clean
-    let tk: Vec<u8> = if opts.use_receipts && clean { trust_key() } else { [] }
+    let tk: Vec<u8> = if clean { key } else { [] }
     let use_receipts = opts.use_receipts && clean && tk.len() == 32u64
     let state_dir = facts.state_dir.clone()
     let selected: Vec<StepConfig> = []

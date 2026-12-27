@@ -1,0 +1,62 @@
+namespace bloodgate
+
+// The file-based git readers must agree with git itself, and the signed listing cache must refuse any
+// listing that was not signed for this root, this index signature and this machine key.
+
+test "the git dir and common dir read from files match git rev-parse" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-gn-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let repo = std.path.join(dir, "repo")
+        let side = std.path.join(dir, "side")
+        assert sh_ok(dir, "mkdir repo") && tr_repo(repo)
+        assert sh_ok(repo, "git worktree add -q ../side")
+        assert git_dir_native(repo) == std.path.join(repo, ".git")
+        assert git_common_dir_native(git_dir_native(repo)) == std.path.join(repo, px_git_out(repo, ["rev-parse", "--git-common-dir"]))
+        assert git_dir_native(side) == px_git_out(side, ["rev-parse", "--absolute-git-dir"])
+        assert git_common_dir_native(git_dir_native(side)) == px_git_out(side, ["rev-parse", "--git-common-dir"])
+        assert resolve_state_dir(side) == std.path.join(px_git_out(side, ["rev-parse", "--git-common-dir"]), "bloodgate")
+        assert git_dir_native(dir) == "" && git_common_dir_native("") == ""
+    }
+}
+
+test "porcelain v2 status gives clean and HEAD in one answer" {
+    let oid = "0123456789abcdef0123456789abcdef01234567"
+    assert status_v2_facts(true, "# branch.oid $oid\n# branch.head main") == (true, oid.clone())
+    assert status_v2_facts(true, "# branch.oid (initial)\n# branch.head main") == (true, "")
+    assert status_v2_facts(true, "# branch.oid $oid\n1 .M N... 100644 100644 100644 a b src/a.txt") == (false, oid.clone())
+    assert status_v2_facts(true, "# branch.oid $oid\n? new.txt") == (false, oid.clone())
+    assert status_v2_facts(false, "") == (false, "")
+}
+
+test "the listing cache returns only a listing signed for this root, index and key" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-gn-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let gd = std.test.TempDir.path(tmp)
+        let tk = hc_key(5u64)
+        let listing = "a.txt\0src/b c.txt\0line\nbreak.txt\0"
+        save_listing_cache(tk, gd, "/r", "1:2:3:4:0:5", listing)
+        assert load_listing_cache(tk, gd, "/r", "1:2:3:4:0:5") == .Some(listing)
+        assert load_listing_cache(tk, gd, "/r", "1:2:3:4:0:6") == .None
+        assert load_listing_cache(tk, gd, "/other", "1:2:3:4:0:5") == .None
+        assert load_listing_cache(hc_key(6u64), gd, "/r", "1:2:3:4:0:5") == .None
+        assert load_listing_cache(tk, gd, "/r", "") == .None
+        let path = std.path.join(gd, "bloodgate-lscache")
+        let text = read_text_or_empty(path)
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("${text}evil.txt\0"))?
+        assert load_listing_cache(tk, gd, "/r", "1:2:3:4:0:5") == .None
+    }
+}
+
+test "a freshly written index is never used as a listing cache key" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-gn-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.path(tmp)
+        assert tr_repo(repo)
+        assert listing_cache_sig(git_dir_native(repo)) == ""
+        assert listing_cache_sig("") == ""
+    }
+}

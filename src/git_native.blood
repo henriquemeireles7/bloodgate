@@ -1,0 +1,83 @@
+namespace bloodgate
+
+// Git facts read straight from files, so a warm gate starts one git process instead of four. Anything
+// unusual (no `.git` at the root, an odd `.git` file, an index named by GIT_INDEX_FILE) returns "" or .None
+// and the caller asks git as before.
+
+// The worktree's own git dir: `<root>/.git` for a main checkout, the `gitdir:` target for a linked one.
+pub fn git_dir_native(root: str) -> str needs { std.sys.Fs } {
+    let dotgit = std.path.join(root, ".git")
+    let st = try { std.sys.Fs.stat(dotgit)? } catch { std.sys.IoError { .. } => { return "" } }
+    if st.kind == .Dir { return dotgit }
+    if st.kind != .File { return "" }
+    let line = std.text.trim(read_text_or_empty(dotgit))
+    if !line.starts_with("gitdir: ") { return "" }
+    let dir = line[8u64..line.len()].clone()
+    if dir.is_empty() || dir.contains("\n") { return "" }
+    std.path.normalize(if std.path.is_abs(dir) { dir } else { std.path.join(root, dir) })
+}
+
+// What `git rev-parse --git-common-dir` names: the `commondir` target of a linked worktree, else the git dir.
+pub fn git_common_dir_native(git_dir: str) -> str needs { std.sys.Fs } {
+    if git_dir.is_empty() { return "" }
+    let cd = std.text.trim(read_text_or_empty(std.path.join(git_dir, "commondir")))
+    if cd.is_empty() { return git_dir.clone() }
+    if cd.contains("\n") { return "" }
+    std.path.normalize(if std.path.is_abs(cd) { cd } else { std.path.join(git_dir, cd) })
+}
+
+priv const LSCACHE_V1: str = "bloodgate-lscache-v1"
+
+// `git ls-files -z` is a function of the index alone. Its output is kept with the index's stat signature
+// under an HMAC; a rewritten index (new inode, size, mtime or ctime) misses, and an index changed in the
+// last 2 s is never cached.
+pub fn listing_cache_sig(git_dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if git_dir.is_empty() || std.sys.Env.var("GIT_INDEX_FILE") is .Some(_) { return "" }
+    let st = try { std.sys.Fs.stat(std.path.join(git_dir, "index"))? } catch { std.sys.IoError { .. } => { return "" } }
+    let limit = std.sys.Clock.wall().ns - HC_RACY_NS
+    if st.kind != .File || st.changed.ns <= 0 || st.changed.ns >= limit || st.modified.ns >= limit { return "" }
+    hc_sig(st)
+}
+
+priv fn lscache_head(root: str, sig: str) -> str { "$LSCACHE_V1\nroot=$root\nindex=$sig\n" }
+
+pub fn load_listing_cache(tk: [u8], git_dir: str, root: str, sig: str) -> Option<str> needs { std.sys.Fs } {
+    if tk.len() != 32u64 || sig.is_empty() { return .None }
+    let text = read_text_or_empty(std.path.join(git_dir, "bloodgate-lscache"))
+    let head = lscache_head(root, sig)
+    if !text.starts_with(head) { return .None }
+    let rest = text[head.len()..text.len()].clone()
+    if !rest.starts_with("mac=") || rest.len() < 69u64 || rest[68u64..69u64] != "\n" { return .None }
+    let listing = rest[69u64..rest.len()].clone()
+    if !trust_ok(tk, std.bytes.of_str("$head$listing"), rest[4u64..68u64].clone()) { return .None }
+    .Some(listing)
+}
+
+pub fn save_listing_cache(tk: [u8], git_dir: str, root: str, sig: str, listing: str) needs { std.sys.Fs } {
+    if tk.len() != 32u64 || sig.is_empty() { return }
+    let head = lscache_head(root, sig)
+    let mac = trust_mac(tk, std.bytes.of_str("$head$listing"))
+    let _ = try {
+        std.sys.Fs.write_atomic(std.path.join(git_dir, "bloodgate-lscache"), std.bytes.of_str("${head}mac=$mac\n$listing"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// `git status --porcelain=v2 --branch`: clean when no entry line follows the `#` headers; HEAD from
+// `# branch.oid` ("" on an unborn branch, like `rev-parse --verify HEAD` failing).
+pub fn status_v2_facts(ok: bool, out: str) -> (bool, str) {
+    if !ok { return (false, "") }
+    let clean = true
+    let head = ""
+    for line in move out.lines() {
+        if line.starts_with("# branch.oid ") {
+            let oid = line[13u64..line.len()].clone()
+            head = if oid == "(initial)" { "" } else { oid }
+        } else if !line.starts_with("#") && !line.is_empty() {
+            clean = false
+        }
+    }
+    (clean, head)
+}
