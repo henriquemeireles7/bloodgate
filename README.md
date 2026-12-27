@@ -202,14 +202,14 @@ A cache that skips work is only as good as its proof that the work was done. blo
 
 ### How bloodgate tests and releases itself
 
-bloodgate runs no GitHub Actions. Its own `bloodgate.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 106 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download is refused.
+bloodgate runs no GitHub Actions. Its own `bloodgate.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 111 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download is refused.
 
 - **Landing:** `bloodgate land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
 - **The green check on GitHub:** `ci_on_result` runs [`scripts/ci-status.sh`](scripts/ci-status.sh), which posts each verdict as a `bloodgate/ci` commit status. It uses `gh`'s login, or a token file named by `git config bloodgate.statusTokenFile` (fine-grained, "Commit statuses: write" on this repo only).
 - **Releases:** [`scripts/release.sh`](scripts/release.sh) builds a tag only when our CI passed it. It builds Linux x86-64 natively and cross-builds macOS arm64 with zig ([`scripts/zig-cc-macos.sh`](scripts/zig-cc-macos.sh)), uploads a draft with `SHA256SUMS`, and installs the draft through `install.sh`. After a smoke test on a real Mac, `--publish` makes it the latest release.
 - **Forks:** pull requests from forks get no automatic CI, so the server never runs untrusted code. A maintainer runs `bloodgate ci run --sha <commit>` after reading the change.
 
-On bloodgate itself, a cold `bloodgate gate .` (check, 106 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 30 ms.
+On bloodgate itself, a cold `bloodgate gate .` (check, 111 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 30 ms.
 
 ## Merge Queue & Affected Suites
 
@@ -267,7 +267,38 @@ bloodgate wt cow                          # node_modules, dist, ... from the mai
 
 # Merge train: gate branches together, bisect a red batch, fast-forward the green ones
 bloodgate train feat/a feat/b feat/c --batch 4
+bloodgate train feat/a feat/b --predict      # which queued branches clash (git merge-tree), lands nothing
 bloodgate queue approve feat/a --by alice
+
+# Stacked branches: each one on top of the last, restacked and landed in order
+bloodgate stack new feat/part-2            # --parent feat/part-1
+bloodgate stack list
+bloodgate stack restack                    # after a parent moved: rebase --onto, parents first
+bloodgate stack land                       # the current branch and the ones under it, through the train
+
+# Workflows: lint them, re-run only what failed, real services: containers
+bloodgate act lint                         # keys, expressions, contexts, needs cycles, unpinned actions
+bloodgate act --failed                     # failed jobs from the last run plus their dependents
+
+# Hooks: move off pre-commit, lefthook or husky, see which job is slow
+bloodgate hooks migrate --dry-run
+bloodgate hooks stats
+bloodgate branch-check                     # branch_rules: naming pattern, protected names, length
+
+# Tasks across workspace packages, cached by inputs, ^build runs dependencies first
+bloodgate task build test --affected --explain
+
+# Copy-paste by tokens (formatting-proof), and structural rules that repair
+bloodgate dup --renamed --threshold 3      # also matches renamed variables; fails over 3%
+bloodgate rules --fix --dry-run
+
+# Many agents at once: clashing edits, their own database, a disk budget
+bloodgate wt conflicts                     # same file or same lines changed in two worktrees
+bloodgate wt env --isolate-db              # DATABASE_URL, REDIS_URL, ... get this worktree's own db
+bloodgate wt gc --max-disk 20G --dry-run   # removes the oldest clean worktrees until under budget
+
+# Flaky steps: retried, ranked, quarantined while being fixed
+bloodgate flaky                            # --window 50, flaky clear
 ```
 
 - **`act`** runs `run:` steps natively. `actions/checkout`, `cache`, `upload-artifact`/`download-artifact` and `setup-node`/`python`/`go`/`java` have local stand-ins; any other `uses:` step is reported as skipped, never fetched.
@@ -276,7 +307,16 @@ bloodgate queue approve feat/a --by alice
 - **`secrets`** skips placeholders, code expressions and test fixtures in its generic entropy rule. Known-format tokens (cloud keys, GitHub/Stripe/Slack tokens, private keys) still fire everywhere.
 - **`rules`** reads `structural_rules` from `bloodgate.json` and Semgrep YAML files listed in `semgrep_rule_files`. A rule that uses a Semgrep feature bloodgate does not support, such as `pattern-inside` or more than one positive pattern, is skipped and listed with the reason. It is never half-applied. Silence one hit with `nosemgrep` or `bloodgate-ok:` on the line or the line above.
 - **`lint`** finds each linter by its config file and its binary in `node_modules/.bin` or `.venv/bin`, and it never installs anything. It caches results by the content of the files and config, so an unchanged tree returns in about 0.1 s. A linter that crashes or is missing shows up as a `tool-failed` finding; it does not count as a pass.
-- **`train`** reads the policy of the target branch (`queue_policies`: required steps, test floor, review paths, CODEOWNERS) from the target branch, never from the branch under test.
+- **`train`** reads the policy of the target branch (`queue_policies`: required steps, test floor, review paths, CODEOWNERS) from the target branch, never from the branch under test. Before it gates, it merges every pair of queued branches in memory and lands the ones that clash with the fewest others first (`--no-reorder` keeps queue order). A branch that contains an earlier car's commits, such as a stacked one, lands only its own.
+- **`stack`** keeps each branch's parent in git config (`branch.NAME.bgParent`), so plain git keeps working. `restack` replays only a branch's own commits onto its parent's new tip. A branch checked out in a worktree with uncommitted changes is skipped, not touched. After `stack land`, the children move onto the trunk; run `stack restack` to rebase them.
+- **Flaky steps:** a step with `"retries": 2` that fails is run again; a later pass is reported as `flaky` and still passes. `"quarantine": true` reports a failing step without failing the gate, but a `queue_policies` entry that requires the step still blocks. Every run is appended to `flaky.jsonl` in the state dir; `bloodgate flaky` ranks steps by flake rate.
+- **`act lint`** exits 1 on errors (`--strict` also on warnings). **`act --failed`** reads the last run from the act ledger. **`services:`** start with docker or podman when one is installed, wait for their health check, and are always removed; without either, the job runs without them and the report says so.
+- **`hooks migrate`** writes your existing hooks into `hook_jobs` in `bloodgate.json`. Remote pre-commit hooks without a built-in stand-in are listed, not dropped silently. `hooks run --jobs auto` starts the slowest jobs first, from the timings `hooks stats` shows.
+- **`task`** reads `tasks` from `bloodgate.json`. A task's key hashes its command, input files, `env` values, root lockfiles and its dependencies' keys. A hit restores `outputs` copy-on-write and replays the log. `--explain` names the file or dependency that caused each miss.
+- **`dup`** hashes tokens, not lines, so reformatting does not hide a copy. `--renamed` also folds names and literals. Minified and generated files are skipped.
+- **`rules --fix`** applies a rule's `fix` template (`$X` from the match). Overlapping fixes in one file are applied once, then the file is scanned again.
+- **`secrets`** checks the built-in CRC-32 checksum of GitHub and npm tokens. A token whose checksum does not match is a made-up example and is reported as info, not as an error.
+- **`wt conflicts`** compares each worktree's changes against its merge base with main, plus untracked files, and exits 1 when another worktree changed the same lines as this one (`--all` for any pair). **`wt env --isolate-db`** (or `wt_isolate_db: true`) rewrites the database URLs in untracked env files: postgres/mysql get `_wtN`, redis gets its own index, sqlite files get `.wtN`. It does not create the database; run your migrations per worktree. **`wt gc --max-disk`** never removes the main worktree, a dirty one, or one used in the last hour (`--min-idle-h`).
 
 ```json
 {
@@ -290,6 +330,12 @@ bloodgate queue approve feat/a --by alice
   "queue_policies": [
     { "branch": "main", "required": ["test"], "min_tests": 400, "require_review_paths": ["payments/**"] }
   ],
+  "tasks": [
+    { "name": "build", "cmd": "bun run build", "depends_on": ["^build"], "inputs": ["src/**"], "outputs": ["dist/"] }
+  ],
+  "branch_rules": { "patterns": ["feat/*", "fix/*"], "protected": ["main"], "max_length": 60 },
+  "commit_rules": { "scopes": ["api", "web"], "subject_max": 72, "no_period": true },
+  "wt_isolate_db": true,
   "wt_port_base": 20000,
   "wt_copy_env": [".env", ".env.local"]
 }
