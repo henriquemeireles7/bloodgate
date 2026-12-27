@@ -344,3 +344,16 @@ test "a detached checkout carries the ref a push would: local branch, else origi
         assert act_head(dir).1 != two && act_head(dir).0 == "HEAD" && act_head(dir).2 == ""
     }
 }
+
+test "clot finds its own binary from argv[0] when there is no /proc (macOS): relative, absolute, PATH" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-a0-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let d = std.test.TempDir.path(tmp)
+        assert sh_ok(d, "mkdir -p x && printf '#!/bin/sh\\n' > x/clot && chmod +x x/clot")
+        let abs = exe_from_argv0(std.path.join(d, "x/clot"))
+        assert abs.ends_with("/x/clot") && abs.starts_with("/")
+        assert exe_from_argv0(std.path.join(d, "x/none")) == "" && exe_from_argv0("") == ""
+        assert exe_from_argv0("sh").starts_with("/")
+    }
+}

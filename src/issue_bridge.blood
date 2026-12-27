@@ -17,14 +17,21 @@ priv fn is_file_at(p: str) -> bool needs { std.sys.Fs } {
 
 // This program's own path with its symlinks followed (a `bloodgate` link finds the real `clot`).
 priv fn self_exe() -> str needs { std.sys.Fs, std.sys.Env } {
-    let linux = try { std.path.resolve("/proc/self/exe")? } catch { std.sys.IoError { .. } => "" }
-    if !linux.is_empty() { return linux }
+    // Only where /proc exists: resolve() hands back a missing path unchanged, so on macOS it named
+    // /proc/self and clot-issue next to clot was never found.
+    let linux = if is_file_at("/proc/self/exe") { try { std.path.resolve("/proc/self/exe")? } catch { std.sys.IoError { .. } => "" } } else { "" }
+    if !linux.is_empty() && linux != "/proc/self/exe" { return linux }
     let a0 = match std.os.argv0_bytes() {
         .Some(b) => try { b.to_str()? } catch { _ => "" }
         .None => ""
     }
-    let p = if a0.contains("/") { a0 } else if a0.is_empty() { "" } else { x_which(a0) }
-    if p.is_empty() { return "" }
+    exe_from_argv0(a0)
+}
+
+// Where argv[0] points: a path as given (made absolute), a bare name through PATH; "" when unknown.
+pub fn exe_from_argv0(a0: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let p = if a0.contains("/") { a0.clone() } else if a0.is_empty() { "" } else { x_which(a0) }
+    if p.is_empty() || !is_file_at(p) { return "" }
     try { std.path.resolve(p)? } catch { std.sys.IoError { .. } => p.clone() }
 }
 
