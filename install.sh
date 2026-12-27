@@ -2,6 +2,7 @@
 # Install bloodgate prebuilt binary with SHA-256 verification.
 # Usage: curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodgate/main/install.sh | sh
 # Options: sh -s -- --prefix /path/to/dir --version v0.1.0
+# BLOODGATE_INSTALL_BASE_URL overrides where assets come from (a mirror, or file:// in tests).
 set -eu
 
 REPO="henriquemeireles7/bloodgate"
@@ -24,7 +25,6 @@ OS=$(uname -s)
 ARCH=$(uname -m)
 case "$OS:$ARCH" in
   Linux:x86_64)   ASSET="bloodgate-linux-x86_64.tar.gz" ;;
-  Linux:aarch64)  ASSET="bloodgate-linux-arm64.tar.gz" ;;
   Darwin:arm64)   ASSET="bloodgate-macos-arm64.tar.gz" ;;
   *)
     echo "bloodgate install: no prebuilt binary for $OS/$ARCH (build from source with Blood 0.0.23)" >&2
@@ -32,7 +32,9 @@ case "$OS:$ARCH" in
     ;;
 esac
 
-if [ "$VERSION" = "latest" ]; then
+if [ -n "${BLOODGATE_INSTALL_BASE_URL:-}" ]; then
+  BASE_URL="$BLOODGATE_INSTALL_BASE_URL"
+elif [ "$VERSION" = "latest" ]; then
   BASE_URL="https://github.com/$REPO/releases/latest/download"
 else
   BASE_URL="https://github.com/$REPO/releases/download/$VERSION"

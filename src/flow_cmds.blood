@@ -42,7 +42,8 @@ pub fn land_options_from(p: ParsedArgs, cfg: Config) -> LandOptions needs { std.
     LandOptions {
         remote: if p.remote.is_empty() { cfg.land_remote.clone() } else { p.remote.clone() },
         branch: if p.branch_name.is_empty() { cfg.land_branch.clone() } else { p.branch_name.clone() },
-        tries: p.tries_override ?? 5u64, allow_red: p.allow_red, gate: gate_options_from(p, cfg)
+        tries: p.tries_override ?? 5u64, allow_red: p.allow_red, gate: gate_options_from(p, cfg),
+        ci_hook: cfg.ci_on_result.clone()
     }
 }
 
@@ -51,6 +52,7 @@ pub fn cmd_land(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     if !steps_or_emit(p, cfg) { return 2u8 }
     let rep = run_land(p.root, cfg.steps, land_options_from(p, cfg))
     write_stdout(if p.format == .Json { "${std.json.encode(rep)}\n" } else { format_land_text(rep) })
+    if cfg.ci_autostart && !p.dry_run { ensure_ci_watcher(p.root) }
     land_exit_code(rep.status)
 }
 
@@ -63,8 +65,15 @@ priv fn ci_target(p: ParsedArgs, opts: LandOptions, fetch: bool) -> str needs { 
     if tip.is_empty() { git_rev(p.root, "HEAD") } else { tip }
 }
 
-priv fn ci_run_and_print(p: ParsedArgs, sha: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
-    match run_ci_once(p.root, sha, !p.no_receipts, p.workers_override ?? 4u64) {
+// Start the watcher when none runs. Quiet on success: land output stays one verdict.
+priv fn ensure_ci_watcher(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let state_dir = resolve_state_dir(root)
+    if ci_watcher_running(state_dir) { return }
+    if ci_start_watcher(root, state_dir) is .Err(m) { write_stdout("bloodgate ci: watcher not started: $m\n") }
+}
+
+priv fn ci_run_and_print(p: ParsedArgs, sha: str, hook: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    match run_ci_once(p.root, sha, !p.no_receipts, p.workers_override ?? 4u64, hook) {
         .Err(m) => {
             emit_cli_error(p.format, "ci_error: $m", "CI could not run this commit.", "Check that the commit exists and declares steps in bloodgate.json.")
             2u8
@@ -76,17 +85,71 @@ priv fn ci_run_and_print(p: ParsedArgs, sha: str) -> u8 needs { std.sys.Fs, std.
     }
 }
 
-priv fn ci_watch(p: ParsedArgs, opts: LandOptions) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
-    let state_dir = resolve_state_dir(p.root)
+priv fn ci_watch_loop(p: ParsedArgs, opts: LandOptions, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     let interval = p.interval_override ?? 30u64
+    let stamp = self_binary_stamp()
     let code = 0u8
     loop {
         let tip = ci_target(p, opts, true)
-        if !tip.is_empty() && ci_status_of(state_dir, tip).is_empty() { code = ci_run_and_print(p, tip) }
+        if !tip.is_empty() && ci_status_of(state_dir, tip).is_empty() { code = ci_run_and_print(p, tip, opts.ci_hook) }
         if p.once { break }
         std.sys.Clock.sleep(std.time.Duration { ns: (interval * 1000000000u64).to_i64() })
+        if self_binary_stamp() != stamp { write_stdout("bloodgate ci: binary changed, handing over to the new one\n"); break }
     }
     code
+}
+
+// One watcher per repo: a second one exits 3 so a restart loop around it stops instead of doubling up.
+priv fn ci_watch(p: ParsedArgs, opts: LandOptions) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let state_dir = resolve_state_dir(p.root)
+    let _ = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let got = try { std.sys.Fs.try_lock_path(std.path.join(state_dir, "ci-watch.lock"))? } catch {
+        std.sys.IoError { .. } => {
+            emit_cli_error(p.format, "ci_lock", "Could not open the watcher lock in $state_dir.", "Check that the git common dir is writable.")
+            return 2u8
+        }
+    }
+    match got {
+        .None => { write_stdout("bloodgate ci: a watcher already runs for this repo\n"); 3u8 }
+        .Some(lock) => {
+            write_stdout("bloodgate ci: watching ${opts.remote}/${opts.branch} every ${p.interval_override ?? 30u64}s\n")
+            let code = ci_watch_loop(p, opts, state_dir)
+            lock.release()
+            code
+        }
+    }
+}
+
+priv fn wait_for_watcher(state_dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let tries = 0u64
+    while tries < 30u64 {
+        if ci_watcher_running(state_dir) { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
+        tries = tries + 1u64
+    }
+    false
+}
+
+// `ci alive [--start]`: exit 0 when a watcher runs, 1 when none does.
+priv fn ci_alive(p: ParsedArgs, opts: LandOptions, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let running = ci_watcher_running(state_dir)
+    if !running && p.start {
+        if ci_start_watcher(p.root, state_dir) is .Err(m) {
+            emit_cli_error(p.format, "ci_start: $m", "The CI watcher could not be started.", "Run `bloodgate ci watch` in a terminal to see why.")
+            return 2u8
+        }
+        running = wait_for_watcher(state_dir)
+    }
+    let tip = ci_target(p, opts, false)
+    let st = ci_status_of(state_dir, tip)
+    let shown = if st.is_empty() { "untested" } else { st.clone() }
+    let log = ci_watch_log_path(state_dir)
+    write_stdout(if p.format == .Json {
+        "{\"running\":$running,\"tip\":\"$tip\",\"tip_status\":\"$shown\",\"log\":\"$log\"}\n"
+    } else {
+        "bloodgate ci: watcher ${if running { "running" } else { "not running" }} | tip $tip $shown | log $log\n"
+    })
+    if running { 0u8 } else { 1u8 }
 }
 
 // Exit codes for `status` and `latest-green`: 0 green, 1 red, 3 never ran.
@@ -98,9 +161,10 @@ pub fn cmd_ci(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.
         .Run => {
             let sha = ci_target(p, opts, p.sha.is_empty())
             if sha.is_empty() { emit_cli_error(p.format, "unknown_commit", "No commit to run CI on.", "Pass --sha REV or fetch the main branch."); return 2u8 }
-            ci_run_and_print(p, sha)
+            ci_run_and_print(p, sha, opts.ci_hook)
         }
         .Watch => ci_watch(p, opts)
+        .Alive => ci_alive(p, opts, state_dir)
         .LatestGreen => {
             let green = ci_latest_green(p.root, state_dir, ci_target(p, opts, false), 200u64)
             write_stdout(if p.format == .Json { "{\"sha\":\"$green\"}\n" } else if green.is_empty() { "no green commit in the last 200\n" } else { "$green\n" })

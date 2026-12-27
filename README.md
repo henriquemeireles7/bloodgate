@@ -7,7 +7,7 @@ The sub-100 ms local gate, anti-cheat linter, warm worktree pool, and serialized
 Written in <a href="https://blood-lang.org">Blood</a>. No package grants <code>.Net</code>, and the 0.8 MB <code>bloodgate-scan</code> cannot even start a process: the compiler proves both.</p>
 
 <p>
-  <a href="https://github.com/henriquemeireles7/bloodgate/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/henriquemeireles7/bloodgate/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/henriquemeireles7/bloodgate/commits/main"><img alt="CI: self-hosted bloodgate" src="https://img.shields.io/badge/CI-self--hosted%20bloodgate-dc1f3a"></a>
   <a href="https://github.com/henriquemeireles7/bloodgate/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/henriquemeireles7/bloodgate?color=dc1f3a&amp;label=release"></a>
   <img alt="Blood 0.0.23" src="https://img.shields.io/badge/Blood-0.0.23-dc1f3a">
   <img alt="No .Net capability" src="https://img.shields.io/badge/.Net%20cap-none-18191b">
@@ -174,13 +174,30 @@ bloodgate land .                     # rebase on origin/main, gate, take the slo
 bloodgate land . --allow-red         # the fix-forward when CI recorded main red
 bloodgate ci run .                   # gate the origin/main tip in its own worktree, append to the ledger
 bloodgate ci watch . --interval 15   # keep doing that for every new tip
+bloodgate ci alive . --start         # is a watcher running? start one in the background if not
 bloodgate ci status .                # exit 0 green, 1 red, 3 never ran
 bloodgate ci latest-green .          # newest green first-parent commit: what to deploy
 ```
 
 `land` runs the gate *before* taking the slot, so many agents pre-flight in parallel. Inside the slot it refetches; when main moved it rebases and re-gates, and unaffected steps come back from receipts. A lost push race goes round again (`--tries N`, then exit 4). Every attempt is one line in `<git-common-dir>/bloodgate/lands.jsonl`; CI verdicts go to `ci.jsonl` next to it.
 
-On bloodgate itself, a cold `bloodgate gate .` (check, 30 tests, bandage, both builds, self-check) takes about 30 s of wall time on 8 cores; the same tree again takes about 30 ms.
+**Each commit is tested once.** A full-gate `land` already ran every step on the exact commit it pushed, so it records that commit green in `ci.jsonl` and the watcher skips it. The watcher only runs commits that reached main some other way, such as a plain `git push` or a partial `--only` gate.
+
+- **One watcher per clone.** `ci watch` holds `ci-watch.lock`; a second one exits 3. `ci alive --start` runs it under a restart loop, detached, logging to `ci-watch.log`.
+- **Upgrades hand over.** When the bloodgate binary changes on disk, the watcher exits and the loop starts the new one.
+- **`ci_autostart: true`** in `bloodgate.json` makes every `land` start the watcher when none runs, so it self-heals without cron.
+- **`ci_on_result`** is a shell hook run after each verdict with `$1` sha, `$2` pass|fail, `$3` seconds, `$4` failed steps, `$5` ci|land. A failing hook never changes the verdict.
+
+### How bloodgate tests and releases itself
+
+bloodgate runs no GitHub Actions. Its own `bloodgate.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 77 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download is refused.
+
+- **Landing:** `bloodgate land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
+- **The green check on GitHub:** `ci_on_result` runs [`scripts/ci-status.sh`](scripts/ci-status.sh), which posts each verdict as a `bloodgate/ci` commit status.
+- **Releases:** [`scripts/release.sh`](scripts/release.sh) builds a tag only when our CI passed it. It builds Linux x86-64 natively and cross-builds macOS arm64 with zig ([`scripts/zig-cc-macos.sh`](scripts/zig-cc-macos.sh)), uploads a draft with `SHA256SUMS`, and installs the draft through `install.sh`. After a smoke test on a real Mac, `--publish` makes it the latest release.
+- **Forks:** pull requests from forks get no automatic CI, so the server never runs untrusted code. A maintainer runs `bloodgate ci run --sha <commit>` after reading the change.
+
+On bloodgate itself, a cold `bloodgate gate .` (check, 77 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 30 ms.
 
 ## Merge Queue & Affected Suites
 
@@ -270,7 +287,7 @@ bloodgate queue approve feat/a --by alice
 
 Generate a starter config with `bloodgate init .` or copy [`examples/bloodgate.json`](examples/bloodgate.json).
 
-## GitHub Actions
+## In GitHub Actions or any other CI
 
 ```yaml
 - name: Run bloodgate
@@ -280,11 +297,11 @@ Generate a starter config with `bloodgate init .` or copy [`examples/bloodgate.j
     ~/.local/bin/bloodgate gate . --no-receipts   # your declared steps, same as local
 ```
 
-bloodgate's own [workflow](.github/workflows/ci.yml) is just a build and `bloodgate gate`.
+bloodgate itself does not use Actions: see [How bloodgate tests and releases itself](#how-bloodgate-tests-and-releases-itself).
 
 ## Good to know
 
-`bloodgate` is v0.4 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
+`bloodgate` is v0.5 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
 
 - **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already do deep AST and type checks. `bloodgate lint` runs them on the right files and caches their results; it does not reimplement them.
 - **Token patterns, not a full parser.** `check` custom rules use SIMD literal matching. `rules` matches tokens with bracket balancing, so it handles the common Semgrep patterns. It has no type information and no `pattern-inside`, and it says which rules it skipped. Its regexes run in linear time.

@@ -173,11 +173,11 @@ test "ci runs a commit in its own checkout and latest-green skips red tips" {
         assert commit_file(repo, "bloodgate.json", "{\"steps\":[{\"id\":\"t\",\"cmd\":\"test -f ok.txt\"}]}")
         assert commit_file(repo, "ok.txt", "fine")
         let green = git_rev(repo, "HEAD")
-        let r1 = run_ci_once(repo, green, true, 2u64)
+        let r1 = run_ci_once(repo, green, true, 2u64, "")
         assert r1 is .Ok(a) && a.status == "pass"
         assert sh_ok(repo, "git rm -q ok.txt && git commit -qm 'fix: drop ok'")
         let red = git_rev(repo, "HEAD")
-        let r2 = run_ci_once(repo, red, true, 2u64)
+        let r2 = run_ci_once(repo, red, true, 2u64, "")
         assert r2 is .Ok(b) && b.status == "fail" && b.failed_steps == ["t"]
         let state = resolve_state_dir(repo)
         assert ci_status_of(state, green) == "pass" && ci_status_of(state, red) == "fail"
@@ -208,5 +208,52 @@ test "a failed dependency blocks a step whatever order its dependencies finish i
             else if a == .Waiting || b == .Waiting { assert dep_state_join(a, b) == .Waiting }
             else { assert dep_state_join(a, b) == .Ready }
         }
+    }
+}
+
+test "a full-gate land records a CI pass so the watcher skips that commit, and calls the result hook" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-landci-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        assert land_fixture(base)
+        let alice = std.path.join(base, "alice")
+        let hooklog = std.path.join(base, "hook.log")
+        let hook = "printf '%s %s %s\\n' \"$$1\" \"$$2\" \"$$5\" >> '$hooklog'"
+        assert commit_file(alice, "c.txt", "alice")
+        let partial = run_land(alice, [step("test", "true", [])], LandOptions { ci_hook: hook.clone(), gate: GateOptions { only: ["test"] } })
+        assert partial.ok && partial.status == "landed"
+        let state = resolve_state_dir(alice)
+        assert ci_status_of(state, partial.sha).is_empty() && count_lines(hooklog) == 0u64
+        assert commit_file(alice, "d.txt", "alice")
+        let rep = run_land(alice, [step("test", "true", [])], LandOptions { ci_hook: hook.clone() })
+        assert rep.ok && rep.status == "landed"
+        assert ci_status_of(state, rep.sha) == "pass"
+        let all = load_ci_results(state)
+        assert all.len() == 1u64 && all[0].source == "land"
+        let logged = std.sys.Fs.read_text(hooklog)?
+        assert logged == "${rep.sha} pass land\n"
+        assert !full_gate(GateOptions { dry_run: true }) && !full_gate(GateOptions { filter_changed: true }) && full_gate(GateOptions {})
+    }
+}
+
+test "only one CI watcher holds the repo lock" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-watch-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = std.test.TempDir.join(tmp, "state")?
+        std.sys.Fs.make_dir_all(state)?
+        assert !ci_watcher_running(state)
+        let held = std.sys.Fs.try_lock_path(std.path.join(state, "ci-watch.lock"))?
+        match held {
+            .None => { assert false }
+            .Some(l) => {
+                assert ci_watcher_running(state)
+                l.release()
+            }
+        }
+        assert !ci_watcher_running(state)
+        let a = parse_args(["ci", "alive", ".", "--start", "--json"])
+        assert a.error_msg.is_empty() && a.ci_action == .Alive && a.start && a.format == .Json
     }
 }

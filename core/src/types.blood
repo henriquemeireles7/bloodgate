@@ -1,6 +1,6 @@
 namespace bloodgate
 
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.5.0"
 pub const DEFAULT_MAX_FILE_LINES: u64 = 800
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 4194304
 pub const DEFAULT_MAX_BINARY_BYTES: u64 = 1048576
@@ -77,6 +77,7 @@ pub enum CiAction {
     Run
     LatestGreen
     Watch
+    Alive
 }
 
 @derive(Copy, Eq, Show)
@@ -185,6 +186,10 @@ pub struct Config {
     pub receipt_ttl_h: u64 = 24
     pub land_remote: str = "origin"
     pub land_branch: str = "main"
+    // Shell command run after every CI verdict: $1 sha, $2 pass|fail, $3 seconds, $4 failed steps, $5 ci|land.
+    pub ci_on_result: str = ""
+    // `bloodgate land` starts the CI watcher when none runs for this repo.
+    pub ci_autostart: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -318,6 +323,8 @@ pub fn default_config() -> Config {
         receipt_ttl_h: 24
         land_remote: "origin"
         land_branch: "main"
+        ci_on_result: ""
+        ci_autostart: false
     }
 }
 

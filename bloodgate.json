@@ -53,7 +53,7 @@
       "after": ["blood-check"],
       "inputs": ["src/", "core/", "scan/", "package.blood", "workspace.blood"],
       "timeout_s": 900,
-      "min_tests": 30
+      "min_tests": 77
     },
     {
       "id": "bandage",
@@ -73,15 +73,30 @@
       "cmd": "./build/bloodgate-next check . --strict && ./build/bloodgate-scan-next . --strict && ./build/bloodgate-next secrets . && ./build/bloodgate-next doctor . && ./build/bloodgate-next setup-agent --json >/dev/null",
       "after": ["build"],
       "timeout_s": 120
+    },
+    {
+      "id": "perf",
+      "cmd": "sh scripts/perf-gate.sh ./build/bloodgate-next",
+      "after": ["build"],
+      "timeout_s": 60
+    },
+    {
+      "id": "install",
+      "cmd": "sh scripts/test-install.sh ./build/bloodgate-next ./build/bloodgate-scan-next",
+      "after": ["build"],
+      "inputs": ["install.sh", "scripts/test-install.sh", "src/", "core/", "scan/", "package.blood", "workspace.blood"],
+      "timeout_s": 60
     }
   ],
   "queue_policies": [
     {
       "branch": "main",
-      "required": ["caps", "blood-check", "blood-test", "bandage", "build", "self-check"],
-      "min_tests": 30
+      "required": ["caps", "blood-check", "blood-test", "bandage", "build", "self-check", "perf", "install"],
+      "min_tests": 77
     }
   ],
   "land_remote": "origin",
-  "land_branch": "main"
+  "land_branch": "main",
+  "ci_on_result": "sh scripts/ci-status.sh",
+  "ci_autostart": true
 }

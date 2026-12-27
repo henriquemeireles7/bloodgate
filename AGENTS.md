@@ -17,18 +17,19 @@ This repository uses **direct-to-`main` serialized landing via `bloodgate`** —
    bloodgate secrets .
    bloodgate gate .
    ```
-   All configured steps (`caps`, `blood-check`, `blood-test` with `min_tests` floor, `bandage`, `build`, `self-check`) must pass with 0 errors.
+   All configured steps (`caps`, `blood-check`, `blood-test` with `min_tests` floor, `bandage`, `build`, `self-check`, `perf`, `install`) must pass with 0 errors.
 4. **Speed rounds before landing:**
    - Every build/fix runs at least 2 measured speed rounds (measure -> fix hottest bottleneck -> re-measure, twice).
    - Every numbered release runs 5 measured speed rounds + `ten-rounds` hardening.
 5. **Land directly on `main` (NO PRs):**
    ```sh
    bloodgate land .
-   bloodgate ci run .
    bloodgate wt finish <worktree-path>
    ```
+   A full-gate `land` records its commit green in the CI ledger, so do not re-run `ci run` after it. The CI watcher (`bloodgate ci alive . --start`; `land` restarts it when it is down) tests anything else that reaches `main` and posts `bloodgate/ci` commit statuses.
    `bloodgate land` fetches `origin/main`, refuses red `main` (unless `--allow-red` for a fix-forward), rebases cleanly, runs `bloodgate gate` with AVX2 SHA-256 receipts, acquires the local `flock` slot, re-verifies if `main` moved, and pushes fast-forward only.
-6. **Hard safety lines:**
+6. **No GitHub Actions.** CI runs on our server through bloodgate itself. Release with `scripts/release.sh vX.Y.Z` (tag must be CI-green; uploads a draft), smoke-test the draft on a real Mac, then `scripts/release.sh vX.Y.Z --publish`.
+7. **Hard safety lines:**
    - Never weaken a check, test, or `min_tests` floor to pass.
    - Never force-push or rewrite `main`.
    - Never commit secrets, tokens, or private company/personal data.

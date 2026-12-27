@@ -14,9 +14,76 @@ pub struct CiResult {
     pub ran: u64
     pub cached: u64
     pub failed_steps: Vec<str> = []
+    // "ci" when the watcher or `ci run` tested the commit, "land" when `bloodgate land` gated the exact commit it pushed.
+    pub source: str = "ci"
 }
 
 pub fn ci_ledger_path(state_dir: str) -> str { std.path.join(state_dir, "ci.jsonl") }
+
+priv fn ci_watch_lock_path(state_dir: str) -> str { std.path.join(state_dir, "ci-watch.lock") }
+
+pub fn ci_watch_log_path(state_dir: str) -> str { std.path.join(state_dir, "ci-watch.log") }
+
+// Run the repo's `ci_on_result` hook for one verdict. A failing or missing hook never changes the verdict.
+pub fn ci_notify(root: str, hook: str, r: CiResult) needs { std.sys.Process } {
+    if hook.is_empty() { return }
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", hook.clone(), "bloodgate-ci", r.sha.clone(), r.status.clone(), std.text.fmt_f64_fixed(r.seconds, 1u64), std.text.join(r.failed_steps, ","), r.source.clone()]
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = 60000000000u64
+    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// One CI verdict: a ledger line, then the hook.
+pub fn record_ci_result(root: str, state_dir: str, hook: str, r: CiResult) needs { std.sys.Fs, std.sys.Process } {
+    append_line(ci_ledger_path(state_dir), std.json.encode(r))
+    ci_notify(root, hook, r)
+}
+
+// A watcher holds `ci-watch.lock` for as long as it runs, so the lock answers "is CI alive" with no pid files.
+pub fn ci_watcher_running(state_dir: str) -> bool needs { std.sys.Fs } {
+    let got = try { std.sys.Fs.try_lock_path(ci_watch_lock_path(state_dir))? } catch { std.sys.IoError { .. } => { return false } }
+    match got {
+        .Some(l) => { l.release(); false }
+        .None => true
+    }
+}
+
+priv fn shell_safe(s: str) -> bool { !s.is_empty() && !s.contains("'") && !s.contains("\"") && !s.contains("$") && !s.contains("`") && !s.contains("\\") }
+
+// Start `ci watch` under a restart loop, detached from this process: exit 3 (another watcher) ends the loop,
+// any other exit restarts it 5 s later, which is how a new binary takes over.
+pub fn ci_start_watcher(root: str, state_dir: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return .Err("cannot find the bloodgate binary") } }
+    let abs_root = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => { return .Err("cannot resolve $root") } }
+    let made = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return .Err("cannot create $state_dir") }
+    let log = ci_watch_log_path(state_dir)
+    if !shell_safe(exe) || !shell_safe(abs_root) || !shell_safe(log) { return .Err("paths with quotes or \\$ are not supported for the watcher") }
+    let lp = "while :; do \"$exe\" ci watch \"$abs_root\"; [ $$? -eq 3 ] && break; sleep 5; done"
+    let line = "S=; command -v setsid >/dev/null 2>&1 && S=setsid; $$S nohup sh -c '$lp' >>\"$log\" 2>&1 </dev/null &"
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", line]
+    cmd.cwd = abs_root.clone()
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        match res.status {
+            .Code(c) => if c == 0 { .Ok(()) } else { .Err("could not start the watcher: ${res.stderr.trim()}") }
+            _ => .Err("could not start the watcher")
+        }
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to spawn sh")
+    }
+}
+
+// Modification time of the running binary, so a watcher notices an upgrade and hands over to it.
+pub fn self_binary_stamp() -> i64 needs { std.sys.Fs, std.sys.Process } {
+    try {
+        std.sys.Fs.stat(std.sys.Process.self_path()?)?.modified.ns
+    } catch {
+        std.sys.IoError { .. } => 0i64
+    }
+}
 
 pub fn load_ci_results(state_dir: str) -> Vec<CiResult> needs { std.sys.Fs } {
     let out: Vec<CiResult> = []
@@ -92,7 +159,7 @@ priv fn failed_ids(rep: GateReport) -> Vec<str> {
 }
 
 // Run CI for one commit. `use_receipts` lets a tip whose step inputs match an earlier green run skip it.
-pub fn run_ci_once(root: str, sha: str, use_receipts: bool, jobs: u64) -> Result<CiResult, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+pub fn run_ci_once(root: str, sha: str, use_receipts: bool, jobs: u64, hook: str) -> Result<CiResult, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let state_dir = resolve_state_dir(root)
     let dir = std.path.join(state_dir, "ci-checkout")
     let t0 = std.sys.Clock.now()
@@ -103,7 +170,7 @@ pub fn run_ci_once(root: str, sha: str, use_receipts: bool, jobs: u64) -> Result
     } catch {
         std.sys.IoError { .. } => Result.Err("could not take $lock")
     }
-    if res is .Ok(r) { append_line(ci_ledger_path(state_dir), std.json.encode(r)) }
+    if res is .Ok(r) { record_ci_result(root, state_dir, hook, r) }
     res
 }
 

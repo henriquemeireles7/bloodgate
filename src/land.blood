@@ -31,6 +31,8 @@ pub struct LandOptions {
     pub tries: u64 = 5
     pub allow_red: bool = false
     pub gate: GateOptions = GateOptions {}
+    // The repo's `ci_on_result` hook, run when a full-gate land records its CI verdict.
+    pub ci_hook: str = ""
 }
 
 priv struct Attempt {
@@ -196,8 +198,16 @@ pub fn run_land(root: str, steps: [StepConfig], opts: LandOptions) -> LandReport
     rep.ok = land_exit_code(rep.status) == 0u8
     rep.seconds = secs_since(t0)
     append_line(std.path.join(state_dir, "lands.jsonl"), std.json.encode(rep))
+    if rep.status == "landed" && full_gate(opts.gate) {
+        record_ci_result(root, state_dir, opts.ci_hook, CiResult {
+            sha: rep.sha.clone(), status: "pass", seconds: rep.gate_s, at_s: now_epoch_s(), ran: 0, cached: 0, source: "land"
+        })
+    }
     rep
 }
+
+// A land counts as CI for the commit it pushed only when every step ran on that clean commit.
+pub fn full_gate(g: GateOptions) -> bool { g.only.len() == 0u64 && !g.filter_changed && !g.dry_run }
 
 priv fn tenths(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
 
