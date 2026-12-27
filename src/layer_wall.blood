@@ -1,0 +1,516 @@
+namespace clot
+
+// Declarative monorepo layer-wall enforcement (`layer_walls` in clot.json).
+// Checks workspace manifest dependencies and (when `scan_sources` is true) undeclared direct
+// namespace references in `.blood` source files while skipping comments, strings, and local
+// shadowed bindings.
+
+@derive(std.Json, Eq, Show)
+pub struct LayerWallViolation {
+    pub rule_id: str
+    pub kind: str
+    pub from_pkg: str
+    pub from_dir: str
+    pub to_pkg: str
+    pub to_dir: str
+    pub file: str
+    pub line: u64 = 0
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LayerWallReport {
+    pub ok: bool = true
+    pub rules_checked: u64 = 0
+    pub packages_checked: u64 = 0
+    pub files_scanned: u64 = 0
+    pub elapsed_ms: f64 = 0.0
+    pub violations: Vec<LayerWallViolation> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GraphWithWalls {
+    pub graph: WsGraph
+    pub layer_walls: LayerWallReport
+}
+
+priv fn lw_norm(pat: str) -> str {
+    let t = std.text.trim(pat)
+    if t == "." || t == "./" { return "." }
+    let s = if t.starts_with("./") { glob.drop_bytes(t, 2u64) } else { t }
+    if s.ends_with("/") && s.len() > 1u64 { s[0u64..(s.len() - 1u64)].clone() } else { s }
+}
+
+priv fn lw_has_meta(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c == 42u8 || c == 63u8 || c == 91u8 || c == 123u8 { return true }
+    }
+    false
+}
+
+priv fn lw_safe_glob(pat: str) -> bool {
+    if pat.len() > 256u64 { return false }
+    let b: [u8] = pat
+    let braces: u64 = 0
+    let stars: u64 = 0
+    for c in b {
+        if c == 123u8 { braces = braces + 1u64 }
+        if c == 42u8 { stars = stars + 1u64 }
+    }
+    braces <= 4u64 && stars <= 12u64
+}
+
+// Fast, DoS-safe matcher for package directories: exact, `prefix/*`, `prefix/**`, plain prefix, or bounded glob.
+pub fn lw_dir_matches(pat: str, dir: str) -> bool {
+    let p = lw_norm(pat)
+    if p.is_empty() { return false }
+    if p == dir { return true }
+    if p == "*" { return !std.text.contains(dir, "/") }
+    if p == "**" { return true }
+    if p.ends_with("/*") {
+        let pref = p[0u64..(p.len() - 2u64)].clone()
+        if !lw_has_meta(pref) {
+            return dir.starts_with("$pref/") && !std.text.contains(glob.drop_bytes(dir, pref.len() + 1u64), "/")
+        }
+    }
+    if p.ends_with("/**") {
+        let pref = p[0u64..(p.len() - 3u64)].clone()
+        if !lw_has_meta(pref) { return dir == pref || dir.starts_with("$pref/") }
+    }
+    if !lw_has_meta(p) { return dir.starts_with("$p/") }
+    lw_safe_glob(p) && glob.matches(p, dir)
+}
+
+priv fn lw_any_matches(pats: [str], dir: str) -> bool {
+    for p in pats {
+        if lw_dir_matches(p, dir) { return true }
+    }
+    false
+}
+
+// True when `rule` forbids `from_pkg` from depending on or referencing `target`.
+// Self-references are never cross-package violations.
+pub fn lw_is_denied_target(rule: LayerWallRule, from_pkg: WsPackage, target: WsPackage) -> bool {
+    if target.name == from_pkg.name || target.dir == from_pkg.dir { return false }
+    if lw_any_matches(rule.deny, target.dir) { return true }
+    if rule.allow.len() > 0u64 && !lw_any_matches(rule.allow, target.dir) { return true }
+    false
+}
+
+priv fn lw_rule_id(r: LayerWallRule) -> str {
+    if r.id.is_empty() { "layer-wall" } else { r.id.clone() }
+}
+
+priv fn lw_dep_message(r: LayerWallRule, from_pkg: WsPackage, target: WsPackage) -> str {
+    if !r.message.is_empty() { return "${r.message} (${from_pkg.dir} -> ${target.dir})" }
+    "${from_pkg.dir} (${from_pkg.name}) may not depend on ${target.dir} (${target.name})"
+}
+
+priv fn lw_ref_message(r: LayerWallRule, from_pkg: WsPackage, target: WsPackage) -> str {
+    if !r.message.is_empty() { return "${r.message} (${from_pkg.dir} references ${target.name})" }
+    "${from_pkg.dir} (${from_pkg.name}) may not reference ${target.dir} (${target.name})"
+}
+
+priv fn lw_check_manifest_deps(g: WsGraph, rule: LayerWallRule, pkg: WsPackage, by_name: Map<str, u64>, mut out: Vec<LayerWallViolation>) {
+    let rid = lw_rule_id(rule)
+    for dep_name in pkg.deps {
+        let .Some(di) = by_name.get_cloned(dep_name) else { continue }
+        let target = g.packages[di]
+        if !lw_is_denied_target(rule, pkg, target) { continue }
+        out.push(LayerWallViolation {
+            rule_id: rid.clone(), kind: "manifest-dep",
+            from_pkg: pkg.name.clone(), from_dir: pkg.dir.clone(),
+            to_pkg: target.name.clone(), to_dir: target.dir.clone(),
+            file: pkg.manifest.clone(), line: 1u64,
+            message: lw_dep_message(rule, pkg, target)
+        })
+    }
+}
+
+priv fn lw_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == "build" || name == "dist" || name == "target" || name == "node_modules" || name == ".cache"
+}
+
+priv fn lw_walk_blood_files(root: str, rel_dir: str, own_dir: str, pkg_dirs: Map<str, u64>, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 32u64 { return }
+    let abs = if rel_dir == "." || rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.kind == .Symlink || e.kind == .Other { continue }
+        let next = ws_rel(rel_dir, e.name)
+        if e.kind == .Dir {
+            if lw_skip_dir(e.name) { continue }
+            if next != own_dir && pkg_dirs.contains(next) { continue }
+            lw_walk_blood_files(root, next, own_dir, pkg_dirs, depth + 1u64, mut out)
+        } else if e.kind == .File && e.name.ends_with(".blood") && e.name != "package.blood" && e.name != "workspace.blood" {
+            out.push(next)
+        }
+    }
+}
+
+priv fn lw_is_id_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+priv fn lw_is_id_byte(c: u8) -> bool {
+    lw_is_id_start(c) || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn lw_skip_block_comment(b: [u8], from: u64, mut line: u64) -> u64 {
+    let i = from
+    let depth = 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 10u8 { line = line + 1u64; i = i + 1u64; continue }
+        if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 42u8 { depth = depth + 1u64; i = i + 2u64; continue }
+        if c == 42u8 && i + 1u64 < b.len() && b[i + 1u64] == 47u8 {
+            depth = depth - 1u64
+            i = i + 2u64
+            if depth == 0u64 { return i }
+            continue
+        }
+        i = i + 1u64
+    }
+    b.len()
+}
+
+priv fn lw_skip_string(b: [u8], from: u64, mut line: u64) -> u64 {
+    let i = from + 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 10u8 { line = line + 1u64 }
+        if c == 92u8 && i + 1u64 < b.len() {
+            if b[i + 1u64] == 10u8 { line = line + 1u64 }
+            i = i + 2u64
+            continue
+        }
+        if c == 34u8 { return i + 1u64 }
+        i = i + 1u64
+    }
+    b.len()
+}
+
+priv fn lw_match_before_dot(b: [u8], dot: u64, targets: [WsPackage]) -> bool {
+    let prev = b[dot - 1u64]
+    for t in targets {
+        let tb: [u8] = t.name
+        let tlen = tb.len()
+        if tlen == 0u64 || dot < tlen || tb[tlen - 1u64] != prev { continue }
+        let start = dot - tlen
+        if start > 0u64 && (lw_is_id_byte(b[start - 1u64]) || b[start - 1u64] == 46u8) { continue }
+        let ok = true
+        for k in 0u64..(tlen - 1u64) {
+            if b[start + k] != tb[k] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+// Single-pass SIMD pre-filter: scans only `.` bytes via `find_byte` (`memchr`) and verifies
+// whether any denied package name appears immediately before `.` + ident-start.
+priv fn lw_has_dot_candidate(b: [u8], targets: [WsPackage]) -> bool {
+    let n = b.len()
+    let pos: u64 = 1
+    while pos + 1u64 < n {
+        let dot = std.bytes.find_byte(b, pos, n, 46u8)
+        if dot + 1u64 >= n { return false }
+        if lw_is_id_start(b[dot + 1u64]) && lw_match_before_dot(b, dot, targets) { return true }
+        pos = dot + 1u64
+    }
+    false
+}
+
+priv fn lw_pop_shadows(mut shadows: Vec<(str, u64)>, depth: u64) {
+    while shadows.len() > 0u64 && shadows[shadows.len() - 1u64].1 >= depth {
+        let _ = shadows.pop() ?? ("", 0u64)
+    }
+}
+
+priv fn lw_is_shadowed(shadows: [(str, u64)], name: str) -> bool {
+    for s in shadows {
+        if s.0 == name { return true }
+    }
+    false
+}
+
+priv fn lw_has_target_name(targets: [WsPackage], name: str) -> bool {
+    for t in targets {
+        if t.name == name { return true }
+    }
+    false
+}
+
+priv fn lw_match_target_at(b: [u8], pos: u64, targets: [WsPackage]) -> Option<u64> {
+    if pos > 0u64 && (lw_is_id_byte(b[pos - 1u64]) || b[pos - 1u64] == 46u8) { return .None }
+    for ti in 0u64..targets.len() {
+        let tb: [u8] = targets[ti].name
+        let end = pos + tb.len()
+        if tb.len() == 0u64 || end + 1u64 >= b.len() { continue }
+        if b[end] != 46u8 || !lw_is_id_start(b[end + 1u64]) { continue }
+        let matched = true
+        for k in 0u64..tb.len() {
+            if b[pos + k] != tb[k] { matched = false; break }
+        }
+        if matched { return .Some(ti) }
+    }
+    .None
+}
+
+// Tracks `let [mut] <name>` or `for <name>` bindings that shadow a denied package name in scope.
+priv fn lw_track_binding(b: [u8], word: str, end_word: u64, depth: u64, targets: [WsPackage], mut shadows: Vec<(str, u64)>) {
+    if word != "let" && word != "for" { return }
+    let j = lw_skip_spaces(b, end_word)
+    let (id1, e1) = lw_read_ident(b, j)
+    let bound = if id1 == "mut" { lw_read_ident(b, lw_skip_spaces(b, e1)).0 } else { id1 }
+    if !bound.is_empty() && lw_has_target_name(targets, bound) {
+        shadows.push((bound, depth))
+    }
+}
+
+priv fn lw_skip_spaces(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+    i
+}
+
+priv fn lw_read_ident(b: [u8], from: u64) -> (str, u64) {
+    if from >= b.len() || !lw_is_id_start(b[from]) { return ("", from) }
+    let j = from + 1u64
+    while j < b.len() && lw_is_id_byte(b[j]) { j = j + 1u64 }
+    (std.text.from_utf8_lossy(b[from..j]), j)
+}
+
+priv struct LwScanCursor {
+    i: u64 = 0
+    line: u64 = 1
+    depth: u64 = 0
+    parens: u64 = 0
+}
+
+// Handles comments, string literals, newlines, and delimiters; returns true when advanced.
+priv fn lw_scan_punct(b: [u8], mut cur: LwScanCursor, mut shadows: Vec<(str, u64)>) -> bool {
+    let c = b[cur.i]
+    if c == 10u8 { cur.line = cur.line + 1u64; cur.i = cur.i + 1u64; return true }
+    if c == 34u8 { cur.i = lw_skip_string(b, cur.i, mut cur.line); return true }
+    if c == 47u8 && cur.i + 1u64 < b.len() {
+        let nxt = b[cur.i + 1u64]
+        if nxt == 47u8 { cur.i = std.bytes.find_byte(b, cur.i + 2u64, b.len(), 10u8); return true }
+        if nxt == 42u8 { cur.i = lw_skip_block_comment(b, cur.i + 2u64, mut cur.line); return true }
+    }
+    if c == 40u8 { cur.parens = cur.parens + 1u64; cur.i = cur.i + 1u64; return true }
+    if c == 41u8 { if cur.parens > 0u64 { cur.parens = cur.parens - 1u64 }; cur.i = cur.i + 1u64; return true }
+    if c == 123u8 { cur.depth = cur.depth + 1u64; cur.i = cur.i + 1u64; return true }
+    if c == 125u8 { lw_pop_shadows(mut shadows, cur.depth); if cur.depth > 0u64 { cur.depth = cur.depth - 1u64 }; cur.i = cur.i + 1u64; return true }
+    false
+}
+
+// Scans one Blood source byte slice for direct references `target_pkg.<ident>` outside comments,
+// string literals, and local `let`/`for`/param shadowed variables.
+pub fn lw_scan_blood_bytes(file: str, b: [u8], rule: LayerWallRule, pkg: WsPackage, targets: [WsPackage], mut out: Vec<LayerWallViolation>) {
+    if targets.len() == 0u64 || !lw_has_dot_candidate(b, targets) { return }
+    let cur = LwScanCursor {}
+    let shadows: Vec<(str, u64)> = []
+    let rid = lw_rule_id(rule)
+    while cur.i < b.len() {
+        if lw_scan_punct(b, mut cur, mut shadows) { continue }
+        if lw_is_id_start(b[cur.i]) {
+            cur.i = lw_scan_ident_token(b, cur.i, cur.line, cur.depth, cur.parens, file, rule, rid, pkg, targets, mut shadows, mut out)
+            continue
+        }
+        cur.i = cur.i + 1u64
+    }
+}
+
+priv fn lw_track_param_shadow(b: [u8], word: str, end_word: u64, depth: u64, parens: u64, targets: [WsPackage], mut shadows: Vec<(str, u64)>) {
+    if parens == 0u64 || !lw_has_target_name(targets, word) { return }
+    let j = lw_skip_spaces(b, end_word)
+    if j < b.len() && b[j] == 58u8 && !(j + 1u64 < b.len() && b[j + 1u64] == 58u8) {
+        shadows.push((word.clone(), depth + 1u64))
+    }
+}
+
+priv fn lw_scan_ident_token(b: [u8], pos: u64, line: u64, depth: u64, parens: u64, file: str, rule: LayerWallRule, rid: str, pkg: WsPackage, targets: [WsPackage], mut shadows: Vec<(str, u64)>, mut out: Vec<LayerWallViolation>) -> u64 {
+    if lw_match_target_at(b, pos, targets) is .Some(ti) {
+        let target = targets[ti]
+        if !lw_is_shadowed(shadows, target.name) {
+            out.push(LayerWallViolation {
+                rule_id: rid.clone(), kind: "source-ref",
+                from_pkg: pkg.name.clone(), from_dir: pkg.dir.clone(),
+                to_pkg: target.name.clone(), to_dir: target.dir.clone(),
+                file: file.clone(), line,
+                message: lw_ref_message(rule, pkg, target)
+            })
+        }
+        return pos + target.name.len()
+    }
+    let (word, end_word) = lw_read_ident(b, pos)
+    lw_track_binding(b, word, end_word, depth, targets, mut shadows)
+    lw_track_param_shadow(b, word, end_word, depth, parens, targets, mut shadows)
+    end_word
+}
+
+priv fn lw_denied_list(g: WsGraph, rule: LayerWallRule, pkg: WsPackage) -> Vec<WsPackage> {
+    let out: Vec<WsPackage> = []
+    for other in g.packages {
+        if lw_is_denied_target(rule, pkg, other) { out.push(other.clone()) }
+    }
+    out
+}
+
+priv struct LwPkgScan {
+    pkg: WsPackage
+    rules: Vec<LayerWallRule>
+    targets: Vec<Vec<WsPackage>>
+    files: Vec<str>
+}
+
+priv fn lw_scan_one_file(root: str, task: LwPkgScan, file: str, mut buf: std.bytes.Bytes, mut out: Vec<LayerWallViolation>) needs { std.sys.Fs } {
+    buf.clear()
+    let ok = try { std.sys.Fs.read_into(std.path.join(root, file), mut buf)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok || buf.len() == 0u64 { return }
+    let view = buf.view_of()
+    for ri in 0u64..task.rules.len() {
+        lw_scan_blood_bytes(file, view, task.rules[ri], task.pkg, task.targets[ri], mut out)
+    }
+}
+
+priv fn lw_scan_worker(root: str, tasks: [LwPkgScan], work: [(u64, str)], next_idx: std.sync.Atomic<u64>) -> Vec<LayerWallViolation> needs { std.sys.Fs } {
+    let out: Vec<LayerWallViolation> = []
+    let buf = std.bytes.Bytes.with_capacity(32768u64)
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= work.len() { break }
+        let ti = work[i].0
+        lw_scan_one_file(root, tasks[ti], work[i].1, mut buf, mut out)
+    }
+    out
+}
+
+priv fn lw_run_pkg_scans(root: str, tasks: [LwPkgScan], mut out: Vec<LayerWallViolation>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let work: Vec<(u64, str)> = []
+    for ti in 0u64..tasks.len() {
+        for f in tasks[ti].files { work.push((ti, f.clone())) }
+    }
+    let width = std.num.min(std.tasks.Tasks.width(), 4u64)
+    if width <= 1u64 || work.len() < 1024u64 {
+        let buf = std.bytes.Bytes.with_capacity(32768u64)
+        for item in work { lw_scan_one_file(root, tasks[item.0], item.1, mut buf, mut out) }
+        return
+    }
+    let next_idx = std.sync.Atomic.new(0u64)
+    let parts: Vec<Vec<LayerWallViolation>> = []
+    scope {
+        let handles: Vec<std.tasks.Task<Vec<LayerWallViolation>, std.tasks.NoError>> = []
+        for _wi in 0u64..width {
+            handles.push(fork { lw_scan_worker(root, tasks, work, next_idx) })
+        }
+        for h in move handles { parts.push(std.tasks.Task.join_ok(move h)) }
+    }
+    for part in move parts {
+        for v in move part { out.push(move v) }
+    }
+}
+
+priv fn lw_build_pkg_scan(root: str, g: WsGraph, pkg: WsPackage, matching_rules: [LayerWallRule], pkg_dirs: Map<str, u64>) -> Option<LwPkgScan> needs { std.sys.Fs } {
+    let scan_rules: Vec<LayerWallRule> = []
+    let rule_targets: Vec<Vec<WsPackage>> = []
+    for r in matching_rules {
+        if !r.scan_sources { continue }
+        let dt = lw_denied_list(g, r, pkg)
+        if dt.len() > 0u64 {
+            scan_rules.push(r.clone())
+            rule_targets.push(dt)
+        }
+    }
+    if scan_rules.len() == 0u64 { return .None }
+    let files: Vec<str> = []
+    lw_walk_blood_files(root, pkg.dir, pkg.dir, pkg_dirs, 0u64, mut files)
+    if files.len() == 0u64 { return .None }
+    .Some(LwPkgScan { pkg: pkg.clone(), rules: scan_rules, targets: rule_targets, files })
+}
+
+priv fn lw_violation_less(a: LayerWallViolation, b: LayerWallViolation) -> bool {
+    if a.file != b.file { return a.file < b.file }
+    if a.line != b.line { return a.line < b.line }
+    if a.rule_id != b.rule_id { return a.rule_id < b.rule_id }
+    a.to_pkg < b.to_pkg
+}
+
+priv fn lw_sort_violations(mut vs: Vec<LayerWallViolation>) {
+    let n = vs.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && lw_violation_less(vs[j], vs[j - 1u64]) {
+            let tmp = vs[j - 1u64].clone()
+            vs[j - 1u64] = vs[j].clone()
+            vs[j] = tmp
+            j = j - 1u64
+        }
+    }
+}
+
+pub fn check_layer_walls(root: str, g: WsGraph, rules: [LayerWallRule]) -> LayerWallReport needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let rep = LayerWallReport { rules_checked: rules.len() }
+    if rules.len() == 0u64 || g.packages.len() == 0u64 {
+        rep.elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+        return rep
+    }
+    let by_name = ws_name_index(g.packages)
+    let pkg_dirs = owner_dirs(g.packages)
+    let scans: Vec<LwPkgScan> = []
+    for pkg in g.packages {
+        let matched: Vec<LayerWallRule> = []
+        for r in rules {
+            if lw_dir_matches(r.from, pkg.dir) { matched.push(r.clone()) }
+        }
+        if matched.len() == 0u64 { continue }
+        rep.packages_checked = rep.packages_checked + 1u64
+        for r in matched { lw_check_manifest_deps(g, r, pkg, by_name, mut rep.violations) }
+        if lw_build_pkg_scan(root, g, pkg, matched, pkg_dirs) is .Some(sc) {
+            rep.files_scanned = rep.files_scanned + sc.files.len()
+            scans.push(sc)
+        }
+    }
+    lw_run_pkg_scans(root, scans, mut rep.violations)
+    if rep.violations.len() > 1u64 { lw_sort_violations(mut rep.violations) }
+    rep.ok = rep.violations.len() == 0u64
+    rep.elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    rep
+}
+
+pub fn layer_wall_to_findings(rep: LayerWallReport) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for v in rep.violations {
+        out.push(Finding {
+            rule: "arch/layer-wall",
+            file: v.file.clone(),
+            line: v.line,
+            severity: severity_str(.Error),
+            violation: v.message.clone(),
+            why: "Layer wall rule '${v.rule_id}' forbids ${v.from_pkg} (${v.from_dir}) from depending on or referencing ${v.to_pkg} (${v.to_dir}).",
+            fix: "Remove the forbidden dependency or reference to ${v.to_pkg}, or move shared code into an allowed shared package."
+        })
+    }
+    out
+}
+
+pub fn format_layer_wall_text(rep: LayerWallReport) -> str {
+    let out = std.text.Builder.new()
+    for v in rep.violations {
+        let loc = if v.line > 0u64 { "${v.file}:${v.line}" } else { v.file.clone() }
+        out.push_line("LAYER WALL VIOLATION [${v.rule_id}/${v.kind}] $loc: ${v.message}")
+    }
+    let state = if rep.ok { "OK" } else { "FAILED" }
+    out.push_line("clot layer-wall: $state (${rep.violations.len()} violation(s), ${rep.rules_checked} rule(s), ${rep.packages_checked} package(s), ${rep.files_scanned} file(s), ${rep.elapsed_ms} ms)")
+    out.finish()
+}
+
+pub fn cmd_layer_wall(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let g = ws_load_graph(root)
+    let rep = check_layer_walls(root, g, ext.layer_walls)
+    ext_emit(a, std.json.encode(rep), format_layer_wall_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}

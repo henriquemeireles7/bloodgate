@@ -10,11 +10,11 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" || b == "doctor" }
     if a == "queue" { return b == "approve" || b == "train" || b == "pause" || b == "resume" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" || b == "checkpoint" || b == "restore" || b == "lease" || b == "sync" || wt_admin_sub(b) }
-    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "arch" || a == "pulse" || a == "tools" || a == "coverage" || is_ws_command(a)
+    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "layer-wall" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "arch" || a == "pulse" || a == "tools" || a == "coverage" || is_ws_command(a)
 }
 
 pub fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch", "skip-tests", "by-dir", "line-blocks", "stdin", "gate-only", "text", "fallback", "only", "fail-fast", "summarize", "watch", "graph", "mermaid", "docker", "heal", "ignore-pause", "allow-high", "apply", "verify", "only-verified"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "check-walls", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch", "skip-tests", "by-dir", "line-blocks", "stdin", "gate-only", "text", "fallback", "only", "fail-fast", "summarize", "watch", "graph", "mermaid", "docker", "heal", "ignore-pause", "allow-high", "apply", "verify", "only-verified"]
 }
 
 // `--help` or `-h` before any `--` prints the help, as it does for the core commands.
@@ -147,21 +147,79 @@ priv fn cmd_queue_approve(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.s
     }
 }
 
-priv fn cmd_graph(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+priv fn cmd_graph(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let g = ws_load_graph(root)
     let text = if a.has("dot") { format_graph_dot(g) } else { format_graph_text(g) }
-    ext_emit(a, std.json.encode(g), text)
-    if g.cycles.len() == 0u64 { 0u8 } else { 1u8 }
+    if !a.has("check-walls") {
+        ext_emit(a, std.json.encode(g), text)
+        return if g.cycles.len() == 0u64 { 0u8 } else { 1u8 }
+    }
+    let lw = check_layer_walls(root, g, ext.layer_walls)
+    let ok = g.cycles.len() == 0u64 && lw.ok
+    let combined_text = "${text}${format_layer_wall_text(lw)}"
+    ext_emit(a, std.json.encode(GraphWithWalls { graph: g, layer_walls: lw }), combined_text)
+    if ok { 0u8 } else { 1u8 }
+}
+
+// Parses `git status --porcelain=v1 -z -uall` into repo-relative changed + untracked paths.
+pub fn git_status_z_paths(raw: str) -> Vec<str> {
+    let entries = px_nul_paths(raw)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        if e.len() > 3u64 {
+            let b: [u8] = e
+            let path = e[3u64..e.len()].clone()
+            if !out.contains(path) { out.push(path) }
+            // Renames/copies emit an extra NUL-terminated original path right after the new path.
+            if b[0] == 82u8 || b[1] == 82u8 || b[0] == 67u8 || b[1] == 67u8 {
+                if i + 1u64 < entries.len() {
+                    let orig = entries[i + 1u64].clone()
+                    if !orig.is_empty() && !out.contains(orig) { out.push(orig) }
+                    i = i + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn git_changed_from_base(root: str, base: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let is_head = base == "HEAD" || match git_head_native(root) { .Some((_, sha)) => sha == base, .None => false }
+    if is_head {
+        let r = px_git(root, ["status", "--porcelain=v1", "-z", "-uall"])
+        if r.ok { return git_status_z_paths(r.out) }
+    }
+    let files = px_nul_paths(px_git_out(root, ["diff", "--name-only", "-z", "--end-of-options", base.clone()]))
+    for u in px_nul_paths(px_git_out(root, ["ls-files", "-z", "--others", "--exclude-standard"])) {
+        if !files.contains(u) { files.push(u.clone()) }
+    }
+    files
+}
+
+// Changed files for `clot run --affected`: supports --staged, --changed, --base (including last-green),
+// else merge-base with default branch + untracked files.
+pub fn changed_files_for_run(root: str, changed_ref: str, base_ref: str, staged: bool) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if staged { return ("index", px_nul_paths(px_git_out(root, ["diff", "--cached", "--name-only", "-z"]))) }
+    let given = if changed_ref.is_empty() { base_ref.clone() } else { changed_ref.clone() }
+    let base = if given == "last-green" {
+        let g = ci_latest_green(root, resolve_state_dir(root), "HEAD", 200u64)
+        if g.is_empty() { ext_default_base(root) } else { g }
+    } else if given.is_empty() {
+        ext_default_base(root)
+    } else {
+        ext_checked_ref(root, given)
+    }
+    (base.clone(), git_changed_from_base(root, base))
 }
 
 // Changed files for --staged, --changed REF (default: merge-base with origin/main, else HEAD).
 pub fn ext_changed_files(a: ExtArgs, root: str) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let (base, files) = ext_changed_tracked(a, root)
-    if a.has("staged") { return (base, files) }
-    for u in px_nul_paths(px_git_out(root, ["ls-files", "-z", "--others", "--exclude-standard"])) {
-        if !files.contains(u) { files.push(u.clone()) }
-    }
-    (base, files)
+    if a.has("staged") { return ("index", px_nul_paths(px_git_out(root, ["diff", "--cached", "--name-only", "-z"]))) }
+    let base = ext_base(a, root)
+    (base.clone(), git_changed_from_base(root, base))
 }
 
 // `ext_changed_files` without the untracked files, for callers that already listed them.
@@ -196,7 +254,22 @@ pub fn ext_checked_ref(root: str, given: str) -> str needs { std.sys.Process, st
     if ok && !std.text.trim(out).is_empty() { given.clone() } else { EXT_EMPTY_TREE }
 }
 
-priv fn ext_default_base(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn ext_default_base_native(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let .Some((_, head_sha)) = git_head_native(root) else { return "" }
+    let (_, common) = git_files_common(root)
+    if common.is_empty() { return "" }
+    for full in ["refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master"] {
+        let ref_sha = git_ref_native(common, full)
+        if !ref_sha.is_empty() {
+            return if ref_sha == head_sha { head_sha } else { "" }
+        }
+    }
+    ""
+}
+
+priv fn ext_default_base(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let fast = ext_default_base_native(root)
+    if !fast.is_empty() { return fast }
     for r in ["origin/main", "origin/master", "main", "master"] {
         let mb = px_git_out(root, ["merge-base", "HEAD", r.clone()])
         if !mb.is_empty() { return mb }
@@ -408,7 +481,7 @@ priv fn cmd_workflow(first: str, a: ExtArgs, root: str) -> u8 needs { std.sys.Fs
 }
 
 // Task and branch names are not paths, even when a directory has the same name.
-priv fn takes_plain_words(first: str) -> bool { first == "test" || first == "issue" || first == "ready" || is_ws_command(first) || first == "branch-check" || first == "stack" || is_workflow_cmd(first) }
+priv fn takes_plain_words(first: str) -> bool { first == "test" || first == "issue" || first == "ready" || first == "task" || first == "ls" || first == "prune" || first == "branch-check" || first == "stack" || is_workflow_cmd(first) }
 
 pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let first = args[0]
@@ -443,7 +516,8 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
 
 // The second half of the dispatch: commands that need a resolved root and parity config but no queue.
 priv fn cmd_ext_tools(first: str, sub: str, a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
-    if first == "graph" { return cmd_graph(a, root) }
+    if first == "graph" { return cmd_graph(a, root, ext) }
+    if first == "layer-wall" { return cmd_layer_wall(a, root, ext) }
     if first == "wt" { return cmd_wt_ext(a, sub, root, ext) }
     if first == "cache" { return cmd_cache(a, root) }
     if first == "affected" { return cmd_affected(a, root) }

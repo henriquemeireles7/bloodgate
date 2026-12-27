@@ -143,7 +143,7 @@ test "task parity end to end: fail-fast, only, args, hash, summary, globals, ls,
         assert pr.ok && pr.packages == ["a"]
         assert sh_ok(dir, "test -f out/full/a/src/x && test -f out/json/a/package.json && test ! -e out/full/b && test ! -e out/json/a/src/x && test -f out/full/package.json")
         assert !run_prune(dir, ["a"], std.path.join(dir, "out"), false).ok
-        let bd = run_boundaries(dir)
+        let bd = run_boundaries(dir, ExtConfig {})
         assert !bd.ok && bd.findings.len() == 1u64 && bd.findings[0].kind == "outside-package" && bd.files == 2u64
         let d1 = task_watch_set(dir, ext, TaskOpts { tasks: ["build"] }).digest
         assert sh_ok(dir, "echo 3 >> a/src/x")

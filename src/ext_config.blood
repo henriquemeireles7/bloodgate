@@ -96,6 +96,18 @@ pub struct MergeQueueCfg {
     pub merge_method: str = "rebase"
 }
 
+// Declarative monorepo architecture wall enforced across workspace manifests and Blood sources.
+@derive(std.Json, Eq, Show)
+pub struct LayerWallRule {
+    pub id: str = ""
+    pub from: str = ""
+    pub allow: Vec<str> = []
+    pub deny: Vec<str> = []
+    pub allow_self: bool = false
+    pub scan_sources: bool = true
+    pub message: str = ""
+}
+
 @derive(std.Json, Eq, Show)
 pub struct ExtConfig {
     pub hook_jobs: Vec<HookJobCfg> = []
@@ -131,6 +143,7 @@ pub struct ExtConfig {
     // Remote runners for act jobs by runs-on labels: [{labels, exec, dir, clot}] (act_remote.blood).
     pub act_runners: Vec<ActRunnerCfg> = []
     pub diff_coverage: DiffCoverageCfg = DiffCoverageCfg {}
+    pub layer_walls: Vec<LayerWallRule> = []
 }
 
 pub fn ext_config_path(root: str) -> str needs { std.sys.Fs } {

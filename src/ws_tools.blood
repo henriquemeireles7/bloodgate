@@ -114,12 +114,36 @@ pub fn prune_manifest(f: str) -> bool {
     base == "package.json" || base == "package.blood" || base == "package.manifest.json"
 }
 
+// Finds `members: [...]` bracket span in raw workspace.blood, skipping // and /* */ comments.
+priv fn prune_members_span(b: [u8]) -> (u64, u64) {
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 47u8 { i = std.bytes.find_byte(b, i + 2u64, b.len(), 10u8); continue }
+        if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 42u8 { i = prune_block_end(b, i + 2u64); continue }
+        if i + 7u64 <= b.len() && std.text.from_utf8_lossy(b[i..(i + 7u64)]) == "members" {
+            let open = std.bytes.find_byte(b, i + 7u64, b.len(), 91u8)
+            let close = std.bytes.find_byte(b, open, b.len(), 93u8)
+            return (open, close)
+        }
+        i = i + 1u64
+    }
+    (b.len(), b.len())
+}
+
+priv fn prune_block_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 1u64 < b.len() {
+        if b[i] == 42u8 && b[i + 1u64] == 47u8 { return i + 2u64 }
+        i = i + 1u64
+    }
+    b.len()
+}
+
 // workspace.blood with `members` cut down to the kept member dirs.
 pub fn prune_workspace_blood(src: str, keep_dirs: [str]) -> str {
-    let at = text_find(src, "members") ?? src.len()
     let b: [u8] = src
-    let open = std.bytes.find_byte(b, at, b.len(), 91u8)
-    let close = std.bytes.find_byte(b, open, b.len(), 93u8)
+    let (open, close) = prune_members_span(b)
     if close >= b.len() { return src.clone() }
     let kept: Vec<str> = ["\"$m\"" for m in ws_blood_members(src) if list_has(keep_dirs, m)]
     "${src[0u64..(open + 1u64)]}${std.text.join(kept, ", ")}${src[close..src.len()]}"
@@ -254,7 +278,7 @@ priv fn boundary_declared(root: str, mut docs: WsDocs, p: WsPackage) -> Vec<str>
     out
 }
 
-pub fn run_boundaries(root: str) -> BoundaryReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn run_boundaries(root: str, ext: ExtConfig) -> BoundaryReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let rep = BoundaryReport {}
     let listed = ws_listing(root)
     let (g, docs) = ws_load_graph_docs(root, listed)
@@ -275,6 +299,13 @@ pub fn run_boundaries(root: str) -> BoundaryReport needs { std.sys.Fs, std.sys.P
             .Err(msg) => rep.errors.push(msg)
         }
     }
+    if ext.layer_walls.len() > 0u64 {
+        let lw = check_layer_walls(root, g, ext.layer_walls)
+        rep.files = rep.files + lw.files_scanned
+        for v in lw.violations {
+            rep.findings.push(BoundaryFinding { file: v.file.clone(), line: v.line, spec: v.to_pkg.clone(), kind: "layer-wall/${v.rule_id}", message: v.message.clone() })
+        }
+    }
     rep.ok = rep.findings.len() == 0u64
     rep
 }
@@ -287,8 +318,8 @@ pub fn format_boundaries_text(rep: BoundaryReport) -> str {
     out.finish()
 }
 
-pub fn cmd_boundaries(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
-    let rep = run_boundaries(root)
+pub fn cmd_boundaries(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let rep = run_boundaries(root, ext)
     ext_emit(a, std.json.encode(rep), format_boundaries_text(rep))
     if rep.ok { 0u8 } else { 1u8 }
 }
@@ -298,6 +329,6 @@ pub fn is_ws_command(first: str) -> bool { first == "task" || first == "ls" || f
 pub fn cmd_ws(first: str, a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     if first == "ls" { return cmd_ls(a, root, ext) }
     if first == "prune" { return cmd_prune(a, root) }
-    if first == "boundaries" { return cmd_boundaries(a, root) }
+    if first == "boundaries" { return cmd_boundaries(a, root, ext) }
     cmd_task(a, root, ext)
 }

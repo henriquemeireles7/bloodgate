@@ -1,0 +1,186 @@
+namespace clot
+
+priv fn lw_test_rules() -> Vec<LayerWallRule> {
+    [
+        LayerWallRule {
+            id: "no-cross-app",
+            from: "apps/*",
+            allow: ["packages/*"],
+            deny: ["apps/*"],
+            scan_sources: true,
+            message: "apps may only depend on packages/*"
+        },
+        LayerWallRule {
+            id: "no-pkg-to-app",
+            from: "packages/*",
+            allow: ["packages/*"],
+            deny: ["apps/*"],
+            scan_sources: true,
+            message: "packages may never depend on apps/*"
+        }
+    ]
+}
+
+test "blood workspace parser: comments, newlines, globs, explicit paths and hostile paths" {
+    let ws = "// Three members: members: [\"fake\"]\n/* block members: [\"nope\"] */\nWorkspace {\n    members: [\n        \"packages/*\"\n        \"apps/*\",\n        \"packages/**\"\n        \"packages/mcp-kit\"\n        \"./core/\"\n        \".\"\n        \"../escape\"\n        \"/etc/passwd\"\n    ]\n    toolchain: \"0.0.23\"\n}\n"
+    assert ws_blood_members(ws) == ["packages/*", "apps/*", "packages/**", "packages/mcp-kit", "core", "."]
+    assert ws_blood_members("// no members field here\nWorkspace { toolchain: \"0.0.23\" }") == []
+    assert ws_blood_members("") == []
+}
+
+priv fn t_pkg_name(src: str) -> str { ws_blood_pkg_name_clean(strip_jsonc(src)) }
+priv fn t_pkg_deps(src: str) -> Vec<str> { ws_blood_deps_clean(strip_jsonc(src)) }
+priv fn t_scan_src(file: str, src: str, rule: LayerWallRule, pkg: WsPackage, targets: [WsPackage], mut out: Vec<LayerWallViolation>) {
+    let b: [u8] = src
+    lw_scan_blood_bytes(file, b, rule, pkg, targets, mut out)
+}
+
+test "blood package parser: name and deps ignore comments, commas, spacing and nesting" {
+    let manifest = "// name: \"wrong\"\n/* name: \"also-wrong\" */\nPackage {\n    deps: [\n        // Dep { name: \"commented.out\" }\n        /* Dep { name: \"block.comment\" } */\n        Dep{name: \"pkg.tight\"}\n        Dep  {\n            name: \"pkg.multi\",\n            caps: [.Fs]\n        }\n        Dep { name: \"pkg.comma\", source: .Blood },\n    ]\n    name: \"my.pkg\", // trailing comment\n    version: \"0.1.0\"\n}\n"
+    assert t_pkg_name(manifest) == "my.pkg"
+    assert t_pkg_deps(manifest) == ["pkg.tight", "pkg.multi", "pkg.comma"]
+    assert t_pkg_name("Package { /* empty */ }") == ""
+    assert t_pkg_deps("Package { name: \"solo\" }") == []
+}
+
+test "blood workspace graph: root '.' member, globs, non-git fallback and root affected" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-bgraph-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "ws")?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "packages/core/src"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "apps/web/src"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "src"))?
+        // Non-git directory with glob + explicit root "."
+        std.sys.write_text(std.path.join(dir, "workspace.blood"), "// header mentioning members\nWorkspace {\n  members: [\n    \"packages/*\"\n    \"apps/*\"\n    \".\"\n  ]\n}\n")?
+        std.sys.write_text(std.path.join(dir, "package.blood"), "Package {\n  name: \"root.app\"\n  deps: [Dep { name: \"ws.core\" }]\n}\n")?
+        std.sys.write_text(std.path.join(dir, "packages/core/package.blood"), "Package {\n  name: \"ws.core\"\n}\n")?
+        std.sys.write_text(std.path.join(dir, "apps/web/package.blood"), "Package {\n  name: \"ws.web\"\n  deps: [\n    Dep { name: \"root.app\" }\n    Dep { name: \"ws.core\" }\n    Dep { name: \"bsqlite\", source: .Blood }\n  ]\n}\n")?
+        let g = ws_load_graph(dir)
+        assert g.cycles.len() == 0u64
+        assert [p.name.clone() for p in g.packages] == ["ws.core", "root.app", "ws.web"]
+        assert g.packages[1].dir == "." && g.packages[1].deps == ["ws.core"]
+        assert g.packages[2].deps == ["root.app", "ws.core"]
+        // Editing root src/main.blood marks root.app changed and ws.web dependent, NOT ws.core.
+        let aff = compute_affected(g, ["src/main.blood"])
+        assert ["${p.name}:${p.why}" for p in aff.packages] == ["root.app:changed", "ws.web:dependent"]
+    }
+}
+
+test "clot run --affected: cli flags, default commands and dependency-wave execution" {
+    let p = parse_args(["run", ".", "--affected", "--base", "HEAD~1", "--cmd", "echo ok", "--dry-run", "--json", "--workers", "2"])
+    assert p.error_msg.is_empty() && p.cmd == .Run && p.affected && p.wt_base == "HEAD~1" && p.gate_cmd == "echo ok" && p.dry_run && p.format == .Json && p.workers_override == .Some(2u64)
+    let g = WsGraph {
+        root: ".",
+        packages: [
+            WsPackage { name: "b.core", dir: "packages/core", manifest: "packages/core/package.blood" },
+            WsPackage { name: "js.web", dir: "apps/web", manifest: "apps/web/package.json", deps: ["b.core"] }
+        ]
+    }
+    let dry = compute_affected(g, ["packages/core/src/a.blood"])
+    plan_affected_cmds(g, mut dry, "", true)
+    assert dry.packages.len() == 2u64 && dry.packages[0].cmd == "blood test" && dry.packages[1].cmd == "bun test" && dry.packages[0].status == "dry-run"
+    assert format_affected_text(dry, false).contains("dry-run: blood test")
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-runaff-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        assert sh_ok(dir, "mkdir -p packages/core/src apps/a/src apps/b/src && git init -q -b main . && git config user.name t && git config user.email t@example.invalid && printf 'Workspace { members: [\"packages/*\", \"apps/*\"] }\n' > workspace.blood && printf 'Package { name: \"core\" }\n' > packages/core/package.blood && printf 'Package { name: \"app_a\", deps: [Dep { name: \"core\" }] }\n' > apps/a/package.blood && printf 'Package { name: \"app_b\" }\n' > apps/b/package.blood && echo 'namespace core' > packages/core/src/lib.blood && git add -A && git commit -qm init && echo '// edit' >> packages/core/src/lib.blood")
+        let wg = ws_load_graph(dir)
+        let (base, changed) = changed_files_for_run(dir, "", "HEAD", false)
+        assert base == "HEAD" && changed == ["packages/core/src/lib.blood"]
+        let rep = compute_affected(wg, changed)
+        run_affected(dir, wg, mut rep, "echo ran-$$CLOT_PACKAGE >> ../../ran.log", 2u64)
+        assert rep.ok && [p.name.clone() for p in rep.packages] == ["core", "app_a"]
+        let log = read_text_or_empty(std.path.join(dir, "ran.log"))
+        assert log == "ran-core\nran-app_a\n"
+    }
+}
+
+test "layer_walls: dir matching, hostile glob cap, and source scanner false-positive immunity" {
+    assert lw_dir_matches("apps/*", "apps/scaly") && !lw_dir_matches("apps/*", "apps/scaly/sub")
+    assert lw_dir_matches("packages/**", "packages/a/b") && lw_dir_matches("apps", "apps/eddy")
+    assert !lw_dir_matches("{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}", "aaaaaa")
+    let pkg = WsPackage { name: "scaly", dir: "apps/scaly", manifest: "apps/scaly/package.blood" }
+    let targets: Vec<WsPackage> = [
+        WsPackage { name: "stucky", dir: "apps/stucky", manifest: "apps/stucky/package.blood" },
+        WsPackage { name: "eddy", dir: "apps/eddy", manifest: "apps/eddy/package.blood" }
+    ]
+    let rule = lw_test_rules()[0]
+    let safe_src = "namespace scaly\n// stucky.line_comment()\n/* eddy.block() /* nested stucky.inner() */ eddy.tail() */\npub fn ok() {\n    let s = \"stucky.in_string() and eddy.also\"\n    let a = obj.stucky.field\n    let b = my_stucky.helper()\n    let c = scaly.self_call()\n    let eddy = theme(\"eddy\")\n    let d = eddy.dark\n    let t = stucky.0\n}\n"
+    let clean_out: Vec<LayerWallViolation> = []
+    t_scan_src("apps/scaly/src/ok.blood", safe_src, rule, pkg, targets, mut clean_out)
+    assert clean_out.len() == 0u64
+
+    // After the block shadowing `eddy` closes, a real cross-app reference MUST be caught.
+    let bad_src = "namespace scaly\npub fn scoped() {\n    let eddy = 1\n    let _ = eddy.ok\n}\npub fn leak() {\n    let _ = eddy.secret()\n    let _ = stucky.run()\n}\n"
+    let bad_out: Vec<LayerWallViolation> = []
+    t_scan_src("apps/scaly/src/bad.blood", bad_src, rule, pkg, targets, mut bad_out)
+    assert bad_out.len() == 2u64 && bad_out[0].to_pkg == "eddy" && bad_out[0].line == 7u64 && bad_out[1].to_pkg == "stucky" && bad_out[1].line == 8u64
+}
+
+test "layer_walls end to end: pass, cross-app dep, upward pkg->app, source ref, boundaries and check findings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-lw-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "mono")?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "packages/ui/src"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "apps/eddy/src"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "apps/scaly/src"))?
+        std.sys.write_text(std.path.join(dir, "workspace.blood"), "Workspace {\n  members: [\"packages/ui\", \"apps/eddy\", \"apps/scaly\"]\n}\n")?
+        std.sys.write_text(std.path.join(dir, "packages/ui/package.blood"), "Package { name: \"gz.ui\" }\n")?
+        std.sys.write_text(std.path.join(dir, "apps/eddy/package.blood"), "Package { name: \"eddy\", deps: [Dep { name: \"gz.ui\" }, Dep { name: \"bsqlite\", source: .Blood }] }\n")?
+        std.sys.write_text(std.path.join(dir, "apps/scaly/package.blood"), "Package { name: \"scaly\", deps: [Dep { name: \"gz.ui\" }] }\n")?
+        std.sys.write_text(std.path.join(dir, "apps/scaly/src/main.blood"), "namespace scaly\npub fn hi() { let x = gz.ui.btn() }\n")?
+
+        let rules = lw_test_rules()
+        let g1 = ws_load_graph(dir)
+        let ok_rep = check_layer_walls(dir, g1, rules)
+        assert ok_rep.ok && ok_rep.violations.len() == 0u64 && ok_rep.packages_checked == 3u64
+
+        // Inject 3 violations: cross-app manifest dep, upward pkg->app dep, undeclared source ref.
+        std.sys.write_text(std.path.join(dir, "apps/scaly/package.blood"), "Package { name: \"scaly\", deps: [Dep { name: \"gz.ui\" }, Dep { name: \"eddy\" }] }\n")?
+        std.sys.write_text(std.path.join(dir, "packages/ui/package.blood"), "Package { name: \"gz.ui\", deps: [Dep { name: \"eddy\" }] }\n")?
+        std.sys.write_text(std.path.join(dir, "apps/scaly/src/main.blood"), "namespace scaly\npub fn bad() { eddy.steal() }\n")?
+
+        let g2 = ws_load_graph(dir)
+        let bad_rep = check_layer_walls(dir, g2, rules)
+        assert !bad_rep.ok && bad_rep.violations.len() == 3u64
+        let findings = layer_wall_to_findings(bad_rep)
+        assert findings.len() == 3u64 && findings[0].rule == "arch/layer-wall" && findings[0].severity == "error"
+
+        // scan_sources: false catches only the 2 manifest-dep violations.
+        let no_src: Vec<LayerWallRule> = [LayerWallRule { id: "m1", from: "apps/*", allow: ["packages/*"], deny: ["apps/*"], scan_sources: false }, LayerWallRule { id: "m2", from: "packages/*", deny: ["apps/*"], scan_sources: false }]
+        assert check_layer_walls(dir, g2, no_src).violations.len() == 2u64
+
+        // boundaries integration surfaces layer_walls violations too.
+        let b_rep = run_boundaries(dir, ExtConfig { layer_walls: rules })
+        assert !b_rep.ok && b_rep.findings.len() == 3u64 && b_rep.findings[0].kind.starts_with("layer-wall/")
+    }
+}
+
+test "hardening: malformed blood manifests, param shadowing, prune comments, git status -z" {
+    // Unclosed brackets, strings, and comments never panic or loop forever.
+    assert ws_blood_members("Workspace { members: [\"a\", \"unterminated") == ["a"]
+    assert ws_blood_members("/* unclosed block comment") == []
+    assert t_pkg_name("Package { name: \"unclosed") == ""
+    assert t_pkg_deps("Package { deps: [Dep { name: \"ok\" }, Dep { name: \"unclosed") == ["ok"]
+
+    // prune_workspace_blood ignores `members` mentioned in leading comments.
+    let commented_ws = "// Three members.\nWorkspace {\n    members: [\"core\", \"scan\", \".\"]\n}\n"
+    assert prune_workspace_blood(commented_ws, ["core", "."]) == "// Three members.\nWorkspace {\n    members: [\"core\", \".\"]\n}\n"
+
+    // Function parameter shadowing does not false-positive inside the function body.
+    let pkg = WsPackage { name: "scaly", dir: "apps/scaly", manifest: "apps/scaly/package.blood" }
+    let targets: Vec<WsPackage> = [WsPackage { name: "eddy", dir: "apps/eddy", manifest: "apps/eddy/package.blood" }]
+    let param_src = "pub fn render(eddy: Theme) {\n    let x = eddy.dark\n}\npub fn leak() {\n    let y = eddy.bad()\n}\n"
+    let out: Vec<LayerWallViolation> = []
+    t_scan_src("apps/scaly/src/p.blood", param_src, lw_test_rules()[0], pkg, targets, mut out)
+    assert out.len() == 1u64 && out[0].line == 5u64 && out[0].to_pkg == "eddy"
+
+    // git_status_z_paths handles modified, untracked, and renamed (extra NUL entry) paths.
+    let nul = std.text.from_utf8_lossy([0u8])
+    let raw = " M packages/a/x.blood${nul}?? apps/b/new.blood${nul}R  apps/c/new.blood${nul}apps/c/old.blood${nul}"
+    assert git_status_z_paths(raw) == ["packages/a/x.blood", "apps/b/new.blood", "apps/c/new.blood", "apps/c/old.blood"]
+}

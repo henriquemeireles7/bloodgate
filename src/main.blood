@@ -23,6 +23,16 @@ priv fn listed_paths(p: ParsedArgs) -> Vec<str> needs { std.sys.Process, std.sys
     []
 }
 
+priv fn append_layer_wall_findings(p: ParsedArgs, mut stats: ScanStats) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let cfg_path = if p.config_path.is_empty() { ext_config_path(p.root) } else { p.config_path.clone() }
+    let raw = read_text_or_empty(cfg_path)
+    if !std.text.contains(raw, "layer_walls") { return }
+    let .Ok(ext) = load_ext_config_path(cfg_path) else { return }
+    if ext.layer_walls.len() == 0u64 { return }
+    let lw = check_layer_walls(p.root, ws_load_graph(p.root), ext.layer_walls)
+    for f in move layer_wall_to_findings(lw) { stats.findings.push(move f) }
+}
+
 priv fn run_check_report(p: ParsedArgs, cfg: Config, baseline_opt: Option<Baseline>) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let workers = active_workers(p)
     let t0 = std.sys.Clock.now()
@@ -34,6 +44,7 @@ priv fn run_check_report(p: ParsedArgs, cfg: Config, baseline_opt: Option<Baseli
     let files = if from_list { filter_scannable(listed.clone(), cfg) } else if whole_walk { discover_files_cached(p.root, cfg, false, !p.serial) } else { collect_target_files(p, cfg, false)? }
     let stats = run_scan_cached(p.root, files, cfg, workers, whole_walk)
     append_extra_findings(p, cfg, listed, mut stats)
+    append_layer_wall_findings(p, mut stats)
     build_report(p, move stats, workers, (std.sys.Clock.now() - t0).to_f64() / 1000000.0, baseline_opt)
 }
 
@@ -321,18 +332,7 @@ priv fn cmd_hash(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
     0u8
 }
 
-priv fn cmd_run(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
-    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
-    let base_path = if p.baseline_path.is_empty() { baseline_path_in(p.root) } else { p.baseline_path.clone() }
-    let qpath = if p.queue_path.is_empty() { pick_name_in(p.root, ".clot-queue.json", ".bloodgate-queue.json") } else { p.queue_path.clone() }
-    let base = try { (load_baseline_if_exists(base_path)?) ?? Baseline {} } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Baseline {} }
-    let changed: Vec<str> = if p.changed_ref.is_empty() {
-        []
-    } else {
-        try { discover_changed_files(p.root, p.changed_ref, cfg)? } catch { std.sys.IoError { .. } => [] }
-    }
-    let all_files = discover_files(p.root, cfg, false, !p.serial)
-    let rep = run_affected_suites(p.root, changed, all_files, cfg, base, qpath, active_workers(p), p.dry_run)
+priv fn emit_run_suites(p: ParsedArgs, rep: RunReport) -> u8 needs { std.sys.Stdio } {
     if p.format == .Json {
         write_stdout("${std.json.encode(rep)}\n")
     } else {
@@ -345,6 +345,46 @@ priv fn cmd_run(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
         write_stdout(std.text.from_utf8_lossy(b.view_of()))
     }
     if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_run_affected(p: ParsedArgs, cfg: Config, base: Baseline, qpath: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
+    let g = ws_load_graph(p.root)
+    let (base_ref, changed) = changed_files_for_run(p.root, p.changed_ref, p.wt_base, p.staged)
+    let rep = compute_affected(g, changed)
+    rep.base = base_ref
+    if cfg.suites.len() > 0u64 {
+        let expanded = changed.clone()
+        for ap in rep.packages {
+            if ap.dir != "." { expanded.push("${ap.dir}/") }
+        }
+        let all_files = discover_files(p.root, cfg, false, !p.serial)
+        let srep = run_affected_suites(p.root, expanded, all_files, cfg, base, qpath, active_workers(p), p.dry_run)
+        return emit_run_suites(p, srep)
+    }
+    if p.dry_run {
+        plan_affected_cmds(g, mut rep, p.gate_cmd, true)
+    } else {
+        run_affected(p.root, g, mut rep, p.gate_cmd, active_workers(p))
+    }
+    let out = if p.format == .Json { "${std.json.encode(rep)}\n" } else { format_affected_text(rep, p.explain) }
+    write_stdout(out)
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_run(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
+    let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
+    let base_path = if p.baseline_path.is_empty() { baseline_path_in(p.root) } else { p.baseline_path.clone() }
+    let qpath = if p.queue_path.is_empty() { pick_name_in(p.root, ".clot-queue.json", ".bloodgate-queue.json") } else { p.queue_path.clone() }
+    let base = try { (load_baseline_if_exists(base_path)?) ?? Baseline {} } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Baseline {} }
+    if p.affected { return cmd_run_affected(p, cfg, base, qpath) }
+    let changed: Vec<str> = if p.changed_ref.is_empty() {
+        []
+    } else {
+        try { discover_changed_files(p.root, p.changed_ref, cfg)? } catch { std.sys.IoError { .. } => [] }
+    }
+    let all_files = discover_files(p.root, cfg, false, !p.serial)
+    let rep = run_affected_suites(p.root, changed, all_files, cfg, base, qpath, active_workers(p), p.dry_run)
+    emit_run_suites(p, rep)
 }
 
 priv fn emit_wt_open(p: ParsedArgs, link_deps: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {

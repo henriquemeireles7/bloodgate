@@ -81,8 +81,10 @@ pub fn ws_read_doc(root: str, rel: str) -> yml.Node needs { std.sys.Fs } {
 // Without a listing (not a git repo) every file is read as before.
 pub struct WsDocs {
     pub listed: bool = false
+    pub blood_only: bool = false
     pub present: Map<str, str> = Map.new()
     pub parsed: Map<str, yml.Node> = Map.new()
+    pub blood_clean: Map<str, str> = Map.new()
 }
 
 pub fn ws_docs_of(listed: [str]) -> WsDocs {
@@ -125,43 +127,208 @@ pub fn ws_patterns(root: str, mut sources: Vec<str>) -> Vec<str> needs { std.sys
     if refs.len() > 0u64 { sources.push("tsconfig.json") }
     for r in refs { pats.push(ws_strip_dot(r.get("path").str_val())) }
     for m in ws_blood_members(read_text_or_empty(std.path.join(root, "workspace.blood"))) {
-        if m != "." { pats.push(m.clone()) }
+        pats.push(m.clone())
         if sources.len() == 0u64 || sources[sources.len() - 1u64] != "workspace.blood" { sources.push("workspace.blood") }
     }
-    if load_ext_config(root) is .Ok(ext) && ext.workspaces.len() > 0u64 {
-        sources.push("clot.json")
-        for p in ext.workspaces { pats.push(p.clone()) }
+    let raw_cfg = read_text_or_empty(ext_config_path(root))
+    if std.text.contains(raw_cfg, "\"workspaces\"") {
+        if load_ext_config(root) is .Ok(ext) && ext.workspaces.len() > 0u64 {
+            sources.push("clot.json")
+            for p in ext.workspaces { pats.push(p.clone()) }
+        }
     }
     pats
 }
 
-priv fn ws_strip_dot(p: str) -> str {
-    let s = if p.starts_with("./") { glob.drop_bytes(p, 2u64) } else { p.clone() }
-    if s.ends_with("/") { s[0u64..(s.len() - 1u64)].clone() } else { s }
+pub fn ws_rel(dir: str, file: str) -> str {
+    if dir == "." || dir.is_empty() { file.clone() } else { "$dir/$file" }
 }
 
-// `members: ["core", "scan", "."]` from a Blood workspace file.
+priv fn ws_base_of(rel: str) -> str {
+    match std.bytes.rfind_byte(rel, 47u8) {
+        .Some(i) => rel[(i + 1u64)..rel.len()].clone()
+        .None => rel.clone()
+    }
+}
+
+priv fn ws_strip_dot(p: str) -> str {
+    let t = std.text.trim(p)
+    if t == "." || t == "./" { return "." }
+    let s = if t.starts_with("./") { glob.drop_bytes(t, 2u64) } else { t }
+    if s.ends_with("/") && s.len() > 1u64 { s[0u64..(s.len() - 1u64)].clone() } else { s }
+}
+
+priv fn ws_is_ident_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+priv fn ws_skip_ws(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { return i }
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn ws_skip_str(b: [u8], from: u64) -> u64 {
+    let i = from + 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 && i + 1u64 < b.len() { i = i + 2u64; continue }
+        if c == 34u8 { return i + 1u64 }
+        i = i + 1u64
+    }
+    b.len()
+}
+
+// Reads a double-quoted string starting at `from` (which must point to `"`), honoring `\"` and `\\`.
+priv fn ws_read_quoted(b: [u8], from: u64) -> (str, u64) {
+    if from >= b.len() || b[from] != 34u8 { return ("", from) }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let i = from + 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 && i + 1u64 < b.len() { out.push_byte(b[i + 1u64]); i = i + 2u64; continue }
+        if c == 34u8 { return (std.text.from_utf8_lossy(out.view_of()), i + 1u64) }
+        out.push_byte(c)
+        i = i + 1u64
+    }
+    ("", b.len())
+}
+
+// True when `b[i..]` starts with `word` on identifier boundaries.
+priv fn ws_word_at(b: [u8], i: u64, word: [u8]) -> bool {
+    if i + word.len() > b.len() { return false }
+    if i > 0u64 && ws_is_ident_byte(b[i - 1u64]) { return false }
+    if i + word.len() < b.len() && ws_is_ident_byte(b[i + word.len()]) { return false }
+    for k in 0u64..word.len() {
+        if b[i + k] != word[k] { return false }
+    }
+    true
+}
+
+// Byte index right after `key:` (with optional whitespace before `:`), outside strings.
+priv fn ws_find_key(b: [u8], key: [u8], max_depth: u64) -> Option<u64> {
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 { i = ws_skip_str(b, i); continue }
+        if c == 123u8 { depth = depth + 1u64; i = i + 1u64; continue }
+        if c == 125u8 { if depth > 0u64 { depth = depth - 1u64 }; i = i + 1u64; continue }
+        if (max_depth == 0u64 || depth <= max_depth) && ws_word_at(b, i, key) {
+            let colon = ws_skip_ws(b, i + key.len())
+            if colon < b.len() && b[colon] == 58u8 { return .Some(colon + 1u64) }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ws_member_safe(m: str) -> bool {
+    if m.is_empty() { return false }
+    if m == "." { return true }
+    let core = if m.starts_with("!") { glob.drop_bytes(m, 1u64) } else { m.clone() }
+    core == "." || is_safe_rel_path(core)
+}
+
+// `members: ["core", "scan", "."]` from a Blood workspace file, after stripping comments and
+// allowing comma-, newline-, or whitespace-separated items.
 pub fn ws_blood_members(src: str) -> Vec<str> {
     let out: Vec<str> = []
-    let at = text_find(src, "members")
-    if at is .None { return out }
-    let b: [u8] = src
-    let start = match at { .Some(i) => i, .None => 0u64 }
-    let open = std.bytes.find_byte(b, start, b.len(), 91u8)
-    let close = std.bytes.find_byte(b, open, b.len(), 93u8)
-    if close >= b.len() { return out }
-    let inner = src[(open + 1u64)..close].clone()
-    for part in std.text.split(inner, ",") {
-        let t = std.text.trim(std.text.replace(part, "\"", ""))
-        if !t.is_empty() { out.push(ws_strip_dot(t)) }
+    let clean = strip_jsonc(src)
+    let b: [u8] = clean
+    let .Some(after) = ws_find_key(b, b"members", 0u64) else { return out }
+    let open = ws_skip_ws(b, after)
+    if open >= b.len() || b[open] != 91u8 { return out }
+    let i = open + 1u64
+    while i < b.len() && b[i] != 93u8 {
+        if b[i] == 34u8 {
+            let (raw, next) = ws_read_quoted(b, i)
+            let m = ws_strip_dot(raw)
+            if ws_member_safe(m) { out.push(m) }
+            i = next
+            continue
+        }
+        i = i + 1u64
     }
     out
 }
 
+priv fn ws_blood_clean(root: str, mut docs: WsDocs, rel: str) -> str needs { std.sys.Fs } {
+    if docs.blood_clean.get_cloned(rel) is .Some(s) { return s }
+    let clean = strip_jsonc(read_text_or_empty(std.path.join(root, rel)))
+    docs.blood_clean.insert(rel.clone(), clean.clone())
+    clean
+}
+
+// Top-level `name: "..."` from a comment-stripped Blood package.blood file (ignores nested `Dep { name }`).
+pub fn ws_blood_pkg_name_clean(clean: str) -> str {
+    let b: [u8] = clean
+    let .Some(after) = ws_find_key(b, b"name", 1u64) else { return "" }
+    let q = ws_skip_ws(b, after)
+    ws_read_quoted(b, q).0
+}
+
+priv fn ws_block_end(b: [u8], open: u64) -> u64 {
+    let i = open + 1u64
+    let depth = 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 { i = ws_skip_str(b, i); continue }
+        if c == 123u8 { depth = depth + 1u64 }
+        if c == 125u8 {
+            depth = depth - 1u64
+            if depth == 0u64 { return i }
+        }
+        i = i + 1u64
+    }
+    b.len()
+}
+
+// Every `Dep { ... name: "..." ... }` dependency name in a comment-stripped Blood package.blood file.
+pub fn ws_blood_deps_clean(clean: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = clean
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 34u8 { i = ws_skip_str(b, i); continue }
+        if ws_word_at(b, i, b"Dep") {
+            let open = ws_skip_ws(b, i + 3u64)
+            if open < b.len() && b[open] == 123u8 {
+                let close = ws_block_end(b, open)
+                let slice = b[(open + 1u64)..close]
+                if ws_find_key(slice, b"name", 0u64) is .Some(a) {
+                    let n = ws_read_quoted(slice, ws_skip_ws(slice, a)).0
+                    if !n.is_empty() { out.push(n) }
+                }
+                i = if close < b.len() { close + 1u64 } else { b.len() }
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ws_root_selected(pats: [str]) -> bool {
+    let hit = false
+    for p in pats {
+        let q = ws_strip_dot(p)
+        if q == "." { hit = true }
+        if q == "!." || q == "!./" { return false }
+    }
+    hit
+}
+
 priv fn ws_dir_selected(dir: str, pats: [str]) -> bool {
+    if dir == "." { return ws_root_selected(pats) }
     let pos: Vec<str> = []
     for p in pats {
         let q = ws_strip_dot(p)
+        if q == "." { continue }
         pos.push(if q.starts_with("!") { "!${ws_strip_dot(glob.drop_bytes(q, 1u64))}" } else { q })
     }
     let any_pos = false
@@ -185,19 +352,15 @@ priv fn ws_manifest_name(root: str, mut docs: WsDocs, manifest: str, dir: str) -
         if !n.is_empty() { return n }
     }
     if manifest.ends_with("package.blood") {
-        let text = read_text_or_empty(std.path.join(root, manifest))
-        let at = text_find(text, "name:")
-        if at is .Some(i) {
-            let line = std.text.lines(glob.drop_bytes(text, i + 5u64))[0]
-            let n = std.text.trim(std.text.replace(line, "\"", ""))
-            if !n.is_empty() { return n }
-        }
+        let n = ws_blood_pkg_name_clean(ws_blood_clean(root, mut docs, manifest))
+        if !n.is_empty() { return n }
     }
     dir.clone()
 }
 
 priv fn ws_is_manifest(rel: str) -> bool {
-    rel.ends_with("package.manifest.json") || rel.ends_with("package.json") || rel.ends_with("package.blood") || rel.ends_with("tsconfig.json")
+    let base = ws_base_of(rel)
+    base == "package.manifest.json" || base == "package.json" || base == "package.blood" || base == "tsconfig.json"
 }
 
 // One package per selected directory; package.manifest.json wins over package.json over package.blood over tsconfig.json.
@@ -206,10 +369,10 @@ priv fn ws_collect(root: str, mut docs: WsDocs, pats: [str], tracked: [str]) -> 
     let order: Vec<str> = []
     for f in tracked {
         if !ws_is_manifest(f) { continue }
-        let base = glob.drop_bytes(f, ws_dir_of(f).len() + 1u64)
-        if base != "package.manifest.json" && base != "package.json" && base != "package.blood" && base != "tsconfig.json" { continue }
+        let base = ws_base_of(f)
         let dir = ws_dir_of(f)
-        if dir == "." || !ws_dir_selected(dir, pats) { continue }
+        if dir == "." && base != "package.blood" { continue }
+        if !ws_dir_selected(dir, pats) { continue }
         match by_dir.lookup(dir) {
             .Some(prev) => { if ws_rank(f) < ws_rank(prev) { by_dir.insert(dir.clone(), f.clone()) } }
             .None => { by_dir.insert(dir.clone(), f.clone()); order.push(dir.clone()) }
@@ -232,6 +395,22 @@ priv fn ws_push_unique(mut xs: Vec<str>, s: str) {
     if !xs.contains(s) { xs.push(s.clone()) }
 }
 
+priv fn ws_link_js(root: str, mut docs: WsDocs, dir: str, self_name: str, names: Map<str, str>, dirs: Map<str, str>, mut deps: Vec<str>) needs { std.sys.Fs } {
+    for e in ws_doc(root, mut docs, ws_rel(dir, "package.manifest.json")).get("imports").str_list() {
+        if names.contains(e) && e != self_name { ws_push_unique(mut deps, e) }
+    }
+    let doc = ws_doc(root, mut docs, ws_rel(dir, "package.json"))
+    for sec in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+        for e in doc.get(sec).entries() {
+            if names.contains(e.key) && e.key != self_name { ws_push_unique(mut deps, e.key) }
+        }
+    }
+    for r in ws_doc(root, mut docs, ws_rel(dir, "tsconfig.json")).get("references").items() {
+        let target = std.path.normalize(std.path.join(dir, ws_strip_dot(r.get("path").str_val())))
+        if dirs.get_cloned(target) is .Some(n) { ws_push_unique(mut deps, n) }
+    }
+}
+
 // Edges: package.json dependency keys naming a workspace package, tsconfig references to a
 // workspace dir, and package.blood `Dep { name: ... }` entries.
 priv fn ws_link(root: str, mut docs: WsDocs, mut pkgs: Vec<WsPackage>) needs { std.sys.Fs } {
@@ -243,38 +422,18 @@ priv fn ws_link(root: str, mut docs: WsDocs, mut pkgs: Vec<WsPackage>) needs { s
     }
     for i in 0u64..pkgs.len() {
         let deps: Vec<str> = []
-        for e in ws_doc(root, mut docs, std.path.join(pkgs[i].dir, "package.manifest.json")).get("imports").str_list() {
-            if names.contains(e) && e != pkgs[i].name { ws_push_unique(mut deps, e) }
-        }
-        let doc = ws_doc(root, mut docs, std.path.join(pkgs[i].dir, "package.json"))
-        for sec in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
-            for e in doc.get(sec).entries() {
-                if names.contains(e.key) && e.key != pkgs[i].name { ws_push_unique(mut deps, e.key) }
-            }
-        }
-        for r in ws_doc(root, mut docs, std.path.join(pkgs[i].dir, "tsconfig.json")).get("references").items() {
-            let target = std.path.normalize(std.path.join(pkgs[i].dir, ws_strip_dot(r.get("path").str_val())))
-            if dirs.get_cloned(target) is .Some(n) { ws_push_unique(mut deps, n) }
-        }
-        if ws_has_file(docs, std.path.join(pkgs[i].dir, "package.blood")) { ws_link_blood(root, pkgs[i], names, mut deps) }
+        let dir = pkgs[i].dir
+        if !docs.blood_only { ws_link_js(root, mut docs, dir, pkgs[i].name, names, dirs, mut deps) }
+        let blood_rel = ws_rel(dir, "package.blood")
+        if ws_has_file(docs, blood_rel) { ws_link_blood(root, mut docs, blood_rel, pkgs[i].name, names, mut deps) }
         deps.sort()
         pkgs[i].deps = deps
     }
 }
 
-priv fn ws_link_blood(root: str, p: WsPackage, names: Map<str, str>, mut deps: Vec<str>) needs { std.sys.Fs } {
-    let text = read_text_or_empty(std.path.join(std.path.join(root, p.dir), "package.blood"))
-    for part in std.text.split(text, "Dep {") {
-        let at = text_find(part, "name:")
-        if at is .Some(i) {
-            let rest = glob.drop_bytes(part, i + 5u64)
-            let q1 = std.bytes.find_byte(rest, 0u64, rest.len(), 34u8)
-            let q2 = std.bytes.find_byte(rest, q1 + 1u64, rest.len(), 34u8)
-            if q2 < rest.len() {
-                let n = rest[(q1 + 1u64)..q2].clone()
-                if names.contains(n) && n != p.name { ws_push_unique(mut deps, n) }
-            }
-        }
+priv fn ws_link_blood(root: str, mut docs: WsDocs, rel: str, self_name: str, names: Map<str, str>, mut deps: Vec<str>) needs { std.sys.Fs } {
+    for n in ws_blood_deps_clean(ws_blood_clean(root, mut docs, rel)) {
+        if names.contains(n) && n != self_name { ws_push_unique(mut deps, n) }
     }
 }
 
@@ -368,12 +527,98 @@ pub fn ws_listing_tagged(root: str) -> WsListing needs { std.sys.Process, std.sy
     out
 }
 
+priv fn ws_has_glob_meta(p: str) -> bool {
+    if p.starts_with("!") { return true }
+    let b: [u8] = p
+    for c in b {
+        if c == 42u8 || c == 63u8 || c == 91u8 || c == 123u8 { return true }
+    }
+    false
+}
+
+priv fn ws_all_explicit(pats: [str]) -> bool {
+    if pats.len() == 0u64 { return false }
+    for p in pats {
+        if ws_has_glob_meta(ws_strip_dot(p)) { return false }
+    }
+    true
+}
+
+priv fn ws_skip_walk_dir(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == ".blood" || name == "build" || name == "dist" || name == "target" || name == ".cache"
+}
+
+priv fn ws_probe_dir_manifests(root: str, dir: str, blood_only: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    if blood_only {
+        let rel = ws_rel(dir, "package.blood")
+        if std.sys.Fs.exists(std.path.join(root, rel)) ?? false { out.push(rel) }
+        return
+    }
+    for mf in ["package.manifest.json", "package.json", "package.blood", "tsconfig.json"] {
+        let rel = ws_rel(dir, mf)
+        if std.sys.Fs.exists(std.path.join(root, rel)) ?? false { out.push(rel) }
+    }
+}
+
+priv fn ws_glob_prefix(pat: str) -> str {
+    let q = ws_strip_dot(pat)
+    let parts = std.text.split(q, "/")
+    let kept: Vec<str> = []
+    for seg in parts {
+        if ws_has_glob_meta(seg) { break }
+        if !seg.is_empty() { kept.push(seg.clone()) }
+    }
+    if kept.len() == 0u64 { "." } else { std.text.join(kept, "/") }
+}
+
+priv fn ws_walk_dir_manifests(root: str, rel_dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 6u64 { return }
+    let abs = if rel_dir == "." || rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.kind == .File && ws_is_manifest(e.name) {
+            out.push(ws_rel(rel_dir, e.name))
+        } else if e.kind == .Dir && !ws_skip_walk_dir(e.name) {
+            ws_walk_dir_manifests(root, ws_rel(rel_dir, e.name), depth + 1u64, mut out)
+        }
+    }
+}
+
+// Native filesystem manifest discovery: O(1) per explicit member, bounded walk for glob patterns.
+pub fn ws_walk_manifests(root: str, pats: [str], blood_only: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let walked: Vec<str> = []
+    for raw in pats {
+        let p = ws_strip_dot(raw)
+        if p.is_empty() || p.starts_with("!") { continue }
+        if !ws_has_glob_meta(p) {
+            if ws_member_safe(p) { ws_probe_dir_manifests(root, p, blood_only, mut out) }
+            continue
+        }
+        let pref = ws_glob_prefix(p)
+        if !walked.contains(pref) && ws_member_safe(pref) {
+            walked.push(pref.clone())
+            ws_walk_dir_manifests(root, pref, 0u64, mut out)
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn ws_is_blood_only(sources: [str]) -> bool {
+    sources.len() == 1u64 && sources[0] == "workspace.blood"
+}
+
 pub fn ws_load_graph(root: str) -> WsGraph needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let g = WsGraph { root: root.clone() }
     let pats = ws_patterns(root, mut g.sources)
     if pats.len() == 0u64 { return g }
-    let listed = ws_listing(root)
+    let blood_only = ws_is_blood_only(g.sources)
+    let listed = if ws_all_explicit(pats) { ws_walk_manifests(root, pats, blood_only) } else { ws_listing(root) }
+    if listed.len() == 0u64 { listed = ws_walk_manifests(root, pats, blood_only) }
     let docs = ws_docs_of(listed)
+    docs.blood_only = blood_only
     ws_graph_fill(root, mut docs, pats, listed, mut g)
     g
 }
@@ -382,9 +627,12 @@ pub fn ws_load_graph(root: str) -> WsGraph needs { std.sys.Fs, std.sys.Process, 
 // manifests, so later steps do not read or parse a package.json again.
 pub fn ws_load_graph_docs(root: str, listed: [str]) -> (WsGraph, WsDocs) needs { std.sys.Fs } {
     let g = WsGraph { root: root.clone() }
-    let docs = ws_docs_of(listed)
     let pats = ws_patterns(root, mut g.sources)
-    if pats.len() > 0u64 { ws_graph_fill(root, mut docs, pats, listed, mut g) }
+    let blood_only = ws_is_blood_only(g.sources)
+    let files = if listed.len() > 0u64 { listed.to_vec() } else if pats.len() > 0u64 { ws_walk_manifests(root, pats, blood_only) } else { [] }
+    let docs = ws_docs_of(files)
+    docs.blood_only = blood_only
+    if pats.len() > 0u64 { ws_graph_fill(root, mut docs, pats, files, mut g) }
     (g, docs)
 }
 
