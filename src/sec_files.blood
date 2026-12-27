@@ -26,8 +26,30 @@ priv fn sec_scan_nested(pack: SecretPack, file: str, bytes: [u8], commit: str, a
         for m in sec_archive_members(kind, file, bytes, mut budget) { sec_scan_nested(pack, "$file!${m.name}", m.data.view_of(), commit, adepth - 1u64, mut budget, mut out) }
         return
     }
-    if bytes.len() > SEC_TEXT_MAX || sec_is_binary(bytes) { sec_path_hits(pack, file, commit, mut out); return }
+    if sec_is_binary(bytes) { sec_path_hits(pack, file, commit, mut out); return }
+    if bytes.len() > SEC_TEXT_MAX { sec_scan_large(pack, file, bytes, commit, mut out); return }
     for h in sec_scan_hits(pack, file, std.text.from_utf8_lossy(bytes), commit) { out.push(h.clone()) }
+}
+
+// A text file over SEC_TEXT_MAX, scanned in pieces cut after a newline so memory stays bounded
+// and line numbers stay the file's own. A single line longer than a piece is cut where it must be.
+priv fn sec_scan_large(pack: SecretPack, file: str, b: [u8], commit: str, mut out: Vec<SecHit>) {
+    sec_path_hits(pack, file, commit, mut out)
+    let at = 0u64
+    let line = 1u64
+    while at < b.len() {
+        let end = sec_piece_end(b, at)
+        sec_piece_hits(pack, file, std.text.from_utf8_lossy(b[at..end]), commit, line, mut out)
+        line = line + std.bytes.count_byte(b[at..end], 10u8)
+        at = end
+    }
+}
+
+priv fn sec_piece_end(b: [u8], at: u64) -> u64 {
+    if b.len() - at <= SEC_TEXT_MAX { return b.len() }
+    let cap = at + SEC_TEXT_MAX
+    if std.bytes.rfind_byte(b[at..cap], 10u8) is .Some(nl) { return at + nl + 1u64 }
+    cap
 }
 
 // A file sec_scan_bytes would scan as plain text, already valid UTF-8 (so it needs no copy).

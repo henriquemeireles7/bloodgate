@@ -76,3 +76,34 @@ test "regex: first-byte skipping keeps every match" {
     let c = r.captures_from("aa z=12 k=7", 4u64) ?? []
     assert c.len() == 4u64 && c[0] == 8u64 && c[2] == 10u64
 }
+
+test "regex: long input keeps matches right as the memo window slides" {
+    let pad = std.text.repeat("ab", 5000u64)
+    let long = "${pad}xKEY_${std.text.repeat("z", 700u64)}!"
+    assert compile("KEY_z{700}!").search(long)
+    assert !compile("KEY_z{701}!").search(long)
+    let r = compile("x(a|b)*KEY_(z+)!")
+    assert r.search(long)
+    assert (r.find(long) ?? (0u64, 0u64)) == (10000u64, long.len())
+    let caps = r.captures_from(long, 0u64)
+    assert caps.is_some()
+    let many = std.text.repeat("a", 3000u64)
+    assert !compile("(a|aa)*b").search(many)
+    assert compile("(a|aa)*b").search("${many}b")
+    assert compile_ext("(?=a{1000})a+$$").search(many)
+    assert !compile_ext("(?=a{1000})a+$$").search(std.text.repeat("a", 999u64))
+}
+
+test "regex: counts past 256 are honoured and counts past 1000 are refused like RE2" {
+    let t = "hvb.${std.text.repeat("A", 290u64)}"
+    assert (compile("hvb\\.[A-Za-z0-9_-]{138,300}").find("${t} x") ?? (0u64, 0u64)) == (0u64, t.len())
+    assert compile("^a{1000}$$").search(std.text.repeat("a", 1000u64))
+    assert !compile("^a{1000}$$").search(std.text.repeat("a", 999u64))
+    assert !compile("a{1001}").ok
+    assert !compile("a{2,1}").ok
+    assert !compile("a{0,1001}").ok
+    assert compile("a{1000,}").ok
+    let big = compile("((a{1000}){1000}){1000}")
+    assert !big.ok
+    assert big.error == "pattern too large"
+}
