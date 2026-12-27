@@ -36,7 +36,7 @@ priv fn ls_tasks(w: TaskWorld, pi: u64) -> Vec<str> {
 
 pub fn run_ls(root: str, ext: ExtConfig, opts: TaskOpts) -> LsReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let w = task_world(root, ext)
-    let (sel, errors) = task_select(w, opts)
+    let (sel, errors) = task_select_in(root, w, opts)
     let rep = LsReport { ok: errors.len() == 0u64, errors }
     for i in sel {
         let p = w.pkgs[i]
@@ -61,7 +61,6 @@ pub fn format_ls_text(rep: LsReport) -> str {
 pub fn ws_select_opts(a: ExtArgs, root: str) -> TaskOpts needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let opts = TaskOpts { filter: a.all("filter"), affected: a.has("affected") }
     if opts.affected { opts.changed = ext_changed_files(a, root).1 }
-    opts.ranges = filter_changed(root, filter_ranges([filter_parse(f) for f in opts.filter]))
     opts
 }
 
@@ -100,9 +99,10 @@ pub fn prune_closure(pkgs: [WsPackage], targets: [str]) -> (Vec<bool>, Vec<str>)
 // Tracked files to copy: everything under a kept package, and the files at the repository root.
 pub fn prune_files(pkgs: [WsPackage], keep: [bool], listed: [str]) -> Vec<str> {
     let out: Vec<str> = []
+    let dirs = owner_dirs(pkgs)
     for f in listed {
         if !std.text.contains(f, "/") { out.push(f.clone()); continue }
-        if owner_of(pkgs, f) is .Some(i) && keep[i] { out.push(f.clone()) }
+        if owner_in(dirs, f) is .Some(i) && keep[i] { out.push(f.clone()) }
     }
     out
 }
@@ -245,8 +245,8 @@ pub fn boundary_check(p: WsPackage, names: [str], declared: [str], file: str, e:
     .Some(BoundaryFinding { file: file.clone(), line: e.line, spec: e.spec.clone(), kind: "undeclared-dependency", message: "uses workspace package $name, which ${p.dir}/package.json does not list" })
 }
 
-priv fn boundary_declared(root: str, p: WsPackage) -> Vec<str> needs { std.sys.Fs } {
-    let doc = ws_read_doc(root, std.path.join(p.dir, "package.json"))
+priv fn boundary_declared(root: str, mut docs: WsDocs, p: WsPackage) -> Vec<str> needs { std.sys.Fs } {
+    let doc = ws_doc(root, mut docs, std.path.join(p.dir, "package.json"))
     let out: Vec<str> = []
     for sec in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
         for e in doc.get(sec).entries() { out.push(e.key.clone()) }
@@ -256,12 +256,15 @@ priv fn boundary_declared(root: str, p: WsPackage) -> Vec<str> needs { std.sys.F
 
 pub fn run_boundaries(root: str) -> BoundaryReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let rep = BoundaryReport {}
-    let pkgs: Vec<WsPackage> = [p.clone() for p in ws_load_graph(root).packages if p.dir != "." && p.manifest.ends_with("package.json")]
+    let listed = ws_listing(root)
+    let (g, docs) = ws_load_graph_docs(root, listed)
+    let pkgs: Vec<WsPackage> = [p.clone() for p in g.packages if p.dir != "." && p.manifest.ends_with("package.json")]
     let names: Vec<str> = [p.name.clone() for p in pkgs]
-    let declared: Vec<Vec<str>> = [boundary_declared(root, p) for p in pkgs]
-    for f in px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard"])) {
+    let declared: Vec<Vec<str>> = [boundary_declared(root, mut docs, p) for p in pkgs]
+    let dirs = owner_dirs(pkgs)
+    for f in listed {
         if !is_js_source(f) { continue }
-        let .Some(i) = owner_of(pkgs, f) else { continue }
+        let .Some(i) = owner_in(dirs, f) else { continue }
         rep.files = rep.files + 1u64
         match arch_scan_js_edges(f, read_text_or_empty(std.path.join(root, f))) {
             .Ok(edges) => {

@@ -33,6 +33,24 @@ pub fn is_global_input(path: str) -> bool {
     globals.contains(path)
 }
 
+// Package index by dir for `owner_in`: a few lookups per file instead of a scan of every package.
+pub fn owner_dirs(pkgs: [WsPackage]) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    for i in 0u64..pkgs.len() { m.insert(pkgs[i].dir.clone(), i) }
+    m
+}
+
+// `owner_of` over an `owner_dirs` map: the path itself, then each parent dir, deepest first.
+pub fn owner_in(dirs: Map<str, u64>, path: str) -> Option<u64> {
+    let cur = path.clone()
+    while !cur.is_empty() {
+        if dirs.get_cloned(cur) is .Some(i) { return .Some(i) }
+        let .Some(j) = std.bytes.rfind_byte(cur, 47u8) else { return .None }
+        cur = cur[0u64..j].clone()
+    }
+    .None
+}
+
 // Index of the package whose dir is the longest prefix of `path`.
 pub fn owner_of(pkgs: [WsPackage], path: str) -> Option<u64> {
     let best: Option<u64> = .None
@@ -51,9 +69,10 @@ pub fn owner_of(pkgs: [WsPackage], path: str) -> Option<u64> {
 pub fn affected_marks(pkgs: [WsPackage], changed: [str]) -> Vec<u8> {
     let marks: Vec<u8> = [0u8 for _ in pkgs]
     let global = false
+    let dirs = owner_dirs(pkgs)
     for f in changed {
         if is_global_input(f) { global = true }
-        if owner_of(pkgs, f) is .Some(i) { marks[i] = 1u8 }
+        if owner_in(dirs, f) is .Some(i) { marks[i] = 1u8 }
     }
     if global {
         for i in 0u64..pkgs.len() {

@@ -104,9 +104,10 @@ pub fn filter_ranges(sels: [FilterSel]) -> Vec<str> {
 
 priv fn fs_changed_pkgs(pkgs: [WsPackage], files: [str]) -> Vec<bool> {
     let out: Vec<bool> = [false for _ in pkgs]
+    let dirs = owner_dirs(pkgs)
     for f in files {
         if is_global_input(f) { return [true for _ in pkgs] }
-        if owner_of(pkgs, f) is .Some(i) { out[i] = true }
+        if owner_in(dirs, f) is .Some(i) { out[i] = true }
     }
     out
 }
@@ -182,16 +183,10 @@ pub fn filter_pick(pkgs: [WsPackage], sels: [FilterSel], changed: Map<str, Vec<s
     r
 }
 
-// Files each range changed, from git: `[ref]` compares the working tree (plus untracked files) with
-// ref, `[a...b]` is git's merge-base diff.
-pub fn filter_changed(root: str, ranges: [str]) -> Map<str, Vec<str>> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+// Files each range changed, from git: `[ref]` compares the working tree (plus the `untracked` files)
+// with ref, `[a...b]` is git's merge-base diff.
+pub fn filter_changed(root: str, ranges: [str], untracked: [str]) -> Map<str, Vec<str>> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let out: Map<str, Vec<str>> = Map.new()
-    let untracked: Vec<str> = []
-    let need_untracked = false
-    for r in ranges {
-        if !std.text.contains(r, "...") { need_untracked = true }
-    }
-    if need_untracked { untracked = px_nonempty_lines(px_git_out(root, ["ls-files", "--others", "--exclude-standard"])) }
     for r in ranges {
         let files = px_nonempty_lines(px_git_out(root, ["diff", "--name-only", r.clone()]))
         if !std.text.contains(r, "...") {

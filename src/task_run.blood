@@ -76,17 +76,16 @@ pub fn task_pkg_cfgs(text: str) -> Vec<TaskCfg> {
 }
 
 pub fn task_world(root: str, ext: ExtConfig) -> TaskWorld needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let g = ws_load_graph(root)
-    let w = TaskWorld { pkgs: g.packages.clone(), cfgs: ext.tasks.clone(), runner: task_runner(root), global_inputs: ext.task_global_inputs.clone(), global_env: ext.task_global_env.clone() }
+    let ls = ws_listing_tagged(root)
+    let (g, docs) = ws_load_graph_docs(root, ls.files)
+    let w = TaskWorld { pkgs: g.packages.clone(), cfgs: ext.tasks.clone(), runner: task_runner(root), global_inputs: ext.task_global_inputs.clone(), global_env: ext.task_global_env.clone(), listed: ls.files, untracked: ls.untracked }
     task_add_root_pkg(root, mut w)
     for p in w.pkgs {
-        let text = read_text_or_empty(std.path.join(root, task_rel(p.dir, "package.json")))
-        let kvs: Vec<str> = []
-        if !text.is_empty() {
-            for e in yml.parse(strip_jsonc(text)).get("scripts").entries() { kvs.push("${e.key}=${e.val.str_val()}") }
-        }
-        w.scripts.push(kvs)
-        w.pkg_cfgs.push(task_pkg_cfgs(text))
+        let rel = task_rel(p.dir, "package.json")
+        let doc = ws_doc(root, mut docs, rel)
+        w.scripts.push(["${e.key}=${e.val.str_val()}" for e in doc.get("scripts").entries()])
+        // Only a package.json with a top-level `clot` key is read again, to decode its tasks.
+        w.pkg_cfgs.push(if doc.has("clot") { task_pkg_cfgs(read_text_or_empty(std.path.join(root, rel))) } else { [] })
     }
     w
 }
@@ -101,6 +100,14 @@ priv fn task_add_root_pkg(root: str, mut w: TaskWorld) needs { std.sys.Fs } {
     w.pkgs.push(WsPackage { name, dir: ".", manifest: "package.json" })
 }
 
+// `task_select` with the `[ref]` ranges of `--filter` read from git, its untracked files taken from
+// the world's listing. Ranges a caller already set are kept.
+pub fn task_select_in(root: str, w: TaskWorld, opts: TaskOpts) -> (Vec<u64>, Vec<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let o = opts.clone()
+    if o.ranges.len() == 0u64 { o.ranges = filter_changed(root, filter_ranges([filter_parse(f) for f in o.filter]), w.untracked) }
+    task_select(w, o)
+}
+
 // Selected package indexes, and why a `--filter` could not be read. `//` runs only when named.
 pub fn task_select(w: TaskWorld, opts: TaskOpts) -> (Vec<u64>, Vec<str>) {
     let marks = if opts.affected { affected_marks(w.pkgs, opts.changed) } else { [1u8 for _ in w.pkgs] }
@@ -113,8 +120,9 @@ pub fn task_select(w: TaskWorld, opts: TaskOpts) -> (Vec<u64>, Vec<str>) {
 pub fn task_file_groups(pkgs: [WsPackage], files: [str]) -> Vec<Vec<str>> {
     let groups: Vec<Vec<str>> = []
     for _ in 0u64..(pkgs.len() + 1u64) { groups.push([]) }
+    let dirs = owner_dirs(pkgs)
     for f in files {
-        let at = owner_of(pkgs, f) ?? pkgs.len()
+        let at = owner_in(dirs, f) ?? pkgs.len()
         groups[at].push(f.clone())
     }
     groups
@@ -188,7 +196,7 @@ priv fn task_global_digest(root: str, w: TaskWorld, files: [str], vars: [(str, s
 
 // Fills every node's key and returns the manifests that explain them.
 pub fn task_keys(root: str, w: TaskWorld, mut plan: TaskPlan, width: u64) -> Vec<TaskManifest> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
-    let listed = px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard"]))
+    let listed = w.listed
     let groups = task_file_groups(w.pkgs, listed)
     let per: Vec<Vec<str>> = []
     let union: Vec<str> = []
@@ -200,7 +208,8 @@ pub fn task_keys(root: str, w: TaskWorld, mut plan: TaskPlan, width: u64) -> Vec
     union.sort()
     union.dedup()
     let hashes: Map<str, str> = Map.new()
-    for e in hash_files_parallel(root, union, width) { hashes.insert(e.file.clone(), e.sha256.clone()) }
+    // The gate's signed stat cache: a file whose size, times and inode match is not read again.
+    for e in hash_files_cached(root, union, width, trust_key(), hash_cache_path(root, "tasks")) { hashes.insert(e.file.clone(), e.sha256.clone()) }
     let vars = std.sys.Env.vars()
     let global = task_global_digest(root, w, listed, vars, width)
     let out: Vec<TaskManifest> = []
@@ -367,7 +376,7 @@ priv fn task_unknown(w: TaskWorld, tasks: [str]) -> Vec<str> {
 // The world and the task graph a run would execute, with `--` arguments applied to the named tasks.
 pub fn task_plan_for(root: str, ext: ExtConfig, opts: TaskOpts) -> (TaskWorld, TaskPlan) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let w = task_world(root, ext)
-    let (sel, ferr) = task_select(w, opts)
+    let (sel, ferr) = task_select_in(root, w, opts)
     let plan = task_plan(w, sel, opts.tasks)
     for e in ferr { plan.errors.push(e.clone()) }
     for e in task_unknown(w, opts.tasks) { plan.errors.push(e.clone()) }
@@ -382,8 +391,9 @@ pub fn run_tasks(root: str, ext: ExtConfig, opts: TaskOpts) -> TaskReport needs 
     let t0 = std.sys.Clock.now()
     let (w, plan) = task_plan_for(root, ext, opts)
     let rep = TaskReport { tasks: opts.tasks.clone(), dry_run: opts.dry_run, errors: plan.errors.clone() }
+    // A selection that matches nothing (`--affected` or `[HEAD]` on a clean tree) has nothing to fail.
     if plan.nodes.len() == 0u64 || rep.errors.len() > 0u64 {
-        rep.ok = false
+        rep.ok = rep.errors.len() == 0u64
         return rep
     }
     let state = resolve_state_dir(root)
@@ -492,7 +502,6 @@ pub fn cmd_task(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs,
         only: a.has("only"), args: a.rest.clone(), cont: mode, summarize: a.has("summarize")
     }
     if opts.affected { opts.changed = ext_changed_files(a, root).1 }
-    opts.ranges = filter_changed(root, filter_ranges([filter_parse(f) for f in opts.filter]))
     if a.has("graph") {
         let (_, plan) = task_plan_for(root, ext, opts)
         for e in plan.errors { write_stderr("clot task: $e\n") }
@@ -517,24 +526,67 @@ priv fn task_run_loop(a: ExtArgs, root: str, ext: ExtConfig, opts: TaskOpts) -> 
     0u8
 }
 
-// Polls the size and modification time of every input file of the planned tasks until one differs.
+// What `--watch` polls: the planned tasks' input files, and every directory above them, whose
+// modification time moves when an entry is added or removed.
+pub struct TaskWatch {
+    pub files: Vec<str> = []
+    pub dirs: Vec<str> = []
+    pub digest: str = ""
+}
+
+// Polls file and directory stats; a git listing and a new plan run only when a directory changed,
+// and the wait ends only when what the tasks would read differs.
 priv fn task_wait_change(root: str, ext: ExtConfig, opts: TaskOpts, every_ms: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
-    let first = task_watch_digest(root, ext, opts)
+    let wt = task_watch_set(root, ext, opts)
+    let dsig = task_stat_digest(root, wt.dirs)
     write_stderr("clot task: watching for changes (Ctrl-C stops)\n")
-    while task_watch_digest(root, ext, opts) == first {
+    while true {
         std.sys.Clock.sleep(std.time.millis(every_ms.to_i64()))
+        if task_stat_digest(root, wt.files) != wt.digest { return }
+        if task_stat_digest(root, wt.dirs) == dsig { continue }
+        let again = task_watch_set(root, ext, opts)
+        if again.digest != wt.digest { return }
+        wt = again
+        dsig = task_stat_digest(root, wt.dirs)
     }
 }
 
-pub fn task_watch_digest(root: str, ext: ExtConfig, opts: TaskOpts) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn task_watch_set(root: str, ext: ExtConfig, opts: TaskOpts) -> TaskWatch needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let (w, plan) = task_plan_for(root, ext, opts)
-    let groups = task_file_groups(w.pkgs, px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard"])))
-    let b = std.bytes.Bytes.with_capacity(4096u64)
+    let groups = task_file_groups(w.pkgs, w.listed)
+    let wt = TaskWatch {}
+    let seen: Map<str, str> = Map.new()
     for n in plan.nodes {
         for f in task_node_files(groups, task_group_of(w.pkgs, n), n) {
-            let st = try { let s = std.sys.Fs.stat(std.path.join(root, f))?; "${s.len}:${s.modified.ns}" } catch { std.sys.IoError { .. } => "gone" }
-            b.push_str("$f:$st\n")
+            wt.files.push(f.clone())
+            task_watch_dirs(f, mut seen, mut wt.dirs)
         }
+    }
+    if wt.dirs.len() == 0u64 { wt.dirs.push(".") }
+    wt.digest = task_stat_digest(root, wt.files)
+    wt
+}
+
+// The parents of `f` not yet in `seen`, ending with the repository root ".".
+priv fn task_watch_dirs(f: str, mut seen: Map<str, str>, mut dirs: Vec<str>) {
+    let cur = f.clone()
+    while true {
+        let d = match std.bytes.rfind_byte(cur, 47u8) { .Some(j) => cur[0u64..j].clone(), .None => "." }
+        if seen.contains(d) { return }
+        seen.insert(d.clone(), "")
+        dirs.push(d.clone())
+        if d == "." { return }
+        cur = d
+    }
+}
+
+// Size and modification time of each path, in order; "gone" for one that cannot be read.
+pub fn task_stat_digest(root: str, paths: [str]) -> str needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.with_capacity(paths.len() * 64u64 + 16u64)
+    for f in paths {
+        let st = try { let s = std.sys.Fs.stat(std.path.join(root, f))?; "${s.len}:${s.modified.ns}" } catch { std.sys.IoError { .. } => "gone" }
+        b.push_str("$f:$st\n")
     }
     sha256_hex(b.view_of())
 }
+

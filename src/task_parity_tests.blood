@@ -126,6 +126,8 @@ test "task parity end to end: fail-fast, only, args, hash, summary, globals, ls,
         let al = run_tasks(dir, ext, TaskOpts { tasks: ["t"], cont: .Always })
         assert !al.ok && tt_status(al) == "failed,passed"
         let rt = run_tasks(dir, ext, TaskOpts { tasks: ["//#check"] })
+        let none = run_tasks(dir, ext, TaskOpts { tasks: ["build"], affected: true })
+        assert none.ok && none.nodes.len() == 0u64 && none.errors.len() == 0u64
         assert rt.ok && rt.nodes[0].output == "root-check"
         let ls = run_ls(dir, ext, TaskOpts { filter: ["...a"] })
         assert ls.packages.len() == 2u64 && ls.packages[1].tasks == ["build", "t"]
@@ -135,8 +137,23 @@ test "task parity end to end: fail-fast, only, args, hash, summary, globals, ls,
         assert !run_prune(dir, ["a"], std.path.join(dir, "out"), false).ok
         let bd = run_boundaries(dir)
         assert !bd.ok && bd.findings.len() == 1u64 && bd.findings[0].kind == "outside-package" && bd.files == 2u64
-        let d1 = task_watch_digest(dir, ext, TaskOpts { tasks: ["build"] })
+        let d1 = task_watch_set(dir, ext, TaskOpts { tasks: ["build"] }).digest
         assert sh_ok(dir, "echo 3 >> a/src/x")
-        assert task_watch_digest(dir, ext, TaskOpts { tasks: ["build"] }) != d1
+        assert task_watch_set(dir, ext, TaskOpts { tasks: ["build"] }).digest != d1
+        let wt = task_watch_set(dir, ext, TaskOpts { tasks: ["build"] })
+        assert wt.dirs.contains("a/src") && wt.dirs.contains(".")
+        let ds = task_stat_digest(dir, wt.dirs)
+        assert sh_ok(dir, "sleep 0.01; echo 4 > a/src/new")
+        assert task_stat_digest(dir, wt.dirs) != ds
+        assert sh_ok(dir, "git add -A && git commit -qm two && echo u > b/src/u.ts")
+        let ch = run_ls(dir, ext, TaskOpts { filter: ["[HEAD]"] })
+        assert ch.ok && ch.packages.len() == 1u64 && ch.packages[0].name == "b"
     }
+}
+
+test "owner_in matches owner_of: nested dirs, the root package, exact dirs" {
+    let pkgs: Vec<WsPackage> = [WsPackage { name: "r", dir: ".", manifest: "package.json" }, WsPackage { name: "a", dir: "pk/a", manifest: "" }, WsPackage { name: "ab", dir: "pk/a/b", manifest: "" }, WsPackage { name: "c", dir: "pk/ab", manifest: "" }]
+    let dirs = owner_dirs(pkgs)
+    for p in ["pk/a/x.ts", "pk/a/b/y.ts", "pk/a/b", "pk/ab/z", "pk/abc/z", "top.md", "./x", "./pk/a/x", ".", "pk", ""] { assert owner_in(dirs, p) == owner_of(pkgs, p) }
+    assert owner_in(dirs, "pk/a/b/y.ts") == .Some(2u64) && owner_in(dirs, "top.md") == .None
 }

@@ -77,6 +77,32 @@ pub fn ws_read_doc(root: str, rel: str) -> yml.Node needs { std.sys.Fs } {
     yml.parse(strip_jsonc(text))
 }
 
+// The manifests of one graph load: which exist per the git listing, and each parsed once.
+// Without a listing (not a git repo) every file is read as before.
+pub struct WsDocs {
+    pub listed: bool = false
+    pub present: Map<str, str> = Map.new()
+    pub parsed: Map<str, yml.Node> = Map.new()
+}
+
+pub fn ws_docs_of(listed: [str]) -> WsDocs {
+    let d = WsDocs { listed: listed.len() > 0u64 }
+    for f in listed {
+        if ws_is_manifest(f) { d.present.insert(f.clone(), "") }
+    }
+    d
+}
+
+pub fn ws_has_file(d: WsDocs, rel: str) -> bool { !d.listed || d.present.contains(rel) }
+
+pub fn ws_doc(root: str, mut d: WsDocs, rel: str) -> yml.Node needs { std.sys.Fs } {
+    if !ws_has_file(d, rel) { return yml.Node.Null }
+    if d.parsed.get_cloned(rel) is .Some(n) { return n }
+    let n = ws_read_doc(root, rel)
+    d.parsed.insert(rel.clone(), n.clone())
+    n
+}
+
 priv fn ws_dir_of(rel: str) -> str {
     match std.bytes.rfind_byte(rel, 47u8) {
         .Some(i) => rel[0u64..i].clone()
@@ -149,13 +175,13 @@ priv fn ws_dir_selected(dir: str, pats: [str]) -> bool {
     true
 }
 
-priv fn ws_manifest_name(root: str, manifest: str, dir: str) -> str needs { std.sys.Fs } {
+priv fn ws_manifest_name(root: str, mut docs: WsDocs, manifest: str, dir: str) -> str needs { std.sys.Fs } {
     if manifest.ends_with("package.manifest.json") {
-        let id = ws_read_doc(root, manifest).get("id").str_val()
+        let id = ws_doc(root, mut docs, manifest).get("id").str_val()
         if !id.is_empty() { return id }
     }
     if manifest.ends_with("package.json") {
-        let n = ws_read_doc(root, manifest).get("name").str_val()
+        let n = ws_doc(root, mut docs, manifest).get("name").str_val()
         if !n.is_empty() { return n }
     }
     if manifest.ends_with("package.blood") {
@@ -175,7 +201,7 @@ priv fn ws_is_manifest(rel: str) -> bool {
 }
 
 // One package per selected directory; package.manifest.json wins over package.json over package.blood over tsconfig.json.
-priv fn ws_collect(root: str, pats: [str], tracked: [str]) -> Vec<WsPackage> needs { std.sys.Fs } {
+priv fn ws_collect(root: str, mut docs: WsDocs, pats: [str], tracked: [str]) -> Vec<WsPackage> needs { std.sys.Fs } {
     let by_dir: Map<str, str> = Map.new()
     let order: Vec<str> = []
     for f in tracked {
@@ -193,7 +219,7 @@ priv fn ws_collect(root: str, pats: [str], tracked: [str]) -> Vec<WsPackage> nee
     let out: Vec<WsPackage> = []
     for d in order {
         let m = by_dir.get_cloned(d) ?? ""
-        out.push(WsPackage { name: ws_manifest_name(root, m, d), dir: d.clone(), manifest: m })
+        out.push(WsPackage { name: ws_manifest_name(root, mut docs, m, d), dir: d.clone(), manifest: m })
     }
     out
 }
@@ -208,7 +234,7 @@ priv fn ws_push_unique(mut xs: Vec<str>, s: str) {
 
 // Edges: package.json dependency keys naming a workspace package, tsconfig references to a
 // workspace dir, and package.blood `Dep { name: ... }` entries.
-priv fn ws_link(root: str, mut pkgs: Vec<WsPackage>) needs { std.sys.Fs } {
+priv fn ws_link(root: str, mut docs: WsDocs, mut pkgs: Vec<WsPackage>) needs { std.sys.Fs } {
     let names: Map<str, str> = Map.new()
     let dirs: Map<str, str> = Map.new()
     for p in pkgs {
@@ -217,20 +243,20 @@ priv fn ws_link(root: str, mut pkgs: Vec<WsPackage>) needs { std.sys.Fs } {
     }
     for i in 0u64..pkgs.len() {
         let deps: Vec<str> = []
-        for e in ws_read_doc(root, std.path.join(pkgs[i].dir, "package.manifest.json")).get("imports").str_list() {
+        for e in ws_doc(root, mut docs, std.path.join(pkgs[i].dir, "package.manifest.json")).get("imports").str_list() {
             if names.contains(e) && e != pkgs[i].name { ws_push_unique(mut deps, e) }
         }
-        let doc = ws_read_doc(root, std.path.join(pkgs[i].dir, "package.json"))
+        let doc = ws_doc(root, mut docs, std.path.join(pkgs[i].dir, "package.json"))
         for sec in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
             for e in doc.get(sec).entries() {
                 if names.contains(e.key) && e.key != pkgs[i].name { ws_push_unique(mut deps, e.key) }
             }
         }
-        for r in ws_read_doc(root, std.path.join(pkgs[i].dir, "tsconfig.json")).get("references").items() {
+        for r in ws_doc(root, mut docs, std.path.join(pkgs[i].dir, "tsconfig.json")).get("references").items() {
             let target = std.path.normalize(std.path.join(pkgs[i].dir, ws_strip_dot(r.get("path").str_val())))
             if dirs.get_cloned(target) is .Some(n) { ws_push_unique(mut deps, n) }
         }
-        ws_link_blood(root, pkgs[i], names, mut deps)
+        if ws_has_file(docs, std.path.join(pkgs[i].dir, "package.blood")) { ws_link_blood(root, pkgs[i], names, mut deps) }
         deps.sort()
         pkgs[i].deps = deps
     }
@@ -289,20 +315,59 @@ pub fn ws_topo(pkgs: [WsPackage]) -> (Vec<u64>, Vec<str>) {
     (order, cyc)
 }
 
+// Every tracked file plus untracked ones git does not ignore. Callers filter it themselves: git's own
+// pathspec matching over untracked files costs about three times the whole listing.
+pub fn ws_listing(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    ws_listing_tagged(root).files
+}
+
+pub struct WsListing {
+    pub files: Vec<str> = []
+    pub untracked: Vec<str> = []
+}
+
+// The same listing, with the untracked part apart (`ls-files -t` tags it "? "), so a `[ref]` filter
+// does not make git walk the tree for untracked files a second time.
+pub fn ws_listing_tagged(root: str) -> WsListing needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out = WsListing {}
+    for l in px_nonempty_lines(px_git_out(root, ["ls-files", "-t", "--cached", "--others", "--exclude-standard"])) {
+        if l.len() < 3u64 || l[1u64..2u64] != " " { continue }
+        let f = l[2u64..l.len()].clone()
+        if l.starts_with("?") { out.untracked.push(f.clone()) }
+        out.files.push(f)
+    }
+    out
+}
+
 pub fn ws_load_graph(root: str) -> WsGraph needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let g = WsGraph { root: root.clone() }
     let pats = ws_patterns(root, mut g.sources)
     if pats.len() == 0u64 { return g }
-    let tracked = px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard", "--", "*package.manifest.json", "*package.json", "*package.blood", "*tsconfig.json"]))
-    let pkgs = ws_collect(root, pats, tracked)
-    ws_link(root, mut pkgs)
+    let listed = ws_listing(root)
+    let docs = ws_docs_of(listed)
+    ws_graph_fill(root, mut docs, pats, listed, mut g)
+    g
+}
+
+// The graph from a listing the caller already holds (one git spawn per run), and the parsed
+// manifests, so later steps do not read or parse a package.json again.
+pub fn ws_load_graph_docs(root: str, listed: [str]) -> (WsGraph, WsDocs) needs { std.sys.Fs } {
+    let g = WsGraph { root: root.clone() }
+    let docs = ws_docs_of(listed)
+    let pats = ws_patterns(root, mut g.sources)
+    if pats.len() > 0u64 { ws_graph_fill(root, mut docs, pats, listed, mut g) }
+    (g, docs)
+}
+
+priv fn ws_graph_fill(root: str, mut docs: WsDocs, pats: [str], listed: [str], mut g: WsGraph) needs { std.sys.Fs } {
+    let pkgs = ws_collect(root, mut docs, pats, listed)
+    ws_link(root, mut docs, mut pkgs)
     let (order, cyc) = ws_topo(pkgs)
     g.cycles = cyc
     for i in order { g.packages.push(pkgs[i].clone()) }
     for c in g.cycles {
         if ws_find(pkgs, c) is .Some(i) { g.packages.push(pkgs[i].clone()) }
     }
-    g
 }
 
 pub fn format_graph_text(g: WsGraph) -> str {
