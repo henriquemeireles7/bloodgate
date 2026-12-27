@@ -1,0 +1,56 @@
+namespace clot.lib.sanitize_tests
+
+priv fn c(s: str) -> str { clot.lib.sanitize.clean(s) }
+
+test "keeps allowed markup and escapes text" {
+    assert c("<p>Hi <b>there</b> & <i>you</i></p>") == "<p>Hi <b>there</b> &amp; <i>you</i></p>"
+    assert c("a < b > c") == "a &lt; b &gt; c"
+    assert c("<P CLASS=x Title='t &amp; u'>x</P>") == "<p title=\"t &amp; u\">x</p>"
+    assert c("1 &lt; 2 &copy; &bogus; &#x41;&#66") == "1 &lt; 2 © &amp;bogus; AB"
+    assert c("<ul><li>a<li>b</ul>") == "<ul><li>a<li>b</li></li></ul>"
+    assert c("<b>open") == "<b>open</b>"
+    assert c("</div>stray") == "stray"
+    assert c("x<br/>y<img src=\"/a.png\" alt=\"A\">") == "x<br>y<img src=\"/a.png\" alt=\"A\">"
+}
+
+test "drops dangerous tags with their content and unknown tags without it" {
+    assert c("a<script>alert(1)</script>b") == "ab"
+    assert c("a<SCRIPT type=x>alert(1)</ScRiPt >b") == "ab"
+    assert c("a<style>*{}</style><iframe src=x></iframe>b") == "ab"
+    assert c("<svg><script>x</script></svg>ok") == "ok"
+    assert c("<blink>hi</blink>") == "hi"
+    assert c("a<!-- <script>x</script> -->b<!doctype html><?php x ?>") == "ab"
+    assert c("<script>never closed") == ""
+    assert c("<custom-el data-x=1>t</custom-el>") == "t"
+}
+
+test "attributes: event handlers, styles and URLs" {
+    assert c("<a href=\"https://x.y\" onclick=\"evil()\" style=\"x\">l</a>") == "<a href=\"https://x.y\" rel=\"noopener noreferrer\">l</a>"
+    assert c("<a href=\"javascript:alert(1)\">l</a>") == "<a>l</a>"
+    assert c("<a href=\"jav&#x09;ascript:alert(1)\">l</a>") == "<a>l</a>"
+    assert c("<a href=\"java\nscript&colon;x\">l</a>") == "<a>l</a>"
+    assert c("<a href=\" JaVaScRiPt:x\">l</a>") == "<a>l</a>"
+    assert c("<img src=\"data:text/html;base64,xx\" onerror=alert(1)>") == "<img>"
+    assert c("<a href='a\"onmouseover=\"x'>q</a>") == "<a href=\"a&quot;onmouseover=&quot;x\" rel=\"noopener noreferrer\">q</a>"
+    assert c("<img src=x onerror=alert(1)//>") == "<img src=\"x\">"
+}
+
+test "safe_url" {
+    assert clot.lib.sanitize.safe_url("https://a.b/c") == .Some("https://a.b/c")
+    assert clot.lib.sanitize.safe_url("/path:with-colon") == .Some("/path:with-colon")
+    assert clot.lib.sanitize.safe_url("page?x=a:b") == .Some("page?x=a:b")
+    assert clot.lib.sanitize.safe_url("mailto:a@b.c") == .Some("mailto:a@b.c")
+    assert clot.lib.sanitize.safe_url("vbscript:x") == .None
+    assert clot.lib.sanitize.safe_url("&#106;avascript:x") == .None
+    assert clot.lib.sanitize.safe_url("\u{1}javascript:x") == .None
+    assert clot.lib.sanitize.safe_url("data:image/png;base64,AA") == .None
+}
+
+test "text only policy" {
+    let p = clot.lib.sanitize.Policy.text_only()
+    assert clot.lib.sanitize.clean_with("<p>a <b>b</b><script>c</script></p>", p) == "a b"
+    assert clot.lib.sanitize.escape("<\"&>") == "&lt;&quot;&amp;&gt;"
+    assert clot.lib.sanitize.escape("a\"b\"c<d>e&f\"") == "a&quot;b&quot;c&lt;d&gt;e&amp;f&quot;"
+    assert clot.lib.sanitize.escape("żółw \"x\"") == "żółw &quot;x&quot;"
+    assert clot.lib.sanitize.escape("") == ""
+}

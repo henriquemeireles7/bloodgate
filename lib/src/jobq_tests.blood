@@ -1,0 +1,86 @@
+namespace clot.lib.jobq_tests
+
+test "transition table refuses illegal moves" {
+    assert clot.lib.jobq.transition(.Queued, .Start) == .Some(clot.lib.jobq.JobState.Running)
+    assert clot.lib.jobq.transition(.Done, .Start) == .None
+    assert clot.lib.jobq.transition(.Queued, .Succeed) == .None
+    assert clot.lib.jobq.transition(.Cancelled, .Retry) == .None
+    assert clot.lib.jobq.is_final(.TimedOut)
+    assert !clot.lib.jobq.is_final(.Running)
+}
+
+test "concurrency limit and FIFO order" {
+    let q = clot.lib.jobq.Queue.new(clot.lib.jobq.Config { concurrency: 2u64 })
+    let a = q.add("a")
+    let b = q.add("b")
+    let c = q.add("c")
+    assert q.start(0u64) == [a, b]
+    assert q.start(1u64).is_empty()
+    assert q.succeed(a)
+    assert !q.succeed(a)
+    assert q.start(2u64) == [c]
+    assert q.counts().running == 2u64 && q.counts().done == 1u64
+    assert q.add_unique("c") == c
+    assert q.add_unique("a") != a
+    assert q.cancel(b)
+    assert q.state(b) == .Some(clot.lib.jobq.JobState.Cancelled)
+    assert !q.is_idle()
+}
+
+test "retries with backoff, then failure" {
+    let q = clot.lib.jobq.Queue.new(clot.lib.jobq.Config { max_attempts: 3u64, backoff_ms: 100u64, max_backoff_ms: 150u64, timeout_ms: 0u64 })
+    let j = q.add("x")
+    assert q.start(0u64) == [j]
+    assert q.fail(j, "e1", 10u64) == .Some(clot.lib.jobq.JobState.Queued)
+    assert q.next_wake() == .Some(110u64)
+    assert q.start(50u64).is_empty()
+    assert q.start(110u64) == [j]
+    assert q.fail(j, "e2", 200u64) == .Some(clot.lib.jobq.JobState.Queued)
+    assert q.next_wake() == .Some(350u64)
+    assert q.start(350u64) == [j]
+    assert q.fail(j, "e3", 400u64) == .Some(clot.lib.jobq.JobState.Failed)
+    let job = q.get(j) ?? return
+    assert job.attempts == 3u64 && job.error == "e3"
+    assert q.is_idle()
+    assert q.forget_finished() == 1u64
+    assert q.get(j) is .None
+}
+
+test "timeouts free the slot and can retry" {
+    let q = clot.lib.jobq.Queue.new(clot.lib.jobq.Config { concurrency: 1u64, timeout_ms: 1000u64, max_attempts: 2u64, backoff_ms: 0u64 })
+    let a = q.add("a")
+    let b = q.add("b")
+    assert q.start(0u64) == [a]
+    assert q.next_wake() == .Some(1000u64)
+    assert q.tick(999u64).is_empty()
+    assert q.tick(1000u64) == [a]
+    assert q.state(a) == .Some(clot.lib.jobq.JobState.Queued)
+    assert q.start(1000u64) == [b]
+    assert q.succeed(b)
+    assert q.start(1001u64) == [a]
+    assert q.tick(2001u64) == [a]
+    assert q.state(a) == .Some(clot.lib.jobq.JobState.TimedOut)
+    assert (q.get(a) ?? return).error == "timed out after 1000 ms"
+    assert !q.succeed(a)
+}
+
+test "add_unique follows retries, duplicates from add, and forgetting" {
+    let q = clot.lib.jobq.Queue.new(clot.lib.jobq.Config { concurrency: 1u64, max_attempts: 2u64, backoff_ms: 10u64 })
+    let a1 = q.add("k")
+    let a2 = q.add("k")
+    assert q.add_unique("k") == a1
+    assert q.start(0u64) == [a1]
+    assert q.fail(a1, "boom", 0u64) == .Some(clot.lib.jobq.JobState.Queued)
+    assert q.add_unique("k") == a1
+    assert q.start(20u64) == [a2]
+    assert q.succeed(a2)
+    assert q.add_unique("k") == a1
+    assert q.start(20u64) == [a1]
+    assert q.fail(a1, "boom", 20u64) == .Some(clot.lib.jobq.JobState.Failed)
+    let b = q.add_unique("k")
+    assert b != a1 && b != a2
+    assert q.forget_finished() == 2u64
+    assert q.add_unique("k") == b
+    assert q.cancel(b)
+    assert q.add_unique("k") != b
+}

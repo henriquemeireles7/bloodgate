@@ -1,0 +1,136 @@
+namespace clot.lib.charset
+
+// Text from mail, old files and HTTP bodies in the legacy charsets. Labels follow the WHATWG
+// Encoding Standard, so "latin1" and "iso-8859-1" decode as windows-1252, like browsers do.
+
+// The canonical name for a charset label ("Latin1", "cp1251", "csKOI8R"), or "" when unknown.
+pub fn canonical(label: str) -> str {
+    let l = std.text.trim(std.text.ascii_lower_str(label))
+    if l == "utf-8" || l == "utf8" || l == "unicode-1-1-utf-8" || l == "unicode11utf8" { return "utf-8" }
+    if l == "utf-16" || l == "utf-16le" || l == "ucs-2" || l == "unicode" || l == "csunicode" { return "utf-16le" }
+    if l == "utf-16be" || l == "unicodefffe" { return "utf-16be" }
+    let w = windows_label(l)
+    if !w.is_empty() { return w }
+    let iso = iso_label(l)
+    if !iso.is_empty() { return iso }
+    if l == "koi8-r" || l == "koi8" || l == "koi" || l == "cskoi8r" || l == "koi8_r" { return "koi8-r" }
+    if l == "koi8-u" || l == "koi8-ru" { return "koi8-u" }
+    ""
+}
+
+priv fn windows_label(l: str) -> str {
+    if l == "latin1" || l == "iso-8859-1" || l == "iso8859-1" || l == "iso_8859-1" || l == "l1" || l == "ascii" || l == "us-ascii" || l == "cp819" || l == "ibm819" {
+        return "windows-1252"
+    }
+    if l == "tis-620" || l == "iso-8859-11" || l == "iso8859-11" || l == "dos-874" { return "windows-874" }
+    if l == "iso-8859-9" || l == "iso8859-9" || l == "latin5" || l == "l5" { return "windows-1254" }
+    for pre in ["windows-", "cp", "x-cp"] {
+        if l.starts_with(pre) {
+            let n = l[pre.len()..l.len()]
+            if list_has(charsets(), "windows-$n") { return "windows-$n" }
+        }
+    }
+    ""
+}
+
+priv fn iso_label(l: str) -> str {
+    let names: Vec<(str, str)> = [
+        ("latin2", "2"), ("l2", "2"), ("latin3", "3"), ("l3", "3"), ("latin4", "4"), ("l4", "4"),
+        ("cyrillic", "5"), ("arabic", "6"), ("greek", "7"), ("greek8", "7"), ("hebrew", "8"),
+        ("latin6", "10"), ("l6", "10"), ("latin9", "15"), ("l9", "15"),
+    ]
+    for (n, part) in names {
+        if l == n { return "iso-8859-$part" }
+    }
+    for pre in ["iso-8859-", "iso8859-", "iso_8859-", "iso8859"] {
+        if l.starts_with(pre) {
+            let n = l[pre.len()..l.len()]
+            let full = "iso-8859-$n"
+            if list_has(charsets(), full) { return full }
+        }
+    }
+    ""
+}
+
+priv fn list_has(xs: [str], s: str) -> bool {
+    for x in xs { if x == s { return true } }
+    false
+}
+
+// Decodes bytes in the charset a label names. A byte order mark wins over the label, as in
+// browsers. .None when the label names no charset this module knows.
+pub fn decode(label: str, bytes: [u8]) -> Option<str> {
+    let bom = bom_charset(bytes)
+    let name = if bom.is_empty() { canonical(label) } else { bom }
+    if name.is_empty() { return .None }
+    let skip = if bom == "utf-8" { 3u64 } else if bom.is_empty() { 0u64 } else { 2u64 }
+    let body = bytes[skip..bytes.len()]
+    if name == "utf-8" { return .Some(std.text.from_utf8_lossy(body)) }
+    if name == "utf-16le" { return .Some(decode_utf16(body, false)) }
+    if name == "utf-16be" { return .Some(decode_utf16(body, true)) }
+    .Some(decode_single(high_table(name), body))
+}
+
+// The charset a byte order mark at the start names: "utf-8", "utf-16le", "utf-16be" or "".
+pub fn bom_charset(b: [u8]) -> str {
+    if b.len() >= 3u64 && b[0] == 0xEFu8 && b[1] == 0xBBu8 && b[2] == 0xBFu8 { return "utf-8" }
+    if b.len() >= 2u64 && b[0] == 0xFFu8 && b[1] == 0xFEu8 { return "utf-16le" }
+    if b.len() >= 2u64 && b[0] == 0xFEu8 && b[1] == 0xFFu8 { return "utf-16be" }
+    ""
+}
+
+// ISO-8859-1 as the standard defines it: every byte is the code point of the same number.
+pub fn decode_latin1(bytes: [u8]) -> str {
+    let b = std.text.Builder.with_capacity(bytes.len() + bytes.len() / 4u64)
+    let i = 0u64
+    while i < bytes.len() {
+        let stop = std.bytes.find_non_ascii(bytes, i, bytes.len())
+        if stop > i { b.push_utf8_lossy(bytes[i..stop]) }
+        if stop >= bytes.len() { break }
+        let _ = b.push_scalar(bytes[stop].to_u32())
+        i = stop + 1u64
+    }
+    b.finish()
+}
+
+// ASCII runs are copied whole; only bytes from 0x80 go through the table.
+priv fn decode_single(table: [u32], bytes: [u8]) -> str {
+    let b = std.text.Builder.with_capacity(bytes.len() + bytes.len() / 2u64)
+    let i = 0u64
+    while i < bytes.len() {
+        let stop = std.bytes.find_non_ascii(bytes, i, bytes.len())
+        if stop > i { b.push_utf8_lossy(bytes[i..stop]) }
+        if stop >= bytes.len() { break }
+        let _ = b.push_scalar(table[(bytes[stop] - 0x80u8).to_u64()])
+        i = stop + 1u64
+    }
+    b.finish()
+}
+
+// UTF-16 with surrogate pairs joined; a lone surrogate or an odd last byte becomes U+FFFD.
+pub fn decode_utf16(bytes: [u8], big_endian: bool) -> str {
+    let b = std.text.Builder.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i + 1u64 < bytes.len() {
+        let u = unit(bytes, i, big_endian)
+        i = i + 2u64
+        if u < 0xD800u32 || u > 0xDFFFu32 { let _ = b.push_scalar(u); continue }
+        if u <= 0xDBFFu32 && i + 1u64 < bytes.len() {
+            let lo = unit(bytes, i, big_endian)
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                let _ = b.push_scalar(0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32))
+                i = i + 2u64
+                continue
+            }
+        }
+        let _ = b.push_scalar(0xFFFDu32)
+    }
+    if bytes.len() % 2u64 == 1u64 { let _ = b.push_scalar(0xFFFDu32) }
+    b.finish()
+}
+
+priv fn unit(bytes: [u8], i: u64, big_endian: bool) -> u32 {
+    let a = bytes[i].to_u32()
+    let c = bytes[i + 1u64].to_u32()
+    if big_endian { (a << 8u32) | c } else { (c << 8u32) | a }
+}

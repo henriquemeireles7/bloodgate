@@ -1,0 +1,48 @@
+namespace clot.lib.charset
+
+test "charset labels follow WHATWG" {
+    assert canonical("Latin1") == "windows-1252"
+    assert canonical(" ISO-8859-1 ") == "windows-1252"
+    assert canonical("cp1251") == "windows-1251"
+    assert canonical("x-cp1250") == "windows-1250"
+    assert canonical("latin2") == "iso-8859-2"
+    assert canonical("iso8859-15") == "iso-8859-15"
+    assert canonical("csKOI8R") == "koi8-r"
+    assert canonical("utf-16") == "utf-16le"
+    assert canonical("windows-1259") == ""
+    assert canonical("cp125x") == ""
+    assert canonical("ebcdic") == ""
+}
+
+test "charset decodes single-byte, utf-16 and boms" {
+    let cp1250: Vec<u8> = [0x8Au8, 0x9A, 0xB9, 0xEA]
+    assert (decode("windows-1250", cp1250) ?? "") == "Ššąę"
+    let koi: Vec<u8> = [0xF0u8, 0xD2, 0xC9, 0xD7, 0xC5, 0xD4]
+    assert (decode("koi8-r", koi) ?? "") == "Привет"
+    let w1252: Vec<u8> = [0x80u8, 0x41, 0xE9]
+    assert (decode("latin1", w1252) ?? "") == "€Aé"
+    assert decode_latin1(w1252) == "\u{80}Aé"
+    let all: Vec<u8> = []
+    for c in 0u64..256u64 { all.push_byte(c.to_u8()) }
+    let want = std.text.Builder.new()
+    for c in 0u32..256u32 { let _ = want.push_scalar(c) }
+    assert decode_latin1(all.view_of()) == want.finish()
+    let greek: Vec<u8> = [0xE1u8, 0xE2]
+    assert (decode("greek", greek) ?? "") == "αβ"
+    let le: Vec<u8> = [0xFFu8, 0xFE, 0x3D, 0xD8, 0x00, 0xDE, 0x41, 0x00]
+    assert (decode("windows-1252", le) ?? "") == "😀A"
+    let be: Vec<u8> = [0x00u8, 0x48, 0x00, 0x69, 0xD8]
+    assert (decode("utf-16be", be) ?? "") == "Hi\u{FFFD}"
+    let lone: Vec<u8> = [0x00u8, 0xDC, 0x41, 0x00]
+    assert decode_utf16(lone, false) == "\u{FFFD}A"
+    let u8bom: Vec<u8> = [0xEFu8, 0xBB, 0xBF, 0x6F, 0x6B]
+    assert (decode("koi8-r", u8bom) ?? "") == "ok"
+    assert decode("nope", w1252) is .None
+}
+
+test "charset tables cover every listed charset" {
+    for name in charsets() {
+        assert high_table(name).len() == 128u64
+        assert canonical(name) == name || name == "windows-1252" || name == "windows-1254" || name == "windows-874"
+    }
+}

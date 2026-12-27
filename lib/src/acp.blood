@@ -1,0 +1,314 @@
+namespace clot.lib.acp
+
+// Agent Client Protocol (agentclientprotocol.com) for the client side: a bot that drives a coding
+// agent over stdio. Sans-IO: feed the bytes you read to `Framer.push`, take whole messages from
+// `Framer.next`, and write what the builders return. JSON-RPC encoding and parsing come from
+// the Blood `jsonrpc` package; this file adds framing, the ACP methods and update parsing.
+
+pub const PROTOCOL_VERSION: u64 = 1
+
+// ---- Framing -------------------------------------------------------------------------------
+
+// ACP uses one JSON message per line; LSP-style servers use "Content-Length:" headers.
+pub enum Framing { Lines, ContentLength }
+
+pub enum FrameError { TooLong, BadHeader }
+
+pub struct Framer {
+    priv mode: Framing
+    priv buf: Vec<u8>
+    // Bytes of `buf` already handed out; compacted lazily.
+    priv start: u64
+    // No newline before this index (line mode), so a long line is not rescanned per chunk.
+    priv scanned: u64
+    priv max: u64
+}
+
+pub fn Framer.new(move mode: Framing, max_message: u64 = 16777216u64) -> Framer {
+    Framer { mode, buf: [], start: 0u64, scanned: 0u64, max: max_message }
+}
+
+pub fn Framer.push(mut f: Framer, chunk: [u8]) {
+    if f.start > 0u64 && f.start * 2u64 >= f.buf.len() {
+        f.buf.consume(f.start)
+        f.scanned = f.scanned - std.num.min(f.scanned, f.start)
+        f.start = 0u64
+    }
+    std.Vec.push_bytes(mut f.buf, chunk)
+}
+
+// The next whole message, .None when more bytes are needed. A failure drops the bad frame
+// (an over-long line up to its newline, or a bad header block), so the stream can go on.
+pub fn Framer.next(mut f: Framer) -> Option<str> fails { FrameError } {
+    match f.mode {
+        .Lines => next_line(mut f)?
+        .ContentLength => next_sized(mut f)?
+    }
+}
+
+priv fn take(mut f: Framer, from: u64, to: u64, skip_to: u64) -> str {
+    let s = std.text.from_utf8_lossy(f.buf.view_range(from, to))
+    f.start = skip_to
+    s
+}
+
+priv fn next_line(mut f: Framer) -> Option<str> fails { FrameError } {
+    loop {
+        let end = std.bytes.find_byte(f.buf, std.num.max(f.start, f.scanned), f.buf.len(), 10u8)
+        if end == f.buf.len() {
+            f.scanned = end
+            if f.buf.len() - f.start > f.max { f.start = f.buf.len(); fail FrameError.TooLong }
+            return .None
+        }
+        let from = f.start
+        if end - from > f.max { f.start = end + 1u64; fail FrameError.TooLong }
+        let to = if end > from && f.buf[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let line = take(mut f, from, to, end + 1u64)
+        if !std.text.trim(line).is_empty() { return .Some(line) }
+    }
+}
+
+priv fn header_end(v: Vec<u8>, from: u64) -> Option<u64> {
+    let at = std.bytes.find(v, from, v.len(), "\r\n\r\n")
+    if at + 4u64 > v.len() { .None } else { .Some(at) }
+}
+
+priv fn content_length(head: str) -> Option<u64> {
+    for line in std.text.lines(head) {
+        let pair = std.text.split_once(line, ":") ?? continue
+        if std.text.eq_ignore_ascii_case(std.text.trim(pair.before), "content-length") { return .Some(std.text.parse_u64(std.text.trim(pair.after)) ?? return .None) }
+    }
+    .None
+}
+
+priv fn next_sized(mut f: Framer) -> Option<str> fails { FrameError } {
+    let he = header_end(f.buf, f.start) ?? return .None
+    let head = std.text.from_utf8_lossy(f.buf.view_range(f.start, he))
+    let body = he + 4u64
+    let n = content_length(head) ?? { f.start = body; fail FrameError.BadHeader }
+    if n > f.max { f.start = body; fail FrameError.TooLong }
+    if f.buf.len() - body < n { return .None }
+    .Some(take(mut f, body, body + n, body + n))
+}
+
+// One message ready to write in the given framing.
+pub fn frame(mode: Framing, json: str) -> str {
+    match mode {
+        .Lines => "$json\n"
+        .ContentLength => "Content-Length: ${json.len()}\r\n\r\n$json"
+    }
+}
+
+// ---- JSON helpers --------------------------------------------------------------------------
+
+priv fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+priv fn jbool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+
+priv fn field_str(v: std.json.Value, key: str) -> str { ((v.get_view(key) ?? std.json.Value.Null).as_str()) ?? "" }
+
+// ---- Requests the client sends ---------------------------------------------------------------
+
+pub struct ClientCaps {
+    pub read_files: bool = true
+    pub write_files: bool = true
+    pub terminal: bool = false
+}
+
+// Tracks request ids and which method each pending id belongs to, so responses can be named.
+pub struct Client {
+    priv next_id: i64
+    priv pending: Map<i64, str>
+}
+
+pub fn Client.new() -> Client { Client { next_id: 1i64, pending: Map.new() } }
+
+priv fn Client.request(mut c: Client, method: str, params: std.json.Value) -> (i64, str) {
+    let id = c.next_id
+    c.next_id = c.next_id + 1i64
+    c.pending.insert(id, method.clone())
+    (id, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${std.json.encode(method)},\"params\":${params.encode()}}")
+}
+
+pub fn Client.pending_count(c: Client) -> u64 { c.pending.len() }
+
+pub fn Client.initialize(mut c: Client, caps: ClientCaps) -> (i64, str) {
+    let fs = std.json.object()
+    fs.push("readTextFile", jbool(caps.read_files))
+    fs.push("writeTextFile", jbool(caps.write_files))
+    let cc = std.json.object()
+    cc.push("fs", fs.finish())
+    cc.push("terminal", jbool(caps.terminal))
+    let p = std.json.object()
+    p.push("protocolVersion", std.json.Value.from_u64(PROTOCOL_VERSION))
+    p.push("clientCapabilities", cc.finish())
+    c.request("initialize", p.finish())
+}
+
+pub fn Client.new_session(mut c: Client, cwd: str) -> (i64, str) {
+    let p = std.json.object()
+    p.push("cwd", jstr(cwd))
+    p.push("mcpServers", std.json.Value.List { items: std.buf.new() })
+    c.request("session/new", p.finish())
+}
+
+pub fn Client.load_session(mut c: Client, session_id: str, cwd: str) -> (i64, str) {
+    let p = std.json.object()
+    p.push("sessionId", jstr(session_id))
+    p.push("cwd", jstr(cwd))
+    p.push("mcpServers", std.json.Value.List { items: std.buf.new() })
+    c.request("session/load", p.finish())
+}
+
+pub fn Client.prompt(mut c: Client, session_id: str, text: str) -> (i64, str) {
+    let block = std.json.object()
+    block.push("type", jstr("text"))
+    block.push("text", jstr(text))
+    let p = std.json.object()
+    p.push("sessionId", jstr(session_id))
+    p.push("prompt", std.json.Value.List { items: std.buf.one(block.finish()) })
+    c.request("session/prompt", p.finish())
+}
+
+// A notification: the agent answers the pending prompt with stopReason "cancelled".
+pub fn cancel(session_id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(session_id)}}}"
+}
+
+// The answer to session/request_permission: the chosen option, or .None to cancel.
+pub fn permission_reply(id: jsonrpc.Id, option_id: Option<str>) -> str {
+    let outcome = std.json.object()
+    if option_id is .Some(o) {
+        outcome.push("outcome", jstr("selected"))
+        outcome.push("optionId", jstr(o))
+    } else { outcome.push("outcome", jstr("cancelled")) }
+    let r = std.json.object()
+    r.push("outcome", outcome.finish())
+    jsonrpc.encode_response(jsonrpc.Response.ok_raw(id.clone(), r.finish().encode()) ?? jsonrpc.Response.ok_null(id.clone())) ?? ""
+}
+
+// A reply to an agent request the client cannot serve (unknown method, refused file access).
+pub fn error_reply(id: jsonrpc.Id, code: i32, message: str) -> str {
+    jsonrpc.encode_response(jsonrpc.Response.err(id.clone(), jsonrpc.RpcError.new(code, message.clone()))) ?? ""
+}
+
+pub fn ok_reply(id: jsonrpc.Id, result_json: str) -> str {
+    jsonrpc.encode_response(jsonrpc.Response.ok_raw(id.clone(), result_json.clone()) ?? jsonrpc.Response.ok_null(id.clone())) ?? ""
+}
+
+// ---- What the agent sends ------------------------------------------------------------------
+
+pub enum Update {
+    AgentText { text: str }
+    Thought { text: str }
+    UserText { text: str }
+    ToolCall { id: str, title: str, kind: str, status: str }
+    ToolUpdate { id: str, status: str }
+    Plan { steps: Vec<str> }
+    Other { kind: str }
+}
+
+pub struct PermissionOption {
+    pub id: str
+    pub name: str
+    // allow_once, allow_always, reject_once or reject_always.
+    pub kind: str
+}
+
+pub enum Event {
+    // A reply to one of our requests; `method` names it. `error` is "" on success.
+    Reply { id: i64, method: str, result: str, error: str }
+    Update { session_id: str, update: Update }
+    Permission { id: jsonrpc.Id, session_id: str, tool_call_id: str, title: str, options: Vec<PermissionOption> }
+    // Any other agent request, such as fs/read_text_file; answer with ok_reply or error_reply.
+    Request { id: jsonrpc.Id, method: str, params: str }
+    Notice { method: str, params: str }
+    Invalid { reason: str }
+}
+
+priv fn content_text(u: std.json.Value) -> str { field_str(u.get_view("content") ?? std.json.Value.Null, "text") }
+
+pub fn parse_update(u: std.json.Value) -> Update {
+    let kind = field_str(u, "sessionUpdate")
+    match kind {
+        "agent_message_chunk" => Update.AgentText { text: content_text(u) }
+        "agent_thought_chunk" => Update.Thought { text: content_text(u) }
+        "user_message_chunk" => Update.UserText { text: content_text(u) }
+        "tool_call" => Update.ToolCall { id: field_str(u, "toolCallId"), title: field_str(u, "title"), kind: field_str(u, "kind"), status: field_str(u, "status") }
+        "tool_call_update" => Update.ToolUpdate { id: field_str(u, "toolCallId"), status: field_str(u, "status") }
+        "plan" => Update.Plan { steps: plan_steps(u) }
+        _ => Update.Other { kind }
+    }
+}
+
+priv fn plan_steps(u: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if u.get_view("entries") is .Some(e) {
+        if e is .List { items } { for x in items.view_of() { out.push(field_str(x, "content")) } }
+    }
+    out
+}
+
+priv fn params_value(raw: Option<str>) -> std.json.Value {
+    std.json.Value.parse(raw ?? "null") ?? std.json.Value.Null
+}
+
+// Classifies one message from the agent.
+pub fn Client.receive(mut c: Client, text: str) -> Event {
+    if quick_update(text) is .Some(e) { return e }
+    let msg = jsonrpc.parse_message(text) ?? return Event.Invalid { reason: "not a JSON-RPC message" }
+    match msg {
+        .Response { response } => c.reply_event(response)
+        .Notification { notification } => notice_event(notification)
+        .Request { request } => request_event(request)
+    }
+}
+
+// session/update notifications are most of the traffic: one parse instead of envelope then params.
+// Anything that is not plainly a well-formed update goes the full JSON-RPC way.
+priv fn quick_update(text: str) -> Option<Event> {
+    if !text.contains("\"session/update\"") { return .None }
+    let v = std.json.Value.parse(text) ?? return .None
+    if field_str(v, "jsonrpc") != "2.0" || field_str(v, "method") != "session/update" { return .None }
+    if v.get_view("id") is .Some(_) || v.get_view("result") is .Some(_) || v.get_view("error") is .Some(_) { return .None }
+    let p = v.get_view("params") ?? return .None
+    if !p.is_object() { return .None }
+    let u = p.get_view("update") ?? std.json.Value.Null
+    .Some(Event.Update { session_id: field_str(p, "sessionId"), update: parse_update(u) })
+}
+
+priv fn Client.reply_event(mut c: Client, r: jsonrpc.Response) -> Event {
+    let id = r.id.as_i64() ?? -1i64
+    let method = c.pending.lookup(id) ?? ""
+    c.pending.remove(id)
+    match r.outcome {
+        .Result { raw } => Event.Reply { id, method, result: raw.clone(), error: "" }
+        .Error { error } => Event.Reply { id, method, result: "", error: error.message.clone() }
+    }
+}
+
+priv fn notice_event(n: jsonrpc.Notification) -> Event {
+    if n.method != "session/update" { return Event.Notice { method: n.method.clone(), params: n.params.clone() ?? "" } }
+    let p = params_value(n.params)
+    let u = p.get_view("update") ?? std.json.Value.Null
+    Event.Update { session_id: field_str(p, "sessionId"), update: parse_update(u) }
+}
+
+priv fn request_event(r: jsonrpc.Request) -> Event {
+    if r.method != "session/request_permission" { return Event.Request { id: r.id.clone(), method: r.method.clone(), params: r.params.clone() ?? "" } }
+    let p = params_value(r.params)
+    let tc = p.get_view("toolCall") ?? std.json.Value.Null
+    let opts: Vec<PermissionOption> = []
+    if p.get_view("options") is .Some(o) {
+        if o is .List { items } {
+            for x in items.view_of() { opts.push(PermissionOption { id: field_str(x, "optionId"), name: field_str(x, "name"), kind: field_str(x, "kind") }) }
+        }
+    }
+    Event.Permission { id: r.id.clone(), session_id: field_str(p, "sessionId"), tool_call_id: field_str(tc, "toolCallId"), title: field_str(tc, "title"), options: opts }
+}
+
+// The session id from a session/new reply, or "".
+pub fn session_id_of(result_json: str) -> str { field_str(std.json.Value.parse(result_json) ?? std.json.Value.Null, "sessionId") }
+
+// The stopReason from a session/prompt reply (end_turn, max_tokens, refusal, cancelled, ...).
+pub fn stop_reason_of(result_json: str) -> str { field_str(std.json.Value.parse(result_json) ?? std.json.Value.Null, "stopReason") }

@@ -1,0 +1,97 @@
+namespace clot.lib.smtp_tests
+
+// Renders actions as "S:<line>" "TLS" "DONE" "F:<code>" joined by "|", CRLF dropped.
+priv fn show(actions: Vec<clot.lib.smtp.Action>) -> str {
+    let parts: Vec<str> = []
+    for a in actions.view_of() {
+        match a {
+            .Send { text } => parts.push("S:${std.text.trim(text)}")
+            .StartTls => parts.push("TLS")
+            .Done => parts.push("DONE")
+            .Fail { code, reason } => parts.push("F:${code}:${reason}")
+        }
+    }
+    std.text.join(parts, "|")
+}
+
+priv fn feed(mut c: clot.lib.smtp.Client, s: str) -> str {
+    let b: [u8] = s
+    show(c.feed(b))
+}
+
+test "full session: STARTTLS, AUTH PLAIN, two recipients, one refused" {
+    let cfg = clot.lib.smtp.Config { client_name: "me.test", from: "a@me.test", to: ["b@x.test", "c@x.test"], user: "ann", password: "pw" }
+    let c = clot.lib.smtp.Client.new(cfg, "Subject: hi\n\n.leading dot\nbye")
+    assert feed(mut c, "220 mx.test ESMTP\r\n") == "S:EHLO me.test"
+    assert feed(mut c, "250-mx.test\r\n250-STARTTLS\r\n") == ""
+    assert feed(mut c, "250 AUTH LOGIN PLAIN\r\n") == "S:STARTTLS"
+    assert feed(mut c, "220 go ahead\r\n") == "TLS"
+    assert show(c.tls_ready()) == "S:EHLO me.test"
+    assert feed(mut c, "250-mx.test\r\n250-8BITMIME\r\n250 AUTH LOGIN PLAIN\r\n") == "S:AUTH PLAIN AGFubgBwdw=="
+    assert c.has("8bitmime") && c.has("AUTH") && !c.has("STARTTLS")
+    assert feed(mut c, "235 ok\r\n") == "S:MAIL FROM:<a@me.test>"
+    assert feed(mut c, "250 ok\r\n") == "S:RCPT TO:<b@x.test>"
+    assert feed(mut c, "550 no such user\r\n") == "S:RCPT TO:<c@x.test>"
+    assert feed(mut c, "250 ok\r\n") == "S:DATA"
+    assert feed(mut c, "354 send\r\n") == "S:Subject: hi\r\n\r\n..leading dot\r\nbye\r\n."
+    assert !c.delivered()
+    assert feed(mut c, "250 queued\r\n") == "S:QUIT"
+    assert c.delivered()
+    assert c.rejected() == ["b@x.test"]
+    assert feed(mut c, "221 bye\r\n") == "DONE"
+    assert c.stage() == clot.lib.smtp.Stage.Done
+}
+
+test "no STARTTLS offered: Required refuses, Off sends AUTH LOGIN in plain text" {
+    let strict = clot.lib.smtp.Client.new(clot.lib.smtp.Config { from: "a@x", to: ["b@x"] }, "x")
+    let _ = feed(mut strict, "220 hi\r\n")
+    assert feed(mut strict, "250 mx\r\n") == "S:QUIT|F:0:server does not offer STARTTLS"
+    assert strict.stage() == clot.lib.smtp.Stage.Failed
+    assert feed(mut strict, "250 late\r\n") == ""
+
+    let opp = clot.lib.smtp.Client.new(clot.lib.smtp.Config { from: "a@x", to: ["b@x"], user: "u", password: "p", tls: .Opportunistic }, "x")
+    let _ = feed(mut opp, "220 hi\r\n")
+    assert feed(mut opp, "250 AUTH PLAIN\r\n") == "S:QUIT|F:0:refusing to send a password without TLS"
+
+    let off = clot.lib.smtp.Client.new(clot.lib.smtp.Config { from: "a@x", to: ["b@x"], user: "u", password: "p", tls: .Off }, "x")
+    let _ = feed(mut off, "220 hi\r\n")
+    assert feed(mut off, "250-mx\r\n250 AUTH=LOGIN\r\n") == "S:AUTH LOGIN"
+    assert feed(mut off, "334 VXNlcm5hbWU6\r\n") == "S:dQ=="
+    assert feed(mut off, "334 UGFzc3dvcmQ6\r\n") == "S:cA=="
+    assert feed(mut off, "535 bad\r\n") == "S:QUIT|F:535:authentication refused"
+}
+
+test "HELO fallback, split reads, 421 and malformed replies" {
+    let c = clot.lib.smtp.Client.new(clot.lib.smtp.Config { from: "a@x", to: ["b@x"], tls: .Implicit }, "x")
+    assert feed(mut c, "22") == ""
+    assert feed(mut c, "0 hi\r") == ""
+    assert feed(mut c, "\n") == "S:EHLO localhost"
+    assert feed(mut c, "502 what\r\n") == "S:HELO localhost"
+    assert feed(mut c, "250 ok\r\n") == "S:MAIL FROM:<a@x>"
+    assert feed(mut c, "421 closing\r\n") == "S:QUIT|F:421:closing"
+
+    let bad = clot.lib.smtp.Client.new(clot.lib.smtp.Config { from: "a@x", to: ["b@x"] }, "x")
+    assert feed(mut bad, "hello\r\n") == "F:0:malformed server reply"
+
+    let inj = clot.lib.smtp.Client.new(clot.lib.smtp.Config { from: "a@x>\r\nRCPT TO:<evil@x", to: ["b@x"], tls: .Off }, "x")
+    assert feed(mut inj, "220 hi\r\n") == "F:0:address contains CR, LF or angle brackets"
+
+    let none = clot.lib.smtp.Client.new(clot.lib.smtp.Config { from: "a@x", to: ["b@x"], tls: .Off }, "x")
+    let _ = feed(mut none, "220 hi\r\n")
+    let _ = feed(mut none, "250 ok\r\n")
+    let _ = feed(mut none, "250 ok\r\n")
+    assert feed(mut none, "550 nope\r\n") == "S:QUIT|F:550:no recipient accepted"
+    assert show(none.tls_ready()) == ""
+}
+
+test "stage table and dot-stuffing" {
+    assert clot.lib.smtp.allowed(.Greeting, .Ehlo)
+    assert !clot.lib.smtp.allowed(.Greeting, .Data)
+    assert !clot.lib.smtp.allowed(.MailFrom, .Body)
+    assert clot.lib.smtp.allowed(.Body, .Failed)
+    assert !clot.lib.smtp.allowed(.Done, .Failed)
+    assert clot.lib.smtp.dot_stuff(".a\r\nb\n.\n") == "..a\r\nb\r\n..\r\n.\r\n"
+    assert clot.lib.smtp.dot_stuff("") == ".\r\n"
+    assert clot.lib.smtp.dot_stuff("\u{17c}") == "\u{17c}\r\n.\r\n"
+    assert clot.lib.smtp.dot_stuff("a\rb\r\n\r\n.x\r") == "a\rb\r\n\r\n..x\r\r\n.\r\n"
+}

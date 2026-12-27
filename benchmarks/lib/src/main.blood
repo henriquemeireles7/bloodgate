@@ -1,0 +1,349 @@
+namespace clot.libbench
+
+// clot.lib benchmark: every workload runs RUNS times on inputs built up front, and the median is
+// printed as "name<TAB>microseconds<TAB>checksum". The checksum keeps the work from being skipped
+// and shows that two builds produced the same output.
+
+priv const RUNS: u64 = 7u64
+
+priv struct Inputs {
+    cp1250: Vec<u8>
+    utf8: Vec<u8>
+    headers: Vec<Vec<u8>>
+    psl: clot.lib.domain.Psl
+    hosts: Vec<str>
+    idn: Vec<str>
+    schema: str
+    doc: str
+    html: str
+    log: str
+    acp: Vec<u8>
+    keys: Vec<str>
+    mail: clot.lib.mime.Mail
+    raw_mail: Vec<u8>
+    smtp_body: str
+    qr_big: str
+    book: Vec<u8>
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let t = std.time.Timer.start()
+        let psl = clot.lib.domain.Psl.new()
+        let psl_us = t.elapsed_ns() / 1000u64
+        let inp = inputs(move psl)
+        out("domain.psl_new", psl_us, 0u64)
+        let names = ["charset.decode", "filetype.detect", "domain.lookup", "domain.idna", "schema.validate", "sanitize.clean", "redact.redact", "acp.frame_receive", "jobq.queue", "mime.build", "mime.parse", "smtp.session", "qr.encode", "xlsx.read"]
+        let i = 0u64
+        while i < names.len() {
+            let times: Vec<u64> = []
+            let sum = 0u64
+            let r = 0u64
+            while r < RUNS {
+                let t0 = std.time.Timer.start()
+                sum = run(i, inp)
+                times.push(t0.elapsed_ns() / 1000u64)
+                r = r + 1u64
+            }
+            std.Vec.sort_u64(mut times)
+            out(names[i], times[RUNS / 2u64], sum)
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn out(name: str, us: u64, sum: u64) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("${name}\t${us}\t${sum}\n")? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn run(i: u64, x: Inputs) -> u64 {
+    match i {
+        0u64 => charset_w(x)
+        1u64 => filetype_w(x)
+        2u64 => domain_w(x)
+        3u64 => idna_w(x)
+        4u64 => clot.lib.schema.validate_text(x.schema, x.doc).len()
+        5u64 => clot.lib.sanitize.clean(x.html).len()
+        6u64 => clot.lib.redact.redact(x.log).len()
+        7u64 => acp_w(x)
+        8u64 => jobq_w(x)
+        9u64 => clot.lib.mime.build(x.mail, "b0und").len()
+        10u64 => mime_parse_w(x)
+        11u64 => smtp_w(x)
+        12u64 => qr_w(x)
+        _ => xlsx_w(x)
+    }
+}
+
+// ---------- workloads ----------
+
+priv fn charset_w(x: Inputs) -> u64 {
+    let a = clot.lib.charset.decode("windows-1250", x.cp1250.view_of()) ?? ""
+    let b = clot.lib.charset.decode("utf-8", x.utf8.view_of()) ?? ""
+    a.len() + b.len() + clot.lib.charset.decode_latin1(x.cp1250.view_of()).len()
+}
+
+priv fn filetype_w(x: Inputs) -> u64 {
+    let n = 0u64
+    let r = 0u64
+    while r < 500u64 {
+        for h in x.headers.view_of() { if clot.lib.filetype.detect(h.view_of()) is .Some(k) { n = n + k.ext.len() } }
+        r = r + 1u64
+    }
+    n
+}
+
+priv fn domain_w(x: Inputs) -> u64 {
+    let n = 0u64
+    for h in x.hosts.view_of() { n = n + x.psl.registrable(h).len() }
+    n
+}
+
+priv fn idna_w(x: Inputs) -> u64 {
+    let n = 0u64
+    for h in x.idn.view_of() {
+        let a = clot.lib.domain.to_ascii(h)
+        n = n + a.len() + clot.lib.domain.to_unicode(a).len()
+    }
+    n
+}
+
+priv fn acp_w(x: Inputs) -> u64 {
+    let f = clot.lib.acp.Framer.new(.Lines)
+    let c = clot.lib.acp.Client.new()
+    let n = 0u64
+    let at = 0u64
+    while at < x.acp.len() {
+        let end = std.num.min(at + 4096u64, x.acp.len())
+        f.push(x.acp.view_range(at, end))
+        at = end
+        loop {
+            let msg = f.next() catch { _ => break } ?? break
+            if c.receive(msg) is .Update { .. } { n = n + 1u64 }
+        }
+    }
+    n
+}
+
+priv fn jobq_w(x: Inputs) -> u64 {
+    let q = clot.lib.jobq.Queue.new(clot.lib.jobq.Config { concurrency: 8u64 })
+    for k in x.keys.view_of() { q.add_unique(k) }
+    let now = 0u64
+    let done = 0u64
+    while !q.is_idle() || done == 0u64 {
+        for id in q.start(now).view_of() { if q.succeed(id) { done = done + 1u64 } }
+        now = now + 1u64
+        if done >= x.keys.len() / 2u64 && q.is_idle() { break }
+    }
+    done + q.forget_finished()
+}
+
+priv fn mime_parse_w(x: Inputs) -> u64 {
+    let p = clot.lib.mime.parse(x.raw_mail.view_of())
+    let n = 0u64
+    for a in clot.lib.mime.attachments(p).view_of() { n = n + a.data.len() }
+    n + (clot.lib.mime.find_text(p, "text/plain") ?? "").len()
+}
+
+priv fn smtp_w(x: Inputs) -> u64 {
+    let cfg = clot.lib.smtp.Config { client_name: "me.test", from: "a@me.test", to: ["b@x.test"], tls: .Off }
+    let c = clot.lib.smtp.Client.new(cfg, x.smtp_body.clone())
+    let n = 0u64
+    for line in ["220 mx ESMTP\r\n", "250-mx\r\n250 8BITMIME\r\n", "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued\r\n", "221 bye\r\n"] {
+        let b: [u8] = line
+        for a in c.feed(b).view_of() { if a is .Send { text } { n = n + text.len() } }
+    }
+    n
+}
+
+priv fn qr_w(x: Inputs) -> u64 {
+    let n = 0u64
+    if clot.lib.qr.encode(x.qr_big, .M) is .Some(q) { n = n + q.version }
+    let i = 0u64
+    while i < 20u64 {
+        if clot.lib.qr.encode("https://example.test/pay?id=${i}&amount=12.50", .M) is .Some(q) { n = n + q.mask }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn xlsx_w(x: Inputs) -> u64 {
+    let b = clot.lib.xlsx.open(x.book.view_of()) catch { _ => return 0u64 }
+    let s = b.sheet_at(0u64) catch { _ => return 0u64 }
+    let n = s.to_rows().len()
+    let r = 0u64
+    while r < 2000u64 {
+        if s.get(r, 3u64) is .Some(c) { n = n + c.number.to_u64() }
+        r = r + 1u64
+    }
+    n
+}
+
+// ---------- inputs ----------
+
+priv fn inputs(move psl: clot.lib.domain.Psl) -> Inputs {
+    Inputs {
+        cp1250: cp1250(1048576u64), utf8: utf8_text(1048576u64), headers: headers(), psl, hosts: hosts(20000u64),
+        idn: idn(2000u64), schema: schema(), doc: doc(2000u64), html: html(3000u64), log: log(10000u64),
+        acp: acp(5000u64), keys: keys(5000u64), mail: mail(1048576u64), raw_mail: raw_mail(), smtp_body: smtp_body(20000u64),
+        qr_big: std.text.repeat("Zażółć 0123456789 ", 100u64), book: book(2000u64, 10u64)
+    }
+}
+
+priv fn cp1250(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i = 0u64
+    while i < n {
+        v.push_byte(if i % 23u64 == 0u64 { 0xB9u8 } else if i % 61u64 == 0u64 { 10u8 } else { (97u64 + i % 26u64).to_u8() })
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn utf8_text(n: u64) -> Vec<u8> {
+    let b = std.text.Builder.new()
+    while b.len() < n { b.push_str("Zażółć gęślą jaźń, plain ASCII words follow here. ") }
+    let s = b.finish()
+    let v: [u8] = s
+    v.to_vec()
+}
+
+priv fn headers() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for s in ["\u{89}PNG\r\n\u{1a}\n....", "GIF89a......", "%PDF-1.7\n...", "PK\u{3}\u{4}..........", "OggS........", "fLaC........", "wOF2........", "RIFF....WAVEfmt ", "plain text, no magic", "{\"json\": true}"] {
+        let b: [u8] = s
+        out.push(b.to_vec())
+    }
+    out
+}
+
+priv fn hosts(n: u64) -> Vec<str> {
+    let tails = ["www.example.com", "a.b.example.co.uk", "shop.example.com.pl", "x.github.io", "deep.a.b.c.example.org", "api.example.gov.br", "foo.bar.amazonaws.com", "localhost", "example.xn--p1ai", "s3.eu-west-1.amazonaws.com"]
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < n { out.push("h${i}.${tails[i % tails.len()]}"); i = i + 1u64 }
+    out
+}
+
+priv fn idn(n: u64) -> Vec<str> {
+    let names = ["bücher.example", "zażółć.pl", "пример.рф", "例え.テスト", "ascii.only.com"]
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < n { out.push("n${i}.${names[i % names.len()]}"); i = i + 1u64 }
+    out
+}
+
+priv fn schema() -> str {
+    "{\"$$defs\":{\"user\":{\"type\":\"object\",\"required\":[\"id\",\"email\",\"tags\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":0},\"email\":{\"type\":\"string\",\"format\":\"email\"},\"code\":{\"type\":\"string\",\"pattern\":\"^[A-Z]{3}-[0-9]+$$\"},\"tags\":{\"type\":\"array\",\"items\":{\"enum\":[\"a\",\"b\",\"c\"]}}}}},\"type\":\"array\",\"items\":{\"$$ref\":\"#/$$defs/user\"}}"
+}
+
+priv fn doc(n: u64) -> str {
+    let parts: Vec<str> = []
+    let i = 0u64
+    while i < n {
+        parts.push("{\"id\":${i},\"email\":\"user${i}@example.com\",\"code\":\"ABC-${i}\",\"tags\":[\"a\",\"b\"]}")
+        i = i + 1u64
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn html(n: u64) -> str {
+    let b = std.text.Builder.new()
+    let i = 0u64
+    while i < n {
+        b.push_str("<div class=\"x\" onclick=\"evil()\"><p>Para ${i} &amp; <b>bold</b> <a href=\"javascript:alert(1)\">bad</a> <a href=\"https://ok.test/${i}\">ok</a></p><script>x()</script><img src=\"/i.png\" onerror=\"y\"></div>\n")
+        i = i + 1u64
+    }
+    b.finish()
+}
+
+priv fn log(n: u64) -> str {
+    let b = std.text.Builder.new()
+    let i = 0u64
+    while i < n {
+        if i % 50u64 == 0u64 { b.push_str("auth key=AKIA${"IOSFODNN7EXAMP"}${i % 10u64}X token ghp_${std.text.repeat("a1B2", 9u64)}\n") }
+        else { b.push_str("2026-12-27T10:00:00Z INFO request ${i} served in 12 ms for user ${i % 97u64}\n") }
+        i = i + 1u64
+    }
+    b.finish()
+}
+
+priv fn acp(n: u64) -> Vec<u8> {
+    let b = std.text.Builder.new()
+    let i = 0u64
+    while i < n {
+        b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"chunk ${i} of the streamed answer\"}}}}\n")
+        i = i + 1u64
+    }
+    let s = b.finish()
+    let v: [u8] = s
+    v.to_vec()
+}
+
+priv fn keys(n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < n { out.push("job-${i % (n / 2u64)}"); i = i + 1u64 }
+    out
+}
+
+priv fn mail(n: u64) -> clot.lib.mime.Mail {
+    let data: Vec<u8> = []
+    let i = 0u64
+    while i < n { data.push_byte((i * 7u64 % 251u64).to_u8()); i = i + 1u64 }
+    clot.lib.mime.Mail {
+        from: "Zespół <team@example.test>", to: ["a@example.test"], subject: "Raport miesięczny ąę",
+        text: std.text.repeat("Dzień dobry, w załączniku raport. Plain line here.\n", 2000u64),
+        html: std.text.repeat("<p>Dzień dobry</p>\n", 2000u64),
+        attachments: [clot.lib.mime.Attachment { name: "raport ąę.bin", content_type: "application/octet-stream", data }]
+    }
+}
+
+priv fn raw_mail() -> Vec<u8> {
+    let s = clot.lib.mime.build(mail(1048576u64), "b0und")
+    let v: [u8] = s
+    v.to_vec()
+}
+
+priv fn smtp_body(n: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("Subject: big\r\n\r\n")
+    let i = 0u64
+    while i < n { b.push_str(if i % 40u64 == 0u64 { ".dot line ${i}\n" } else { "body line ${i} with some words in it\n" }); i = i + 1u64 }
+    b.finish()
+}
+
+priv fn book(rows: u64, cols: u64) -> Vec<u8> {
+    let strings: Vec<str> = []
+    let sheet = std.text.Builder.new()
+    sheet.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>")
+    let r = 0u64
+    while r < rows {
+        sheet.push_str("<row r=\"${r + 1u64}\">")
+        let c = 0u64
+        while c < cols {
+            let at = "${clot.lib.xlsx.col_name(c)}${r + 1u64}"
+            if c % 2u64 == 0u64 {
+                sheet.push_str("<c r=\"${at}\" t=\"s\"><v>${strings.len()}</v></c>")
+                strings.push("<si><t>name ${r}-${c}</t></si>")
+            } else {
+                sheet.push_str("<c r=\"${at}\"><v>${r * c}.5</v></c>")
+            }
+            c = c + 1u64
+        }
+        sheet.push_str("</row>")
+        r = r + 1u64
+    }
+    sheet.push_str("</sheetData></worksheet>")
+    let a = zip.Archive.new()
+    put(mut a, "xl/workbook.xml", "<workbook xmlns:r=\"r\"><sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")
+    put(mut a, "xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>")
+    put(mut a, "xl/sharedStrings.xml", "<sst>${std.text.join(strings, "")}</sst>")
+    put(mut a, "xl/worksheets/sheet1.xml", sheet.finish())
+    a.to_bytes()
+}
+
+priv fn put(mut a: zip.Archive, path: str, text: str) {
+    let b: [u8] = text
+    a.put(path, b, .Deflated) ?? return
+}

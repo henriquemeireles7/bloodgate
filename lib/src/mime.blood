@@ -1,0 +1,609 @@
+namespace clot.lib.mime
+
+// MIME mail building and parsing: multipart/mixed and alternative, base64 and quoted-printable
+// bodies, RFC 2047 encoded-word headers and 76-column folding. No clock and no randomness: the
+// caller passes the Date, the Message-ID and the boundary seed, so a build is reproducible.
+
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+// One node of a parsed message. A leaf has a decoded body; a multipart node has parts.
+pub struct Part {
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+    pub parts: Vec<Part>
+}
+
+pub struct Attachment {
+    pub name: str
+    pub content_type: str
+    pub data: Vec<u8>
+}
+
+pub struct Mail {
+    pub from: str
+    pub to: Vec<str>
+    pub cc: Vec<str> = []
+    pub subject: str = ""
+    pub date: str = ""
+    pub message_id: str = ""
+    pub text: str = ""
+    pub html: str = ""
+    pub attachments: Vec<Attachment> = []
+}
+
+priv const LINE: u64 = 76u64
+priv const MAX_DEPTH: u64 = 16u64
+
+// ---------- quoted-printable ----------
+
+// RFC 2045 quoted-printable. Line breaks become CRLF; lines are cut with soft breaks at 76.
+pub fn qp_encode(data: [u8]) -> str {
+    let out = std.text.Builder.with_capacity(data.len() + data.len() / 8u64)
+    let col = 0u64
+    let i = 0u64
+    while i < data.len() {
+        let c = data[i]
+        if c == 13u8 && i + 1u64 < data.len() && data[i + 1u64] == 10u8 { i = i + 1u64; continue }
+        if c == 10u8 { out.push_str("\r\n"); col = 0u64; i = i + 1u64; continue }
+        let at_end = i + 1u64 == data.len() || data[i + 1u64] == 10u8 || data[i + 1u64] == 13u8
+        let plain = (c >= 33u8 && c <= 126u8 && c != 61u8) || ((c == 32u8 || c == 9u8) && !at_end)
+        let width = if plain { 1u64 } else { 3u64 }
+        if col + width > LINE - 1u64 { out.push_str("=\r\n"); col = 0u64 }
+        if plain { out.push_byte(c) } else { push_hex_escape(mut out, c) }
+        col = col + width
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+priv fn push_hex_escape(mut out: std.text.Builder, c: u8) {
+    out.push_byte(61u8)
+    out.push_byte(std.enc.hex_digit_upper((c / 16u8).to_u64()))
+    out.push_byte(std.enc.hex_digit_upper((c % 16u8).to_u64()))
+}
+
+// Soft breaks vanish and =XX becomes its byte; a broken escape stays as written.
+pub fn qp_decode(s: [u8]) -> Vec<u8> { qp_bytes(s, false) }
+
+priv fn qp_bytes(s: [u8], underscore_space: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < s.len() {
+        let c = s[i]
+        if c == 61u8 {
+            if i + 1u64 < s.len() && s[i + 1u64] == 10u8 { i = i + 2u64; continue }
+            if i + 2u64 < s.len() && s[i + 1u64] == 13u8 && s[i + 2u64] == 10u8 { i = i + 3u64; continue }
+            if i + 2u64 < s.len() {
+                if hex_pair(s[i + 1u64], s[i + 2u64]) is .Some(v) { out.push_byte(v); i = i + 3u64; continue }
+            }
+        }
+        out.push_byte(if underscore_space && c == 95u8 { 32u8 } else { c })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn hex_pair(a: u8, b: u8) -> Option<u8> {
+    let hi = std.enc.hex_nibble(a) ?? return .None
+    let lo = std.enc.hex_nibble(b) ?? return .None
+    .Some(hi * 16u8 + lo)
+}
+
+// ---------- RFC 2047 encoded words ----------
+
+// Encodes header text as =?UTF-8?B?...?= words of at most 75 characters, joined by folding
+// whitespace. Plain ASCII text without "=?" is returned as it is.
+pub fn encode_words(s: str) -> str {
+    if std.text.is_ascii(s) && !std.text.contains(s, "=?") { return s.clone() }
+    let b: [u8] = s
+    let words: Vec<str> = []
+    let from = 0u64
+    while from < b.len() {
+        let to = std.num.min(from + 45u64, b.len())
+        while to < b.len() && to > from + 1u64 && (b[to] & 0xC0u8) == 0x80u8 { to = to - 1u64 }
+        words.push("=?UTF-8?B?${std.enc.base64_str(b[from..to], std.enc.Base64.Standard)}?=")
+        from = to
+    }
+    std.text.join(words, "\r\n ")
+}
+
+// Decodes every encoded word (B or Q, any charset the charset module knows). The whitespace
+// between two adjacent encoded words is dropped, and their bytes are joined before decoding, so
+// a character split across two words survives, as RFC 2047 allows.
+pub fn decode_words(s: str) -> str {
+    let b: [u8] = s
+    let d = Decoder { out: std.text.Builder.with_capacity(b.len()), pend: [], charset: "", gap: 0, last_was_word: false }
+    let i = 0u64
+    while i < b.len() {
+        if starts_word(b, i) {
+            if raw_word_at(s, i) is .Some(w) {
+                i = on_word(mut d, s, i, w)
+                continue
+            }
+        }
+        if is_fws(b[i]) { i = i + 1u64 } else { i = on_char(mut d, s, i) }
+    }
+    flush(mut d)
+    if d.gap < b.len() && !d.last_was_word { d.out.push_str(sub(s, d.gap, b.len())) }
+    d.out.finish()
+}
+
+priv fn starts_word(b: [u8], i: u64) -> bool {
+    b[i] == 61u8 && i + 1u64 < b.len() && b[i + 1u64] == 63u8
+}
+
+priv fn is_fws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8
+}
+
+// An encoded word at i: text since the last word goes out unless only whitespace separates
+// two words; same-charset bytes are kept pending so a split character joins up.
+priv fn on_word(mut d: Decoder, s: str, i: u64, w: RawWord) -> u64 {
+    if !d.last_was_word && d.gap < i { d.out.push_str(sub(s, d.gap, i)) }
+    if !std.text.eq_ignore_ascii_case(w.charset, d.charset) { flush(mut d) }
+    for x in w.bytes.view_of() { d.pend.push_byte(x) }
+    d.charset = w.charset.clone()
+    d.gap = w.end
+    d.last_was_word = true
+    w.end
+}
+
+// A plain character at i ends any run of encoded words.
+priv fn on_char(mut d: Decoder, s: str, i: u64) -> u64 {
+    flush(mut d)
+    if d.gap < i { d.out.push_str(sub(s, d.gap, i)) }
+    d.last_was_word = false
+    let n = std.text.decode_char(s, i).len
+    d.out.push_str(sub(s, i, i + n))
+    d.gap = i + n
+    d.gap
+}
+
+priv struct Decoder {
+    out: std.text.Builder
+    pend: Vec<u8>
+    charset: str
+    gap: u64
+    last_was_word: bool
+}
+
+priv fn flush(mut d: Decoder) {
+    if d.pend.is_empty() { return }
+    d.out.push_str(decode_in(d.charset, d.pend))
+    d.pend = []
+}
+
+priv fn decode_in(charset: str, bytes: Vec<u8>) -> str {
+    clot.lib.charset.decode(charset, bytes.view_of()) ?? std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv struct Word {
+    text: str
+    end: u64
+}
+
+priv struct RawWord {
+    charset: str
+    bytes: Vec<u8>
+    end: u64
+}
+
+priv fn raw_word_at(s: str, at: u64) -> Option<RawWord> {
+    let q1 = std.text.find_from(s, "?", at + 2u64) ?? return .None
+    let q2 = std.text.find_from(s, "?", q1 + 1u64) ?? return .None
+    let close = std.text.find_from(s, "?=", q2 + 1u64) ?? return .None
+    if q2 != q1 + 2u64 { return .None }
+    let label = sub(s, at + 2u64, q1)
+    let star = std.text.find(label, "*") ?? label.len()
+    let enc = std.text.ascii_lower_str(sub(s, q1 + 1u64, q2))
+    let raw: [u8] = sub(s, q2 + 1u64, close)
+    let bytes = if enc == "b" {
+        std.enc.base64_decode_vec_with(raw, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient) ?? return .None
+    } else if enc == "q" { qp_bytes(raw, true) } else { return .None }
+    .Some(RawWord { charset: sub(label, 0u64, star), bytes, end: close + 2u64 })
+}
+
+// ---------- header lines ----------
+
+// "Name: value" with RFC 5322 folding: lines over 76 columns break at the last space before.
+// Non-ASCII values become encoded words first.
+pub fn header_line(name: str, value: str) -> str {
+    let v = encode_words(value)
+    if std.text.contains(v, "\r\n") { return "${name}: ${v}\r\n" }
+    let line = "${name}: ${v}"
+    let b: [u8] = line
+    if b.len() <= LINE { return "${line}\r\n" }
+    let out = std.text.Builder.with_capacity(b.len() + 16u64)
+    let start = 0u64
+    while b.len() - start > LINE {
+        let cut = last_space(b, start, start + LINE)
+        if cut <= start { break }
+        out.push_str(sub(line, start, cut))
+        out.push_str("\r\n")
+        start = cut
+    }
+    out.push_str(sub(line, start, b.len()))
+    out.push_str("\r\n")
+    out.finish()
+}
+
+priv fn last_space(b: [u8], from: u64, to: u64) -> u64 {
+    let i = to
+    while i > from + 1u64 {
+        if b[i] == 32u8 || b[i] == 9u8 { return i }
+        i = i - 1u64
+    }
+    from
+}
+
+// Joins folded header lines back into one line each.
+pub fn unfold(s: str) -> str {
+    let b: [u8] = s
+    let out = std.text.Builder.with_capacity(b.len())
+    let i = 0u64
+    let from = 0u64
+    while i < b.len() {
+        let brk = if b[i] == 13u8 && i + 1u64 < b.len() && b[i + 1u64] == 10u8 { 2u64 } else if b[i] == 10u8 { 1u64 } else { 0u64 }
+        if brk > 0u64 && i + brk < b.len() && (b[i + brk] == 32u8 || b[i + brk] == 9u8) {
+            out.push_str(sub(s, from, i))
+            i = i + brk
+            from = i
+            continue
+        }
+        i = i + 1u64
+    }
+    out.push_str(sub(s, from, b.len()))
+    out.finish()
+}
+
+// "text/html; charset=utf-8" -> "text/html" (lowercase).
+pub fn media_type(value: str) -> str {
+    let semi = std.text.find(value, ";") ?? value.len()
+    std.text.ascii_lower_str(std.text.trim(sub(value, 0u64, semi)))
+}
+
+// A parameter of a structured header such as Content-Type or Content-Disposition; quotes and
+// backslash escapes are removed. Names match without case. RFC 2231 forms (name*=utf-8''a%20b
+// and name*0*, name*1 continuations) are decoded and win over a plain name=.
+pub fn param(value: str, name: str) -> Option<str> {
+    let b: [u8] = value
+    let plain: Option<str> = .None
+    let ext = Ext { bytes: [], charset: "us-ascii", found: false }
+    let i = std.text.find(value, ";") ?? return .None
+    while i < b.len() {
+        i = i + 1u64
+        while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+        let eq = std.text.find_from(value, "=", i) ?? break
+        let key = std.text.trim(sub(value, i, eq))
+        let v = read_param_value(value, eq + 1u64)
+        if std.text.eq_ignore_ascii_case(key, name) { plain = .Some(v.text.clone()) } else { add_extended(mut ext, key, name, v.text) }
+        i = v.end
+    }
+    if ext.found { return .Some(decode_in(ext.charset, ext.bytes)) }
+    plain
+}
+
+priv struct Ext {
+    bytes: Vec<u8>
+    charset: str
+    found: bool
+}
+
+// name* or name*N or name*N*: a trailing star means charset'lang'percent-encoded (the charset only
+// on the first section).
+priv fn add_extended(mut ext: Ext, key: str, name: str, v: str) {
+    let k: [u8] = key
+    let n: [u8] = name
+    if k.len() <= n.len() || k[n.len()] != 42u8 || !std.text.eq_ignore_ascii_case(sub(key, 0u64, n.len()), name) { return }
+    let rest = sub(key, n.len() + 1u64, k.len())
+    let encoded = rest.is_empty() || std.text.ends_with(rest, "*")
+    let first = rest.is_empty() || std.text.starts_with(rest, "0")
+    ext.found = true
+    if !encoded {
+        let raw: [u8] = v
+        for x in raw { ext.bytes.push_byte(x) }
+        return
+    }
+    let body = v.clone()
+    if first {
+        let q1 = std.text.find(v, "'") ?? v.len()
+        if q1 < v.len() {
+            let q2 = std.text.find_from(v, "'", q1 + 1u64) ?? q1
+            ext.charset = sub(v, 0u64, q1)
+            body = sub(v, q2 + 1u64, v.len())
+        }
+    }
+    let raw: [u8] = body
+    let j = 0u64
+    while j < raw.len() {
+        if raw[j] == 37u8 && j + 2u64 < raw.len() && hex_pair(raw[j + 1u64], raw[j + 2u64]) is .Some(x) {
+            ext.bytes.push_byte(x)
+            j = j + 3u64
+            continue
+        }
+        ext.bytes.push_byte(raw[j])
+        j = j + 1u64
+    }
+}
+
+priv fn read_param_value(s: str, from: u64) -> Word {
+    let b: [u8] = s
+    let i = from
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+    if i < b.len() && b[i] == 34u8 {
+        let out: Vec<u8> = []
+        i = i + 1u64
+        while i < b.len() && b[i] != 34u8 {
+            if b[i] == 92u8 && i + 1u64 < b.len() { i = i + 1u64 }
+            out.push_byte(b[i])
+            i = i + 1u64
+        }
+        let end = std.text.find_from(s, ";", i) ?? b.len()
+        return Word { text: std.text.from_utf8_lossy(out.view_of()), end }
+    }
+    let end = std.text.find_from(s, ";", i) ?? b.len()
+    Word { text: std.text.trim(sub(s, i, end)), end }
+}
+
+// "Name <addr>" with the name quoted, or encoded when it is not ASCII.
+pub fn address(name: str, email: str) -> str {
+    if name.is_empty() { return "<${email}>" }
+    if !std.text.is_ascii(name) { return "${encode_words(name)} <${email}>" }
+    let quoted = std.text.replace(std.text.replace(name, "\\", "\\\\"), "\"", "\\\"")
+    "\"${quoted}\" <${email}>"
+}
+
+// "<unique@domain>". The caller supplies the unique part (a counter, a hash, a random id).
+pub fn message_id(unique: str, domain: str) -> str { "<${unique}@${domain}>" }
+
+// ---------- building ----------
+
+// The whole message as CRLF text. Bodies that are not short 7-bit text go out as
+// quoted-printable; attachments go out as base64 in 76-column lines.
+pub fn build(m: Mail, boundary: str) -> str {
+    let out = std.text.Builder.with_capacity(m.text.len() + m.html.len() * 2u64 + 1024u64)
+    out.push_str(header_line("From", m.from))
+    if !m.to.is_empty() { out.push_str(header_line("To", std.text.join(m.to, ", "))) }
+    if !m.cc.is_empty() { out.push_str(header_line("Cc", std.text.join(m.cc, ", "))) }
+    if !m.subject.is_empty() { out.push_str(header_line("Subject", m.subject)) }
+    if !m.date.is_empty() { out.push_str(header_line("Date", m.date)) }
+    if !m.message_id.is_empty() { out.push_str(header_line("Message-ID", m.message_id)) }
+    out.push_str("MIME-Version: 1.0\r\n")
+    if m.attachments.is_empty() {
+        push_body(mut out, m, "${boundary}-a")
+        return out.finish()
+    }
+    let mixed = "${boundary}-m"
+    out.push_str("Content-Type: multipart/mixed; boundary=\"${mixed}\"\r\n\r\n")
+    out.push_str("--${mixed}\r\n")
+    push_body(mut out, m, "${boundary}-a")
+    for a in m.attachments.view_of() {
+        out.push_str("\r\n--${mixed}\r\n")
+        push_attachment(mut out, a)
+    }
+    out.push_str("\r\n--${mixed}--\r\n")
+    out.finish()
+}
+
+priv fn push_body(mut out: std.text.Builder, m: Mail, alt: str) {
+    if m.html.is_empty() { push_text(mut out, "text/plain", m.text); return }
+    if m.text.is_empty() { push_text(mut out, "text/html", m.html); return }
+    out.push_str("Content-Type: multipart/alternative; boundary=\"${alt}\"\r\n\r\n")
+    out.push_str("--${alt}\r\n")
+    push_text(mut out, "text/plain", m.text)
+    out.push_str("\r\n--${alt}\r\n")
+    push_text(mut out, "text/html", m.html)
+    out.push_str("\r\n--${alt}--\r\n")
+}
+
+priv fn push_text(mut out: std.text.Builder, kind: str, body: str) {
+    out.push_str("Content-Type: ${kind}; charset=utf-8\r\n")
+    if is_plain_7bit(body) {
+        out.push_str("Content-Transfer-Encoding: 7bit\r\n\r\n")
+        out.push_str(std.text.replace(std.text.replace(body, "\r\n", "\n"), "\n", "\r\n"))
+        return
+    }
+    out.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
+    let b: [u8] = body
+    out.push_str(qp_encode(b))
+}
+
+priv fn is_plain_7bit(s: str) -> bool {
+    if !std.text.is_ascii(s) { return false }
+    for line in std.text.lines(s) {
+        let b: [u8] = line
+        if b.len() > 998u64 { return false }
+        for c in b { if c < 32u8 && c != 9u8 && c != 13u8 { return false } }
+    }
+    true
+}
+
+priv fn push_attachment(mut out: std.text.Builder, a: Attachment) {
+    let kind = if a.content_type.is_empty() { "application/octet-stream" } else { a.content_type }
+    let name = std.text.replace(std.text.replace(a.name, "\\", "\\\\"), "\"", "\\\"")
+    out.push_str("Content-Type: ${kind}; name=\"${name}\"\r\n")
+    out.push_str("Content-Disposition: attachment; filename=\"${name}\"\r\n")
+    out.push_str("Content-Transfer-Encoding: base64\r\n\r\n")
+    let enc = std.enc.base64_str(a.data.view_of(), std.enc.Base64.Standard)
+    let b: [u8] = enc
+    let i = 0u64
+    while i < b.len() {
+        let to = std.num.min(i + LINE, b.len())
+        out.push_str_range(enc, i, to - i)
+        out.push_str("\r\n")
+        i = to
+    }
+}
+
+// ---------- parsing ----------
+
+// Parses a whole message. Bodies are decoded from base64 and quoted-printable; multipart bodies
+// are split on their boundary, nested up to 16 levels deep. Never fails: broken input gives the
+// best part it can.
+pub fn parse(raw: [u8]) -> Part { parse_range(raw, 0u64, raw.len(), 0u64) }
+
+priv fn parse_range(raw: [u8], from: u64, to: u64, depth: u64) -> Part {
+    let split = head_end(raw, from, to)
+    let head = std.text.from_utf8_lossy(raw[from..split.head])
+    let headers = parse_headers(head)
+    let p = Part { headers, body: [], parts: [] }
+    let ctype = header_of(p, "content-type") ?? "text/plain"
+    if std.text.starts_with(media_type(ctype), "multipart/") && depth < MAX_DEPTH {
+        if param(ctype, "boundary") is .Some(bnd) {
+            p.parts = split_multipart(raw, split.body, to, bnd, depth)
+            return p
+        }
+    }
+    let cte = std.text.ascii_lower_str(std.text.trim(header_of(p, "content-transfer-encoding") ?? ""))
+    let body = raw[split.body..to]
+    p.body = if cte == "base64" {
+        std.enc.base64_decode_vec_with(strip_space(body).view_of(), std.enc.Base64.Standard, std.enc.Base64Mode.Lenient) ?? to_vec(body)
+    } else if cte == "quoted-printable" { qp_decode(body) } else { to_vec(body) }
+    p
+}
+
+priv struct Split {
+    head: u64
+    body: u64
+}
+
+// Where the header block ends and the body starts (after the first empty line).
+priv fn head_end(raw: [u8], from: u64, to: u64) -> Split {
+    let i = std.bytes.find_byte(raw, from, to, 10u8)
+    while i < to {
+        if i + 1u64 < to && raw[i + 1u64] == 10u8 { return Split { head: i, body: i + 2u64 } }
+        if i + 2u64 < to && raw[i + 1u64] == 13u8 && raw[i + 2u64] == 10u8 { return Split { head: i, body: i + 3u64 } }
+        i = std.bytes.find_byte(raw, i + 1u64, to, 10u8)
+    }
+    Split { head: to, body: to }
+}
+
+priv fn parse_headers(head: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for line in std.text.lines(unfold(head)) {
+        let colon = std.text.find(line, ":") ?? continue
+        let name = std.text.trim(sub(line, 0u64, colon))
+        if name.is_empty() { continue }
+        out.push(Header { name, value: std.text.trim(sub(line, colon + 1u64, line.len())) })
+    }
+    out
+}
+
+priv fn split_multipart(raw: [u8], from: u64, to: u64, boundary: str, depth: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let delim = "--${boundary}"
+    let d: [u8] = delim
+    let start = 0u64
+    let open = false
+    let i = from
+    while i < to {
+        let eol = line_end(raw, i, to)
+        let line = trim_cr(raw, i, eol)
+        if line - i >= d.len() && std.bytes.starts_with(raw[i..line], d) {
+            if open && start < i { out.push(parse_range(raw, start, strip_break(raw, start, i), depth + 1u64)) }
+            let closing = line - i >= d.len() + 2u64 && raw[i + d.len()] == 45u8 && raw[i + d.len() + 1u64] == 45u8
+            if closing { return out }
+            open = true
+            start = std.num.min(eol + 1u64, to)
+        }
+        i = eol + 1u64
+    }
+    if open && start < to { out.push(parse_range(raw, start, to, depth + 1u64)) }
+    out
+}
+
+priv fn line_end(raw: [u8], from: u64, to: u64) -> u64 {
+    std.bytes.find_byte(raw, from, to, 10u8)
+}
+
+priv fn trim_cr(raw: [u8], from: u64, eol: u64) -> u64 { if eol > from && raw[eol - 1u64] == 13u8 { eol - 1u64 } else { eol } }
+
+// The line break before a delimiter belongs to the delimiter, not to the part.
+priv fn strip_break(raw: [u8], from: u64, to: u64) -> u64 {
+    let e = to
+    if e > from && raw[e - 1u64] == 10u8 { e = e - 1u64 }
+    if e > from && raw[e - 1u64] == 13u8 { e = e - 1u64 }
+    e
+}
+
+priv fn strip_space(b: [u8]) -> Vec<u8> {
+    let out = std.Vec.with_capacity_u8(b.len())
+    let i = 0u64
+    while i < b.len() {
+        // Base64 bodies are runs of clean lines: copy each line whole unless it holds a space.
+        let eol = std.bytes.find_byte2(b, i, b.len(), 13u8, 10u8)
+        if std.bytes.find_byte2(b, i, eol, 32u8, 9u8) == eol { std.Vec.push_bytes(mut out, b[i..eol]) } else {
+            for c in b[i..eol] { if c != 32u8 && c != 9u8 { out.push_byte(c) } }
+        }
+        i = eol + 1u64
+    }
+    out
+}
+
+priv fn to_vec(b: [u8]) -> Vec<u8> {
+    let out = std.Vec.with_capacity_u8(b.len())
+    std.Vec.push_bytes(mut out, b)
+    out
+}
+
+priv fn header_of(p: Part, name: str) -> Option<str> {
+    for h in p.headers.view_of() { if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) } }
+    .None
+}
+
+// The first header with this name (any case), raw.
+pub fn header(p: Part, name: str) -> Option<str> { header_of(p, name) }
+
+// The first header with this name, encoded words decoded.
+pub fn header_text(p: Part, name: str) -> Option<str> {
+    let v = header_of(p, name) ?? return .None
+    .Some(decode_words(v))
+}
+
+pub fn content_type(p: Part) -> str { media_type(header_of(p, "content-type") ?? "text/plain") }
+
+// A leaf's body as text in the charset its Content-Type names (UTF-8 when none or unknown).
+pub fn body_text(p: Part) -> str {
+    let cs = param(header_of(p, "content-type") ?? "", "charset") ?? "utf-8"
+    clot.lib.charset.decode(cs, p.body.view_of()) ?? std.text.from_utf8_lossy(p.body.view_of())
+}
+
+priv fn is_attachment(p: Part) -> bool {
+    let disp = header_of(p, "content-disposition") ?? ""
+    if media_type(disp) == "attachment" { return true }
+    param(disp, "filename") is .Some(_) || param(header_of(p, "content-type") ?? "", "name") is .Some(_)
+}
+
+// The first text leaf of this media type ("text/plain" or "text/html") that is not an attachment.
+pub fn find_text(p: Part, kind: str) -> Option<str> {
+    if p.parts.is_empty() {
+        if content_type(p) == kind && !is_attachment(p) { return .Some(body_text(p)) }
+        return .None
+    }
+    for c in p.parts.view_of() { if find_text(c, kind) is .Some(t) { return .Some(t) } }
+    .None
+}
+
+// Every attachment leaf, depth first, with its decoded bytes.
+pub fn attachments(p: Part) -> Vec<Attachment> {
+    let out: Vec<Attachment> = []
+    collect_attachments(p, mut out)
+    out
+}
+
+priv fn collect_attachments(p: Part, mut out: Vec<Attachment>) {
+    if p.parts.is_empty() {
+        if !is_attachment(p) { return }
+        let disp = header_of(p, "content-disposition") ?? ""
+        let ctype = header_of(p, "content-type") ?? ""
+        let name = param(disp, "filename") ?? param(ctype, "name") ?? ""
+        out.push(Attachment { name: decode_words(name), content_type: media_type(ctype), data: p.body.clone() })
+        return
+    }
+    for c in p.parts.view_of() { collect_attachments(c, mut out) }
+}
+
+priv fn sub(s: str, a: u64, z: u64) -> str { s[a..z].clone() }

@@ -1,0 +1,46 @@
+namespace clot.lib.filetype
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for x in b { out.push(x) }
+    out
+}
+
+priv fn ext_of(b: [u8]) -> str {
+    match detect(b) {
+        .Some(k) => k.ext
+        .None => "?"
+    }
+}
+
+test "filetype knows images, documents and archives by magic" {
+    let png: Vec<u8> = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0]
+    assert ext_of(png) == "png"
+    let jpg: Vec<u8> = [0xFFu8, 0xD8, 0xFF, 0xE0]
+    assert ext_of(jpg) == "jpg"
+    assert matches_ext(jpg, ".JPEG")
+    assert !matches_ext(jpg, "png")
+    assert ext_of(bytes_of("%PDF-1.7\n")) == "pdf"
+    assert ext_of(bytes_of("GIF89a")) == "gif"
+    assert ext_of(bytes_of("RIFF\u{0}\u{0}\u{0}\u{0}WEBPVP8 ")) == "webp"
+    assert ext_of(bytes_of("RIFF\u{0}\u{0}\u{0}\u{0}WAVEfmt ")) == "wav"
+    assert ext_of(bytes_of("\u{0}\u{0}\u{0}\u{1C}ftypisom")) == "mp4"
+    assert ext_of(bytes_of("\u{0}\u{0}\u{0}\u{1C}ftypheic")) == "heic"
+    assert ext_of(bytes_of("SQLite format 3\u{0}")) == "sqlite"
+    assert ext_of(bytes_of("\u{7F}ELF")) == "elf"
+    assert ext_of(bytes_of("hello")) == "?"
+    let empty: Vec<u8> = []
+    assert ext_of(empty) == "?"
+}
+
+test "filetype tells zip-based formats apart" {
+    assert ext_of(bytes_of("PK\u{3}\u{4}________________________[Content_Types].xml____xl/workbook.xml")) == "xlsx"
+    assert ext_of(bytes_of("PK\u{3}\u{4}________________________[Content_Types].xml____word/document.xml")) == "docx"
+    assert ext_of(bytes_of("PK\u{3}\u{4}__________________________mimetypeapplication/epub+zip")) == "epub"
+    assert ext_of(bytes_of("PK\u{3}\u{4}__________________________other.txt")) == "zip"
+    let tar: Vec<u8> = []
+    for _i in 0u64..257u64 { tar.push(0x61u8) }
+    for x in bytes_of("ustar\u{0}00") { tar.push(x) }
+    assert ext_of(tar) == "tar"
+}

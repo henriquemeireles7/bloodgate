@@ -1,0 +1,315 @@
+namespace clot.lib.smtp
+
+// A sans-IO SMTP client (RFC 5321): the caller owns the socket, feeds server bytes in and writes
+// the lines the client hands back. STARTTLS is a signal: the caller upgrades the transport and
+// calls tls_ready. Every stage change goes through one table, so no reply can skip a step.
+
+@derive(Copy, Eq)
+pub enum Stage {
+    Greeting, Ehlo, Helo, StartTls, TlsHandshake,
+    AuthPlain, AuthLoginStart, AuthLoginUser, AuthLoginPass,
+    MailFrom, RcptTo, Data, Body, Quit, Done, Failed,
+}
+
+@derive(Copy, Eq)
+pub enum TlsMode {
+    // STARTTLS or nothing: a server without it is refused (no silent downgrade).
+    Required,
+    // STARTTLS when offered, plain text otherwise. Passwords are never sent in plain text.
+    Opportunistic,
+    // Plain text on purpose (a local relay); passwords allowed.
+    Off,
+    // The transport is already TLS (port 465).
+    Implicit,
+}
+
+pub struct Config {
+    pub client_name: str = "localhost"
+    pub from: str
+    pub to: Vec<str>
+    pub user: str = ""
+    pub password: str = ""
+    pub tls: TlsMode = .Required
+}
+
+pub enum Action {
+    // Write these bytes to the server.
+    Send { text: str },
+    // Upgrade the transport to TLS now, then call tls_ready.
+    StartTls,
+    // The message was accepted and the session closed.
+    Done,
+    // The session failed; code is the server's reply code, or 0 for a client-side refusal.
+    Fail { code: u64, reason: str },
+}
+
+pub struct Reply {
+    pub code: u64
+    pub lines: Vec<str>
+}
+
+// The only legal stage changes. Failed is reachable from every stage that is not final.
+pub fn allowed(from: Stage, to: Stage) -> bool {
+    if to == Stage.Failed { return from != Stage.Done && from != Stage.Failed }
+    match from {
+        .Greeting => to == Stage.Ehlo
+        .Ehlo => to is .Helo | .StartTls | .AuthPlain | .AuthLoginStart | .MailFrom
+        .Helo => to is .AuthPlain | .AuthLoginStart | .MailFrom
+        .StartTls => to is .TlsHandshake | .AuthPlain | .AuthLoginStart | .MailFrom
+        .TlsHandshake => to == Stage.Ehlo
+        .AuthPlain | .AuthLoginPass => to == Stage.MailFrom
+        .AuthLoginStart => to == Stage.AuthLoginUser
+        .AuthLoginUser => to == Stage.AuthLoginPass
+        .MailFrom => to == Stage.RcptTo
+        .RcptTo => to is .RcptTo | .Data
+        .Data => to == Stage.Body
+        .Body => to == Stage.Quit
+        .Quit => to == Stage.Done
+        _ => false
+    }
+}
+
+pub struct Client {
+    priv cfg: Config
+    priv message: str
+    priv stage: Stage
+    priv buf: Vec<u8>
+    priv lines: Vec<str>
+    priv caps: Vec<str>
+    priv secure: bool
+    priv next_rcpt: u64
+    priv rejected: Vec<str>
+}
+
+// A client for one message. message is the full RFC 5322 text (see clot.lib.mime.build); it is
+// dot-stuffed on the way out. Addresses with CR, LF or angle brackets are refused at the start.
+pub fn Client.new(move cfg: Config, move message: str) -> Client {
+    let secure = cfg.tls == TlsMode.Implicit
+    Client { cfg, message, stage: .Greeting, buf: [], lines: [], caps: [], secure, next_rcpt: 0u64, rejected: [] }
+}
+
+pub fn Client.stage(c: Client) -> Stage { c.stage }
+
+// True once the server accepted the message body.
+pub fn Client.delivered(c: Client) -> bool { c.stage == Stage.Quit || c.stage == Stage.Done }
+
+// Recipients the server refused; the message still goes to the rest.
+pub fn Client.rejected(c: Client) -> Vec<str> { c.rejected.clone() }
+
+// EHLO keywords in upper case, such as "PIPELINING", "SIZE 35882577" or "AUTH PLAIN LOGIN".
+pub fn Client.capabilities(c: Client) -> Vec<str> { c.caps.clone() }
+
+pub fn Client.has(c: Client, keyword: str) -> bool { cap_args(c.caps, keyword) is .Some(_) }
+
+// Feeds bytes from the server; returns what to do next, in order.
+pub fn Client.feed(mut c: Client, chunk: [u8]) -> Vec<Action> {
+    let out: Vec<Action> = []
+    std.Vec.push_bytes(mut c.buf, chunk)
+    // Lines are read from a cursor and the buffer is compacted once per chunk.
+    let at = 0u64
+    while c.stage != Stage.Done && c.stage != Stage.Failed {
+        let nl = std.bytes.find_byte(c.buf, at, c.buf.len(), 10u8)
+        if nl == c.buf.len() { break }
+        let end = if nl > at && c.buf[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let line = std.text.from_utf8_lossy(c.buf.view_range(at, end))
+        at = nl + 1u64
+        let r = take_line(mut c, line) ?? continue
+        on_reply(mut c, r, mut out)
+    }
+    c.buf.consume(at)
+    out
+}
+
+// Call after the transport became TLS following Action.StartTls; the session says EHLO again.
+pub fn Client.tls_ready(mut c: Client) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if c.stage != Stage.TlsHandshake { give_up(mut c, 0u64, "tls_ready outside the STARTTLS handshake", mut out); return out }
+    c.secure = true
+    c.caps = []
+    go(mut c, .Ehlo, "EHLO ${c.cfg.client_name}", mut out)
+    out
+}
+
+// Collects reply lines; a reply is complete on a line whose fourth byte is not "-".
+priv fn take_line(mut c: Client, line: str) -> Option<Reply> {
+    let b: [u8] = line
+    if b.len() < 3u64 || !digit(b[0]) || !digit(b[1]) || !digit(b[2]) || (b.len() > 3u64 && b[3] != 45u8 && b[3] != 32u8) {
+        return .Some(Reply { code: 0u64, lines: [line.clone()] })
+    }
+    c.lines.push(if b.len() > 4u64 { sub(line, 4u64, b.len()) } else { "" })
+    if b.len() > 3u64 && b[3] == 45u8 { return .None }
+    let code = (b[0] - 48u8).to_u64() * 100u64 + (b[1] - 48u8).to_u64() * 10u64 + (b[2] - 48u8).to_u64()
+    let lines = c.lines.clone()
+    c.lines = []
+    .Some(Reply { code, lines })
+}
+
+priv fn digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn on_reply(mut c: Client, r: Reply, mut out: Vec<Action>) {
+    if r.code == 0u64 { give_up(mut c, 0u64, "malformed server reply", mut out); return }
+    if r.code == 421u64 { give_up(mut c, r.code, text_of(r), mut out); return }
+    match c.stage {
+        .Greeting => if r.code == 220u64 { hello(mut c, mut out) } else { give_up(mut c, r.code, text_of(r), mut out) }
+        .Ehlo => on_ehlo(mut c, r, mut out)
+        .Helo => if r.code == 250u64 { after_hello(mut c, mut out) } else { give_up(mut c, r.code, text_of(r), mut out) }
+        .StartTls => on_starttls(mut c, r, mut out)
+        .AuthPlain | .AuthLoginPass => if r.code == 235u64 { mail_from(mut c, mut out) } else { give_up(mut c, r.code, "authentication refused", mut out) }
+        .AuthLoginStart => login_step(mut c, r, .AuthLoginUser, c.cfg.user.clone(), mut out)
+        .AuthLoginUser => login_step(mut c, r, .AuthLoginPass, c.cfg.password.clone(), mut out)
+        .MailFrom => if r.code == 250u64 { next_rcpt(mut c, mut out) } else { give_up(mut c, r.code, text_of(r), mut out) }
+        .RcptTo => on_rcpt(mut c, r, mut out)
+        .Data => if r.code == 354u64 { go(mut c, .Body, dot_stuff(c.message), mut out) } else { give_up(mut c, r.code, text_of(r), mut out) }
+        .Body => if r.code == 250u64 { go(mut c, .Quit, "QUIT", mut out) } else { give_up(mut c, r.code, text_of(r), mut out) }
+        .Quit => { let _ = move_to(mut c, .Done); out.push(Action.Done) }
+        _ => {}
+    }
+}
+
+priv fn hello(mut c: Client, mut out: Vec<Action>) {
+    if !addresses_ok(c.cfg) { give_up(mut c, 0u64, "address contains CR, LF or angle brackets", mut out); return }
+    go(mut c, .Ehlo, "EHLO ${c.cfg.client_name}", mut out)
+}
+
+priv fn addresses_ok(cfg: Config) -> bool {
+    if !address_ok(cfg.from) || cfg.to.is_empty() { return false }
+    for a in cfg.to.view_of() { if !address_ok(a) { return false } }
+    address_ok(cfg.client_name)
+}
+
+priv fn address_ok(a: str) -> bool {
+    let b: [u8] = a
+    for x in b { if x == 13u8 || x == 10u8 || x == 60u8 || x == 62u8 || x == 0u8 { return false } }
+    true
+}
+
+priv fn on_ehlo(mut c: Client, r: Reply, mut out: Vec<Action>) {
+    if r.code == 250u64 {
+        let caps: Vec<str> = []
+        let i = 1u64
+        while i < r.lines.len() { caps.push(std.text.trim(r.lines[i])); i = i + 1u64 }
+        c.caps = caps
+        after_hello(mut c, mut out)
+        return
+    }
+    if r.code == 500u64 || r.code == 502u64 { go(mut c, .Helo, "HELO ${c.cfg.client_name}", mut out); return }
+    give_up(mut c, r.code, text_of(r), mut out)
+}
+
+priv fn after_hello(mut c: Client, mut out: Vec<Action>) {
+    if c.secure || c.cfg.tls == TlsMode.Off { begin_auth(mut c, mut out); return }
+    if c.has("STARTTLS") { go(mut c, .StartTls, "STARTTLS", mut out); return }
+    if c.cfg.tls == TlsMode.Required { give_up(mut c, 0u64, "server does not offer STARTTLS", mut out); return }
+    begin_auth(mut c, mut out)
+}
+
+priv fn on_starttls(mut c: Client, r: Reply, mut out: Vec<Action>) {
+    if r.code == 220u64 {
+        let _ = move_to(mut c, .TlsHandshake)
+        out.push(Action.StartTls)
+        return
+    }
+    if c.cfg.tls == TlsMode.Required { give_up(mut c, r.code, "STARTTLS refused", mut out); return }
+    begin_auth(mut c, mut out)
+}
+
+priv fn begin_auth(mut c: Client, mut out: Vec<Action>) {
+    if c.cfg.user.is_empty() { mail_from(mut c, mut out); return }
+    if !c.secure && c.cfg.tls != TlsMode.Off { give_up(mut c, 0u64, "refusing to send a password without TLS", mut out); return }
+    let mechs = std.text.split(cap_args(c.caps, "AUTH") ?? "", " ")
+    if has_word(mechs, "PLAIN") {
+        let raw = "\u{0}${c.cfg.user}\u{0}${c.cfg.password}"
+        let b: [u8] = raw
+        go(mut c, .AuthPlain, "AUTH PLAIN ${std.enc.base64_str(b, std.enc.Base64.Standard)}", mut out)
+        return
+    }
+    if has_word(mechs, "LOGIN") { go(mut c, .AuthLoginStart, "AUTH LOGIN", mut out); return }
+    give_up(mut c, 0u64, "server offers no AUTH PLAIN or LOGIN", mut out)
+}
+
+priv fn login_step(mut c: Client, r: Reply, next: Stage, secret: str, mut out: Vec<Action>) {
+    if r.code != 334u64 { give_up(mut c, r.code, "authentication refused", mut out); return }
+    let b: [u8] = secret
+    go(mut c, next, std.enc.base64_str(b, std.enc.Base64.Standard), mut out)
+}
+
+priv fn mail_from(mut c: Client, mut out: Vec<Action>) {
+    let eight = !std.text.is_ascii(c.message) && c.has("8BITMIME")
+    let extra = if eight { " BODY=8BITMIME" } else { "" }
+    go(mut c, .MailFrom, "MAIL FROM:<${c.cfg.from}>${extra}", mut out)
+}
+
+priv fn next_rcpt(mut c: Client, mut out: Vec<Action>) {
+    let to = c.cfg.to[c.next_rcpt].clone()
+    c.next_rcpt = c.next_rcpt + 1u64
+    go(mut c, .RcptTo, "RCPT TO:<${to}>", mut out)
+}
+
+priv fn on_rcpt(mut c: Client, r: Reply, mut out: Vec<Action>) {
+    if r.code != 250u64 && r.code != 251u64 { c.rejected.push(c.cfg.to[c.next_rcpt - 1u64].clone()) }
+    if c.next_rcpt < c.cfg.to.len() { next_rcpt(mut c, mut out); return }
+    if c.rejected.len() == c.cfg.to.len() { give_up(mut c, r.code, "no recipient accepted", mut out); return }
+    go(mut c, .Data, "DATA", mut out)
+}
+
+// Moves to a stage and queues one command line; refuses a move the table does not allow.
+priv fn go(mut c: Client, to: Stage, line: str, mut out: Vec<Action>) {
+    if !move_to(mut c, to) { give_up(mut c, 0u64, "illegal stage change", mut out); return }
+    let text = if to == Stage.Body { line.clone() } else { "${line}\r\n" }
+    out.push(Action.Send { text })
+}
+
+priv fn move_to(mut c: Client, to: Stage) -> bool {
+    if !allowed(c.stage, to) { return false }
+    c.stage = to
+    true
+}
+
+priv fn give_up(mut c: Client, code: u64, reason: str, mut out: Vec<Action>) {
+    let polite = c.stage != Stage.Greeting && c.stage != Stage.TlsHandshake
+    if !move_to(mut c, .Failed) { return }
+    if polite { out.push(Action.Send { text: "QUIT\r\n" }) }
+    out.push(Action.Fail { code, reason: reason.clone() })
+}
+
+priv fn text_of(r: Reply) -> str { std.text.join(r.lines, " ") }
+
+// The arguments after a capability keyword ("" when it has none), or .None when it is absent.
+priv fn cap_args(caps: Vec<str>, keyword: str) -> Option<str> {
+    for line in caps.view_of() {
+        let b: [u8] = line
+        let k: [u8] = keyword
+        if b.len() < k.len() || !std.text.eq_ignore_ascii_case(sub(line, 0u64, k.len()), keyword) { continue }
+        if b.len() == k.len() { return .Some("") }
+        if b[k.len()] == 32u8 || b[k.len()] == 61u8 { return .Some(std.text.ascii_lower_str(sub(line, k.len() + 1u64, b.len()))) }
+    }
+    .None
+}
+
+priv fn has_word(words: Vec<str>, w: str) -> bool {
+    for x in words.view_of() { if std.text.eq_ignore_ascii_case(x, w) { return true } }
+    false
+}
+
+// The DATA payload: CRLF line ends, a "." doubled at the start of any line, and the final
+// "\r\n.\r\n" terminator.
+pub fn dot_stuff(message: str) -> str {
+    let b: [u8] = message
+    let out = std.text.Builder.with_capacity(b.len() + b.len() / 32u64 + 8u64)
+    let unterminated = false
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 46u8 { out.push_byte(46u8) }
+        let eol = std.bytes.find_byte(b, i, b.len(), 10u8)
+        let end = if eol < b.len() && eol > i && b[eol - 1u64] == 13u8 { eol - 1u64 } else { eol }
+        out.push_str_range(message, i, end - i)
+        if eol == b.len() { unterminated = true; break }
+        out.push_str("\r\n")
+        i = eol + 1u64
+    }
+    if unterminated { out.push_str("\r\n") }
+    out.push_str(".\r\n")
+    out.finish()
+}
+
+priv fn sub(s: str, a: u64, z: u64) -> str { s[a..z].clone() }

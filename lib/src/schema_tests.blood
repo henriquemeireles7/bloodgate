@@ -1,0 +1,84 @@
+namespace clot.lib.schema_tests
+
+priv fn issues(schema: str, doc: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in clot.lib.schema.validate_text(schema, doc) { out.push("${i.path} ${i.keyword}") }
+    out
+}
+
+priv fn ok(schema: str, doc: str) -> bool { issues(schema, doc).is_empty() }
+
+test "types, enum and const" {
+    assert ok("{\"type\":\"integer\"}", "3")
+    assert ok("{\"type\":\"integer\"}", "3.0")
+    assert issues("{\"type\":\"integer\"}", "3.5") == [" type"]
+    assert ok("{\"type\":[\"string\",\"null\"]}", "null")
+    assert issues("{\"type\":[\"string\",\"null\"]}", "1") == [" type"]
+    assert ok("{\"enum\":[1,\"a\",{\"b\":[1]}]}", "{\"b\":[1.0]}")
+    assert issues("{\"const\":{\"a\":1,\"b\":2}}", "{\"b\":2,\"a\":3}") == [" const"]
+    assert ok("{\"const\":{\"a\":1,\"b\":2}}", "{\"b\":2,\"a\":1}")
+    assert issues("false", "1") == [" false"]
+    assert ok("true", "1")
+}
+
+test "numbers and strings" {
+    let s = "{\"minimum\":1,\"exclusiveMaximum\":10,\"multipleOf\":0.5}"
+    assert ok(s, "9.5")
+    assert issues(s, "10") == [" exclusiveMaximum"]
+    assert issues(s, "0.75") == [" minimum", " multipleOf"]
+    assert ok("{\"minLength\":2,\"maxLength\":3}", "\"żółw\"") == false
+    assert ok("{\"minLength\":2,\"maxLength\":4}", "\"żółw\"")
+    assert ok("{\"pattern\":\"^[a-z]+-\\\\d{2}$\"}", "\"ab-12\"")
+    assert issues("{\"pattern\":\"^[a-z]+$\"}", "\"AB\"") == [" pattern"]
+    assert ok("{\"pattern\":\"b\"}", "\"abc\"")
+}
+
+test "formats" {
+    assert clot.lib.schema.format_ok("date", "2026-12-27")
+    assert !clot.lib.schema.format_ok("date", "2026-13-01")
+    assert clot.lib.schema.format_ok("date-time", "2026-12-27T10:20:30.5Z")
+    assert clot.lib.schema.format_ok("date-time", "2026-12-27T10:20:30+01:00")
+    assert !clot.lib.schema.format_ok("date-time", "2026-12-27 10:20")
+    assert clot.lib.schema.format_ok("email", "a.b@example.com")
+    assert !clot.lib.schema.format_ok("email", "a@b")
+    assert clot.lib.schema.format_ok("uri", "https://x.y/z?q")
+    assert !clot.lib.schema.format_ok("uri", "/relative")
+    assert clot.lib.schema.format_ok("uuid", "123e4567-e89b-12d3-a456-426614174000")
+    assert !clot.lib.schema.format_ok("ipv4", "1.2.3.256")
+    assert clot.lib.schema.format_ok("made-up", "anything")
+}
+
+test "objects: properties, required, additional, dependent, names" {
+    let s = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"age\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"name\"],\"additionalProperties\":false,\"dependentRequired\":{\"age\":[\"name\"]}}"
+    assert ok(s, "{\"name\":\"Ola\",\"age\":3}")
+    assert issues(s, "{\"age\":-1,\"x\":1}") == [" required", " dependentRequired", "/age minimum", "/x false"]
+    assert issues("{\"propertyNames\":{\"maxLength\":2},\"maxProperties\":1}", "{\"abc\":1,\"ab\":2}") == [" maxProperties", "/abc maxLength"]
+    assert issues("{\"properties\":{\"a/b\":{\"type\":\"null\"}}}", "{\"a/b\":1}") == ["/a~1b type"]
+}
+
+test "arrays: items, prefixItems, contains, unique" {
+    assert issues("{\"items\":{\"type\":\"number\"},\"minItems\":2}", "[1,\"x\"]") == ["/1 type"]
+    assert issues("{\"prefixItems\":[{\"type\":\"string\"}],\"items\":false}", "[\"a\",1]") == ["/1 false"]
+    assert issues("{\"items\":[{\"type\":\"string\"}]}", "[1,2]") == ["/0 type"]
+    assert issues("{\"uniqueItems\":true}", "[1,{\"a\":1},1.0]") == [" uniqueItems"]
+    assert ok("{\"contains\":{\"const\":2},\"maxContains\":1}", "[1,2,3]")
+    assert issues("{\"contains\":{\"const\":2},\"maxContains\":1}", "[2,2]") == [" maxContains"]
+    assert issues("{\"contains\":{\"const\":9}}", "[1]") == [" contains"]
+}
+
+test "combinators, conditionals and refs" {
+    assert ok("{\"anyOf\":[{\"type\":\"string\"},{\"minimum\":5}]}", "7")
+    assert issues("{\"anyOf\":[{\"type\":\"string\"},{\"minimum\":5}]}", "1") == [" anyOf"]
+    assert issues("{\"oneOf\":[{\"type\":\"number\"},{\"type\":\"integer\"}]}", "1") == [" oneOf"]
+    assert issues("{\"allOf\":[{\"minimum\":1},{\"maximum\":0}]}", "5") == [" maximum"]
+    assert issues("{\"not\":{\"type\":\"null\"}}", "null") == [" not"]
+    let cond = "{\"if\":{\"properties\":{\"kind\":{\"const\":\"card\"}}},\"then\":{\"required\":[\"last4\"]},\"else\":{\"required\":[\"iban\"]}}"
+    assert issues(cond, "{\"kind\":\"card\"}") == [" required"]
+    assert issues(cond, "{\"kind\":\"bank\",\"iban\":\"x\"}").is_empty()
+    let tree = "{\"$$defs\":{\"node\":{\"type\":\"object\",\"properties\":{\"kids\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/$$defs/node\"}}},\"required\":[\"id\"]}},\"$$ref\":\"#/$$defs/node\"}"
+    assert ok(tree, "{\"id\":1,\"kids\":[{\"id\":2,\"kids\":[]}]}")
+    assert issues(tree, "{\"id\":1,\"kids\":[{\"kids\":[]}]}") == ["/kids/0 required"]
+    assert issues("{\"$$ref\":\"https://x/s.json\"}", "1") == [" $$ref"]
+    assert issues("{\"$$ref\":\"#\"}", "1").len() == 1u64
+    assert issues("{", "1") == [" json"]
+}

@@ -1,0 +1,424 @@
+namespace clot.lib.schema
+
+// JSON Schema (draft 2020-12 keywords, with draft-07 `definitions` and `items` arrays) checked
+// against std.json values. Only local "$$ref"s ("#", "#/$defs/x", "#/definitions/x") resolve;
+// a remote "$$ref" is reported as an issue rather than skipped. `pattern` uses PCRE matching,
+// which agrees with ECMA-262 on everyday patterns.
+
+pub struct Issue {
+    // JSON Pointer into the checked document, "" for the root.
+    pub path: str
+    pub keyword: str
+    pub message: str
+}
+
+const MAX_DEPTH: u64 = 64
+
+priv struct Run {
+    root: std.json.Value
+    out: Vec<Issue>
+    // Each pattern is compiled once per validation: pattern -> slot in `matchers`, or NO_MATCHER
+    // when it does not compile.
+    pats: Map<str, u64> = Map.new()
+    matchers: Vec<regex.PcreMatcher> = []
+    // Each $$ref is resolved once: target -> slot in `targets`, or UNRESOLVED.
+    refs: Map<str, u64> = Map.new()
+    targets: Vec<std.json.Value> = []
+}
+
+priv const NO_MATCHER: u64 = std.u64.MAX
+priv const UNRESOLVED: u64 = std.u64.MAX
+
+// Every way `doc` breaks `schema`; empty when it is valid.
+pub fn validate(schema: std.json.Value, doc: std.json.Value) -> Vec<Issue> {
+    let r = Run { root: schema.clone(), out: [] }
+    check(mut r, schema, doc, "", 0u64)
+    r.out
+}
+
+pub fn is_valid(schema: std.json.Value, doc: std.json.Value) -> bool { validate(schema, doc).is_empty() }
+
+// Parses both texts; a parse failure is one issue with keyword "json".
+pub fn validate_text(schema: str, doc: str) -> Vec<Issue> {
+    let s = std.json.Value.parse(schema) ?? return [issue("", "json", "the schema is not valid JSON")]
+    let d = std.json.Value.parse(doc) ?? return [issue("", "json", "the document is not valid JSON")]
+    validate(s, d)
+}
+
+priv fn issue(path: str, keyword: str, message: str) -> Issue {
+    Issue { path: path.clone(), keyword: keyword.clone(), message: message.clone() }
+}
+
+priv fn add(mut r: Run, path: str, keyword: str, message: str) { r.out.push(issue(path, keyword, message)) }
+
+priv fn check(mut r: Run, s: std.json.Value, v: std.json.Value, path: str, depth: u64) {
+    if s is .Bool { value } {
+        if !value { add(mut r, path, "false", "no value is allowed here") }
+        return
+    }
+    if !s.is_object() { return }
+    if depth > MAX_DEPTH { return add(mut r, path, "$$ref", "schema nesting is too deep (a $$ref loop?)") }
+    check_ref(mut r, s, v, path, depth)
+    check_type(mut r, s, v, path)
+    check_enum(mut r, s, v, path)
+    if v.is_number() { check_number(mut r, s, v.as_f64() ?? 0.0, path) }
+    if v is .Str { value } { check_string(mut r, s, value, path) }
+    if v is .List { items } { check_array(mut r, s, items, path, depth) }
+    if v is .Object { keys, values } { check_object(mut r, s, keys, values, path, depth) }
+    check_logic(mut r, s, v, path, depth)
+}
+
+priv fn check_ref(mut r: Run, s: std.json.Value, v: std.json.Value, path: str, depth: u64) {
+    let ref = s.get_view("$$ref") ?? return
+    let target = ref.as_str() ?? return
+    let slot = match r.refs.lookup_str(target) {
+        .Some(known) => known
+        .None => {
+            let fresh = if resolve(r.root, target) is .Some(t) { r.targets.push(t); r.targets.len() - 1u64 } else { UNRESOLVED }
+            r.refs.insert(target.clone(), fresh)
+            fresh
+        }
+    }
+    if slot == UNRESOLVED { return add(mut r, path, "$$ref", "cannot resolve \"$target\" (only local refs are supported)") }
+    let t = r.targets[slot].clone()
+    check(mut r, t, v, path, depth + 1u64)
+}
+
+priv fn child(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let next = if v.is_array() { v.at_view(std.text.parse_u64(key) ?? return .None) } else { v.get_view(key) }
+    .Some((next ?? return .None).to_owned())
+}
+
+// Follows a local JSON Pointer such as "#/$defs/name" (with ~0 and ~1 escapes).
+priv fn resolve(root: std.json.Value, target: str) -> Option<std.json.Value> {
+    if target == "#" { return .Some(root.clone()) }
+    if !target.starts_with("#/") { return .None }
+    let cur = root.clone()
+    let segs = std.text.split(target[2u64..target.len()].clone(), "/")
+    for raw in segs {
+        let key = std.text.replace(std.text.replace(raw, "~1", "/"), "~0", "~")
+        cur = child(cur, key) ?? return .None
+    }
+    .Some(cur)
+}
+
+priv fn type_ok(name: str, v: std.json.Value) -> bool {
+    if name == "integer" {
+        let x = v.as_f64() ?? return false
+        return v.is_number() && std.f64.floor(x) == x
+    }
+    type_name(v) == name || (name == "number" && v.is_number())
+}
+
+priv fn type_name(v: std.json.Value) -> str {
+    match v.kind() {
+        .Null => "null"
+        .Bool => "boolean"
+        .Number => "number"
+        .Str => "string"
+        .Array => "array"
+        .Object => "object"
+    }
+}
+
+priv fn check_type(mut r: Run, s: std.json.Value, v: std.json.Value, path: str) {
+    let t = s.get_view("type") ?? return
+    if t is .Str { value } {
+        if !type_ok(value, v) { add(mut r, path, "type", "expected $value, got ${type_name(v)}") }
+        return
+    }
+    if t is .List { items } {
+        for x in items.view_of() { if type_ok(x.as_str() ?? "", v) { return } }
+        add(mut r, path, "type", "expected one of ${t.encode()}, got ${type_name(v)}")
+    }
+}
+
+// Deep equality where numbers compare by value (1 == 1.0) and key order does not matter.
+pub fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() { return a.as_f64() == b.as_f64() }
+    if a.kind() != b.kind() { return false }
+    if a is .List { items } {
+        if b.len() != items.len() { return false }
+        for i in 0u64..items.len() { if !same(items[i], b.at_view(i) ?? return false) { return false } }
+        return true
+    }
+    if a is .Object { keys, values } {
+        if b.len() != keys.len() { return false }
+        for i in 0u64..keys.len() { if !same(values[i], b.get_view(keys[i]) ?? return false) { return false } }
+        return true
+    }
+    a.encode() == b.encode()
+}
+
+priv fn check_enum(mut r: Run, s: std.json.Value, v: std.json.Value, path: str) {
+    if s.get_view("const") is .Some(c) {
+        if !same(c, v) { add(mut r, path, "const", "must equal ${c.encode()}") }
+    }
+    let e = s.get_view("enum") ?? return
+    if e is .List { items } {
+        for x in items.view_of() { if same(x, v) { return } }
+        add(mut r, path, "enum", "must be one of ${e.encode()}")
+    }
+}
+
+priv fn num(s: std.json.Value, key: str) -> Option<f64> { (s.get_view(key) ?? return .None).as_f64() }
+
+priv fn check_number(mut r: Run, s: std.json.Value, x: f64, path: str) {
+    if num(s, "minimum") is .Some(m) { if x < m { add(mut r, path, "minimum", "must be >= $m") } }
+    if num(s, "maximum") is .Some(m) { if x > m { add(mut r, path, "maximum", "must be <= $m") } }
+    if num(s, "exclusiveMinimum") is .Some(m) { if x <= m { add(mut r, path, "exclusiveMinimum", "must be > $m") } }
+    if num(s, "exclusiveMaximum") is .Some(m) { if x >= m { add(mut r, path, "exclusiveMaximum", "must be < $m") } }
+    if num(s, "multipleOf") is .Some(m) {
+        let q = x / m
+        if m > 0.0 && std.f64.abs(q - std.f64.round(q)) > 1e-9 { add(mut r, path, "multipleOf", "must be a multiple of $m") }
+    }
+}
+
+priv fn check_string(mut r: Run, s: std.json.Value, x: str, path: str) {
+    let n = std.text.char_count(x).to_f64()
+    if num(s, "minLength") is .Some(m) { if n < m { add(mut r, path, "minLength", "must have at least $m characters") } }
+    if num(s, "maxLength") is .Some(m) { if n > m { add(mut r, path, "maxLength", "must have at most $m characters") } }
+    if s.get_view("pattern") is .Some(p) { check_pattern(mut r, p.as_str() ?? "", x, path) }
+    if s.get_view("format") is .Some(f) {
+        let name = f.as_str() ?? ""
+        if !format_ok(name, x) { add(mut r, path, "format", "is not a valid $name") }
+    }
+}
+
+// True when `x` matches the ECMA-262 style `pattern` anywhere (JSON Schema patterns are unanchored).
+pub fn pattern_matches(pattern: str, x: str) -> Option<bool> {
+    let m = regex.compile_pcre(pattern) ?? return .None
+    .Some(m.is_match(x))
+}
+
+priv fn check_pattern(mut r: Run, p: str, x: str, path: str) {
+    let hit = r.pattern_hit(p, x)
+    if hit is .None { return add(mut r, path, "pattern", "the pattern \"$p\" is not supported") }
+    if !(hit ?? false) { add(mut r, path, "pattern", "must match $p") }
+}
+
+priv fn Run.pattern_hit(mut r: Run, p: str, x: str) -> Option<bool> {
+    let slot = match r.pats.lookup_str(p) {
+        .Some(s) => s
+        .None => {
+            let s = try {
+                r.matchers.push(regex.compile_pcre(p)?)
+                r.matchers.len() - 1u64
+            } catch { _ => NO_MATCHER }
+            r.pats.insert(p.clone(), s)
+            s
+        }
+    }
+    if slot == NO_MATCHER { return .None }
+    let b: [u8] = x
+    .Some(r.matchers[slot].is_match(b))
+}
+
+priv fn check_array(mut r: Run, s: std.json.Value, items: buf<std.json.Value>, path: str, depth: u64) {
+    let n = items.len().to_f64()
+    if num(s, "minItems") is .Some(m) { if n < m { add(mut r, path, "minItems", "must have at least $m items") } }
+    if num(s, "maxItems") is .Some(m) { if n > m { add(mut r, path, "maxItems", "must have at most $m items") } }
+    if (s.get_view("uniqueItems") ?? std.json.Value.Null).as_bool() ?? false { check_unique(mut r, items, path) }
+    check_contains(mut r, s, items, path, depth)
+    let first = check_prefix(mut r, s, items, path, depth)
+    let rest = s.get_view("items") ?? return
+    if rest.is_array() { return }
+    for i in first..items.len() { check(mut r, rest, items[i], "$path/$i", depth + 1u64) }
+}
+
+// Checks "prefixItems" (or a draft-07 "items" array) and returns how many items it covered.
+priv fn check_prefix(mut r: Run, s: std.json.Value, items: buf<std.json.Value>, path: str, depth: u64) -> u64 {
+    let pre = s.get_view("prefixItems") ?? (s.get_view("items") ?? return 0u64)
+    if !pre.is_array() { return 0u64 }
+    let n = std.num.min(pre.len(), items.len())
+    for i in 0u64..n { check(mut r, pre.at_view(i) ?? std.json.Value.Null, items[i], "$path/$i", depth + 1u64) }
+    n
+}
+
+priv fn check_contains(mut r: Run, s: std.json.Value, items: buf<std.json.Value>, path: str, depth: u64) {
+    let c = s.get_view("contains") ?? return
+    let hits: u64 = 0
+    for x in items.view_of() { if validate_at(mut r, c, x, depth) { hits = hits + 1u64 } }
+    let lo = num(s, "minContains") ?? 1.0
+    if hits.to_f64() < lo { add(mut r, path, "contains", "must contain at least $lo matching items") }
+    if num(s, "maxContains") is .Some(hi) { if hits.to_f64() > hi { add(mut r, path, "maxContains", "must contain at most $hi matching items") } }
+}
+
+priv fn check_unique(mut r: Run, items: buf<std.json.Value>, path: str) {
+    for i in 0u64..items.len() {
+        for j in (i + 1u64)..items.len() {
+            if same(items[i], items[j]) { return add(mut r, path, "uniqueItems", "items $i and $j are equal") }
+        }
+    }
+}
+
+priv fn check_object(mut r: Run, s: std.json.Value, keys: buf<str>, values: buf<std.json.Value>, path: str, depth: u64) {
+    let n = keys.len().to_f64()
+    if num(s, "minProperties") is .Some(m) { if n < m { add(mut r, path, "minProperties", "must have at least $m properties") } }
+    if num(s, "maxProperties") is .Some(m) { if n > m { add(mut r, path, "maxProperties", "must have at most $m properties") } }
+    check_required(mut r, s, keys, path)
+    check_dependent(mut r, s, keys, path)
+    let props = s.get_view("properties") ?? std.json.Value.Null
+    let extra = s.get_view("additionalProperties") ?? std.json.Value.Bool { value: true }
+    let names = s.get_view("propertyNames") ?? std.json.Value.Bool { value: true }
+    for i in 0u64..keys.len() {
+        let at = "$path/${pointer_escape(keys[i])}"
+        check(mut r, names, std.json.Value.Str { value: keys[i].clone() }, at, depth + 1u64)
+        if props.get_view(keys[i]) is .Some(ps) { check(mut r, ps, values[i], at, depth + 1u64) } else {
+            check(mut r, extra, values[i], at, depth + 1u64)
+        }
+    }
+}
+
+priv fn pointer_escape(k: str) -> str { std.text.replace(std.text.replace(k, "~", "~0"), "/", "~1") }
+
+priv fn has_key(keys: buf<str>, k: str) -> bool {
+    for x in keys.view_of() { if x == k { return true } }
+    false
+}
+
+priv fn check_required(mut r: Run, s: std.json.Value, keys: buf<str>, path: str) {
+    let req = s.get_view("required") ?? return
+    if req is .List { items } {
+        for x in items.view_of() {
+            let k = x.as_str() ?? ""
+            if !has_key(keys, k) { add(mut r, path, "required", "missing property \"$k\"") }
+        }
+    }
+}
+
+priv fn check_dependent(mut r: Run, s: std.json.Value, keys: buf<str>, path: str) {
+    let dep = s.get_view("dependentRequired") ?? return
+    if dep is .Object { keys: dkeys, values: dvals } {
+        for i in 0u64..dkeys.len() {
+            if !has_key(keys, dkeys[i]) { continue }
+            if dvals[i] is .List { items } {
+                for x in items.view_of() {
+                    let k = x.as_str() ?? ""
+                    if !has_key(keys, k) { add(mut r, path, "dependentRequired", "\"${dkeys[i]}\" needs \"$k\"") }
+                }
+            }
+        }
+    }
+}
+
+// Validates a sub-schema without recording its issues (for anyOf, oneOf, not, if, contains).
+priv fn validate_at(mut r: Run, s: std.json.Value, v: std.json.Value, depth: u64) -> bool {
+    let mark = r.out.len()
+    check(mut r, s, v, "", depth + 1u64)
+    let ok = r.out.len() == mark
+    r.out.truncate(mark)
+    ok
+}
+
+priv fn count_valid(mut r: Run, list: std.json.Value, v: std.json.Value, depth: u64) -> u64 {
+    let n: u64 = 0
+    if list is .List { items } { for x in items.view_of() { if validate_at(mut r, x, v, depth) { n = n + 1u64 } } }
+    n
+}
+
+priv fn check_logic(mut r: Run, s: std.json.Value, v: std.json.Value, path: str, depth: u64) {
+    if s.get_view("allOf") is .Some(all) {
+        if all is .List { items } { for x in items.view_of() { check(mut r, x, v, path, depth + 1u64) } }
+    }
+    if s.get_view("anyOf") is .Some(any) {
+        if count_valid(mut r, any, v, depth) == 0u64 { add(mut r, path, "anyOf", "matches none of the anyOf schemas") }
+    }
+    if s.get_view("oneOf") is .Some(one) {
+        let n = count_valid(mut r, one, v, depth)
+        if n != 1u64 { add(mut r, path, "oneOf", "matches $n of the oneOf schemas, not exactly 1") }
+    }
+    if s.get_view("not") is .Some(no) {
+        if validate_at(mut r, no, v, depth) { add(mut r, path, "not", "must not match the \"not\" schema") }
+    }
+    check_if(mut r, s, v, path, depth)
+}
+
+priv fn check_if(mut r: Run, s: std.json.Value, v: std.json.Value, path: str, depth: u64) {
+    let cond = s.get_view("if") ?? return
+    let branch = if validate_at(mut r, cond, v, depth) { s.get_view("then") } else { s.get_view("else") }
+    if branch is .Some(b) { check(mut r, b, v, path, depth + 1u64) }
+}
+
+// Formats are checked by shape (RFC 3339 dates, an @ with a dotted domain, a URI scheme).
+// Unknown formats pass, as the spec asks.
+pub fn format_ok(name: str, x: str) -> bool {
+    match name {
+        "date" => is_date(x)
+        "date-time" => is_date_time(x)
+        "email" => is_email(x)
+        "uri" => is_uri(x)
+        "uuid" => is_uuid(x)
+        "ipv4" => is_ipv4(x)
+        _ => true
+    }
+}
+
+priv fn digits(b: [u8], from: u64, n: u64) -> bool {
+    if from + n > b.len() { return false }
+    for i in from..(from + n) { if !std.text.is_ascii_digit(b[i]) { return false } }
+    true
+}
+
+priv fn two(b: [u8], at: u64) -> u64 { (b[at] - 48u8).to_u64() * 10u64 + (b[at + 1u64] - 48u8).to_u64() }
+
+priv fn is_date(x: str) -> bool {
+    let b: [u8] = x
+    if b.len() != 10u64 || !digits(b, 0u64, 4u64) || b[4] != 45u8 || b[7] != 45u8 || !digits(b, 5u64, 2u64) || !digits(b, 8u64, 2u64) { return false }
+    let m = two(b, 5u64)
+    let d = two(b, 8u64)
+    m >= 1u64 && m <= 12u64 && d >= 1u64 && d <= 31u64
+}
+
+priv fn is_date_time(x: str) -> bool {
+    let b: [u8] = x
+    if b.len() < 20u64 || !is_date(x[0u64..10u64]) || (b[10] != 84u8 && b[10] != 116u8 && b[10] != 32u8) { return false }
+    if !digits(b, 11u64, 2u64) || b[13] != 58u8 || !digits(b, 14u64, 2u64) || b[16] != 58u8 || !digits(b, 17u64, 2u64) { return false }
+    if two(b, 11u64) > 23u64 || two(b, 14u64) > 59u64 || two(b, 17u64) > 60u64 { return false }
+    let at: u64 = 19
+    if b[at] == 46u8 {
+        at = at + 1u64
+        while at < b.len() && std.text.is_ascii_digit(b[at]) { at = at + 1u64 }
+    }
+    if at == b.len() - 1u64 { return b[at] == 90u8 || b[at] == 122u8 }
+    at + 6u64 == b.len() && (b[at] == 43u8 || b[at] == 45u8) && digits(b, at + 1u64, 2u64) && b[at + 3u64] == 58u8 && digits(b, at + 4u64, 2u64)
+}
+
+priv fn is_email(x: str) -> bool {
+    let at = std.text.rfind(x, "@") ?? return false
+    let local = x[0u64..at]
+    let host = x[(at + 1u64)..x.len()]
+    !local.is_empty() && local.len() <= 64u64 && host.contains(".") && !host.starts_with(".") && !host.ends_with(".") && !x.contains(" ")
+}
+
+priv fn is_uri(x: str) -> bool {
+    let colon = std.text.find(x, ":") ?? return false
+    let b: [u8] = x
+    if colon == 0u64 || !std.text.is_ascii_alpha(b[0]) || x.contains(" ") { return false }
+    for i in 1u64..colon {
+        let c = b[i]
+        if !(std.text.is_ascii_alnum(c) || c == 43u8 || c == 45u8 || c == 46u8) { return false }
+    }
+    true
+}
+
+priv fn is_uuid(x: str) -> bool {
+    let b: [u8] = x
+    if b.len() != 36u64 { return false }
+    for i in 0u64..36u64 {
+        let dash = i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64
+        if dash != (b[i] == 45u8) || (!dash && !std.text.is_ascii_hexdigit(b[i])) { return false }
+    }
+    true
+}
+
+priv fn is_ipv4(x: str) -> bool {
+    let parts = std.text.split(x, ".")
+    if parts.len() != 4u64 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 3u64 || (p.len() > 1u64 && p.starts_with("0")) { return false }
+        let n = std.text.parse_u64(p) ?? return false
+        if n > 255u64 { return false }
+    }
+    true
+}

@@ -1,0 +1,64 @@
+namespace clot.lib.domain_tests
+
+// Cases from the Public Suffix List's own test file (test_psl.txt) plus private-section checks.
+test "registrable domains follow exact, wildcard and exception rules" {
+    let p = clot.lib.domain.Psl.new()
+    assert p.registrable("com") == ""
+    assert p.registrable("example.com") == "example.com"
+    assert p.registrable("a.b.example.com") == "example.com"
+    assert p.registrable("WWW.Example.CO.UK.") == "example.co.uk"
+    assert p.registrable("c.kobe.jp") == ""
+    assert p.registrable("b.c.kobe.jp") == "b.c.kobe.jp"
+    assert p.registrable("city.kobe.jp") == "city.kobe.jp"
+    assert p.registrable("www.city.kobe.jp") == "city.kobe.jp"
+    assert p.registrable("test.ck") == ""
+    assert p.registrable("www.ck") == "www.ck"
+    assert p.registrable("www.www.ck") == "www.ck"
+    assert p.registrable("example.unknowntld") == "example.unknowntld"
+    assert p.registrable("192.168.0.1") == ""
+    assert p.registrable("a..com") == ""
+    assert p.registrable("1.2.3.4.5") == "4.5"
+    assert p.registrable("1234.2.3.com") == "3.com"
+    assert p.registrable("[::1]") == ""
+    assert p.registrable("  WWW.Example.COM. ") == "example.com"
+    assert clot.lib.domain.to_ascii("www.example.com") == "www.example.com"
+    assert clot.lib.domain.to_ascii(" Zażółć.PL.") == "xn--za-6ja4f8n1l.pl"
+}
+
+test "split names the parts and private rules can be turned off" {
+    let p = clot.lib.domain.Psl.new()
+    let s = p.split("a.b.foo.github.io")
+    assert s.subdomain == "a.b"
+    assert s.domain == "foo.github.io"
+    assert s.suffix == "github.io"
+    assert s.private
+    let icann = p.split_with("a.b.foo.github.io", false)
+    assert icann.domain == "github.io"
+    assert icann.suffix == "io"
+    assert !icann.private
+    assert p.same_site("x.example.com", "y.example.com")
+    assert !p.same_site("alice.github.io", "bob.github.io")
+    assert p.public_suffix("example.com") == "com"
+}
+
+test "punycode round trips and IDN hosts match in ASCII form" {
+    assert clot.lib.domain.punycode_encode("münchen") == "mnchen-3ya"
+    assert clot.lib.domain.punycode_encode("bücher") == "bcher-kva"
+    assert clot.lib.domain.punycode_encode("中国") == "fiqs8s"
+    assert (clot.lib.domain.punycode_decode("mnchen-3ya") ?? "") == "münchen"
+    assert (clot.lib.domain.punycode_decode("fiqs8s") ?? "") == "中国"
+    assert (clot.lib.domain.punycode_decode("a-!") ?? "bad") == "bad"
+    assert clot.lib.domain.to_ascii("Bücher.Example") == "xn--bcher-kva.example"
+    assert clot.lib.domain.to_unicode("xn--bcher-kva.example") == "bücher.example"
+    let p = clot.lib.domain.Psl.new()
+    assert p.registrable("www.食狮.公司.cn") == "xn--85x722f.xn--55qx5d.cn"
+    assert p.registrable("shishi.中国") == "shishi.xn--fiqs8s"
+}
+
+test "custom rule tables" {
+    let p = clot.lib.domain.Psl.from_rules("// mine\ntest\n*.wild.test\n!keep.wild.test\n")
+    assert p.registrable("a.test") == "a.test"
+    assert p.registrable("x.y.wild.test") == "x.y.wild.test"
+    assert p.registrable("y.wild.test") == ""
+    assert p.registrable("a.keep.wild.test") == "keep.wild.test"
+}

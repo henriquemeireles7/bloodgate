@@ -1,0 +1,159 @@
+namespace clot.lib.filetype
+
+// What a file really is from its first bytes, whatever its name says. Uploads and attachments
+// should be checked with this before they are trusted by extension.
+
+@derive(Eq)
+pub struct Kind {
+    pub ext: str = ""
+    pub mime: str = ""
+}
+
+priv struct Magic {
+    at: u64
+    sig: Vec<u8>
+    ext: str
+    mime: str
+}
+
+priv fn m(at: u64, move sig: Vec<u8>, move ext: str, move mime: str) -> Magic { Magic { at, sig, ext, mime } }
+
+// Fixed signatures, picked by first byte so a lookup builds only the few that can match. `early`
+// ones are tried before the tar header at 257, the rest after it, which keeps the old order.
+priv fn early(b0: u8) -> Vec<Magic> {
+    match b0 {
+        0x89u8 => [m(0u64, [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A], "png", "image/png")]
+        0xFFu8 => [m(0u64, [0xFFu8, 0xD8, 0xFF], "jpg", "image/jpeg")]
+        0x47u8 => [m(0u64, [0x47u8, 0x49, 0x46, 0x38], "gif", "image/gif")]
+        0x42u8 => [m(0u64, [0x42u8, 0x4D], "bmp", "image/bmp"), m(0u64, [0x42u8, 0x5A, 0x68], "bz2", "application/x-bzip2")]
+        0x00u8 => [m(0u64, [0x00u8, 0x00, 0x01, 0x00], "ico", "image/x-icon")]
+        0x49u8 => [m(0u64, [0x49u8, 0x49, 0x2A, 0x00], "tif", "image/tiff")]
+        0x4Du8 => [m(0u64, [0x4Du8, 0x4D, 0x00, 0x2A], "tif", "image/tiff")]
+        0x38u8 => [m(0u64, [0x38u8, 0x42, 0x50, 0x53], "psd", "image/vnd.adobe.photoshop")]
+        0x25u8 => [m(0u64, [0x25u8, 0x50, 0x44, 0x46, 0x2D], "pdf", "application/pdf"), m(0u64, [0x25u8, 0x21, 0x50, 0x53], "ps", "application/postscript")]
+        0x7Bu8 => [m(0u64, [0x7Bu8, 0x5C, 0x72, 0x74, 0x66], "rtf", "application/rtf")]
+        0x1Fu8 => [m(0u64, [0x1Fu8, 0x8B], "gz", "application/gzip")]
+        0xFDu8 => [m(0u64, [0xFDu8, 0x37, 0x7A, 0x58, 0x5A, 0x00], "xz", "application/x-xz")]
+        0x28u8 => [m(0u64, [0x28u8, 0xB5, 0x2F, 0xFD], "zst", "application/zstd")]
+        0x37u8 => [m(0u64, [0x37u8, 0x7A, 0xBC, 0xAF, 0x27, 0x1C], "7z", "application/x-7z-compressed")]
+        0x52u8 => [m(0u64, [0x52u8, 0x61, 0x72, 0x21, 0x1A, 0x07], "rar", "application/vnd.rar")]
+        _ => []
+    }
+}
+
+priv fn late(b0: u8) -> Vec<Magic> {
+    match b0 {
+        0x00u8 => [m(0u64, [0x00u8, 0x61, 0x73, 0x6D], "wasm", "application/wasm"), m(0u64, [0x00u8, 0x01, 0x00, 0x00, 0x00], "ttf", "font/ttf")]
+        0x7Fu8 => [m(0u64, [0x7Fu8, 0x45, 0x4C, 0x46], "elf", "application/x-elf")]
+        0xCFu8 => [m(0u64, [0xCFu8, 0xFA, 0xED, 0xFE], "macho", "application/x-mach-binary")]
+        0xCEu8 => [m(0u64, [0xCEu8, 0xFA, 0xED, 0xFE], "macho", "application/x-mach-binary")]
+        0xCAu8 => [m(0u64, [0xCAu8, 0xFE, 0xBA, 0xBE], "class", "application/java-vm")]
+        0x4Du8 => [m(0u64, [0x4Du8, 0x5A], "exe", "application/vnd.microsoft.portable-executable"), m(0u64, [0x4Du8, 0x54, 0x68, 0x64], "mid", "audio/midi")]
+        0x53u8 => [m(0u64, [0x53u8, 0x51, 0x4C, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6F, 0x72, 0x6D, 0x61, 0x74, 0x20, 0x33, 0x00], "sqlite", "application/vnd.sqlite3")]
+        0xD0u8 => [m(0u64, [0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1], "cfb", "application/x-cfb")]
+        0x49u8 => [m(0u64, [0x49u8, 0x44, 0x33], "mp3", "audio/mpeg")]
+        0x66u8 => [m(0u64, [0x66u8, 0x4C, 0x61, 0x43], "flac", "audio/flac")]
+        0x4Fu8 => [m(0u64, [0x4Fu8, 0x67, 0x67, 0x53], "ogg", "audio/ogg"), m(0u64, [0x4Fu8, 0x54, 0x54, 0x4F], "otf", "font/otf")]
+        0x1Au8 => [m(0u64, [0x1Au8, 0x45, 0xDF, 0xA3], "mkv", "video/x-matroska")]
+        0x77u8 => [m(0u64, [0x77u8, 0x4F, 0x46, 0x46], "woff", "font/woff"), m(0u64, [0x77u8, 0x4F, 0x46, 0x32], "woff2", "font/woff2")]
+        0x50u8 => [m(0u64, [0x50u8, 0x4B, 0x03, 0x04], "zip", "application/zip"), m(0u64, [0x50u8, 0x4B, 0x05, 0x06], "zip", "application/zip")]
+        _ => []
+    }
+}
+
+priv fn has_at(b: [u8], at: u64, sig: [u8]) -> bool {
+    if b.len() < at + sig.len() { return false }
+    for i in 0u64..sig.len() {
+        if b[at + i] != sig[i] { return false }
+    }
+    true
+}
+
+priv fn has_str_at(b: [u8], at: u64, s: str) -> bool {
+    let sb: [u8] = s
+    has_at(b, at, sb)
+}
+
+// The kind of a file from its first bytes (pass at least 4100 for zip-based office files).
+// .None when nothing matches; text is not guessed here.
+pub fn detect(b: [u8]) -> Option<Kind> {
+    let riff = riff_kind(b)
+    if riff is .Some(_) { return riff }
+    let ftyp = ftyp_kind(b)
+    if ftyp is .Some(_) { return ftyp }
+    if b.is_empty() { return .None }
+    if first_match(b, early(b[0])) is .Some(k) { return .Some(k) }
+    if has_str_at(b, 257u64, "ustar") { return .Some(Kind { ext: "tar", mime: "application/x-tar" }) }
+    if first_match(b, late(b[0])) is .Some(k) { return .Some(k) }
+    if b.len() >= 2u64 && b[0] == 0xFFu8 && (b[1] & 0xE0u8) == 0xE0u8 && (b[1] & 0x06u8) != 0u8 {
+        return .Some(Kind { ext: "mp3", mime: "audio/mpeg" })
+    }
+    .None
+}
+
+priv fn first_match(b: [u8], list: Vec<Magic>) -> Option<Kind> {
+    for x in list.view_of() {
+        if !has_at(b, x.at, x.sig) { continue }
+        if x.ext == "zip" { return .Some(zip_kind(b)) }
+        if x.ext == "mkv" && contains(b, 64u64, "webm") { return .Some(Kind { ext: "webm", mime: "video/webm" }) }
+        return .Some(Kind { ext: x.ext.clone(), mime: x.mime.clone() })
+    }
+    .None
+}
+
+priv fn riff_kind(b: [u8]) -> Option<Kind> {
+    if !has_str_at(b, 0u64, "RIFF") { return .None }
+    if has_str_at(b, 8u64, "WEBP") { return .Some(Kind { ext: "webp", mime: "image/webp" }) }
+    if has_str_at(b, 8u64, "WAVE") { return .Some(Kind { ext: "wav", mime: "audio/wav" }) }
+    if has_str_at(b, 8u64, "AVI ") { return .Some(Kind { ext: "avi", mime: "video/x-msvideo" }) }
+    .None
+}
+
+// ISO base media files: the brand after "ftyp" names the format.
+priv fn ftyp_kind(b: [u8]) -> Option<Kind> {
+    if !has_str_at(b, 4u64, "ftyp") || b.len() < 12u64 { return .None }
+    let brand = std.text.from_utf8_lossy(b[8u64..12u64])
+    if brand == "avif" || brand == "avis" { return .Some(Kind { ext: "avif", mime: "image/avif" }) }
+    if brand == "heic" || brand == "heix" || brand == "mif1" || brand == "msf1" { return .Some(Kind { ext: "heic", mime: "image/heic" }) }
+    if brand == "qt  " { return .Some(Kind { ext: "mov", mime: "video/quicktime" }) }
+    if brand.starts_with("M4A") { return .Some(Kind { ext: "m4a", mime: "audio/mp4" }) }
+    if brand.starts_with("3g") { return .Some(Kind { ext: "3gp", mime: "video/3gpp" }) }
+    .Some(Kind { ext: "mp4", mime: "video/mp4" })
+}
+
+priv fn contains(b: [u8], limit: u64, s: str) -> bool {
+    let end = if b.len() < limit { b.len() } else { limit }
+    let n = s.len()
+    if n > end { return false }
+    for i in 0u64..(end - n + 1u64) {
+        if has_str_at(b, i, s) { return true }
+    }
+    false
+}
+
+// Office, OpenDocument, EPUB and JAR files are zips; the entry names in the first local headers say which.
+priv fn zip_kind(b: [u8]) -> Kind {
+    if has_str_at(b, 30u64, "mimetype") {
+        if contains(b, 128u64, "application/epub+zip") { return Kind { ext: "epub", mime: "application/epub+zip" } }
+        if contains(b, 128u64, "opendocument.text") { return Kind { ext: "odt", mime: "application/vnd.oasis.opendocument.text" } }
+        if contains(b, 128u64, "opendocument.spreadsheet") { return Kind { ext: "ods", mime: "application/vnd.oasis.opendocument.spreadsheet" } }
+        if contains(b, 128u64, "opendocument.presentation") { return Kind { ext: "odp", mime: "application/vnd.oasis.opendocument.presentation" } }
+    }
+    let head = if b.len() < 4100u64 { b.len() } else { 4100u64 }
+    if contains(b, head, "word/") { return Kind { ext: "docx", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" } }
+    if contains(b, head, "xl/") { return Kind { ext: "xlsx", mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" } }
+    if contains(b, head, "ppt/") { return Kind { ext: "pptx", mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation" } }
+    if contains(b, head, "META-INF/MANIFEST.MF") { return Kind { ext: "jar", mime: "application/java-archive" } }
+    Kind { ext: "zip", mime: "application/zip" }
+}
+
+// True when the bytes match the kind an extension claims (case-insensitive, "jpeg" = "jpg").
+// Files whose kind cannot be told from bytes never match.
+pub fn matches_ext(b: [u8], ext: str) -> bool {
+    let want = std.text.ascii_lower_str(std.text.trim_matches(ext, "."))
+    let want2 = if want == "jpeg" { "jpg" } else if want == "tiff" { "tif" } else { want }
+    match detect(b) {
+        .Some(k) => k.ext == want2
+        .None => false
+    }
+}

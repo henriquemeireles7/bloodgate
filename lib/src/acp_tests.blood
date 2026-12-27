@@ -1,0 +1,102 @@
+namespace clot.lib.acp_tests
+
+priv fn bytes(s: str) -> [u8] { s }
+
+test "line framing handles split chunks, CRLF, blanks and over-long lines" {
+    let f = clot.lib.acp.Framer.new(.Lines, 16u64)
+    f.push(bytes("{\"a\":1}\r\n\n{\"b\""))
+    assert (f.next() ?? .None) == .Some("{\"a\":1}")
+    assert (f.next() ?? .Some("x")) == .None
+    f.push(bytes(":2}\n"))
+    assert (f.next() ?? .None) == .Some("{\"b\":2}")
+    f.push(bytes("01234567890123456789\n{}\n"))
+    let failed = false
+    let _ = f.next() catch { clot.lib.acp.FrameError.TooLong => { failed = true; .None }, _ => .None }
+    assert failed
+    assert (f.next() ?? .None) == .Some("{}")
+    assert clot.lib.acp.frame(.Lines, "{}") == "{}\n"
+}
+
+test "a line fed one byte at a time survives compaction between messages" {
+    let f = clot.lib.acp.Framer.new(.Lines, 64u64)
+    let msg = bytes("{\"a\":\"0123456789abcdef\"}\r\n")
+    for _ in 0u64..3u64 {
+        for i in 0u64..msg.len() {
+            f.push(msg[i..(i + 1u64)])
+            if i + 1u64 < msg.len() { assert (f.next() ?? .Some("x")) == .None }
+        }
+        assert (f.next() ?? .None) == .Some("{\"a\":\"0123456789abcdef\"}")
+    }
+    f.push(bytes("{\"b\":1}\n"))
+    assert (f.next() ?? .None) == .Some("{\"b\":1}")
+}
+
+test "content-length framing" {
+    let f = clot.lib.acp.Framer.new(.ContentLength)
+    let msg = clot.lib.acp.frame(.ContentLength, "{\"x\":\"żó\"}")
+    assert msg.starts_with("Content-Length: 12\r\n\r\n")
+    let b = bytes("$msg$msg")
+    f.push(b[0u64..10u64])
+    assert (f.next() ?? .Some("x")) == .None
+    f.push(b[10u64..b.len()])
+    assert (f.next() ?? .None) == .Some("{\"x\":\"żó\"}")
+    assert (f.next() ?? .None) == .Some("{\"x\":\"żó\"}")
+    f.push(bytes("X-Nope: 1\r\n\r\n"))
+    let bad = false
+    let _ = f.next() catch { clot.lib.acp.FrameError.BadHeader => { bad = true; .None }, _ => .None }
+    assert bad
+}
+
+test "client builds ACP requests and names the replies" {
+    let c = clot.lib.acp.Client.new()
+    let (id1, init) = c.initialize(clot.lib.acp.ClientCaps { terminal: true })
+    assert id1 == 1i64
+    assert init == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":true}}}"
+    let (_, sn) = c.new_session("/work")
+    assert sn.contains("\"method\":\"session/new\"") && sn.contains("\"cwd\":\"/work\"") && sn.contains("\"mcpServers\":[]")
+    let (id3, pr) = c.prompt("s1", "fix \"it\"")
+    assert pr.contains("\"prompt\":[{\"type\":\"text\",\"text\":\"fix \\\"it\\\"\"}]")
+    assert c.pending_count() == 3u64
+    let e = c.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")
+    assert e is .Reply { id: 2i64, method: "session/new", .. }
+    if e is .Reply { result, .. } { assert clot.lib.acp.session_id_of(result) == "s1" }
+    let e3 = c.receive("{\"jsonrpc\":\"2.0\",\"id\":$id3,\"error\":{\"code\":-32603,\"message\":\"boom\"}}")
+    assert e3 is .Reply { method: "session/prompt", error: "boom", .. }
+    assert c.pending_count() == 1u64
+    assert clot.lib.acp.cancel("s1") == "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}"
+    assert clot.lib.acp.stop_reason_of("{\"stopReason\":\"end_turn\"}") == "end_turn"
+}
+
+test "updates, permission requests and other agent calls" {
+    let c = clot.lib.acp.Client.new()
+    let u = c.receive("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hi\"}}}}")
+    assert u is .Update { session_id: "s1", update: .AgentText { text: "Hi" } }
+    let t = c.receive("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"Read\",\"kind\":\"read\",\"status\":\"pending\"}}}")
+    assert t is .Update { update: .ToolCall { id: "t1", kind: "read", .. }, .. }
+    let pl = c.receive("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"plan\",\"entries\":[{\"content\":\"a\"},{\"content\":\"b\"}]}}}")
+    if pl is .Update { update: .Plan { steps }, .. } { assert steps == ["a", "b"] } else { assert false }
+    let p = c.receive("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"t1\",\"title\":\"rm\"},\"options\":[{\"optionId\":\"ok\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}}")
+    if p is .Permission { id, options, title, .. } {
+        assert title == "rm" && options.len() == 1u64 && options[0].kind == "allow_once"
+        let yes = clot.lib.acp.permission_reply(id, .Some("ok"))
+        assert yes.contains("\"id\":7") && yes.contains("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"ok\"}}")
+        assert clot.lib.acp.permission_reply(id, .None).contains("\"cancelled\"")
+    } else { assert false }
+    let r = c.receive("{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"fs/read_text_file\",\"params\":{\"path\":\"/a\"}}")
+    if r is .Request { id, method, .. } {
+        assert method == "fs/read_text_file"
+        let er = clot.lib.acp.error_reply(id, -32601i32, "no")
+        assert er.contains("\"id\":\"q\"") && er.contains("\"code\":-32601") && er.contains("\"message\":\"no\"")
+    } else { assert false }
+    assert c.receive("nope") is .Invalid { .. }
+}
+
+test "session/update look-alikes take the full JSON-RPC path" {
+    let c = clot.lib.acp.Client.new()
+    let esc = c.receive("{\"jsonrpc\":\"2.0\",\"method\":\"session\\/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hi\"}}}}")
+    assert esc is .Update { session_id: "s2", update: .AgentText { text: "Hi" } }
+    let req = c.receive("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/update\",\"params\":{}}")
+    assert req is .Request { method: "session/update", .. }
+    let old = c.receive("{\"jsonrpc\":\"1.0\",\"method\":\"session/update\",\"params\":{}}")
+    assert !(old is .Update { .. })
+}

@@ -1,0 +1,330 @@
+namespace clot.lib.sanitize
+
+// Allow-list HTML cleaning for text that came from a model, an email or a user. Tags and
+// attributes not on the list go; the text inside unknown tags stays (escaped), while script,
+// style and similar tags go with everything inside them. Links and images keep only URLs that
+// pass `safe_url`, and every kept link gets rel="noopener noreferrer". The output is always
+// well-formed: open tags are closed, and text and attribute values are re-escaped.
+
+pub struct Policy {
+    // Tags to keep, lower case.
+    pub tags: Vec<str>
+    // Attributes to keep as "tag:attr", or "*:attr" for every kept tag.
+    pub attrs: Vec<str>
+    // URL schemes allowed in href and src; a relative URL is always allowed.
+    pub schemes: Vec<str>
+}
+
+pub fn Policy.default() -> Policy {
+    Policy {
+        tags: ["a", "abbr", "b", "blockquote", "br", "code", "dd", "del", "div", "dl", "dt", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "ins", "kbd", "li", "mark", "ol", "p", "pre", "q", "s", "small", "span", "strong", "sub", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "u", "ul"]
+        attrs: ["a:href", "img:src", "img:alt", "img:width", "img:height", "td:colspan", "td:rowspan", "th:colspan", "th:rowspan", "th:scope", "ol:start", "*:title", "*:lang", "*:dir"]
+        schemes: ["http", "https", "mailto", "tel"]
+    }
+}
+
+// Only text survives: every tag goes, entities are decoded and the result is escaped again.
+pub fn Policy.text_only() -> Policy { Policy { tags: [], attrs: [], schemes: [] } }
+
+const DROP_WITH_CONTENT: [str; 12] = ["script", "style", "iframe", "object", "embed", "noscript", "template", "textarea", "svg", "math", "title", "xmp"]
+const VOID: [str; 4] = ["br", "hr", "img", "wbr"]
+
+pub fn clean(html: str) -> str { clean_with(html, Policy.default()) }
+
+pub fn clean_with(html: str, p: Policy) -> str {
+    let b: [u8] = html
+    let out = std.text.Builder.with_capacity(html.len())
+    let open: Vec<str> = []
+    let at: u64 = 0
+    let text_from: u64 = 0
+    while at < b.len() {
+        at = std.text.find_byte_in(html, at, b.len(), 60u8)
+        if at >= b.len() { break }
+        push_text(mut out, html[text_from..at])
+        at = markup(mut out, mut open, html, at, p)
+        text_from = at
+    }
+    push_text(mut out, html[text_from..b.len()])
+    while open.len() > 0u64 { close_tag(mut out, open.pop() ?? "") }
+    out.finish()
+}
+
+// Handles the markup that starts at `at` ('<') and returns where the text resumes.
+priv fn markup(mut out: std.text.Builder, mut open: Vec<str>, html: str, at: u64, p: Policy) -> u64 {
+    let b: [u8] = html
+    if std.text.matches_at(html, at, "<!--") { return skip_past(html, at + 4u64, "-->") }
+    let next = if at + 1u64 < b.len() { b[at + 1u64] } else { 0u8 }
+    if next == 33u8 || next == 63u8 { return skip_past(html, at, ">") }
+    if next == 47u8 && at + 2u64 < b.len() && std.text.is_ascii_alpha(b[at + 2u64]) {
+        let t = read_tag(html, at + 2u64)
+        end_tag(mut out, mut open, t.name)
+        return t.end
+    }
+    if !std.text.is_ascii_alpha(next) {
+        out.push_str("&lt;")
+        return at + 1u64
+    }
+    let t = read_tag(html, at + 1u64)
+    if list_has(DROP_WITH_CONTENT, t.name) { return if t.self_closing { t.end } else { skip_element(html, t.end, t.name) } }
+    if list_has(p.tags, t.name) { start_tag(mut out, mut open, t, p) }
+    t.end
+}
+
+priv fn list_has(list: [str], x: str) -> bool {
+    for s in list { if s == x { return true } }
+    false
+}
+
+priv fn skip_past(html: str, from: u64, end: str) -> u64 {
+    let i = std.text.find_from(html, end, from) ?? return html.len()
+    i + end.len()
+}
+
+// Skips to just past the matching close tag, matched case-insensitively; to the end if none.
+priv fn skip_element(html: str, from: u64, name: str) -> u64 {
+    let i = std.text.find_fold_from(html, "</$name", from) ?? return html.len()
+    skip_past(html, i, ">")
+}
+
+priv struct Attr {
+    name: str
+    value: str
+}
+
+priv struct Tag {
+    name: str
+    attrs: Vec<Attr>
+    self_closing: bool
+    // Index just past the closing '>'.
+    end: u64
+}
+
+priv fn is_name_end(c: u8) -> bool { c == 62u8 || c == 47u8 || std.text.is_ascii_space(c) }
+
+priv fn read_name(b: [u8], from: u64, stop_eq: bool) -> u64 {
+    let i = from
+    while i < b.len() && !is_name_end(b[i]) && !(stop_eq && b[i] == 61u8) { i = i + 1u64 }
+    i
+}
+
+priv fn skip_space(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && std.text.is_ascii_space(b[i]) { i = i + 1u64 }
+    i
+}
+
+// Reads a tag name and its attributes, starting at the first letter of the name.
+priv fn read_tag(html: str, from: u64) -> Tag {
+    let b: [u8] = html
+    let i = read_name(b, from, false)
+    let t = Tag { name: std.text.ascii_lower_str(sub(html, from, i)), attrs: [], self_closing: false, end: b.len() }
+    while i < b.len() {
+        i = skip_space(b, i)
+        if i >= b.len() { break }
+        if b[i] == 62u8 { t.end = i + 1u64; break }
+        if b[i] == 47u8 { t.self_closing = true; i = i + 1u64; continue }
+        i = read_attr(html, i, mut t.attrs)
+    }
+    t
+}
+
+priv fn read_attr(html: str, from: u64, mut attrs: Vec<Attr>) -> u64 {
+    let b: [u8] = html
+    let i = std.num.max(read_name(b, from, true), from + 1u64)
+    let name = std.text.ascii_lower_str(sub(html, from, std.num.min(i, b.len())))
+    let j = skip_space(b, i)
+    if j >= b.len() || b[j] != 61u8 {
+        attrs.push(Attr { name, value: "" })
+        return i
+    }
+    let v = skip_space(b, j + 1u64)
+    if v < b.len() && (b[v] == 34u8 || b[v] == 39u8) {
+        let close = std.text.find_byte_in(html, v + 1u64, b.len(), b[v])
+        attrs.push(Attr { name, value: decode_entities(sub(html, v + 1u64, close)) })
+        return std.num.min(close + 1u64, b.len())
+    }
+    let k = v
+    while k < b.len() && b[k] != 62u8 && !std.text.is_ascii_space(b[k]) { k = k + 1u64 }
+    attrs.push(Attr { name, value: decode_entities(sub(html, v, k)) })
+    k
+}
+
+// Policy entries are "tag:attr" or "*:attr"; matched in place, without building either string.
+priv fn attr_allowed(p: Policy, tag: str, name: str) -> bool {
+    for e in p.attrs {
+        let b: [u8] = e
+        if b.len() < name.len() + 2u64 || !e.ends_with(name) { continue }
+        let colon = b.len() - name.len() - 1u64
+        if b[colon] != 58u8 { continue }
+        if (colon == 1u64 && b[0] == 42u8) || (colon == tag.len() && e.starts_with(tag)) { return true }
+    }
+    false
+}
+
+priv fn start_tag(mut out: std.text.Builder, mut open: Vec<str>, t: Tag, p: Policy) {
+    out.push_byte(60u8)
+    out.push_str(t.name)
+    let link = false
+    for a in t.attrs {
+        if !attr_allowed(p, t.name, a.name) { continue }
+        let v = if a.name == "href" || a.name == "src" { safe_url_with(a.value, p.schemes) ?? continue } else { a.value.clone() }
+        if a.name == "href" { link = true }
+        out.push_str(" ${a.name}=\"")
+        push_escaped(mut out, v)
+        out.push_byte(34u8)
+    }
+    if link { out.push_str(" rel=\"noopener noreferrer\"") }
+    out.push_byte(62u8)
+    if !list_has(VOID, t.name) { open.push(t.name.clone()) }
+}
+
+// Closes `name` and anything opened inside it; a close tag that matches nothing open is dropped.
+priv fn end_tag(mut out: std.text.Builder, mut open: Vec<str>, name: str) {
+    let n = open.len()
+    let i = n
+    while i > 0u64 {
+        if open[i - 1u64] == name { break }
+        i = i - 1u64
+    }
+    if i == 0u64 { return }
+    while open.len() >= i { close_tag(mut out, open.pop() ?? "") }
+}
+
+priv fn close_tag(mut out: std.text.Builder, name: str) { out.push_str("</$name>") }
+
+priv fn push_text(mut out: std.text.Builder, s: str) {
+    if s.is_empty() { return }
+    if !s.contains("&") { return push_escaped(mut out, s) }
+    push_escaped(mut out, decode_entities(s))
+}
+
+// Escapes &, <, > and " for both text and quoted attribute values.
+pub fn escape(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    push_escaped(mut out, s)
+    out.finish()
+}
+
+priv fn push_escaped(mut out: std.text.Builder, s: str) {
+    let b: [u8] = s
+    let from: u64 = 0
+    // The next '"' is found once and reused until the copy passes it.
+    let quote = std.bytes.find_byte(b, 0u64, b.len(), 34u8)
+    loop {
+        if quote < from { quote = std.bytes.find_byte(b, from, b.len(), 34u8) }
+        let i = std.num.min(std.bytes.find_byte3(b, from, b.len(), 38u8, 60u8, 62u8), quote)
+        out.push_str(s[from..i])
+        if i >= b.len() { return }
+        out.push_str(match b[i] {
+            38u8 => "&amp;"
+            60u8 => "&lt;"
+            62u8 => "&gt;"
+            _ => "&quot;"
+        })
+        from = i + 1u64
+    }
+}
+
+priv fn named_entity(name: str) -> Option<u32> {
+    match name {
+        "amp" => .Some(38u32)
+        "lt" => .Some(60u32)
+        "gt" => .Some(62u32)
+        "quot" => .Some(34u32)
+        "apos" => .Some(39u32)
+        "nbsp" => .Some(160u32)
+        "colon" => .Some(58u32)
+        "Tab" => .Some(9u32)
+        "NewLine" => .Some(10u32)
+        "lpar" => .Some(40u32)
+        "rpar" => .Some(41u32)
+        "sol" => .Some(47u32)
+        "copy" => .Some(169u32)
+        "reg" => .Some(174u32)
+        "hellip" => .Some(8230u32)
+        "mdash" => .Some(8212u32)
+        "ndash" => .Some(8211u32)
+        "lsquo" => .Some(8216u32)
+        "rsquo" => .Some(8217u32)
+        "ldquo" => .Some(8220u32)
+        "rdquo" => .Some(8221u32)
+        "euro" => .Some(8364u32)
+        _ => .None
+    }
+}
+
+priv fn hex_val(c: u8) -> u64 {
+    if std.text.is_ascii_digit(c) { (c - 48u8).to_u64() } else { (std.text.ascii_lower(c) - 87u8).to_u64() }
+}
+
+// Reads "&#123;" / "&#x7b;" (the ';' is optional, as browsers allow) at `at`.
+priv fn numeric_entity(b: [u8], at: u64) -> (u32, u64) {
+    let hex = at + 2u64 < b.len() && (b[at + 2u64] == 120u8 || b[at + 2u64] == 88u8)
+    let i = if hex { at + 3u64 } else { at + 2u64 }
+    let start = i
+    let v: u64 = 0
+    while i < b.len() && (if hex { std.text.is_ascii_hexdigit(b[i]) } else { std.text.is_ascii_digit(b[i]) }) {
+        v = std.num.min(if hex { v * 16u64 + hex_val(b[i]) } else { v * 10u64 + hex_val(b[i]) }, 0x110000u64)
+        i = i + 1u64
+    }
+    if i == start { return (0u32, at) }
+    if i < b.len() && b[i] == 59u8 { i = i + 1u64 }
+    let ok = v > 0u64 && v < 0x110000u64 && (v < 0xD800u64 || v > 0xDFFFu64)
+    (if ok { v.to_u32() } else { 0xFFFDu32 }, i)
+}
+
+// Decodes character references; an unknown "&name;" stays as written.
+pub fn decode_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let b: [u8] = s
+    let out = std.text.Builder.with_capacity(s.len())
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] != 38u8 {
+            let j = std.text.find_byte_in(s, at, b.len(), 38u8)
+            out.push_str(s[at..j])
+            at = j
+            continue
+        }
+        let (c, next) = entity_at(s, at)
+        if next == at { out.push_byte(38u8); at = at + 1u64 } else { let _ = out.push_scalar(c); at = next }
+    }
+    out.finish()
+}
+
+priv fn entity_at(s: str, at: u64) -> (u32, u64) {
+    let b: [u8] = s
+    if at + 1u64 < b.len() && b[at + 1u64] == 35u8 { return numeric_entity(b, at) }
+    let i = at + 1u64
+    while i < b.len() && i < at + 12u64 && std.text.is_ascii_alnum(b[i]) { i = i + 1u64 }
+    if named_entity(s[(at + 1u64)..i]) is .Some(c) {
+        let end = if i < b.len() && b[i] == 59u8 { i + 1u64 } else { i }
+        return (c, end)
+    }
+    (0u32, at)
+}
+
+// The URL, cleaned, when it is relative or uses http, https, mailto or tel; .None for
+// javascript:, data:, vbscript: and anything else, however it is hidden with entities,
+// control characters, spaces or case.
+pub fn safe_url(raw: str) -> Option<str> { safe_url_with(raw, ["http", "https", "mailto", "tel"]) }
+
+pub fn safe_url_with(raw: str, schemes: [str]) -> Option<str> {
+    let d = decode_entities(raw)
+    let db: [u8] = d
+    let kept: Vec<u8> = Vec.with_capacity(d.len())
+    for c in db { if c > 32u8 && c != 127u8 { kept.push_byte(c) } }
+    let u = std.text.from_utf8_lossy(kept)
+    let ub: [u8] = u
+    for i in 0u64..ub.len() {
+        let c = ub[i]
+        if c == 47u8 || c == 63u8 || c == 35u8 { return .Some(u) }
+        if c == 58u8 {
+            let scheme = std.text.ascii_lower_str(sub(u, 0u64, i))
+            return if list_has(schemes, scheme) { .Some(u) } else { .None }
+        }
+    }
+    .Some(u)
+}
+
+priv fn sub(s: str, from: u64, to: u64) -> str { s[from..to].clone() }

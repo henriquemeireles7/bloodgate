@@ -1,0 +1,58 @@
+namespace clot.lib.redact_tests
+
+// Fake tokens are glued together at run time so no literal token shape sits in the repo.
+priv fn glue(a: str, b: str) -> str { "$a$b" }
+
+priv fn r(s: str) -> str { clot.lib.redact.redact(s) }
+
+test "known token formats" {
+    let gh = glue("ghp", "_Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56Qr78")
+    assert r("token $gh used") == "token [REDACTED:github-token] used"
+    assert r("push with $gh.") == "push with [REDACTED:github-token]."
+    let ant = glue("sk-ant", "-api03-abcdefghijklmnopqrstuvwxyz012345")
+    assert r("ANTHROPIC=$ant") == "ANTHROPIC=[REDACTED:anthropic-key]"
+    let aws = glue("AKIA", "IOSFODNN7EXAMPLE")
+    assert r("id=$aws,") == "id=[REDACTED:aws-key-id],"
+    let slack = glue("xoxb", "-1234567890-abcdefghij")
+    assert r("($slack)") == "([REDACTED:slack-token])"
+    assert r("task-sk-1 and skeleton sk-short stay") == "task-sk-1 and skeleton sk-short stay"
+}
+
+test "jwt, pem, bearer and url passwords" {
+    let jwt = glue("eyJ", "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    assert r("cookie jwt $jwt") == "cookie jwt [REDACTED:jwt]"
+    let pem = "-----BEGIN RSA ${"PRIVATE"} KEY-----\nMIIabc\ndef\n-----END RSA PRIVATE KEY-----\nafter"
+    assert r("k:\n$pem") == "k:\n[REDACTED:private-key]\nafter"
+    assert r("-----BEGIN PUBLIC KEY-----x") == "-----BEGIN PUBLIC KEY-----x"
+    assert r("Authorization: Bearer abc123def456ghi") == "Authorization: Bearer [REDACTED:auth-credential]"
+    assert r("Cookie: sid=abc; theme=dark") == "Cookie: [REDACTED:secret-value]"
+    assert r("curl -H 'X: bearer abc123def456ghi'") == "curl -H 'X: bearer [REDACTED:auth-credential]'"
+    assert r("postgres://app:hunter2@db:5432/x") == "postgres://app:[REDACTED:url-password]@db:5432/x"
+    assert r("see https://example.com:8080/a@b") == "see https://example.com:8080/a@b"
+}
+
+test "secret-named keys" {
+    assert r("password=hunter2 user=bob") == "password=[REDACTED:secret-value] user=bob"
+    assert r("{\"api_key\": \"abc def\", \"n\": 1}") == "{\"api_key\": \"[REDACTED:secret-value]\", \"n\": 1}"
+    assert r("DB_PASSWORD='p@ss;word'") == "DB_PASSWORD='[REDACTED:secret-value]'"
+    assert r("client_secret: s3cr3t\nnext: 1") == "client_secret: [REDACTED:secret-value]\nnext: 1"
+    assert r("token=null secret: false") == "token=null secret: false"
+    assert r("max_tokens=100 author=me") == "max_tokens=100 author=me"
+}
+
+test "high entropy runs but not hashes" {
+    let blob = glue("Zx9Qp2Lm7Rt4Vb8Nc1Kd5Wf3", "Hy6Js0Ga8Ue2Io4Pq")
+    assert r("blob $blob end") == "blob [REDACTED:high-entropy] end"
+    assert r("commit 3f786850e387550fdab836ed7e6dc881de23001b ok") == "commit 3f786850e387550fdab836ed7e6dc881de23001b ok"
+    assert r("id 123e4567-e89b-12d3-a456-426614174000") == "id 123e4567-e89b-12d3-a456-426614174000"
+    assert !clot.lib.redact.has_secret("plain words only, nothing to hide")
+    let b: [u8] = "aaaa"
+    assert clot.lib.redact.entropy(b, 0u64, 4u64) == 0.0
+}
+
+test "every secret key name is found in any case" {
+    for k in ["PASSWORD", "db_passwd", "Pwd", "SECRET", "x_token", "APIKEY", "api_key", "x-api-key", "AWS_ACCESS_KEY", "private_key", "Secret_Key", "CLIENT_SECRET", "auth_key", "Credentials", "Authorization", "cookie", "SESSION_ID", "SessionId"] {
+        assert clot.lib.redact.redact("$k=v4lue9") == "$k=[REDACTED:secret-value]"
+    }
+    assert clot.lib.redact.redact("keyboard=qwerty1") == "keyboard=qwerty1"
+}

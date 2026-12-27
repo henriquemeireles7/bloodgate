@@ -1,0 +1,71 @@
+namespace clot.lib.qr_tests
+
+// Expected values come from two independent encoders (npm qrcode 1.5.4 with forced masks, Nayuki's
+// qrcodegen 1.8.0 for penalty-picked masks) in byte mode, hashed with FNV-1a 64 over one 0/1 byte per module, row by row.
+priv fn fnv(q: clot.lib.qr.Qr) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    for d in q.modules.view_of() {
+        h = h ^ (if d { 1u64 } else { 0u64 })
+        h = std.u64.wrapping_mul(h, 0x100000001b3u64)
+    }
+    h
+}
+
+priv fn forced(text: str, v: u64, e: clot.lib.qr.Ecl, mask: u64) -> u64 {
+    let b: [u8] = text
+    let q = clot.lib.qr.encode_bytes(b, e, v, 40u64, mask) ?? return 0u64
+    assert q.version == v && q.size == 17u64 + 4u64 * v && q.mask == mask
+    fnv(q)
+}
+
+test "matrices match an independent encoder" {
+    assert forced("hello", 1u64, .M, 0u64) == 0xccf0a0a01c17e127u64
+    assert forced("hello", 1u64, .L, 5u64) == 0xb12d8aeb190ad8d3u64
+    assert forced("https://example.test/a?b=c", 3u64, .Q, 2u64) == 0x68a8a93e9e7f74a0u64
+    assert forced(std.text.repeat("x", 100u64), 10u64, .H, 6u64) == 0x1817125f2f7823ddu64
+    assert forced(std.text.repeat("x", 60u64), 7u64, .H, 1u64) == 0x5bbcacf0d78d2620u64
+    assert forced(std.text.repeat("Za\u{17c}\u{f3}\u{142}\u{107} g\u{119}\u{15b}l\u{105} ja\u{17a}\u{144} ", 20u64), 20u64, .M, 3u64) == 0x761f0855d44a6c21u64
+    assert forced(std.text.repeat("A", 2000u64), 40u64, .L, 7u64) == 0xc192e87f1e82c645u64
+    assert forced(std.text.repeat("A", 500u64), 27u64, .Q, 4u64) == 0x5d75f227c851988du64
+    // Versions 36 and 39 end their alignment row right at the step; this once overflowed.
+    assert forced(std.text.repeat("B", 1500u64), 36u64, .M, 5u64) == 0x117b15ad132b2730u64
+    assert forced(std.text.repeat("C", 2500u64), 39u64, .L, 2u64) == 0xb7a93c1fc8dcd18du64
+}
+
+test "smallest version and penalty-picked mask" {
+    let a = clot.lib.qr.encode("hello") ?? return
+    assert a.version == 1u64 && a.mask == 0u64 && fnv(a) == 0xccf0a0a01c17e127u64
+    let b = clot.lib.qr.encode("https://example.test/a?b=c") ?? return
+    assert b.version == 2u64 && b.mask == 2u64 && fnv(b) == 0x1fe91a11951b7b29u64
+    let c = clot.lib.qr.encode(std.text.repeat("x", 100u64)) ?? return
+    assert c.version == 6u64 && c.mask == 3u64 && fnv(c) == 0x46b54b5367f6119fu64
+    let d = clot.lib.qr.encode(std.text.repeat("A", 2000u64)) ?? return
+    assert d.version == 38u64 && d.mask == 1u64 && fnv(d) == 0xcf248c5c28b38104u64
+    let e = clot.lib.qr.encode(std.text.repeat("Za\u{17c}\u{f3}\u{142}\u{107} 0123456789 ", 100u64)) ?? { assert false; return }
+    assert e.version == 39u64 && e.mask == 2u64 && fnv(e) == 0x42387b78078ff193u64
+}
+
+test "capacity limits, tables and rendering" {
+    assert clot.lib.qr.byte_capacity(1u64, .L) == 17u64
+    assert clot.lib.qr.byte_capacity(1u64, .H) == 7u64
+    assert clot.lib.qr.byte_capacity(40u64, .L) == 2953u64
+    assert clot.lib.qr.byte_capacity(40u64, .H) == 1273u64
+    assert clot.lib.qr.data_capacity(40u64, .M) == 2334u64
+    assert clot.lib.qr.encode(std.text.repeat("A", 2954u64), .L) is .None
+    let big = clot.lib.qr.encode(std.text.repeat("A", 2953u64), .L) ?? return
+    assert big.version == 40u64
+    assert clot.lib.qr.format_bits(.M, 0u64) == 0x5412u64
+    assert clot.lib.qr.version_bits(7u64) == 0x07C94u64
+    assert clot.lib.qr.alignment_positions(1u64).is_empty()
+    assert clot.lib.qr.alignment_positions(7u64) == [6u64, 22, 38]
+    assert clot.lib.qr.alignment_positions(32u64) == [6u64, 34, 60, 86, 112, 138]
+    assert clot.lib.qr.alignment_positions(40u64) == [6u64, 30, 58, 86, 114, 142, 170]
+    assert clot.lib.qr.alignment_positions(36u64) == [6u64, 24, 50, 76, 102, 128, 154]
+    assert clot.lib.qr.alignment_positions(39u64) == [6u64, 26, 54, 82, 110, 138, 166]
+    let q = clot.lib.qr.encode("hi") ?? return
+    let text = clot.lib.qr.to_text(q, 1u64)
+    assert std.text.lines(text).len() == 23u64
+    assert std.text.starts_with(std.text.lines(text)[1], "  ##############  ")
+    let svg = clot.lib.qr.to_svg(q)
+    assert std.text.contains(svg, "viewBox=\"0 0 29 29\"") && std.text.contains(svg, "M4 4h1v1h-1z")
+}

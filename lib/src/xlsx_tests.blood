@@ -1,0 +1,91 @@
+namespace clot.lib.xlsx_tests
+
+priv fn add(mut a: zip.Archive, path: str, text: str) {
+    let b: [u8] = text
+    a.put(path, b, .Deflated) ?? return
+}
+
+// A workbook shaped like Excel's own output: rels, a renamed sheet path, shared strings with rich
+// runs and a phonetic run, every cell type, a missing r attribute and a second sheet.
+priv fn book() -> Vec<u8> {
+    let a = zip.Archive.new()
+    add(mut a, "[Content_Types].xml", "<?xml version=\"1.0\"?><Types/>")
+    add(mut a, "xl/workbook.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sales &amp; Costs\" sheetId=\"1\" r:id=\"rId7\"/><sheet name=\"Two\" sheetId=\"2\" r:id=\"rId8\"/></sheets></workbook>")
+    add(mut a, "xl/_rels/workbook.xml.rels", "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId8\" Type=\"ws\" Target=\"/xl/worksheets/b.xml\"/><Relationship Id=\"rId7\" Type=\"ws\" Target=\"worksheets/a.xml\"/></Relationships>")
+    add(mut a, "xl/sharedStrings.xml", "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"3\" uniqueCount=\"3\"><si><t>Region</t></si><si><r><rPr><b/></rPr><t xml:space=\"preserve\">Ka</t></r><r><t>towice &lt;PL&gt;</t></r><rPh><t>IGNORED</t></rPh></si><si><t/></si></sst>")
+    add(mut a, "xl/worksheets/a.xml", "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"inlineStr\"><is><t>Total \u{17c}</t></is></c></row><row r=\"3\"><c r=\"A3\" t=\"s\"><v>1</v></c><c r=\"B3\"><v>1234.5</v></c><c r=\"C3\" t=\"b\"><v>1</v></c><c r=\"D3\" t=\"str\"><f>A3&amp;\"!\"</f><v>x!</v></c><c r=\"E3\" t=\"e\"><v>#DIV/0!</v></c><c s=\"2\"><v>-2E-3</v></c><c r=\"H3\" s=\"1\"/></row></sheetData></worksheet>")
+    add(mut a, "xl/worksheets/b.xml", "<x:worksheet xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><x:sheetData><x:row><x:c><x:v>7</x:v></x:c><x:c t=\"s\"><x:v>2</x:v></x:c><x:c><x:v>8</x:v></x:c></x:row></x:sheetData></x:worksheet>")
+    a.to_bytes()
+}
+
+test "reads sheets, shared strings and every cell type" {
+    let data = book()
+    let b = clot.lib.xlsx.open(data.view_of()) catch { _ => { assert false; return } }
+    assert b.sheet_names() == ["Sales & Costs", "Two"]
+    assert b.shared_strings() == ["Region", "Katowice <PL>", ""]
+    let s = b.sheet("Sales & Costs") catch { _ => { assert false; return } }
+    assert s.rows == 3u64 && s.cols == 6u64
+    assert s.text("A1") == "Region" && s.text("B1") == "Total \u{17c}"
+    assert s.text("A3") == "Katowice <PL>"
+    let n = s.get(2u64, 1u64) ?? return
+    assert n.kind == clot.lib.xlsx.CellKind.Number && n.number == 1234.5
+    assert (s.get(2u64, 2u64) ?? return).kind == clot.lib.xlsx.CellKind.Bool
+    assert s.text("D3") == "x!"
+    assert (s.get(2u64, 4u64) ?? return).kind == clot.lib.xlsx.CellKind.Error
+    assert (s.get(2u64, 5u64) ?? return).number == -0.002
+    assert s.get(2u64, 7u64) is .None
+    let rows = s.to_rows()
+    assert rows.len() == 3u64 && rows[1] == ["", "", "", "", "", ""]
+    assert rows[2][3] == "x!"
+}
+
+test "prefixed elements, sheets without r attributes, errors" {
+    let data = book()
+    let b = clot.lib.xlsx.open(data.view_of()) catch { _ => { assert false; return } }
+    let two = b.sheet_at(1u64) catch { _ => { assert false; return } }
+    assert two.name == "Two"
+    assert two.text("A1") == "7" && two.text("B1") == "" && two.text("C1") == "8"
+    let missing = false
+    let _ = b.sheet("Nope") catch { clot.lib.xlsx.XlsxError.NoSuchSheet { .. } => { missing = true; two.clone() }, _ => two.clone() }
+    assert missing
+    let not_zip = false
+    let junk: [u8] = "not a zip at all"
+    let _ = clot.lib.xlsx.open(junk) catch { clot.lib.xlsx.XlsxError.NotZip => { not_zip = true; b.clone() }, _ => b.clone() }
+    assert not_zip
+}
+
+test "cell references" {
+    let r = clot.lib.xlsx.parse_ref("AB12") ?? return
+    assert r.row == 11u64 && r.col == 27u64
+    let d = clot.lib.xlsx.parse_ref("$$c$$3") ?? return
+    assert d.row == 2u64 && d.col == 2u64
+    assert clot.lib.xlsx.parse_ref("12") is .None
+    assert clot.lib.xlsx.parse_ref("A0") is .None
+    assert clot.lib.xlsx.parse_ref("A1x") is .None
+    assert clot.lib.xlsx.col_name(0u64) == "A" && clot.lib.xlsx.col_name(25u64) == "Z"
+    assert clot.lib.xlsx.col_name(26u64) == "AA" && clot.lib.xlsx.col_name(16383u64) == "XFD"
+}
+
+test "cells out of order and repeated positions read like Excel does" {
+    let a = zip.Archive.new()
+    add(mut a, "xl/workbook.xml", "<workbook><sheets><sheet name=\"S\" sheetId=\"1\"/></sheets></workbook>")
+    add(mut a, "xl/worksheets/sheet1.xml", "<worksheet><sheetData><row r=\"3\"><c r=\"B3\"><v>3</v></c></row><row r=\"1\"><c r=\"C1\"><v>1</v></c><c r=\"A1\"><v>2</v></c><c r=\"A1\"><v>9</v></c></row><row r=\"9999999\"><c><v>5</v></c></row></sheetData></worksheet>")
+    let data = a.to_bytes()
+    let b = clot.lib.xlsx.open(data.view_of()) catch { _ => { assert false; return } }
+    let s = b.sheet_at(0u64) catch { _ => { assert false; return } }
+    assert s.text("B3") == "3" && s.text("C1") == "1" && s.text("A1") == "2"
+    assert s.get(9999998u64, 0u64) is .Some(_)
+    assert s.get(1u64, 1u64) is .None && s.get(5u64, 0u64) is .None
+}
+
+test "entities and CDATA in values and references" {
+    let a = zip.Archive.new()
+    add(mut a, "xl/workbook.xml", "<workbook><sheets><sheet name=\"S\" sheetId=\"1\"/></sheets></workbook>")
+    add(mut a, "xl/worksheets/sheet1.xml", "<worksheet><sheetData><row r=\"2\"><c r=\"&#66;2\" t=\"str\"><v>a &amp; b</v></c><c r=\"C2\" t=\"inlineStr\"><is><t><![CDATA[<x> & y]]></t></is></c><c r=\"D2\" t=\"str\"><v>pre &lt;</v></c></row></sheetData></worksheet>")
+    let data = a.to_bytes()
+    let b = clot.lib.xlsx.open(data.view_of()) catch { _ => { assert false; return } }
+    let s = b.sheet_at(0u64) catch { _ => { assert false; return } }
+    assert s.text("B2") == "a & b"
+    assert s.text("C2") == "<x> & y"
+    assert s.text("D2") == "pre <"
+}

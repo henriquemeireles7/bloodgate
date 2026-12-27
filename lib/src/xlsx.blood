@@ -1,0 +1,387 @@
+namespace clot.lib.xlsx
+
+// Reads .xlsx workbooks (Office Open XML spreadsheets): the sheet list, shared strings and cell
+// values. Formulas give their cached result; styles, dates and merged cells are not interpreted
+// (a date is the serial number Excel stores). The zip limits of the zip package guard against
+// archive bombs.
+
+@derive(Copy, Eq)
+pub enum CellKind { Text, Number, Bool, Error }
+
+pub struct Cell {
+    // Zero-based.
+    pub row: u64
+    pub col: u64
+    pub kind: CellKind
+    // The text as stored: the string, the number as written, "1"/"0", or the error code.
+    pub text: str
+    // The value for Number cells, 0 otherwise.
+    pub number: f64
+}
+
+pub struct Sheet {
+    pub name: str
+    // One past the last used row and column.
+    pub rows: u64
+    pub cols: u64
+    pub cells: Vec<Cell>
+    // True when cells are known to be in row, then column order (set by Book.sheet), so get can
+    // binary search. A sheet you build or change yourself is scanned.
+    priv sorted: bool = false
+}
+
+pub enum XlsxError {
+    NotZip,
+    Missing { path: str },
+    BadXml { path: str },
+    NoSuchSheet { name: str },
+}
+
+priv struct SheetRef {
+    name: str
+    path: str
+}
+
+pub struct Book {
+    priv archive: zip.Archive
+    priv strings: Vec<str>
+    priv sheets: Vec<SheetRef>
+}
+
+pub fn open(data: [u8]) -> Book fails { XlsxError } {
+    let archive = zip.Archive.from_bytes(data) catch { _ => fail XlsxError.NotZip }
+    let wb = part(archive, "xl/workbook.xml")?
+    let rels = if archive.find("xl/_rels/workbook.xml.rels") is .Some(_) { part(archive, "xl/_rels/workbook.xml.rels")? } else { [] }
+    let sheets = read_workbook(wb, read_rels(rels)?)?
+    let strings = if archive.find("xl/sharedStrings.xml") is .Some(_) { read_strings(part(archive, "xl/sharedStrings.xml")?)? } else { [] }
+    Book { archive, strings, sheets }
+}
+
+pub fn Book.sheet_names(b: Book) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in b.sheets.view_of() { out.push(s.name.clone()) }
+    out
+}
+
+pub fn Book.shared_strings(b: Book) -> Vec<str> { b.strings.clone() }
+
+pub fn Book.sheet(b: Book, name: str) -> Sheet fails { XlsxError } {
+    let i = 0u64
+    while i < b.sheets.len() {
+        if b.sheets[i].name == name { return b.sheet_at(i)? }
+        i = i + 1u64
+    }
+    fail XlsxError.NoSuchSheet { name: name.clone() }
+}
+
+pub fn Book.sheet_at(b: Book, index: u64) -> Sheet fails { XlsxError } {
+    if index >= b.sheets.len() { fail XlsxError.NoSuchSheet { name: "#${index}" } }
+    let r = b.sheets[index].clone()
+    let xml_bytes = part(b.archive, r.path)?
+    let s = Sheet { name: r.name, rows: 0u64, cols: 0u64, cells: [] }
+    read_cells(xml_bytes, b.strings, r.path, mut s)?
+    sort_cells(mut s)
+    s
+}
+
+// The cell at a zero-based row and column, if the sheet stores one.
+pub fn Sheet.get(s: Sheet, row: u64, col: u64) -> Option<Cell> {
+    if s.sorted { return find_sorted(s.cells, row, col) }
+    for c in s.cells.view_of() { if c.row == row && c.col == col { return .Some(c.clone()) } }
+    .None
+}
+
+// True when cell c comes before position (row, col) in row-then-column order.
+priv fn before(c: Cell, row: u64, col: u64) -> bool { c.row < row || (c.row == row && c.col < col) }
+
+// Files list cells in order; a stable sort fixes the rare one that does not, so the first of two
+// cells at one position still wins.
+priv fn sort_cells(mut s: Sheet) {
+    let ordered = true
+    let i = 1u64
+    while i < s.cells.len() && ordered {
+        if before(s.cells[i], s.cells[i - 1u64].row, s.cells[i - 1u64].col) { ordered = false }
+        i = i + 1u64
+    }
+    if !ordered { s.cells.sort_by_key(|c| (c.row, c.col)) }
+    s.sorted = true
+}
+
+// The first cell at (row, col), by binary search.
+priv fn find_sorted(cells: Vec<Cell>, row: u64, col: u64) -> Option<Cell> {
+    let lo = 0u64
+    let hi = cells.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if before(cells[mid], row, col) { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < cells.len() && cells[lo].row == row && cells[lo].col == col { return .Some(cells[lo].clone()) }
+    .None
+}
+
+// The text of the cell at "B3"-style coordinates, "" when empty.
+pub fn Sheet.text(s: Sheet, at: str) -> str {
+    let p = parse_ref(at) ?? return ""
+    let c = s.get(p.row, p.col) ?? return ""
+    c.text
+}
+
+// Every row as a dense list of texts, empty cells as "".
+pub fn Sheet.to_rows(s: Sheet) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    while out.len() < s.rows {
+        let row: Vec<str> = []
+        while row.len() < s.cols { row.push("") }
+        out.push(row)
+    }
+    for c in s.cells.view_of() { out[c.row][c.col] = c.text.clone() }
+    out
+}
+
+pub struct Ref {
+    pub row: u64
+    pub col: u64
+}
+
+// "AB12" -> row 11, col 27 (zero-based). Dollar signs are allowed; .None when malformed.
+pub fn parse_ref(s: str) -> Option<Ref> {
+    let b: [u8] = s
+    ref_of(b)
+}
+
+priv fn ref_of(b: [u8]) -> Option<Ref> {
+    let i = 0u64
+    let col = 0u64
+    if i < b.len() && b[i] == 36u8 { i = i + 1u64 }
+    let letters = i
+    while i < b.len() && upper(b[i]) >= 65u8 && upper(b[i]) <= 90u8 && i - letters < 3u64 {
+        col = col * 26u64 + (upper(b[i]) - 64u8).to_u64()
+        i = i + 1u64
+    }
+    if i == letters { return .None }
+    if i < b.len() && b[i] == 36u8 { i = i + 1u64 }
+    let digits = i
+    let row = 0u64
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 && i - digits < 7u64 {
+        row = row * 10u64 + (b[i] - 48u8).to_u64()
+        i = i + 1u64
+    }
+    if i == digits || i != b.len() || row == 0u64 { return .None }
+    .Some(Ref { row: row - 1u64, col: col - 1u64 })
+}
+
+// Zero-based column number -> "A", "Z", "AA"...
+pub fn col_name(col: u64) -> str {
+    let out: Vec<u8> = []
+    let n = col + 1u64
+    while n > 0u64 {
+        let r = (n - 1u64) % 26u64
+        out.insert(0u64, (65u64 + r).to_u8()) ?? return ""
+        n = (n - 1u64) / 26u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn upper(c: u8) -> u8 { if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c } }
+
+// ---------- parts ----------
+
+priv fn part(a: zip.Archive, path: str) -> Vec<u8> fails { XlsxError } {
+    a.bytes(path, zip.Options.default()) catch { _ => fail XlsxError.Missing { path: path.clone() } }
+}
+
+priv fn scanner(data: [u8]) -> xml.Scanner {
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    s
+}
+
+priv fn named(t: xml.Token, buf: [u8], name: str) -> bool {
+    let n: [u8] = name
+    std.bytes.eq(t.local(buf), n)
+}
+
+priv fn attr_local(t: xml.Token, buf: [u8], name: str) -> str {
+    let n: [u8] = name
+    let it = t.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        if std.bytes.eq(a.local(buf), n) { return a.value(buf) }
+    }
+    ""
+}
+
+priv fn opens(k: xml.TokenKind) -> bool { k is .StartTag | .EmptyTag }
+
+priv struct Rel {
+    id: str
+    target: str
+}
+
+priv fn read_rels(data: Vec<u8>) -> Vec<Rel> fails { XlsxError } {
+    let out: Vec<Rel> = []
+    let s = scanner(data.view_of())
+    while true {
+        let step = s.next() catch { _ => fail XlsxError.BadXml { path: "xl/_rels/workbook.xml.rels" } }
+        let t = match step { .Token { token } => token, _ => break }
+        let buf = s.buffer()
+        if opens(t.kind) && named(t, buf, "Relationship") {
+            out.push(Rel { id: attr_local(t, buf, "Id"), target: attr_local(t, buf, "Target") })
+        }
+    }
+    out
+}
+
+// Targets are relative to xl/ unless they start with "/".
+priv fn resolve_target(target: str) -> str {
+    if std.text.starts_with(target, "/") { return sub(target, 1u64, target.len()) }
+    "xl/${target}"
+}
+
+priv fn read_workbook(data: Vec<u8>, rels: Vec<Rel>) -> Vec<SheetRef> fails { XlsxError } {
+    let out: Vec<SheetRef> = []
+    let s = scanner(data.view_of())
+    let n = 0u64
+    while true {
+        let step = s.next() catch { _ => fail XlsxError.BadXml { path: "xl/workbook.xml" } }
+        let t = match step { .Token { token } => token, _ => break }
+        let buf = s.buffer()
+        if !opens(t.kind) || !named(t, buf, "sheet") { continue }
+        n = n + 1u64
+        let id = attr_local(t, buf, "id")
+        let path = "xl/worksheets/sheet${n}.xml"
+        for r in rels.view_of() { if r.id == id { path = resolve_target(r.target) } }
+        out.push(SheetRef { name: attr_local(t, buf, "name"), path })
+    }
+    out
+}
+
+// Shared strings: the text of every <t> in each <si>, phonetic runs (<rPh>) left out.
+priv fn read_strings(data: Vec<u8>) -> Vec<str> fails { XlsxError } {
+    let st = Strings { out: [], cur: std.text.Builder.new(), in_t: false, in_rph: false }
+    let s = scanner(data.view_of())
+    while true {
+        let step = s.next() catch { _ => fail XlsxError.BadXml { path: "xl/sharedStrings.xml" } }
+        let t = match step { .Token { token } => token, _ => break }
+        on_string_token(mut st, t, s.buffer())
+    }
+    st.out
+}
+
+priv struct Strings {
+    out: Vec<str>
+    cur: std.text.Builder
+    in_t: bool
+    in_rph: bool
+}
+
+priv fn on_string_token(mut st: Strings, t: xml.Token, buf: [u8]) {
+    match t.kind {
+        .StartTag => {
+            if named(t, buf, "t") { st.in_t = true }
+            if named(t, buf, "rPh") { st.in_rph = true }
+        }
+        .EndTag => {
+            if named(t, buf, "t") { st.in_t = false }
+            if named(t, buf, "rPh") { st.in_rph = false }
+            if named(t, buf, "si") { st.out.push(st.cur.to_str()); st.cur.clear() }
+        }
+        .EmptyTag => if named(t, buf, "si") { st.out.push("") }
+        .Text | .Cdata => if st.in_t && !st.in_rph { push_token_text(mut st.cur, t, buf) }
+        _ => {}
+    }
+}
+
+// Text without entities (and CDATA) is copied straight from the buffer.
+priv fn push_token_text(mut out: std.text.Builder, t: xml.Token, buf: [u8]) {
+    let c = t.content(buf)
+    if t.kind is .Cdata || std.bytes.find_byte(c, 0u64, c.len(), 38u8) == c.len() { return out.push_utf8_lossy(c) }
+    out.push_str(xml.decode(c))
+}
+
+// The cell position in r="B3", read from the raw bytes unless an entity needs decoding.
+priv fn cell_ref(t: xml.Token, buf: [u8]) -> Option<Ref> {
+    let n: [u8] = "r"
+    let it = t.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        if !std.bytes.eq(a.local(buf), n) { continue }
+        let raw = a.raw_value(buf)
+        if std.bytes.find_byte(raw, 0u64, raw.len(), 38u8) == raw.len() { return ref_of(raw) }
+        return parse_ref(a.value(buf))
+    }
+    .None
+}
+
+// ---------- cells ----------
+
+priv struct Pending {
+    row: u64
+    col: u64
+    kind: str
+    value: std.text.Builder
+    capture: bool
+    next_row: u64
+    next_col: u64
+}
+
+priv fn read_cells(data: Vec<u8>, strings: Vec<str>, path: str, mut sheet: Sheet) fails { XlsxError } {
+    let s = scanner(data.view_of())
+    let p = Pending { row: 0u64, col: 0u64, kind: "", value: std.text.Builder.new(), capture: false, next_row: 0u64, next_col: 0u64 }
+    while true {
+        let step = s.next() catch { _ => fail XlsxError.BadXml { path: path.clone() } }
+        let t = match step { .Token { token } => token, _ => break }
+        let buf = s.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => on_cell_open(mut p, t, buf)
+            .EndTag => {
+                if named(t, buf, "v") || named(t, buf, "t") { p.capture = false }
+                if named(t, buf, "c") { finish_cell(p, strings, mut sheet) }
+                if named(t, buf, "row") { p.next_row = p.next_row + 1u64 }
+            }
+            .Text | .Cdata => if p.capture { push_token_text(mut p.value, t, buf) }
+            _ => {}
+        }
+    }
+}
+
+// <row r=".."> moves the row cursor, <c r=".."> starts a cell (or takes the next position when
+// r is missing), and <v>/<t> start capturing its value.
+priv fn on_cell_open(mut p: Pending, t: xml.Token, buf: [u8]) {
+    if named(t, buf, "row") {
+        let r = std.num.parse_u64(attr_local(t, buf, "r")) ?? (p.next_row + 1u64)
+        p.next_row = std.num.max(r, 1u64) - 1u64
+        p.next_col = 0u64
+        return
+    }
+    if named(t, buf, "c") {
+        let at = cell_ref(t, buf) ?? Ref { row: p.next_row, col: p.next_col }
+        p.row = at.row
+        p.col = at.col
+        p.kind = attr_local(t, buf, "t")
+        p.value.clear()
+        p.next_col = at.col + 1u64
+        return
+    }
+    if t.kind is .StartTag && (named(t, buf, "v") || named(t, buf, "t")) { p.capture = true }
+}
+
+priv fn finish_cell(p: Pending, strings: Vec<str>, mut sheet: Sheet) {
+    if p.value.is_empty() { return }
+    let c = Cell { row: p.row, col: p.col, kind: .Text, text: p.value.to_str(), number: 0.0 }
+    if p.kind == "s" {
+        let i = std.num.parse_u64(c.text) ?? strings.len()
+        c.text = if i < strings.len() { strings[i].clone() } else { "" }
+    } else if p.kind == "b" {
+        c.kind = .Bool
+    } else if p.kind == "e" {
+        c.kind = .Error
+    } else if p.kind != "str" && p.kind != "inlineStr" {
+        c.kind = .Number
+        c.number = std.num.parse_f64(c.text) ?? 0.0
+    }
+    sheet.rows = std.num.max(sheet.rows, p.row + 1u64)
+    sheet.cols = std.num.max(sheet.cols, p.col + 1u64)
+    sheet.cells.push(c)
+}
+
+priv fn sub(s: str, a: u64, z: u64) -> str { s[a..z].clone() }

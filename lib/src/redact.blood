@@ -1,0 +1,286 @@
+namespace clot.lib.redact
+
+// Masks secrets in text before it reaches a log, a transcript or a model: known token
+// formats (OpenAI, Anthropic, GitHub, Slack, AWS, Google, Stripe and more), JWTs, PEM private
+// keys, Bearer/Basic credentials, passwords inside URLs, values of secret-named keys
+// (password=..., "api_key": "...") and long high-entropy tokens. Each secret becomes
+// "[REDACTED:<kind>]". This is a log filter tuned to over-mask; for repository scanning with
+// allow-lists use `clot secrets`.
+
+pub struct Hit {
+    pub from: u64
+    pub to: u64
+    pub kind: str
+}
+
+priv struct Prefix {
+    text: str
+    kind: str
+    // Shortest body after the prefix that counts as a token.
+    min_body: u64
+}
+
+priv fn pre(move text: str, move kind: str, min_body: u64) -> Prefix { Prefix { text, kind, min_body } }
+
+priv fn prefixes() -> Vec<Prefix> {
+    [
+        pre("sk-ant-", "anthropic-key", 20u64), pre("sk-proj-", "openai-key", 20u64), pre("sk-", "openai-key", 20u64),
+        pre("github_pat_", "github-token", 20u64), pre("ghp_", "github-token", 20u64), pre("gho_", "github-token", 20u64),
+        pre("ghu_", "github-token", 20u64), pre("ghs_", "github-token", 20u64), pre("ghr_", "github-token", 20u64),
+        pre("glpat-", "gitlab-token", 16u64), pre("xoxb-", "slack-token", 10u64), pre("xoxp-", "slack-token", 10u64),
+        pre("xoxa-", "slack-token", 10u64), pre("xoxe-", "slack-token", 10u64), pre("xoxs-", "slack-token", 10u64),
+        pre("xapp-", "slack-token", 10u64), pre("AKIA", "aws-key-id", 16u64), pre("ASIA", "aws-key-id", 16u64),
+        pre("AIza", "google-key", 30u64), pre("ya29.", "google-token", 20u64), pre("sk_live_", "stripe-key", 16u64),
+        pre("sk_test_", "stripe-key", 16u64), pre("rk_live_", "stripe-key", 16u64), pre("whsec_", "webhook-secret", 16u64),
+        pre("npm_", "npm-token", 30u64), pre("pypi-", "pypi-token", 30u64), pre("hf_", "huggingface-token", 30u64),
+        pre("SG.", "sendgrid-key", 30u64), pre("shpat_", "shopify-token", 20u64), pre("dop_v1_", "digitalocean-token", 40u64),
+        pre("glc_", "grafana-token", 30u64), pre("lin_api_", "linear-key", 30u64)
+    ]
+}
+
+const KEY_SUFFIXES: [str; 18] = ["password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "api-key", "access_key", "private_key", "secret_key", "client_secret", "auth_key", "credentials", "authorization", "cookie", "session_id", "sessionid"]
+const NOT_SECRET: [str; 7] = ["null", "none", "true", "false", "undefined", "[redacted]", "***"]
+
+priv fn is_token_byte(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == 95u8 || c == 45u8 || c == 46u8 || c == 47u8 || c == 43u8 || c == 61u8
+}
+
+priv fn is_word_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == 95u8 || c == 45u8 }
+
+priv fn token_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_token_byte(b[i]) { i = i + 1u64 }
+    // A sentence's final '.' or '=' padding run is not usually part of the secret's boundary.
+    while i > from && b[i - 1u64] == 46u8 { i = i - 1u64 }
+    i
+}
+
+// Every secret found, sorted by position; spans never overlap.
+pub fn find(text: str) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let b: [u8] = text
+    find_pem(text, mut hits)
+    find_prefixed(text, mut hits)
+    find_schemes(text, mut hits)
+    find_url_passwords(text, mut hits)
+    find_keyed(text, mut hits)
+    find_entropic(b, mut hits)
+    hits
+}
+
+pub fn redact(text: str) -> str {
+    let hits = find(text)
+    if hits.is_empty() { return text.clone() }
+    let out = std.text.Builder.with_capacity(text.len())
+    let at: u64 = 0
+    for h in hits {
+        out.push_str(text[at..h.from])
+        out.push_str("[REDACTED:${h.kind}]")
+        at = h.to
+    }
+    out.push_str(text[at..text.len()])
+    out.finish()
+}
+
+pub fn has_secret(text: str) -> bool { !find(text).is_empty() }
+
+// Earlier detectors win: a span that overlaps one already found is dropped. `hits` stays sorted
+// and never overlaps, so the first hit ending after `from` is the only one that can clash.
+priv fn add(mut hits: Vec<Hit>, from: u64, to: u64, kind: str) {
+    if to <= from { return }
+    let lo: u64 = 0
+    let hi = hits.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if hits[mid].to <= from { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < hits.len() && hits[lo].from < to { return }
+    hits.insert(lo, Hit { from, to, kind: kind.clone() }) ?? return
+}
+
+priv fn find_prefixed(text: str, mut hits: Vec<Hit>) {
+    let b: [u8] = text
+    let list = prefixes()
+    let first: Vec<bool> = Vec.filled(256u64, false)
+    for p in list { let pb: [u8] = p.text; first[pb[0].to_u64()] = true }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if !first[c.to_u64()] && c != 101u8 { continue }
+        if i > 0u64 && is_word_byte(b[i - 1u64]) { continue }
+        if c == 101u8 && is_jwt_at(b, i) { add(mut hits, i, token_end(b, i), "jwt"); continue }
+        if !first[c.to_u64()] { continue }
+        for p in list {
+            if !std.text.matches_at(text, i, p.text) { continue }
+            let end = token_end(b, i + p.text.len())
+            if end - i - p.text.len() >= p.min_body { add(mut hits, i, end, p.kind) }
+            break
+        }
+    }
+}
+
+// "eyJ" header, a dot, an "eyJ" payload, a dot and a signature: the shape of every JWT.
+priv fn is_jwt_at(b: [u8], i: u64) -> bool {
+    if i + 20u64 > b.len() || b[i + 1u64] != 121u8 || b[i + 2u64] != 74u8 { return false }
+    let dots: u64 = 0
+    let j = i
+    while j < b.len() && is_token_byte(b[j]) {
+        if b[j] == 46u8 { dots = dots + 1u64 }
+        j = j + 1u64
+    }
+    dots >= 2u64 && j - i >= 30u64
+}
+
+priv fn find_pem(text: str, mut hits: Vec<Hit>) {
+    let from: u64 = 0
+    loop {
+        let start = std.text.find_from(text, "-----BEGIN ", from) ?? break
+        let head_end = std.text.find_from(text, "-----", start + 11u64) ?? break
+        if !text[start..head_end].ends_with("PRIVATE KEY") { from = head_end; continue }
+        let end_at = std.text.find_from(text, "-----END ", head_end) ?? text.len()
+        let close = if end_at < text.len() { skip_past_dashes(text, end_at + 9u64) } else { end_at }
+        add(mut hits, start, close, "private-key")
+        from = close
+    }
+}
+
+priv fn skip_past_dashes(text: str, from: u64) -> u64 {
+    let i = std.text.find_from(text, "-----", from) ?? return text.len()
+    i + 5u64
+}
+
+// "Bearer <token>" and "Basic <base64>", in any case.
+priv fn find_schemes(text: str, mut hits: Vec<Hit>) {
+    let b: [u8] = text
+    for word in ["bearer ", "basic ", "token "] {
+        let from: u64 = 0
+        loop {
+            let i = std.text.find_fold_from(text, word, from) ?? break
+            from = i + word.len()
+            if i > 0u64 && is_word_byte(b[i - 1u64]) { continue }
+            let v = from
+            while v < b.len() && b[v] == 32u8 { v = v + 1u64 }
+            let end = token_end(b, v)
+            if end - v >= 8u64 && has_digit_and_alpha(b, v, end) { add(mut hits, v, end, "auth-credential") }
+        }
+    }
+}
+
+priv fn has_digit_and_alpha(b: [u8], from: u64, to: u64) -> bool {
+    let d = false
+    let a = false
+    for i in from..to {
+        if std.text.is_ascii_digit(b[i]) { d = true } else if std.text.is_ascii_alpha(b[i]) { a = true }
+    }
+    d && a
+}
+
+// scheme://user:password@host keeps the user and masks the password.
+priv fn find_url_passwords(text: str, mut hits: Vec<Hit>) {
+    let b: [u8] = text
+    let from: u64 = 0
+    loop {
+        let i = std.text.find_from(text, "://", from) ?? break
+        let start = i + 3u64
+        from = start
+        let j = start
+        let colon: u64 = 0
+        while j < b.len() && b[j] != 64u8 && b[j] != 47u8 && b[j] > 32u8 {
+            if b[j] == 58u8 && colon == 0u64 { colon = j }
+            j = j + 1u64
+        }
+        if j < b.len() && b[j] == 64u8 && colon > 0u64 { add(mut hits, colon + 1u64, j, "url-password") }
+    }
+}
+
+priv fn key_is_secret(word: str) -> bool {
+    let w: [u8] = word
+    if w.len() < 3u64 { return false }
+    // Every suffix ends in d, t, n, y, e or s; most words are rejected here without a copy.
+    let last = std.text.ascii_lower(w[w.len() - 1u64])
+    if last != 100u8 && last != 116u8 && last != 110u8 && last != 121u8 && last != 101u8 && last != 115u8 { return false }
+    for s in KEY_SUFFIXES {
+        if s.len() <= w.len() && std.text.eq_ignore_ascii_case(word[(w.len() - s.len())..w.len()], s) { return true }
+    }
+    false
+}
+
+// password=..., token: ..., "api_key": "...", api-key='...'.
+priv fn find_keyed(text: str, mut hits: Vec<Hit>) {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        if !is_word_byte(b[i]) || (i > 0u64 && is_word_byte(b[i - 1u64])) { i = i + 1u64; continue }
+        let w_end = i
+        while w_end < b.len() && is_word_byte(b[w_end]) { w_end = w_end + 1u64 }
+        if key_is_secret(text[i..w_end]) { keyed_value(text, w_end, lower_slice(text, i, w_end), mut hits) }
+        i = w_end
+    }
+}
+
+priv fn keyed_value(text: str, from: u64, key: str, mut hits: Vec<Hit>) {
+    let b: [u8] = text
+    let j = from
+    if j < b.len() && (b[j] == 34u8 || b[j] == 39u8) { j = j + 1u64 }
+    while j < b.len() && b[j] == 32u8 { j = j + 1u64 }
+    if j >= b.len() || (b[j] != 61u8 && b[j] != 58u8) { return }
+    j = j + 1u64
+    while j < b.len() && b[j] == 32u8 { j = j + 1u64 }
+    let quote = if j < b.len() && (b[j] == 34u8 || b[j] == 39u8) { b[j] } else { 0u8 }
+    if quote != 0u8 { j = j + 1u64 }
+    let whole_line = quote == 0u8 && (key.ends_with("authorization") || key.ends_with("cookie"))
+    let end = j
+    while end < b.len() && !value_stops(b[end], quote, whole_line) { end = end + 1u64 }
+    if end > j && !list_has(NOT_SECRET, lower_slice(text, j, end)) { add(mut hits, j, end, "secret-value") }
+}
+
+priv fn value_stops(c: u8, quote: u8, whole_line: bool) -> bool {
+    if c == 10u8 || c == 13u8 { return true }
+    if quote != 0u8 { return c == quote }
+    if whole_line { return false }
+    c == 32u8 || c == 9u8 || c == 44u8 || c == 59u8 || c == 38u8 || c == 34u8 || c == 39u8 || c == 125u8
+}
+
+priv fn list_has(list: [str], x: str) -> bool {
+    for s in list { if s == x { return true } }
+    false
+}
+
+// Bits per character of the byte distribution.
+pub fn entropy(b: [u8], from: u64, to: u64) -> f64 {
+    let counts: Vec<u64> = Vec.filled(256u64, 0u64)
+    for i in from..to { counts[b[i].to_u64()] = counts[b[i].to_u64()] + 1u64 }
+    let n = (to - from).to_f64()
+    let h = 0.0
+    for c in counts {
+        if c == 0u64 { continue }
+        let p = c.to_f64() / n
+        h = h - p * std.f64.log2(p)
+    }
+    h
+}
+
+// Runs of 32+ base64/hex-style characters with letters, digits and 4.2+ bits per character.
+// Hex digests (at most 4 bits) and UUIDs stay visible.
+priv fn find_entropic(b: [u8], mut hits: Vec<Hit>) {
+    let i: u64 = 0
+    while i < b.len() {
+        if !is_b64_byte(b[i]) { i = i + 1u64; continue }
+        let end = b64_end(b, i)
+        let j = std.num.max(end, i + 1u64)
+        if end - i >= 32u64 && has_digit_and_alpha(b, i, end) && entropy(b, i, end) >= 4.2 { add(mut hits, i, end, "high-entropy") }
+        i = j
+    }
+}
+
+priv fn lower_slice(s: str, from: u64, to: u64) -> str { std.text.ascii_lower_str(s[from..to].clone()) }
+
+priv fn is_b64_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == 95u8 || c == 45u8 || c == 47u8 || c == 43u8 }
+
+// A base64-style run plus its '=' padding.
+priv fn b64_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_b64_byte(b[i]) { i = i + 1u64 }
+    let pad_end = std.num.min(i + 2u64, b.len())
+    while i < pad_end && b[i] == 61u8 { i = i + 1u64 }
+    i
+}

@@ -1,0 +1,566 @@
+namespace clot.lib.qr
+
+// A QR Code encoder (ISO/IEC 18004) in byte mode: versions 1 to 40, error correction levels L, M,
+// Q and H, Reed-Solomon over GF(256), block interleaving and the eight masks scored by the
+// standard's penalty rules. Output is a module matrix, plus text and SVG renderings.
+
+@derive(Copy, Eq)
+pub enum Ecl { L, M, Q, H }
+
+pub struct Qr {
+    pub version: u64
+    pub size: u64
+    pub ecl: Ecl
+    pub mask: u64
+    // size * size modules, row by row; true is dark.
+    pub modules: Vec<bool>
+}
+
+pub fn Qr.dark(q: Qr, x: u64, y: u64) -> bool { x < q.size && y < q.size && q.modules[y * q.size + x] }
+
+// The smallest symbol at this level that holds the text, or .None when even version 40 is too
+// small (2953 bytes at L).
+pub fn encode(text: str, ecl: Ecl = .M) -> Option<Qr> {
+    let b: [u8] = text
+    encode_bytes(b, ecl, 1u64, 40u64, 8u64)
+}
+
+// Bytes in byte mode, the version picked from min_version..max_version. mask 0..7 forces a mask;
+// 8 picks the one with the lowest penalty.
+pub fn encode_bytes(data: [u8], ecl: Ecl, min_version: u64, max_version: u64, mask: u64) -> Option<Qr> {
+    let v = pick_version(data.len(), ecl, std.num.max(min_version, 1u64), std.num.min(max_version, 40u64)) ?? return .None
+    let codewords = add_ecc(data_codewords(data, v, ecl), v, ecl)
+    let g = Grid.new(v)
+    draw_functions(mut g, v)
+    draw_codewords(mut g, codewords)
+    let m = if mask < 8u64 { mask } else { best_mask(mut g, ecl) }
+    apply_mask(mut g, m)
+    draw_format(mut g, ecl, m)
+    .Some(Qr { version: v, size: g.size, ecl, mask: m, modules: g.dark })
+}
+
+// ---------- capacity ----------
+
+priv const ECC_L: [u64; 41] = [0u64, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30]
+priv const ECC_M: [u64; 41] = [0u64, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28]
+priv const ECC_Q: [u64; 41] = [0u64, 13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30]
+priv const ECC_H: [u64; 41] = [0u64, 17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30]
+priv const BLOCKS_L: [u64; 41] = [0u64, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25]
+priv const BLOCKS_M: [u64; 41] = [0u64, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49]
+priv const BLOCKS_Q: [u64; 41] = [0u64, 1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68]
+priv const BLOCKS_H: [u64; 41] = [0u64, 1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81]
+
+priv fn ecc_per_block(v: u64, e: Ecl) -> u64 {
+    match e { .L => ECC_L[v], .M => ECC_M[v], .Q => ECC_Q[v], .H => ECC_H[v] }
+}
+
+priv fn block_count(v: u64, e: Ecl) -> u64 {
+    match e { .L => BLOCKS_L[v], .M => BLOCKS_M[v], .Q => BLOCKS_Q[v], .H => BLOCKS_H[v] }
+}
+
+// Modules left for data and error correction once the function patterns are drawn.
+pub fn raw_data_modules(v: u64) -> u64 {
+    let r = (16u64 * v + 128u64) * v + 64u64
+    if v < 2u64 { return r }
+    let n = v / 7u64 + 2u64
+    let r2 = r - ((25u64 * n - 10u64) * n - 55u64)
+    if v >= 7u64 { r2 - 36u64 } else { r2 }
+}
+
+pub fn data_capacity(v: u64, e: Ecl) -> u64 { raw_data_modules(v) / 8u64 - ecc_per_block(v, e) * block_count(v, e) }
+
+// How many bytes fit in byte mode at this version and level.
+pub fn byte_capacity(v: u64, e: Ecl) -> u64 {
+    let bits = data_capacity(v, e) * 8u64 - 4u64 - count_bits(v)
+    bits / 8u64
+}
+
+priv fn count_bits(v: u64) -> u64 { if v < 10u64 { 8u64 } else { 16u64 } }
+
+priv fn pick_version(n: u64, e: Ecl, lo: u64, hi: u64) -> Option<u64> {
+    let v = lo
+    while v <= hi {
+        if n <= byte_capacity(v, e) { return .Some(v) }
+        v = v + 1u64
+    }
+    .None
+}
+
+// ---------- data codewords ----------
+
+priv struct Bits {
+    bytes: Vec<u8>
+    n: u64
+}
+
+priv fn put(mut b: Bits, value: u64, count: u64) {
+    let i = count
+    while i > 0u64 {
+        i = i - 1u64
+        if b.n % 8u64 == 0u64 { b.bytes.push_byte(0u8) }
+        if (value >> i) & 1u64 == 1u64 {
+            let at = b.n / 8u64
+            b.bytes[at] = b.bytes[at] | (128u8 >> (b.n % 8u64).to_u8())
+        }
+        b.n = b.n + 1u64
+    }
+}
+
+priv fn data_codewords(data: [u8], v: u64, e: Ecl) -> Vec<u8> {
+    let cap = data_capacity(v, e)
+    let b = Bits { bytes: [], n: 0u64 }
+    put(mut b, 4u64, 4u64)
+    put(mut b, data.len(), count_bits(v))
+    for x in data { put(mut b, x.to_u64(), 8u64) }
+    put(mut b, 0u64, std.num.min(4u64, cap * 8u64 - b.n))
+    put(mut b, 0u64, (8u64 - b.n % 8u64) % 8u64)
+    let pad = 0xECu64
+    while b.bytes.len() < cap {
+        put(mut b, pad, 8u64)
+        pad = pad ^ 0xFDu64
+    }
+    b.bytes
+}
+
+// ---------- Reed-Solomon ----------
+
+priv fn gf_mul(x: u64, y: u64) -> u64 {
+    let z = 0u64
+    let i = 8u64
+    while i > 0u64 {
+        i = i - 1u64
+        z = ((z << 1u64) ^ ((z >> 7u64) * 0x11Du64)) & 0xFFu64
+        z = z ^ (((y >> i) & 1u64) * x)
+    }
+    z
+}
+
+pub fn rs_divisor(degree: u64) -> Vec<u8> {
+    let r: Vec<u8> = []
+    let i = 0u64
+    while i < degree { r.push_byte(if i + 1u64 == degree { 1u8 } else { 0u8 }); i = i + 1u64 }
+    let root = 1u64
+    let k = 0u64
+    while k < degree {
+        let j = 0u64
+        while j < degree {
+            let t = gf_mul(r[j].to_u64(), root)
+            let nx = if j + 1u64 < degree { r[j + 1u64].to_u64() } else { 0u64 }
+            r[j] = (t ^ nx).to_u8()
+            j = j + 1u64
+        }
+        root = gf_mul(root, 2u64)
+        k = k + 1u64
+    }
+    r
+}
+
+// exp[i] = 2^i in GF(256) for i < 510 (doubled so a sum of two logs needs no modulo) and log, its inverse.
+priv struct Gf {
+    exp: Vec<u8>
+    log: Vec<u8>
+}
+
+priv fn gf_tables() -> Gf {
+    let t = Gf { exp: std.Vec.zeroed_u8(510u64), log: std.Vec.zeroed_u8(256u64) }
+    let x = 1u64
+    for i in 0u64..255u64 {
+        t.exp[i] = x.to_u8()
+        t.exp[i + 255u64] = x.to_u8()
+        t.log[x] = i.to_u8()
+        x = x << 1u64
+        if x >= 256u64 { x = x ^ 0x11Du64 }
+    }
+    t
+}
+
+pub fn rs_remainder(data: [u8], divisor: [u8]) -> Vec<u8> {
+    let n = divisor.len()
+    let t = gf_tables()
+    let r: Vec<u8> = std.Vec.zeroed_u8(n)
+    if n == 0u64 { return r }
+    for b in data {
+        let f = (b ^ r[0]).to_u64()
+        r.consume(1u64)
+        r.push_byte(0u8)
+        if f == 0u64 { continue }
+        let lf = t.log[f].to_u64()
+        for i in 0u64..n {
+            let d = divisor[i]
+            if d != 0u8 { r[i] = r[i] ^ t.exp[t.log[d.to_u64()].to_u64() + lf] }
+        }
+    }
+    r
+}
+
+// Splits data into blocks, appends each block's error correction and interleaves them.
+priv fn add_ecc(data: Vec<u8>, v: u64, e: Ecl) -> Vec<u8> {
+    let blocks = block_count(v, e)
+    let ecc = ecc_per_block(v, e)
+    let raw = raw_data_modules(v) / 8u64
+    let short = blocks - raw % blocks
+    let short_len = raw / blocks
+    let stride = short_len + 1u64
+    let div = rs_divisor(ecc)
+    let all: Vec<u8> = std.Vec.zeroed_u8(blocks * stride)
+    let k = 0u64
+    let j = 0u64
+    while j < blocks {
+        let dlen = short_len - ecc + (if j < short { 0u64 } else { 1u64 })
+        let rem = rs_remainder(data.view_range(k, k + dlen), div.view_of())
+        let base = j * stride
+        all.copy_from_slice(base, data.view_of(), k, dlen)
+        all.copy_from_slice(base + stride - ecc, rem.view_of(), 0u64, ecc)
+        k = k + dlen
+        j = j + 1u64
+    }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < stride {
+        let b = 0u64
+        while b < blocks {
+            if i != short_len - ecc || b >= short { out.push_byte(all[b * stride + i]) }
+            b = b + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// ---------- the grid ----------
+
+priv struct Grid {
+    size: u64
+    dark: Vec<bool>
+    function: Vec<bool>
+}
+
+priv fn Grid.new(v: u64) -> Grid {
+    let size = 17u64 + 4u64 * v
+    let dark: Vec<bool> = []
+    let function: Vec<bool> = []
+    let i = 0u64
+    while i < size * size { dark.push(false); function.push(false); i = i + 1u64 }
+    Grid { size, dark, function }
+}
+
+priv fn set_fn(mut g: Grid, x: u64, y: u64, d: bool) {
+    let at = y * g.size + x
+    g.dark[at] = d
+    g.function[at] = true
+}
+
+priv fn draw_functions(mut g: Grid, v: u64) {
+    let i = 0u64
+    while i < g.size {
+        set_fn(mut g, 6u64, i, i % 2u64 == 0u64)
+        set_fn(mut g, i, 6u64, i % 2u64 == 0u64)
+        i = i + 1u64
+    }
+    finder(mut g, 3u64, 3u64)
+    finder(mut g, g.size - 4u64, 3u64)
+    finder(mut g, 3u64, g.size - 4u64)
+    draw_alignments(mut g, v)
+    draw_format(mut g, .L, 0u64)
+    draw_version(mut g, v)
+}
+
+priv fn dist(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn finder(mut g: Grid, cx: u64, cy: u64) {
+    let y = cy - std.num.min(cy, 4u64)
+    while y <= cy + 4u64 && y < g.size {
+        let x = cx - std.num.min(cx, 4u64)
+        while x <= cx + 4u64 && x < g.size {
+            let d = std.num.max(dist(x, cx), dist(y, cy))
+            set_fn(mut g, x, y, d != 2u64 && d != 4u64)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+}
+
+pub fn alignment_positions(v: u64) -> Vec<u64> {
+    if v == 1u64 { return [] }
+    let n = v / 7u64 + 2u64
+    let step = (v * 8u64 + n * 3u64 + 5u64) / (n * 4u64 - 4u64) * 2u64
+    let out: Vec<u64> = []
+    while out.len() < n { out.push(0u64) }
+    out[0] = 6u64
+    // Counted down from the far edge; positions 1..n-1 are evenly spaced by step.
+    let last = 17u64 + 4u64 * v - 7u64
+    let i = 1u64
+    while i < n {
+        out[i] = last - (n - 1u64 - i) * step
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn draw_alignments(mut g: Grid, v: u64) {
+    let p = alignment_positions(v)
+    let n = p.len()
+    let i = 0u64
+    while i < n {
+        let j = 0u64
+        while j < n {
+            let corner = (i == 0u64 && j == 0u64) || (i == 0u64 && j == n - 1u64) || (i == n - 1u64 && j == 0u64)
+            if !corner { alignment(mut g, p[i], p[j]) }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn alignment(mut g: Grid, cx: u64, cy: u64) {
+    let y = cy - 2u64
+    while y <= cy + 2u64 {
+        let x = cx - 2u64
+        while x <= cx + 2u64 {
+            set_fn(mut g, x, y, std.num.max(dist(x, cx), dist(y, cy)) != 1u64)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+}
+
+priv fn ecl_bits(e: Ecl) -> u64 { match e { .L => 1u64, .M => 0u64, .Q => 3u64, .H => 2u64 } }
+
+pub fn format_bits(e: Ecl, mask: u64) -> u64 {
+    let data = (ecl_bits(e) << 3u64) | mask
+    let rem = data
+    let i = 0u64
+    while i < 10u64 { rem = (rem << 1u64) ^ ((rem >> 9u64) * 0x537u64); i = i + 1u64 }
+    ((data << 10u64) | (rem & 0x3FFu64)) ^ 0x5412u64
+}
+
+priv fn bit(x: u64, i: u64) -> bool { (x >> i) & 1u64 == 1u64 }
+
+priv fn draw_format(mut g: Grid, e: Ecl, mask: u64) {
+    let bits = format_bits(e, mask)
+    let s = g.size
+    let i = 0u64
+    while i < 6u64 { set_fn(mut g, 8u64, i, bit(bits, i)); i = i + 1u64 }
+    set_fn(mut g, 8u64, 7u64, bit(bits, 6u64))
+    set_fn(mut g, 8u64, 8u64, bit(bits, 7u64))
+    set_fn(mut g, 7u64, 8u64, bit(bits, 8u64))
+    i = 9u64
+    while i < 15u64 { set_fn(mut g, 14u64 - i, 8u64, bit(bits, i)); i = i + 1u64 }
+    i = 0u64
+    while i < 8u64 { set_fn(mut g, s - 1u64 - i, 8u64, bit(bits, i)); i = i + 1u64 }
+    while i < 15u64 { set_fn(mut g, 8u64, s - 15u64 + i, bit(bits, i)); i = i + 1u64 }
+    set_fn(mut g, 8u64, s - 8u64, true)
+}
+
+pub fn version_bits(v: u64) -> u64 {
+    let rem = v
+    let i = 0u64
+    while i < 12u64 { rem = (rem << 1u64) ^ ((rem >> 11u64) * 0x1F25u64); i = i + 1u64 }
+    (v << 12u64) | (rem & 0xFFFu64)
+}
+
+priv fn draw_version(mut g: Grid, v: u64) {
+    if v < 7u64 { return }
+    let bits = version_bits(v)
+    let i = 0u64
+    while i < 18u64 {
+        let a = g.size - 11u64 + i % 3u64
+        let b = i / 3u64
+        set_fn(mut g, a, b, bit(bits, i))
+        set_fn(mut g, b, a, bit(bits, i))
+        i = i + 1u64
+    }
+}
+
+// The zigzag: two-column strips from the right edge, skipping the vertical timing column.
+priv fn draw_codewords(mut g: Grid, data: Vec<u8>) {
+    let total = data.len() * 8u64
+    let i = 0u64
+    let right = g.size - 1u64
+    while right >= 1u64 {
+        if right == 6u64 { right = 5u64 }
+        let up = ((right + 1u64) & 2u64) == 0u64
+        let vert = 0u64
+        while vert < g.size {
+            let y = if up { g.size - 1u64 - vert } else { vert }
+            let j = 0u64
+            while j < 2u64 {
+                let at = y * g.size + right - j
+                if !g.function[at] && i < total {
+                    g.dark[at] = bit(data[i / 8u64].to_u64(), 7u64 - i % 8u64)
+                    i = i + 1u64
+                }
+                j = j + 1u64
+            }
+            vert = vert + 1u64
+        }
+        if right < 2u64 { break }
+        right = right - 2u64
+    }
+}
+
+priv fn mask_hit(m: u64, x: u64, y: u64) -> bool {
+    match m {
+        0u64 => (x + y) % 2u64 == 0u64
+        1u64 => y % 2u64 == 0u64
+        2u64 => x % 3u64 == 0u64
+        3u64 => (x + y) % 3u64 == 0u64
+        4u64 => (x / 3u64 + y / 2u64) % 2u64 == 0u64
+        5u64 => x * y % 2u64 + x * y % 3u64 == 0u64
+        6u64 => (x * y % 2u64 + x * y % 3u64) % 2u64 == 0u64
+        _ => ((x + y) % 2u64 + x * y % 3u64) % 2u64 == 0u64
+    }
+}
+
+// The modules mask `m` flips: every non-function module where its formula holds.
+priv fn mask_pattern(g: Grid, m: u64) -> Vec<bool> {
+    let s = g.size
+    let p: Vec<bool> = Vec.filled(s * s, false)
+    for y in 0u64..s {
+        for x in 0u64..s {
+            let at = y * s + x
+            p[at] = !g.function[at] && mask_hit(m, x, y)
+        }
+    }
+    p
+}
+
+// Flipping twice undoes it.
+priv fn flip(mut g: Grid, p: Vec<bool>) {
+    for i in 0u64..p.len() { g.dark[i] = g.dark[i] != p[i] }
+}
+
+priv fn apply_mask(mut g: Grid, m: u64) { flip(mut g, mask_pattern(g, m)) }
+
+// Tries every mask and keeps the lowest penalty; ties go to the lower mask.
+priv fn best_mask(mut g: Grid, e: Ecl) -> u64 {
+    let best = 0u64
+    let low = 0xFFFFFFFFu64
+    let m = 0u64
+    while m < 8u64 {
+        let p = mask_pattern(g, m)
+        flip(mut g, p)
+        draw_format(mut g, e, m)
+        let pen = penalty(g)
+        if pen < low {
+            low = pen
+            best = m
+        }
+        flip(mut g, p)
+        m = m + 1u64
+    }
+    best
+}
+
+// ---------- penalty ----------
+
+priv fn penalty(g: Grid) -> u64 {
+    let dark = 0u64
+    for c in g.dark.view_of() { if c { dark = dark + 1u64 } }
+    let cells = g.size * g.size
+    let k = (dist(dark * 20u64, cells * 10u64) + cells - 1u64) / cells - 1u64
+    runs_penalty(g, true) + runs_penalty(g, false) + blocks_penalty(g) + k * 10u64
+}
+
+// Three points for every 2x2 square of one color.
+priv fn blocks_penalty(g: Grid) -> u64 {
+    let s = g.size
+    let total = 0u64
+    let top = 0u64
+    while top + s < s * s {
+        let x = top
+        while x + 1u64 < top + s {
+            let c = g.dark[x]
+            if c == g.dark[x + 1u64] && c == g.dark[x + s] && c == g.dark[x + s + 1u64] { total = total + 3u64 }
+            x = x + 1u64
+        }
+        top = top + s
+    }
+    total
+}
+
+// Runs of five or more of one color, and finder-like 1:1:3:1:1 patterns with light space, along
+// every row (rows true) or column.
+priv fn runs_penalty(g: Grid, rows: bool) -> u64 {
+    let s = g.size
+    let total = 0u64
+    let h: Vec<u64> = [0u64, 0, 0, 0, 0, 0, 0]
+    let a = 0u64
+    while a < s {
+        let color = false
+        let run = 0u64
+        let i = 0u64
+        while i < 7u64 { h[i] = 0u64; i = i + 1u64 }
+        let b = 0u64
+        while b < s {
+            let c = if rows { g.dark[a * s + b] } else { g.dark[b * s + a] }
+            if c == color {
+                run = run + 1u64
+                if run == 5u64 { total = total + 3u64 } else if run > 5u64 { total = total + 1u64 }
+            } else {
+                add_history(mut h, run, s)
+                if !color { total = total + finder_like(h) * 40u64 }
+                color = c
+                run = 1u64
+            }
+            b = b + 1u64
+        }
+        if color { add_history(mut h, run, s); run = 0u64 }
+        add_history(mut h, run + s, s)
+        total = total + finder_like(h) * 40u64
+        a = a + 1u64
+    }
+    total
+}
+
+priv fn add_history(mut h: Vec<u64>, run: u64, s: u64) {
+    let r = if h[0] == 0u64 { run + s } else { run }
+    let i = 6u64
+    while i > 0u64 { h[i] = h[i - 1u64]; i = i - 1u64 }
+    h[0] = r
+}
+
+priv fn finder_like(h: Vec<u64>) -> u64 {
+    let n = h[1]
+    let core = n > 0u64 && h[2] == n && h[3] == n * 3u64 && h[4] == n && h[5] == n
+    if !core { return 0u64 }
+    (if h[0] >= n * 4u64 && h[6] >= n { 1u64 } else { 0u64 }) + (if h[6] >= n * 4u64 && h[0] >= n { 1u64 } else { 0u64 })
+}
+
+// ---------- rendering ----------
+
+// Two characters per module ("##" dark, "  " light) with a quiet zone, one line per row.
+pub fn to_text(q: Qr, quiet: u64 = 4u64) -> str {
+    let out = std.text.Builder.with_capacity((q.size + 2u64 * quiet) * (q.size + 2u64 * quiet) * 2u64 + q.size * 2u64)
+    let y = 0u64
+    while y < q.size + 2u64 * quiet {
+        let x = 0u64
+        while x < q.size + 2u64 * quiet {
+            let d = x >= quiet && y >= quiet && q.dark(x - quiet, y - quiet)
+            out.push_str(if d { "##" } else { "  " })
+            x = x + 1u64
+        }
+        out.push_str("\n")
+        y = y + 1u64
+    }
+    out.finish()
+}
+
+// One SVG path of unit squares, scaled by the viewer; the quiet zone is in the viewBox.
+pub fn to_svg(q: Qr, quiet: u64 = 4u64) -> str {
+    let full = q.size + 2u64 * quiet
+    let out = std.text.Builder.with_capacity(q.size * q.size * 6u64 + 256u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${full} ${full}\" shape-rendering=\"crispEdges\">")
+    out.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/><path fill=\"#000\" d=\"")
+    let y = 0u64
+    while y < q.size {
+        let x = 0u64
+        while x < q.size {
+            if q.modules[y * q.size + x] { out.push_str("M${x + quiet} ${y + quiet}h1v1h-1z") }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    out.push_str("\"/></svg>")
+    out.finish()
+}
