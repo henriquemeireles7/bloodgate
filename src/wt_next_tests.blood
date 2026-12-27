@@ -1,0 +1,76 @@
+namespace bloodgate
+
+// Worktree conflicts, service isolation and the disk budget.
+
+test "wt conflicts: hunks, untracked adds and overlap kinds" {
+    assert wt_hunk_range("@@ -12,3 +12,4 @@ fn x") == (12u64, 14u64)
+    assert wt_hunk_range("@@ -7 +7 @@") == (7u64, 7u64)
+    assert wt_hunk_range("@@ -20,0 +21,2 @@") == (20u64, 20u64)
+    let diff = "diff --git a/src/a.ts b/src/a.ts\nindex 1..2 100644\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -3,2 +3,2 @@\n-x\n+y\n@@ -40 +40 @@\n-p\n+q\ndiff --git a/new.ts b/new.ts\nnew file mode 100644\n--- /dev/null\n+++ b/new.ts\n@@ -0,0 +1 @@\n+z\n@@@untracked\nnotes.txt\n"
+    let fs = wt_parse_changes(diff)
+    assert [f.file.clone() for f in fs] == ["src/a.ts", "new.ts", "notes.txt"]
+    assert fs[0].ranges == [3u64, 4u64, 40u64, 40u64] && !fs[0].whole && fs[1].whole && fs[2].whole
+    let near = WtFileChange { file: "src/a.ts", ranges: [5u64, 6u64] }
+    let far = WtFileChange { file: "src/a.ts", ranges: [20u64, 22u64] }
+    assert wt_overlap(fs[0], near) == "3-6" && wt_overlap(fs[0], far) == "" && wt_overlap(fs[1], fs[2]) == "both add it"
+    let sets: Vec<WtChangeSet> = [
+        WtChangeSet { path: "/w/a", branch: "a", files: [fs[0].clone()] },
+        WtChangeSet { path: "/w/b", branch: "", files: [far.clone()] },
+        WtChangeSet { path: "/w/c", branch: "c", files: [near.clone()] }
+    ]
+    let cs = wt_find_conflicts(sets)
+    assert [c.kind.clone() for c in cs] == ["same-file", "same-lines", "same-file"]
+    assert cs[0].b == "detached (/w/b)" && cs[1].lines == "3-6"
+}
+
+test "wt isolate: database, cache and sqlite URLs, env files, sizes and LRU" {
+    assert wt_isolate_url("postgres://u:p@db:5432/app?sslmode=require&x=1", 3u64) == "postgres://u:p@db:5432/app_wt3?sslmode=require&x=1"
+    assert wt_isolate_url("postgres://u:p@db:5432/app_wt3", 3u64) == "postgres://u:p@db:5432/app_wt3"
+    assert wt_isolate_url("mysql://root@localhost", 3u64) == "mysql://root@localhost"
+    assert wt_isolate_url("redis://localhost:6379/0", 3u64) == "redis://localhost:6379/4"
+    assert wt_isolate_url("redis://localhost:6379", 15u64) == "redis://localhost:6379/1"
+    assert wt_isolate_url("file:./dev.db", 2u64) == "file:./dev.wt2.db"
+    assert wt_isolate_url("https://api.example.invalid/v1", 2u64) == "https://api.example.invalid/v1"
+    let (text, pairs) = wt_isolate_env_text("# db\nexport DATABASE_URL=\"postgres://h/app\"\nAPI_KEY=k\nREDIS_URL='redis://h'\n", ["DATABASE_URL", "REDIS_URL"], 2u64)
+    assert text == "# db\nexport DATABASE_URL=\"postgres://h/app_wt2\"\nAPI_KEY=k\nREDIS_URL='redis://h/3'\n"
+    assert pairs == ["DATABASE_URL=postgres://h/app_wt2", "REDIS_URL=redis://h/3"]
+    assert wt_slot(20200u64, ExtConfig {}) == 3u64
+    assert wt_parse_size_kb("20G") == 20971520u64 && wt_parse_size_kb("500mb") == 512000u64 && wt_parse_size_kb("1TiB") == 1073741824u64
+    assert wt_parse_size_kb("7") == 7u64 && wt_parse_size_kb("big") == 0u64 && wt_parse_size_kb("") == 0u64
+    let ws: Vec<WtInfo> = [
+        WtInfo { path: "/m", main: true },
+        WtInfo { path: "/old", age_s: 90000u64 },
+        WtInfo { path: "/dirty", age_s: 99999u64, dirty: 2u64 },
+        WtInfo { path: "/mid", age_s: 50000u64 },
+        WtInfo { path: "/new", age_s: 60u64 }
+    ]
+    let sizes: Vec<u64> = [999u64, 400u64, 400u64, 300u64, 300u64]
+    assert wt_lru_pick(ws, sizes, 1000u64, 3600u64) == [1u64]
+    assert wt_lru_pick(ws, sizes, 500u64, 3600u64) == [1u64, 3u64]
+    assert wt_lru_pick(ws, sizes, 2000u64, 3600u64).len() == 0u64
+}
+
+test "wt conflicts and isolate-db on real worktrees" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-wtc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        assert tt_sh(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && seq 1 50 > f.txt && echo k > g.txt && printf 'DATABASE_URL=postgres://h/app\\n' > .env && echo .env > .gitignore && git add f.txt g.txt .gitignore && git commit -qm init && git worktree add -q ../wa -b wa && git worktree add -q ../wb -b wb && git worktree add -q ../wc -b wc")
+        let wa = std.path.join(std.path.parent(dir) ?? ".", "wa")
+        assert tt_sh(wa, "sed -i 's/^10$$/ten/' f.txt && git commit -qam a")
+        assert tt_sh(std.path.join(std.path.parent(dir) ?? ".", "wb"), "sed -i 's/^11$$/eleven/' f.txt && echo n > new.txt")
+        assert tt_sh(std.path.join(std.path.parent(dir) ?? ".", "wc"), "sed -i 's/^40$$/forty/' f.txt && echo n > new.txt")
+        let rep = wt_conflicts(wa, "main", false)
+        assert rep.worktrees == 4u64 && !rep.ok
+        assert [c.kind.clone() for c in rep.conflicts] == ["same-lines", "same-file"]
+        assert rep.conflicts[0].lines == "10-11"
+        let everyone = wt_conflicts(wa, "main", true)
+        assert everyone.conflicts.len() == 4u64
+        let env = wt_env(wa, "agent", "t1", ExtConfig {}, true)
+        assert env.ok && env.copied_env == [".env"]
+        assert read_text_or_empty(std.path.join(wa, ".env")) == "DATABASE_URL=postgres://h/app_wt${wt_slot(env.port_base, ExtConfig {})}\n"
+        assert read_text_or_empty(std.path.join(dir, ".env")) == "DATABASE_URL=postgres://h/app\n"
+        assert std.text.contains(read_text_or_empty(env.env_file), "COMPOSE_PROJECT_NAME='repo-wt")
+    }
+}

@@ -9,12 +9,12 @@ pub fn is_ext_command(args: [str]) -> bool {
     let b = if args.len() > 1u64 { args[1].clone() } else { "" }
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" }
     if a == "queue" { return b == "approve" || b == "train" }
-    if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" }
+    if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" }
     a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup"
 }
 
 priv fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db"]
 }
 
 priv fn ext_sub_start(first: str) -> u64 {
@@ -162,10 +162,10 @@ priv fn cmd_affected(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Pr
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_wt_ext(a: ExtArgs, sub: str, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+priv fn cmd_wt_ext(a: ExtArgs, sub: str, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     if sub == "env" {
         let owner = if a.has("owner") { a.get("owner") } else { std.sys.Env.var_non_empty("BLOODGATE_OWNER") ?? "" }
-        let rep = wt_env(root, owner, a.get("task"), ext)
+        let rep = wt_env(root, owner, a.get("task"), ext, a.has("isolate-db"))
         ext_emit(a, std.json.encode(rep), format_wt_env_text(rep))
         return if rep.ok { 0u8 } else { 1u8 }
     }
@@ -176,6 +176,21 @@ priv fn cmd_wt_ext(a: ExtArgs, sub: str, root: str, ext: ExtConfig) -> u8 needs 
             if !it.ok { return 1u8 }
         }
         return 0u8
+    }
+    if sub == "conflicts" {
+        let rep = wt_conflicts(root, a.get("base"), a.has("all"))
+        ext_emit(a, std.json.encode(rep), format_wt_conflicts_text(rep))
+        return if rep.ok { 0u8 } else { 1u8 }
+    }
+    if sub == "gc" && !a.get("max-disk").is_empty() {
+        let limit = wt_parse_size_kb(a.get("max-disk"))
+        if limit == 0u64 {
+            emit_cli_error(ext_format(a), "bad --max-disk '${a.get("max-disk")}'", "Use a size such as 20G, 500M or 4096K.", "Run `bloodgate wt gc --max-disk 20G --dry-run`.")
+            return 2u8
+        }
+        let rep = wt_gc_disk(root, limit, a.num("min-idle-h", 1u64) * 3600u64, a.has("dry-run"))
+        ext_emit(a, std.json.encode(rep), format_wt_disk_text(rep))
+        return if rep.ok { 0u8 } else { 1u8 }
     }
     let ws = if sub == "gc" { wt_gc(root, a.num("max-age-h", 72u64) * 3600u64, a.has("dry-run")) } else { wt_list_all(root) }
     ext_emit(a, std.json.encode(ws), format_wt_list_text(ws))

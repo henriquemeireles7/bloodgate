@@ -1,0 +1,204 @@
+namespace bloodgate
+
+// `bloodgate wt conflicts [--base REF] [--all]`: warn before two agents edit the same code. Each
+// worktree is diffed (commits plus uncommitted and untracked work) against its merge-base with the
+// base branch, in parallel. Two worktrees that touch the same file are a "same-file" warning; two
+// that change the same or adjacent base lines, or both add the file, are a "same-lines" likely
+// conflict. Exit 1 when the current worktree is in a same-lines pair (or any pair with --all).
+
+@derive(std.Json, Eq, Show)
+pub struct WtFileChange {
+    pub file: str
+    // Base line ranges as flat [lo, hi, lo, hi, ...]; whole marks an added or binary file.
+    pub ranges: Vec<u64> = []
+    pub whole: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WtChangeSet {
+    pub path: str
+    pub branch: str = ""
+    pub files: Vec<WtFileChange> = []
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WtConflict {
+    pub kind: str
+    pub file: str
+    pub a: str
+    pub b: str
+    pub lines: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WtConflictReport {
+    pub ok: bool = true
+    pub base: str = ""
+    pub worktrees: u64 = 0
+    pub conflicts: Vec<WtConflict> = []
+    pub errors: Vec<str> = []
+    pub ms: u64 = 0
+}
+
+priv fn wt_num(s: str) -> u64 {
+    try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+// "@@ -12,3 +12,4 @@" -> base lines (12, 14); a pure insertion "-12,0" -> (12, 12).
+pub fn wt_hunk_range(l: str) -> (u64, u64) {
+    let parts = std.text.split(l, " ")
+    if parts.len() < 2u64 || !parts[1].starts_with("-") { return (0u64, 0u64) }
+    let nums = std.text.split(glob.drop_bytes(parts[1], 1u64), ",")
+    let lo = wt_num(nums[0])
+    let n = if nums.len() > 1u64 { wt_num(nums[1]) } else { 1u64 }
+    if n == 0u64 { (lo, lo) } else { (lo, lo + n - 1u64) }
+}
+
+priv fn wt_last_file(mut files: Vec<WtFileChange>) -> u64 {
+    if files.len() == 0u64 { files.push(WtFileChange { file: "" }) }
+    files.len() - 1u64
+}
+
+// Parse `git diff -U0 MB` followed by a marker line and untracked paths.
+pub fn wt_parse_changes(out: str) -> Vec<WtFileChange> {
+    let files: Vec<WtFileChange> = []
+    let untracked = false
+    for l in std.text.lines(out) {
+        if l == "@@@untracked" { untracked = true; continue }
+        if untracked {
+            if !l.is_empty() { files.push(WtFileChange { file: l.clone(), whole: true }) }
+            continue
+        }
+        if l.starts_with("diff --git ") { files.push(WtFileChange { file: "" }); continue }
+        let k = wt_last_file(mut files)
+        if l.starts_with("--- a/") { files[k].file = glob.drop_bytes(l, 6u64) }
+        else if l == "--- /dev/null" { files[k].whole = true }
+        else if l.starts_with("+++ b/") && files[k].file.is_empty() { files[k].file = glob.drop_bytes(l, 6u64) }
+        else if l.starts_with("Binary files ") { files[k].whole = true }
+        else if l.starts_with("@@ ") {
+            let (lo, hi) = wt_hunk_range(l)
+            files[k].ranges.push(lo)
+            files[k].ranges.push(hi)
+        }
+    }
+    let out_files: Vec<WtFileChange> = []
+    for f in files {
+        if !f.file.is_empty() { out_files.push(f.clone()) }
+    }
+    out_files
+}
+
+// The span of the first overlapping or adjacent pair of base ranges ("12-14"), "" when none; an added file overlaps any change.
+pub fn wt_overlap(a: WtFileChange, b: WtFileChange) -> str {
+    if a.whole && b.whole { return "both add it" }
+    if a.whole || b.whole { return "" }
+    let i = 0u64
+    while i + 1u64 < a.ranges.len() {
+        let j = 0u64
+        while j + 1u64 < b.ranges.len() {
+            let (alo, ahi, blo, bhi) = (a.ranges[i], a.ranges[i + 1u64], b.ranges[j], b.ranges[j + 1u64])
+            if alo <= bhi + 1u64 && blo <= ahi + 1u64 {
+                let lo = if alo < blo { alo } else { blo }
+                let hi = if ahi > bhi { ahi } else { bhi }
+                return if hi > lo { "$lo-$hi" } else { "$lo" }
+            }
+            j = j + 2u64
+        }
+        i = i + 2u64
+    }
+    ""
+}
+
+priv fn wt_label(s: WtChangeSet) -> str {
+    "${if s.branch.is_empty() { "detached" } else { s.branch.clone() }} (${s.path})"
+}
+
+pub fn wt_find_conflicts(sets: [WtChangeSet]) -> Vec<WtConflict> {
+    let out: Vec<WtConflict> = []
+    for i in 0u64..sets.len() {
+        let idx: Map<str, u64> = Map.new()
+        for k in 0u64..sets[i].files.len() { idx.insert(sets[i].files[k].file.clone(), k) }
+        for j in (i + 1u64)..sets.len() {
+            for fb in sets[j].files {
+                let .Some(k) = idx.get_cloned(fb.file) else { continue }
+                let lines = wt_overlap(sets[i].files[k], fb)
+                out.push(WtConflict { kind: if lines.is_empty() { "same-file" } else { "same-lines" }, file: fb.file.clone(), a: wt_label(sets[i]), b: wt_label(sets[j]), lines })
+            }
+        }
+    }
+    out
+}
+
+priv fn wt_changes_script(base: str) -> str {
+    "mb=$$(git merge-base HEAD ${sh_quote(base)}) || exit 3; git -c core.quotePath=false diff -U0 --no-color --no-ext-diff --no-renames \"$$mb\" || exit 4; echo @@@untracked; git -c core.quotePath=false ls-files --others --exclude-standard"
+}
+
+pub fn wt_conflicts(root: str, base_ref: str, all: bool) -> WtConflictReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let base = if base_ref.is_empty() { wt_default_base_ref(root) } else { base_ref.clone() }
+    let rep = WtConflictReport { base: base.clone() }
+    let live: Vec<WtInfo> = []
+    for w in wt_list_all_light(root) {
+        if w.action != "prunable" && (std.sys.Fs.exists(w.path) ?? false) { live.push(w.clone()) }
+    }
+    let jobs: Vec<PxJob> = [PxJob { id: w.path.clone(), cwd: w.path.clone(), script: wt_changes_script(base), timeout_ms: 60000u64 } for w in live]
+    let results = px_run_all(jobs, std.tasks.Tasks.width())
+    let sets: Vec<WtChangeSet> = []
+    for i in 0u64..live.len() {
+        let r = results[i]
+        if !r.ok {
+            rep.errors.push("${live[i].path}: no merge-base with $base or git diff failed")
+            continue
+        }
+        sets.push(WtChangeSet { path: live[i].path.clone(), branch: live[i].branch.clone(), files: wt_parse_changes(r.out) })
+    }
+    rep.worktrees = sets.len()
+    let me = std.text.trim(px_git_out(root, ["rev-parse", "--show-toplevel"]))
+    for c in wt_find_conflicts(sets) {
+        let mine = c.a.ends_with("($me)") || c.b.ends_with("($me)")
+        if !all && !mine { continue }
+        if c.kind == "same-lines" { rep.ok = false }
+        rep.conflicts.push(c.clone())
+    }
+    rep.ms = (std.sys.Clock.now() - t0) / 1000000u64
+    rep
+}
+
+// origin/main, origin/master, main or master: the first that exists.
+pub fn wt_default_base_ref(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    for r in ["origin/main", "origin/master", "main", "master"] {
+        if px_git(root, ["rev-parse", "--verify", "-q", "${r}^{commit}"]).ok { return r.clone() }
+    }
+    "HEAD"
+}
+
+// Paths, branches and lock state only: no per-worktree git calls.
+pub fn wt_list_all_light(root: str) -> Vec<WtInfo> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out: Vec<WtInfo> = []
+    for l in std.text.lines(px_git_out(root, ["worktree", "list", "--porcelain"])) {
+        if l.starts_with("worktree ") {
+            out.push(WtInfo { path: glob.drop_bytes(l, 9u64), main: out.len() == 0u64 })
+        } else if out.len() > 0u64 {
+            let k = out.len() - 1u64
+            if l.starts_with("HEAD ") { out[k].head = glob.drop_bytes(l, 5u64) }
+            if l.starts_with("branch ") { out[k].branch = std.text.replace(glob.drop_bytes(l, 7u64), "refs/heads/", "") }
+            if l.starts_with("locked") { out[k].locked = true }
+            if l.starts_with("prunable") { out[k].action = "prunable" }
+        }
+    }
+    out
+}
+
+pub fn format_wt_conflicts_text(rep: WtConflictReport) -> str {
+    let out = std.text.Builder.new()
+    for c in rep.conflicts {
+        let at = if c.lines.is_empty() { "" } else { " lines ${c.lines}" }
+        let tag = if c.kind == "same-lines" { "likely conflict" } else { "same file" }
+        out.push_line("${c.file}$at  $tag: ${c.a} <-> ${c.b}")
+    }
+    for e in rep.errors { out.push_line("skipped: $e") }
+    let n = rep.conflicts.len()
+    out.push_line("wt conflicts: $n overlap(s) across ${rep.worktrees} worktree(s) vs ${rep.base}, ${rep.ms} ms")
+    out.finish()
+}

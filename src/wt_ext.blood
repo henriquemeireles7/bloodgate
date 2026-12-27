@@ -158,7 +158,7 @@ priv fn wt_copy_env_files(main: str, wt: str, names: [str]) -> Vec<str> needs { 
     copied
 }
 
-pub fn wt_env(root: str, owner: str, task: str, ext: ExtConfig) -> WtEnvReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn wt_env(root: str, owner: str, task: str, ext: ExtConfig, isolate: bool) -> WtEnvReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let wt = root.clone()
     let rep = WtEnvReport { path: wt.clone() }
     let span = if ext.wt_port_span == 0u64 { 100u64 } else { ext.wt_port_span }
@@ -176,9 +176,12 @@ pub fn wt_env(root: str, owner: str, task: str, ext: ExtConfig) -> WtEnvReport n
         "PORT=${rep.port_base}", "BLOODGATE_PORT_BASE=${rep.port_base}", "BLOODGATE_PORT_END=${rep.port_end}",
         "TMPDIR=${rep.tmp_dir}", "BLOODGATE_WT=$wt"
     ]
+    if (isolate || ext.wt_isolate_db) && wt_main_path(root) != wt {
+        for v in wt_isolate_services(wt, wt_slot(rep.port_base, ext), ext) { rep.vars.push(v.clone()) }
+    }
     rep.env_file = std.path.join(wt, ".bloodgate-wt.env")
     let body = std.text.Builder.new()
-    for v in rep.vars { body.push_line(v) }
+    for v in rep.vars { body.push_line("${kv_key(v)}=${sh_quote(kv_val(v))}") }
     let prev = wt_read_meta(wt)
     let meta = WtMeta {
         owner: if owner.is_empty() { prev.owner.clone() } else { owner.clone() },
@@ -206,7 +209,7 @@ pub fn wt_env(root: str, owner: str, task: str, ext: ExtConfig) -> WtEnvReport n
 
 pub fn format_wt_env_text(rep: WtEnvReport) -> str {
     let out = std.text.Builder.new()
-    for v in rep.vars { out.push_line("export $v") }
+    for v in rep.vars { out.push_line("export ${kv_key(v)}=${sh_quote(kv_val(v))}") }
     if rep.copied_env.len() > 0u64 { out.push_line("# copied from the main worktree: ${std.text.join(rep.copied_env, ", ")}") }
     out.push_line("# ports ${rep.port_base}-${rep.port_end} reserved for ${rep.path}; load with: set -a; . ${rep.env_file}; set +a")
     out.finish()
@@ -236,18 +239,7 @@ priv fn wt_age_s(wt: str, meta: WtMeta) -> u64 needs { std.sys.Process, std.sys.
 }
 
 pub fn wt_list_all(root: str) -> Vec<WtInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let out: Vec<WtInfo> = []
-    for l in std.text.lines(px_git_out(root, ["worktree", "list", "--porcelain"])) {
-        if l.starts_with("worktree ") {
-            out.push(WtInfo { path: glob.drop_bytes(l, 9u64), main: out.len() == 0u64 })
-        } else if out.len() > 0u64 {
-            let k = out.len() - 1u64
-            if l.starts_with("HEAD ") { out[k].head = glob.drop_bytes(l, 5u64) }
-            if l.starts_with("branch ") { out[k].branch = std.text.replace(glob.drop_bytes(l, 7u64), "refs/heads/", "") }
-            if l.starts_with("locked") { out[k].locked = true }
-            if l.starts_with("prunable") { out[k].action = "prunable" }
-        }
-    }
+    let out = wt_list_all_light(root)
     for i in 0u64..out.len() {
         if !(std.sys.Fs.exists(out[i].path) ?? false) { continue }
         let meta = wt_read_meta(out[i].path)

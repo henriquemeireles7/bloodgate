@@ -1,0 +1,232 @@
+namespace bloodgate
+
+// Per-worktree services and disk budget:
+// - `wt env --isolate-db` (or "wt_isolate_db": true): every worktree gets slot N from its port
+//   block, and DATABASE_URL-style variables point at their own database: postgres/mysql
+//   `app` -> `app_wtN`, sqlite `dev.db` -> `dev.wtN.db`, redis db index N. COMPOSE_PROJECT_NAME
+//   gets the slot too, so `docker compose up` starts separate containers and volumes. The copied,
+//   untracked .env files in the worktree are rewritten; the main worktree is never touched.
+// - `wt gc --max-disk 20G`: when the worktrees use more than the budget, remove the least recently
+//   used clean, pushed, unlocked ones (idle at least --min-idle-h, default 1) until under it.
+
+pub fn wt_slot(port_base: u64, ext: ExtConfig) -> u64 {
+    let span = if ext.wt_port_span == 0u64 { 100u64 } else { ext.wt_port_span }
+    if port_base < ext.wt_port_base { return 1u64 }
+    (port_base - ext.wt_port_base) / span + 1u64
+}
+
+priv fn wt_split_query(v: str) -> (str, str) {
+    let b: [u8] = v
+    let q = std.bytes.find_byte(b, 0u64, b.len(), 63u8)
+    if q >= b.len() { (v.clone(), "") } else { (std.text.from_utf8_lossy(b[0..q]), std.text.from_utf8_lossy(b[q..b.len()])) }
+}
+
+// Path start after "scheme://host"; b.len() when the URL has no path.
+priv fn wt_url_path_at(b: [u8]) -> u64 {
+    let s = std.bytes.find(b, 0u64, b.len(), "://")
+    if s >= b.len() { return b.len() }
+    std.bytes.find_byte(b, s + 3u64, b.len(), 47u8)
+}
+
+priv fn wt_isolate_sql(v: str, slot: u64) -> str {
+    let (head, query) = wt_split_query(v)
+    let b: [u8] = head
+    let p = wt_url_path_at(b)
+    if p + 1u64 >= b.len() { return v.clone() }
+    let db = std.text.from_utf8_lossy(b[(p + 1u64)..b.len()])
+    if db.ends_with("_wt$slot") || std.text.contains(db, "/") { return v.clone() }
+    "${std.text.from_utf8_lossy(b[0..(p + 1u64)])}${db}_wt$slot$query"
+}
+
+priv fn wt_isolate_redis(v: str, slot: u64) -> str {
+    let (head, query) = wt_split_query(v)
+    let b: [u8] = head
+    let p = wt_url_path_at(b)
+    let idx = slot % 15u64 + 1u64
+    "${std.text.from_utf8_lossy(b[0..p])}/$idx$query"
+}
+
+priv fn wt_isolate_file(v: str, slot: u64) -> str {
+    if std.text.contains(v, ".wt$slot.") { return v.clone() }
+    let b: [u8] = v
+    match std.bytes.rfind_byte(b, 46u8) {
+        .Some(i) => "${std.text.from_utf8_lossy(b[0..i])}.wt$slot${std.text.from_utf8_lossy(b[i..b.len()])}"
+        .None => "$v.wt$slot"
+    }
+}
+
+// The per-worktree form of a database or cache URL; unchanged when it is not one bloodgate knows.
+pub fn wt_isolate_url(v: str, slot: u64) -> str {
+    let l = std.text.lower(v)
+    for s in ["postgres://", "postgresql://", "mysql://", "mariadb://", "sqlserver://", "mongodb://", "mongodb+srv://"] {
+        if l.starts_with(s) { return wt_isolate_sql(v, slot) }
+    }
+    if l.starts_with("redis://") || l.starts_with("rediss://") { return wt_isolate_redis(v, slot) }
+    let (path, _q) = wt_split_query(l)
+    if l.starts_with("file:") || l.starts_with("sqlite:") || path.ends_with(".db") || path.ends_with(".sqlite") || path.ends_with(".sqlite3") { return wt_isolate_file(v, slot) }
+    v.clone()
+}
+
+priv fn wt_unquote(v: str) -> (str, str) {
+    let t = std.text.trim(v)
+    if t.len() >= 2u64 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        let b: [u8] = t
+        return (std.text.from_utf8_lossy(b[1..(b.len() - 1u64)]), std.text.from_utf8_lossy(b[0..1]))
+    }
+    (t, "")
+}
+
+// Rewrite KEY=VALUE lines of an env file for the isolated keys; returns the new text and the
+// "KEY=value" pairs it now holds.
+pub fn wt_isolate_env_text(text: str, keys: [str], slot: u64) -> (str, Vec<str>) {
+    let out = std.text.Builder.new()
+    let pairs: Vec<str> = []
+    for l in std.text.lines(text) {
+        let t = std.text.trim(l)
+        let body = if t.starts_with("export ") { glob.drop_bytes(t, 7u64) } else { t.clone() }
+        let k = std.text.trim(kv_key(body))
+        if t.starts_with("#") || !std.text.contains(body, "=") || !list_has(keys, k) {
+            out.push_line(l)
+            continue
+        }
+        let (val, q) = wt_unquote(kv_val(body))
+        let nv = wt_isolate_url(val, slot)
+        pairs.push("$k=$nv")
+        let lead = if t.starts_with("export ") { "export " } else { "" }
+        out.push_line("$lead$k=$q$nv$q")
+    }
+    let s = out.finish()
+    (if text.ends_with("\n") { s } else { std.text.trim_end(s) }, pairs)
+}
+
+pub fn wt_isolate_keys(ext: ExtConfig) -> Vec<str> {
+    if ext.wt_isolate_env.len() > 0u64 { return [k.clone() for k in ext.wt_isolate_env] }
+    ["DATABASE_URL", "DIRECT_URL", "POSTGRES_URL", "POSTGRES_PRISMA_URL", "MYSQL_URL", "MONGODB_URI", "MONGO_URL", "REDIS_URL", "KV_URL", "SQLITE_PATH"]
+}
+
+// Rewrites the worktree's untracked env files and returns the variables for .bloodgate-wt.env.
+pub fn wt_isolate_services(wt: str, slot: u64, ext: ExtConfig) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let keys = wt_isolate_keys(ext)
+    let vars: Vec<str> = []
+    let seen: Vec<str> = []
+    for n in ext.wt_copy_env {
+        let full = std.path.join(wt, n)
+        if !(std.sys.Fs.exists(full) ?? false) || !px_git_out(wt, ["ls-files", "--", n.clone()]).is_empty() { continue }
+        let (text, pairs) = wt_isolate_env_text(read_text_or_empty(full), keys, slot)
+        let _ = try { std.sys.write_text(full, text)?; true } catch { std.sys.IoError { .. } => false }
+        for p in pairs {
+            if !seen.contains(kv_key(p)) { seen.push(kv_key(p)); vars.push(p.clone()) }
+        }
+    }
+    for k in keys {
+        if seen.contains(k) { continue }
+        if std.sys.Env.var_non_empty(k) is .Some(v) { vars.push("$k=${wt_isolate_url(v, slot)}") }
+    }
+    let name = std.text.lower(std.path.file_name(wt_main_path_of(wt)) ?? "app")
+    vars.push("COMPOSE_PROJECT_NAME=${name}-wt$slot")
+    vars.push("BLOODGATE_WT_SLOT=$slot")
+    vars
+}
+
+priv fn wt_main_path_of(wt: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let common = px_git_out(wt, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    std.path.parent(common) ?? wt
+}
+
+// "20G", "500M", "1T", "4096K" or bare KiB -> KiB; 0 when it does not parse.
+pub fn wt_parse_size_kb(s: str) -> u64 {
+    let t = std.text.upper(std.text.trim(s))
+    if t.is_empty() { return 0u64 }
+    let b: [u8] = t
+    let n = b.len()
+    if n > 1u64 && b[n - 1u64] == 66u8 { n = n - 1u64 }
+    if n > 1u64 && b[n - 1u64] == 73u8 { n = n - 1u64 }
+    let mult = 1u64
+    let units: [u8] = "KMGT"
+    for i in 0u64..units.len() {
+        if n > 1u64 && b[n - 1u64] == units[i] {
+            n = n - 1u64
+            for _k in 0u64..i { mult = mult * 1024u64 }
+            break
+        }
+    }
+    try { std.num.parse_u64(std.text.trim(std.text.from_utf8_lossy(b[0..n])))? * mult } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+priv fn wt_sizes_kb(paths: [str]) -> Vec<u64> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.sys.Env } {
+    let jobs: Vec<PxJob> = [PxJob { id: p.clone(), cwd: ".", script: "du -sk ${sh_quote(p)} 2>/dev/null | cut -f1", timeout_ms: 300000u64 } for p in paths]
+    [wt_parse_size_kb(std.text.trim(r.out)) for r in px_run_all(jobs, std.tasks.Tasks.width())]
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WtDiskReport {
+    pub ok: bool = true
+    pub limit_kb: u64 = 0
+    pub before_kb: u64 = 0
+    pub after_kb: u64 = 0
+    pub worktrees: Vec<WtInfo> = []
+    pub sizes_kb: Vec<u64> = []
+}
+
+// Indexes of worktrees to remove, least recently used first, until total <= limit.
+pub fn wt_lru_pick(ws: [WtInfo], sizes: [u64], limit_kb: u64, min_idle_s: u64) -> Vec<u64> {
+    let total = 0u64
+    for i in 0u64..ws.len() {
+        if !ws[i].main { total = total + sizes[i] }
+    }
+    let order: Vec<u64> = []
+    for i in 0u64..ws.len() {
+        if ws[i].action != "prunable" && wt_keep_reason(ws[i], min_idle_s).is_empty() { order.push((ws[i].age_s << 20u64) | i) }
+    }
+    order.sort()
+    let pick: Vec<u64> = []
+    while total > limit_kb && order.len() > 0u64 {
+        let i = (order.pop() ?? 0u64) & 1048575u64
+        pick.push(i)
+        total = if sizes[i] > total { 0u64 } else { total - sizes[i] }
+    }
+    pick
+}
+
+pub fn wt_gc_disk(root: str, limit_kb: u64, min_idle_s: u64, dry_run: bool) -> WtDiskReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let ws = wt_list_all(root)
+    let sizes = wt_sizes_kb([if w.main { "/dev/null" } else { w.path.clone() } for w in ws])
+    let rep = WtDiskReport { limit_kb }
+    for i in 0u64..ws.len() {
+        if !ws[i].main { rep.before_kb = rep.before_kb + sizes[i] }
+    }
+    rep.after_kb = rep.before_kb
+    let pick = wt_lru_pick(ws, sizes, limit_kb, min_idle_s)
+    for i in 0u64..ws.len() {
+        if ws[i].action == "prunable" { continue }
+        let why = wt_keep_reason(ws[i], min_idle_s)
+        ws[i].action = if !pick.contains(i) { if why.is_empty() { "kept: under the disk limit" } else { "kept: $why" } } else if dry_run { "would remove" } else { "" }
+        if !pick.contains(i) || dry_run { continue }
+        let r = px_git(root, ["worktree", "remove", ws[i].path.clone()])
+        ws[i].action = if r.ok { "removed" } else { "kept: ${std.text.trim(r.err)}" }
+    }
+    for i in pick {
+        if ws[i].action == "removed" || ws[i].action == "would remove" { rep.after_kb = rep.after_kb - sizes[i] }
+    }
+    if !dry_run { let _ = px_git(root, ["worktree", "prune"]) }
+    rep.ok = rep.after_kb <= limit_kb
+    rep.worktrees = ws
+    rep.sizes_kb = sizes
+    rep
+}
+
+priv fn fmt_kb(kb: u64) -> str {
+    if kb >= 1048576u64 { "${std.text.fmt_f64_fixed(kb.to_f64() / 1048576.0, 1u64)}G" } else if kb >= 1024u64 { "${kb / 1024u64}M" } else { "${kb}K" }
+}
+
+pub fn format_wt_disk_text(rep: WtDiskReport) -> str {
+    let out = std.text.Builder.new()
+    for i in 0u64..rep.worktrees.len() {
+        let w = rep.worktrees[i]
+        if w.main { continue }
+        out.push_line("${w.path}  ${fmt_kb(rep.sizes_kb[i])}  -> ${w.action}")
+    }
+    let state = if rep.ok { "under" } else { "still over" }
+    out.push_line("wt gc: ${fmt_kb(rep.before_kb)} -> ${fmt_kb(rep.after_kb)}, $state the ${fmt_kb(rep.limit_kb)} limit")
+    out.finish()
+}
