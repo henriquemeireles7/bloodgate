@@ -469,11 +469,13 @@ priv struct GitFacts {
     clean: bool
     state_dir: str
     head: str
-    listing_ok: bool
-    listing: str
+    idx: InputIndex
 }
 
-priv fn gate_git_facts(root: str, want_listing: bool, tk: [u8]) -> GitFacts needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+// With a cached listing, the input index is hashed while `git status` runs; it is only used if the tree
+// turns out clean. Status takes no optional index lock, so a gate never makes an agent's own `git commit`
+// fail on `index.lock`, and it skips the ahead/behind walk the gate never reads.
+priv fn gate_git_facts(root: str, want_listing: bool, tk: [u8], steps: [StepConfig]) -> GitFacts needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let env_state = env_var("STATE_DIR")
     let gd = git_dir_native(root)
     let common = git_common_dir_native(gd)
@@ -482,11 +484,14 @@ priv fn gate_git_facts(root: str, want_listing: bool, tk: [u8]) -> GitFacts need
     let cached = load_listing_cache(tk, gd, root, sig)
     let need_listing = want_listing && !(cached is .Some(_))
     let genv = px_git_env()
-    let facts = GitFacts { clean: false, state_dir: "", head: "", listing_ok: false, listing: "" }
+    let facts = GitFacts { clean: false, state_dir: "", head: "", idx: empty_input_index() }
+    let lok = false
+    let listing = ""
     scope {
-        let ts = fork { run_git_env(root, ["status", "--porcelain=v2", "--branch", "--untracked-files=normal"], genv) }
+        let ts = fork { run_git_env(root, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=normal"], genv) }
         let tc = fork { if need_common { run_git_env(root, ["rev-parse", "--git-common-dir"], genv) } else { (false, "") } }
         let tl = fork { if need_listing { run_git_env(root, ["ls-files", "-z"], genv) } else { (false, "") } }
+        let ti = fork { if cached is .Some(l) { index_from_listing(root, true, l, steps, tk) } else { empty_input_index() } }
         let (sok, sout) = std.tasks.Task.join_ok(move ts)
         let (clean, head) = status_v2_facts(sok, sout)
         facts.clean = clean
@@ -496,33 +501,33 @@ priv fn gate_git_facts(root: str, want_listing: bool, tk: [u8]) -> GitFacts need
             .Some(v) => v,
             .None => if common.is_empty() { state_dir_from(root, cok, cout) } else { std.path.join(common, "bloodgate") }
         }
-        let (lok, lout) = std.tasks.Task.join_ok(move tl)
-        facts.listing_ok = lok
-        facts.listing = lout
+        let (lo, ls) = std.tasks.Task.join_ok(move tl)
+        lok = lo
+        listing = ls
+        facts.idx = std.tasks.Task.join_ok(move ti)
     }
-    if cached is .Some(l) {
-        facts.listing_ok = true
-        facts.listing = l
-    } else if need_listing && facts.listing_ok {
-        save_listing_cache(tk, gd, root, sig, facts.listing)
+    if need_listing && lok {
+        save_listing_cache(tk, gd, root, sig, listing)
+        if facts.clean { facts.idx = index_from_listing(root, true, listing, steps, tk) }
     }
     facts
 }
+
 pub fn run_gate(root: str, steps: [StepConfig], opts: GateOptions) -> GateReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
-    let key: Vec<u8> = if opts.use_receipts { trust_key() } else { [] }
-    let facts = gate_git_facts(root, opts.use_receipts, key)
-    let clean = facts.clean
-    let tk: Vec<u8> = if clean { key } else { [] }
-    let use_receipts = opts.use_receipts && clean && tk.len() == 32u64
-    let state_dir = facts.state_dir.clone()
     let selected: Vec<StepConfig> = []
     let results: Vec<StepResult> = []
     for s in steps {
         if !step_selected(s, opts) { continue }
         if step_affected(s, opts) { selected.push(s.clone()) } else { results.push(step_result(s.id, "skipped", "no changed file under its inputs")) }
     }
-    let idx = if use_receipts { index_from_listing(root, facts.listing_ok, facts.listing, selected, tk) } else { empty_input_index() }
+    let key: Vec<u8> = if opts.use_receipts { trust_key() } else { [] }
+    let facts = gate_git_facts(root, opts.use_receipts, key, selected)
+    let clean = facts.clean
+    let tk: Vec<u8> = if clean { key } else { [] }
+    let use_receipts = opts.use_receipts && clean && tk.len() == 32u64
+    let state_dir = facts.state_dir.clone()
+    let idx = if use_receipts { move facts.idx } else { empty_input_index() }
     for r in move schedule_waves(root, state_dir, tk, move idx, selected, use_receipts, opts, now_epoch_s()) { results.push(move r) }
     let ordered = order_results(steps, results)
     let ran: u64 = 0

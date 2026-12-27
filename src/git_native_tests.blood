@@ -60,3 +60,28 @@ test "a freshly written index is never used as a listing cache key" {
         assert listing_cache_sig("") == ""
     }
 }
+
+priv fn gn_idx_text(idx: InputIndex) -> str {
+    let out = if idx.ok { "ok" } else { "no" }
+    for e in idx.entries { out = "$out\n${e.file}=${e.sha256}" }
+    out
+}
+
+test "the input index hashed during git status equals the one hashed after it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-gn-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.path(tmp)
+        assert tr_repo(repo) && sh_ok(repo, "sleep 1.1 && git status -s && sleep 2.2")
+        let tk = hc_key(7u64)
+        let steps = [tr_step("unit", "true")]
+        let want = gn_idx_text(index_from_listing(repo, true, px_git_out(repo, ["ls-files", "-z"]), steps, tk))
+        let first = gate_git_facts(repo, true, tk, steps)
+        assert first.clean && gn_idx_text(first.idx) == want
+        assert load_listing_cache(tk, git_dir_native(repo), repo, listing_cache_sig(git_dir_native(repo))) is .Some(_)
+        let second = gate_git_facts(repo, true, tk, steps)
+        assert second.clean && gn_idx_text(second.idx) == want
+        assert sh_ok(repo, "printf 'two\\n' > src/a.txt")
+        assert !gate_git_facts(repo, true, tk, steps).clean
+    }
+}
