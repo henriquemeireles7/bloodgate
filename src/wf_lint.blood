@@ -1,0 +1,274 @@
+namespace bloodgate
+
+// `bloodgate act lint`: an actionlint-style checker for .github/workflows, offline and in-process.
+// It catches what breaks a run before CI does: missing `on:`/`runs-on:`, unknown keys, steps with
+// both or neither of `run:`/`uses:`, unknown or cyclic `needs:`, unbalanced `${{ }}`, unknown
+// contexts and functions, `steps.X` / `matrix.X` / `needs.X` that do not exist, duplicate step ids,
+// and `uses:` without a ref. Unpinned actions (a tag, not a 40-hex commit) are reported as info.
+
+priv fn wl_top_keys() -> Vec<str> { ["name", "run-name", "on", "true", "permissions", "env", "defaults", "concurrency", "jobs"] }
+
+priv fn wl_job_keys() -> Vec<str> {
+    ["name", "permissions", "needs", "if", "runs-on", "environment", "concurrency", "outputs", "env", "defaults", "steps", "timeout-minutes", "strategy", "continue-on-error", "container", "services", "uses", "with", "secrets"]
+}
+
+priv fn wl_step_keys() -> Vec<str> { ["id", "if", "name", "uses", "run", "shell", "with", "env", "continue-on-error", "timeout-minutes", "working-directory"] }
+
+priv fn wl_contexts() -> Vec<str> { ["github", "env", "vars", "job", "jobs", "steps", "runner", "secrets", "strategy", "matrix", "needs", "inputs"] }
+
+priv fn wl_functions() -> Vec<str> { ["contains", "startsWith", "endsWith", "format", "join", "toJSON", "fromJSON", "hashFiles", "success", "always", "cancelled", "failure"] }
+
+// What one job declares, so expressions inside it can be checked against it.
+pub struct WlScope {
+    pub job: str = ""
+    pub step_ids: Vec<str> = []
+    pub matrix_keys: Vec<str> = []
+    pub matrix_dynamic: bool = false
+    pub needs: Vec<str> = []
+}
+
+pub struct WlCtx {
+    pub path: str = ""
+    pub lines: Vec<str> = []
+    pub out: Vec<UFinding> = []
+}
+
+// 1-based line of the first line at or after `from` that contains `needle`; `from` when none does.
+pub fn wl_line_of(lines: [str], needle: str, from: u64) -> u64 {
+    let start = if from == 0u64 { 0u64 } else { from - 1u64 }
+    for i in start..lines.len() {
+        if std.text.contains(lines[i], needle) { return i + 1u64 }
+    }
+    if from == 0u64 { 1u64 } else { from }
+}
+
+// 1-based line of job `key` under the top-level `jobs:` map.
+pub fn wl_job_line(lines: [str], key: str) -> u64 {
+    let start = wl_line_of(lines, "jobs:", 1u64)
+    for i in start..lines.len() {
+        let l = lines[i]
+        let t = std.text.trim(l)
+        if l.starts_with(" ") && (t.starts_with("$key:") || t.starts_with("\"$key\":") || t.starts_with("'$key':")) { return i + 1u64 }
+    }
+    start
+}
+
+priv fn wl_add(mut c: WlCtx, rule: str, sev: str, line: u64, msg: str) {
+    c.out.push(UFinding { tool: "act-lint", rule: rule.clone(), file: c.path.clone(), line, severity: sev.clone(), message: msg.clone(), fingerprint: "${c.path}:$rule:$msg" })
+}
+
+priv fn wl_unknown_keys(mut c: WlCtx, n: yml.Node, allowed: [str], what: str, at: u64) {
+    for e in n.entries() {
+        if !list_has(allowed, e.key) { wl_add(mut c, "unknown-key", "error", wl_line_of(c.lines, "${e.key}:", at), "unknown $what key '${e.key}'") }
+    }
+}
+
+// Every scalar string under a node, depth first.
+pub fn wl_strings(n: yml.Node, mut out: Vec<str>) {
+    match n {
+        .Str(s) => out.push(s.clone())
+        .Seq(xs) => { for x in xs { wl_strings(x, mut out) } }
+        .Map(es) => { for e in es { wl_strings(e.val, mut out) } }
+        .Null => {}
+    }
+}
+
+// The bodies of every `${{ ... }}` in `s`; "" marks an opening without a closing `}}`.
+pub fn wl_exprs(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    loop {
+        let Some(open) = std.text.find_sub_in(s, from, s.len(), "$${{") else { break }
+        let Some(close) = std.text.find_sub_in(s, open + 3u64, s.len(), "}}") else { out.push(""); break }
+        let b: [u8] = s
+        out.push(std.text.from_utf8_lossy(b[(open + 3u64)..close]))
+        from = close + 2u64
+    }
+    out
+}
+
+priv fn wl_second(path: str) -> str {
+    let parts = std.text.split(path, ".")
+    if parts.len() > 1u64 { parts[1].clone() } else { "" }
+}
+
+// Problems in one expression body, as messages.
+pub fn wl_check_expr(body: str, sc: WlScope) -> Vec<str> {
+    let toks = ax_lex(body)
+    let out: Vec<str> = []
+    for i in 0u64..toks.len() {
+        let t = toks[i]
+        if t.kind != 1u8 { continue }
+        let call = i + 1u64 < toks.len() && toks[i + 1u64].kind == 4u8 && toks[i + 1u64].text == "("
+        if call {
+            if !list_has(wl_functions(), t.text) { out.push("unknown function '${t.text}()'") }
+            continue
+        }
+        if t.text == "true" || t.text == "false" || t.text == "null" { continue }
+        let why = wl_check_path(t.text, sc)
+        if !why.is_empty() { out.push(why) }
+    }
+    out
+}
+
+// Why a context path such as `steps.build.outputs.x` is wrong in this job, or "".
+pub fn wl_check_path(path: str, sc: WlScope) -> str {
+    let root = first_or(std.text.split(path, "."), "")
+    if !list_has(wl_contexts(), root) { return "unknown context '$root' in '$path'" }
+    let second = wl_second(path)
+    if second.is_empty() || second == "*" { return "" }
+    if root == "steps" && !list_has(sc.step_ids, second) { return "step id '$second' is not defined in job '${sc.job}'" }
+    if root == "needs" && !list_has(sc.needs, second) { return "job '${sc.job}' does not list '$second' in needs:" }
+    if root == "matrix" && !sc.matrix_dynamic && !list_has(sc.matrix_keys, second) { return "matrix key '$second' is not defined in job '${sc.job}'" }
+    ""
+}
+
+priv fn wl_exprs_in(mut c: WlCtx, n: yml.Node, sc: WlScope, at: u64) {
+    let strs: Vec<str> = []
+    wl_strings(n, mut strs)
+    for s in strs {
+        for body in wl_exprs(s) {
+            let line = wl_line_of(c.lines, first_or(std.text.lines(s), s), at)
+            if body.is_empty() { wl_add(mut c, "expression", "error", line, "unclosed $${{ (missing }})"); continue }
+            for msg in wl_check_expr(body, sc) { wl_add(mut c, "expression", "error", line, msg) }
+        }
+    }
+}
+
+// `if:` may be a bare expression without `${{ }}`; check it the same way.
+priv fn wl_bare_if(mut c: WlCtx, n: yml.Node, sc: WlScope, at: u64) {
+    let cond = n.get("if").str_val()
+    if cond.is_empty() || std.text.contains(cond, "$${{") { return }
+    let line = wl_line_of(c.lines, "if:", at)
+    for msg in wl_check_expr(cond, sc) { wl_add(mut c, "expression", "error", line, msg) }
+}
+
+priv fn wl_is_sha(r: str) -> bool {
+    let b: [u8] = r
+    if b.len() != 40u64 { return false }
+    for x in b {
+        if !(std.text.is_ascii_digit(x) || (x >= 97u8 && x <= 102u8)) { return false }
+    }
+    true
+}
+
+priv fn wl_check_uses(mut c: WlCtx, uses: str, line: u64) {
+    if uses.starts_with("./") || uses.starts_with("docker://") { return }
+    let Some(at) = text_find(uses, "@") else {
+        wl_add(mut c, "uses-ref", "error", line, "'$uses' has no @ref (use owner/repo@v1 or a commit sha)")
+        return
+    }
+    let b: [u8] = uses
+    let r = std.text.from_utf8_lossy(b[(at + 1u64)..b.len()])
+    if !wl_is_sha(r) { wl_add(mut c, "unpinned-action", "info", line, "'$uses' is pinned to a tag, not a commit sha") }
+}
+
+priv fn wl_step(mut c: WlCtx, st: yml.Node, idx: u64, sc: WlScope, at: u64) -> u64 {
+    let job = sc.job
+    let label = st.get("name").str_or(st.get("id").str_or("step ${idx + 1u64}"))
+    let has_run = st.has("run")
+    let has_uses = st.has("uses")
+    let key = if has_uses { "uses:" } else if has_run { "run:" } else { "-" }
+    let line = wl_line_of(c.lines, key, at)
+    wl_unknown_keys(mut c, st, wl_step_keys(), "step", line)
+    if has_run && has_uses { wl_add(mut c, "step-shape", "error", line, "step '$label' in job '$job' has both run: and uses:") }
+    if !has_run && !has_uses { wl_add(mut c, "step-shape", "error", line, "step '$label' in job '$job' has neither run: nor uses:") }
+    if has_uses { wl_check_uses(mut c, st.get("uses").str_val(), line) }
+    wl_bare_if(mut c, st, sc, line)
+    line + 1u64
+}
+
+priv fn wl_scope(key: str, j: yml.Node) -> WlScope {
+    let sc = WlScope { job: key.clone(), needs: j.get("needs").str_list() }
+    for st in j.get("steps").items() {
+        let id = st.get("id").str_val()
+        if !id.is_empty() { sc.step_ids.push(id) }
+    }
+    let m = j.get("strategy").get("matrix")
+    if m is .Str(_) { sc.matrix_dynamic = true }
+    for e in m.entries() {
+        if e.key == "include" || e.key == "exclude" {
+            if e.val is .Str(_) { sc.matrix_dynamic = true }
+            for inc in e.val.items() {
+                for p in inc.entries() { sc.matrix_keys.push(p.key.clone()) }
+            }
+            continue
+        }
+        if e.val is .Str(_) { sc.matrix_dynamic = true }
+        sc.matrix_keys.push(e.key.clone())
+    }
+    sc
+}
+
+priv fn wl_dup_ids(mut c: WlCtx, sc: WlScope, at: u64) {
+    let seen: Set<str> = Set.new()
+    for id in sc.step_ids {
+        if seen.contains(id) { wl_add(mut c, "duplicate-id", "error", wl_line_of(c.lines, "id: $id", at), "step id '$id' is used twice in job '${sc.job}'") }
+        seen.insert(id.clone())
+    }
+}
+
+priv fn wl_job(mut c: WlCtx, key: str, j: yml.Node, all_jobs: [str]) {
+    let at = wl_job_line(c.lines, key)
+    wl_unknown_keys(mut c, j, wl_job_keys(), "job", at)
+    let reusable = j.has("uses")
+    if !reusable && !j.has("runs-on") { wl_add(mut c, "runs-on", "error", at, "job '$key' has no runs-on:") }
+    if !reusable && j.get("steps").items().len() == 0u64 { wl_add(mut c, "steps", "error", at, "job '$key' has no steps:") }
+    for n in j.get("needs").str_list() {
+        if !list_has(all_jobs, n) { wl_add(mut c, "needs", "error", wl_line_of(c.lines, n, at), "job '$key' needs unknown job '$n'") }
+    }
+    let sc = wl_scope(key, j)
+    wl_dup_ids(mut c, sc, at)
+    let line = at
+    let items = j.get("steps").items()
+    for i in 0u64..items.len() { line = wl_step(mut c, items[i], i, sc, line) }
+    wl_bare_if(mut c, j, sc, at)
+    wl_exprs_in(mut c, j, sc, at)
+}
+
+priv fn wl_cycles(mut c: WlCtx, src: str) {
+    let jobs = wf_jobs(c.path, src)
+    let lv = act_levels(jobs)
+    let seen: Set<str> = Set.new()
+    for i in 0u64..jobs.len() {
+        if lv[i] != 18446744073709551615u64 || seen.contains(jobs[i].key) { continue }
+        seen.insert(jobs[i].key.clone())
+        wl_add(mut c, "needs-cycle", "error", wl_job_line(c.lines, jobs[i].key), "job '${jobs[i].key}' is part of a needs: cycle or waits on one")
+    }
+}
+
+// Findings for one workflow file's text.
+pub fn wf_lint_src(path: str, src: str) -> Vec<UFinding> {
+    let c = WlCtx { path: path.clone(), lines: std.text.lines(src) }
+    let doc = yml.parse(src)
+    if !(doc is .Map(_)) {
+        wl_add(mut c, "syntax", "error", 1u64, "not a YAML mapping")
+        return c.out
+    }
+    wl_unknown_keys(mut c, doc, wl_top_keys(), "workflow", 1u64)
+    if wf_events(doc).len() == 0u64 { wl_add(mut c, "on", "error", 1u64, "workflow has no on: trigger") }
+    let jobs = doc.get("jobs").entries()
+    if jobs.len() == 0u64 { wl_add(mut c, "jobs", "error", wl_line_of(c.lines, "jobs:", 1u64), "workflow has no jobs") }
+    let names: Vec<str> = [e.key.clone() for e in jobs]
+    for e in jobs { wl_job(mut c, e.key, e.val, names) }
+    wl_cycles(mut c, src)
+    let top = WlScope { job: "(workflow)", matrix_dynamic: true }
+    for k in ["run-name", "env", "concurrency"] { wl_exprs_in(mut c, doc.get(k), top, 1u64) }
+    c.out
+}
+
+pub fn wf_lint(root: str, only: str) -> Vec<UFinding> needs { std.sys.Fs } {
+    let out: Vec<UFinding> = []
+    for f in wf_files(root, only) {
+        for x in wf_lint_src(f, read_text_or_empty(std.path.join(root, f))) { out.push(x.clone()) }
+    }
+    out
+}
+
+// Exit status for lint findings: errors fail; warnings fail only with --strict; info never does.
+pub fn wf_lint_failed(fs: [UFinding], strict: bool) -> bool {
+    for f in fs {
+        if f.severity == "error" || (strict && f.severity == "warning") { return true }
+    }
+    false
+}

@@ -37,6 +37,7 @@ pub struct ActJob {
     pub continue_on_error: bool = false
     pub container: str = ""
     pub services: Vec<str> = []
+    pub svc: Vec<ActService> = []
 }
 
 pub fn kv_key(kv: str) -> str { px_env_key(kv) }
@@ -182,7 +183,8 @@ priv fn job_base(wf: str, key: str, j: yml.Node, wf_env: [str], defaults: yml.No
         shell: run_defaults.get("shell").str_or(defaults.get("shell").str_val()), steps: parse_steps(j.get("steps")),
         timeout_min: std.text.parse_u64(j.get("timeout-minutes").str_val()) ?? 0u64,
         continue_on_error: j.get("continue-on-error").is_true(),
-        container: if cont is .Map(_) { cont.get("image").str_val() } else { cont.str_val() }, services: svc
+        container: if cont is .Map(_) { cont.get("image").str_val() } else { cont.str_val() }, services: svc,
+        svc: parse_services(j.get("services"))
     }
 }
 

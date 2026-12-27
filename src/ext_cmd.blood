@@ -14,7 +14,7 @@ pub fn is_ext_command(args: [str]) -> bool {
 }
 
 priv fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services"]
 }
 
 priv fn ext_sub_start(first: str) -> u64 {
@@ -195,11 +195,29 @@ priv fn cmd_cache(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
     2u8
 }
 
+priv fn cmd_act_lint(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let fs = wf_lint(root, a.get("workflow"))
+    let kind = ext_output_kind(a)
+    let errors = 0u64
+    for f in fs {
+        if f.severity == "error" { errors = errors + 1u64 }
+    }
+    let text = if fs.len() == 0u64 { "act lint: ${wf_files(root, a.get("workflow")).len()} workflow(s), no problems\n" } else { "${format_findings_text(fs)}act lint: ${fs.len()} finding(s), $errors error(s)\n" }
+    if kind == "sarif" { write_stdout("${sarif_encode(fs, [])}\n") } else { ext_emit(a, std.json.encode(fs), text) }
+    if wf_lint_failed(fs, a.has("strict")) { 1u8 } else { 0u8 }
+}
+
 priv fn cmd_act(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    if a.word(0u64, "") == "lint" { return cmd_act_lint(a, root) }
     let ev = a.get("event")
     let opts = ActOptions {
         workflow: a.get("workflow"), job: a.get("job"), event: if ev.is_empty() { "push" } else { ev },
-        width: a.num("jobs", std.tasks.Tasks.width()), isolate: a.has("isolate"), list: a.has("list"), force: a.has("force")
+        width: a.num("jobs", std.tasks.Tasks.width()), isolate: a.has("isolate"), list: a.has("list"), force: a.has("force"),
+        failed: a.has("failed"), services: !a.has("no-services")
+    }
+    if opts.failed && act_last_run(read_text_or_empty(act_ledger_path(resolve_state_dir(root)))).len() == 0u64 {
+        emit_cli_error(ext_format(a), "no earlier act run to re-run", "--failed reads the last run from the act ledger, and there is none yet.", "Run `bloodgate act` once first.")
+        return 2u8
     }
     if !opts.workflow.is_empty() && wf_files(root, opts.workflow).len() == 0u64 {
         emit_cli_error(ext_format(a), "no workflow matches '${opts.workflow}'", "Nothing under .github/workflows has that name.", "Run `bloodgate act --list`.")

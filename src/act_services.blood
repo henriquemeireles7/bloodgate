@@ -1,0 +1,133 @@
+namespace bloodgate
+
+// `services:` for `bloodgate act`: when docker or podman is on PATH, each service container starts
+// before the job's steps (`run -d` with its ports, env and options), the job waits until a
+// `--health-cmd` reports healthy, and `job.services.<id>.ports[<port>]` gives the host port, as on
+// GitHub. Containers are removed when the job ends, pass or fail. Without an engine, or with
+// `--no-services`, the job runs without them and says so in a note.
+
+@derive(std.Json, Eq, Show)
+pub struct ActService {
+    pub id: str = ""
+    pub image: str = ""
+    pub ports: Vec<str> = []
+    pub env: Vec<str> = []
+    pub options: str = ""
+    pub volumes: Vec<str> = []
+}
+
+pub fn parse_services(n: yml.Node) -> Vec<ActService> {
+    let out: Vec<ActService> = []
+    for e in n.entries() {
+        let v = e.val
+        let env: Vec<str> = []
+        for p in v.get("env").entries() { env.push("${p.key}=${p.val.str_val()}") }
+        out.push(ActService { id: e.key.clone(), image: v.get("image").str_or(v.str_val()), ports: v.get("ports").str_list(), env, options: v.get("options").str_val(), volumes: v.get("volumes").str_list() })
+    }
+    out
+}
+
+// The container engine: $BLOODGATE_CONTAINER_ENGINE, else docker, else podman on PATH; "" if none.
+pub fn svc_engine(env: [str]) -> str needs { std.sys.Fs } {
+    let forced = kv_get(env, "BLOODGATE_CONTAINER_ENGINE") ?? ""
+    if !forced.is_empty() { return forced }
+    let dirs = std.text.split(kv_get(env, "PATH") ?? "/usr/bin:/bin", ":")
+    for name in ["docker", "podman"] {
+        for d in dirs {
+            if d.is_empty() { continue }
+            let p = std.path.join(d, name)
+            if std.sys.Fs.exists(p) ?? false { return p }
+        }
+    }
+    ""
+}
+
+// Container port of a `ports:` entry: "5432", "8080:80" or "127.0.0.1:8080:80/tcp" -> 5432, 80, 80.
+pub fn svc_container_port(spec: str) -> str {
+    let parts = std.text.split(spec, ":")
+    let last = parts[parts.len() - 1u64]
+    first_or(std.text.split(last, "/"), last)
+}
+
+// Host port from `docker port` output ("0.0.0.0:49153\n[::]:49153") -> 49153.
+pub fn svc_host_port(out: str) -> str {
+    let l = std.text.trim(first_or(px_nonempty_lines(out), ""))
+    let parts = std.text.split(l, ":")
+    if parts.len() == 0u64 { "" } else { parts[parts.len() - 1u64].clone() }
+}
+
+pub fn svc_name(run_id: str, slug: str, id: str) -> str { "bloodgate-act-$run_id-$slug-$id" }
+
+// The `run -d` command line for one service; values are already interpolated.
+pub fn svc_run_cmd(engine: str, name: str, s: ActService) -> str {
+    let parts: Vec<str> = [sh_quote(engine), "run", "-d", "--name", sh_quote(name)]
+    for p in s.ports { parts.push("-p"); parts.push(sh_quote(p)) }
+    for e in s.env { parts.push("-e"); parts.push(sh_quote(e)) }
+    for v in s.volumes { parts.push("-v"); parts.push(sh_quote(v)) }
+    if !s.options.is_empty() { parts.push(s.options.clone()) }
+    parts.push(sh_quote(s.image))
+    std.text.join(parts, " ")
+}
+
+// Waits up to `secs` for a health-checked container; containers without one pass at once.
+pub fn svc_wait_cmd(engine: str, name: str, secs: u64) -> str {
+    let e = sh_quote(engine)
+    let n = sh_quote(name)
+    "i=0; while [ $$i -lt $secs ]; do s=$$($e inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' $n 2>/dev/null); case \"$$s\" in healthy|none) exit 0;; unhealthy) exit 1;; esac; sleep 1; i=$$((i+1)); done; exit 1"
+}
+
+priv fn svc_sh(r: ActRun, id: str, script: str, timeout_ms: u64) -> PxResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    px_run_in(PxJob { id: id.clone(), cwd: r.work.clone(), script: script.clone(), timeout_ms }, .Some(r.host.env.clone()))
+}
+
+priv fn svc_interp(s: ActService, ctx: AxCtx) -> ActService {
+    let out = s.clone()
+    out.image = ax_interp(s.image, ctx)
+    out.options = ax_interp(s.options, ctx)
+    out.env = ["${kv_key(p)}=${ax_interp(kv_val(p), ctx)}" for p in s.env]
+    out.ports = [ax_interp(p, ctx) for p in s.ports]
+    out
+}
+
+priv fn svc_start_one(mut r: ActRun, engine: str, slug: str, raw: ActService) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let s = svc_interp(raw, r.ctx)
+    let name = svc_name(r.host.run_id, slug, s.id)
+    r.services_up.push(name.clone())
+    let res = svc_sh(r, "service ${s.id}", svc_run_cmd(engine, name, s), 600000u64)
+    r.log.push("== service ${s.id} (${s.image}) ==\n${res.out}${res.err}")
+    if !res.ok { return "service '${s.id}' did not start: ${std.text.trim(px_tail(res.err, 3u64))}" }
+    ctx_put(mut r, "job.services.${s.id}.id", std.text.trim(res.out))
+    ctx_put(mut r, "job.services.${s.id}.network", "")
+    for p in s.ports {
+        let cp = svc_container_port(p)
+        let hp = svc_host_port(svc_sh(r, "port", "${sh_quote(engine)} port ${sh_quote(name)} ${sh_quote(cp)}", 30000u64).out)
+        ctx_put(mut r, "job.services.${s.id}.ports.$cp", hp)
+    }
+    if !svc_sh(r, "health ${s.id}", svc_wait_cmd(engine, name, 180u64), 200000u64).ok { return "service '${s.id}' did not become healthy in 180 s" }
+    ""
+}
+
+// Starts the job's services; returns "" or why the job cannot run.
+pub fn act_services_up(mut r: ActRun, slug: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let svcs = r.job.svc
+    if svcs.len() == 0u64 { return "" }
+    let ids = std.text.join([s.id.clone() for s in svcs], ", ")
+    if !r.host.services { r.notes.push("services not started (--no-services): $ids"); return "" }
+    let engine = svc_engine(r.host.env)
+    if engine.is_empty() { r.notes.push("services not started (no docker or podman on PATH): $ids"); return "" }
+    for s in svcs {
+        let why = svc_start_one(mut r, engine, slug, s)
+        if !why.is_empty() { return why }
+    }
+    r.notes.push("services: $ids via ${(std.path.file_name(engine) ?? engine)}")
+    ""
+}
+
+pub fn act_services_down(r: ActRun) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if r.services_up.len() == 0u64 { return }
+    let engine = svc_engine(r.host.env)
+    let names = std.text.join([sh_quote(n) for n in r.services_up], " ")
+    let _d = svc_sh(r, "services down", "${sh_quote(engine)} rm -f -v $names >/dev/null 2>&1", 120000u64)
+}
+
+priv fn ctx_put(mut r: ActRun, key: str, val: str) { r.ctx.vars.insert(key.clone(), val.clone()) }

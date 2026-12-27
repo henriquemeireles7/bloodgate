@@ -159,7 +159,14 @@ priv fn ax_primary(mut p: AxP, ctx: AxCtx) -> str {
         }
         return ax_call(t.text, args, ctx)
     }
-    ctx.vars.get_cloned(t.text) ?? ""
+    // `a.b['c']` / `a.b[0]` read the same variable as `a.b.c` / `a.b.0`.
+    let path = t.text.clone()
+    while ax_eat(mut p, "[") {
+        let k = ax_or(mut p, ctx)
+        ax_eat(mut p, "]")
+        path = "$path.$k"
+    }
+    ctx.vars.get_cloned(path) ?? ""
 }
 
 priv fn ax_unary(mut p: AxP, ctx: AxCtx) -> str {

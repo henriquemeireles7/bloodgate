@@ -1,0 +1,55 @@
+namespace bloodgate
+
+priv fn wl_rules(fs: [UFinding]) -> Vec<str> { [f.rule.clone() for f in fs] }
+
+priv fn wl_has_msg(fs: [UFinding], part: str) -> bool {
+    for f in fs {
+        if std.text.contains(f.message, part) { return true }
+    }
+    false
+}
+
+test "act lint: a clean workflow has no errors" {
+    let src = "on: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        node: [18, 20]\n    steps:\n      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567\n      - id: v\n        run: echo \"x=$${{ matrix.node }}\" >> $$GITHUB_OUTPUT\n      - if: steps.v.outputs.x == '20' && success()\n        run: echo $${{ github.sha }}\n  test:\n    needs: build\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo $${{ needs.build.result }}\n"
+    let fs = wf_lint_src("ci.yml", src)
+    assert fs.len() == 0u64
+    assert !wf_lint_failed(fs, true)
+}
+
+test "act lint: shape, keys, needs, cycles and refs" {
+    let src = "name: x\nbogus: 1\njobs:\n  a:\n    steps:\n      - run: echo\n        uses: actions/checkout@v4\n      - name: empty\n  b:\n    runs-on: ubuntu-latest\n    needs: [nope, c]\n    timeout: 5\n    steps:\n      - uses: actions/setup-node\n  c:\n    runs-on: ubuntu-latest\n    needs: b\n    steps:\n      - uses: actions/checkout@v4\n"
+    let fs = wf_lint_src("bad.yml", src)
+    let rules = wl_rules(fs)
+    assert list_has(rules, "on")
+    assert list_has(rules, "runs-on")
+    assert list_has(rules, "step-shape")
+    assert list_has(rules, "needs")
+    assert list_has(rules, "needs-cycle")
+    assert list_has(rules, "uses-ref")
+    assert list_has(rules, "unpinned-action")
+    assert wl_has_msg(fs, "unknown workflow key 'bogus'")
+    assert wl_has_msg(fs, "unknown job key 'timeout'")
+    assert wl_has_msg(fs, "has neither run: nor uses:")
+    assert wf_lint_failed(fs, false)
+    for f in fs {
+        if f.message == "unknown workflow key 'bogus'" { assert f.line == 2u64 }
+    }
+}
+
+test "act lint: expressions, contexts, steps, matrix and duplicate ids" {
+    assert wl_exprs("a $${{ x }} b $${{ y }}").len() == 2u64
+    assert wl_exprs("a $${{ x ").len() == 1u64 && wl_exprs("a $${{ x ")[0] == ""
+    let sc = WlScope { job: "t", step_ids: ["v"], matrix_keys: ["os"], needs: ["build"] }
+    assert wl_check_expr("steps.v.outputs.x && matrix.os && needs.build.result", sc).len() == 0u64
+    assert wl_check_expr("steps.w.outputs.x", sc).len() == 1u64
+    assert wl_check_expr("matrix.node", sc).len() == 1u64
+    assert wl_check_expr("needs.other.result", sc).len() == 1u64
+    assert wl_check_expr("gihub.sha", sc).len() == 1u64
+    assert wl_check_expr("startWith(github.ref, 'x')", sc).len() == 1u64
+    assert wl_check_expr("contains('a.b', 'b') && true", sc).len() == 0u64
+    let src = "on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - id: a\n        run: echo $${{ matrix.os }}\n      - id: a\n        run: echo $${{ secrets.TOKEN }}\n      - run: echo $${{ steps.a.outputs.x\n"
+    let fs = wf_lint_src("e.yml", src)
+    assert list_has(wl_rules(fs), "duplicate-id")
+    assert wl_has_msg(fs, "matrix key 'os'")
+    assert wl_has_msg(fs, "unclosed")
+}

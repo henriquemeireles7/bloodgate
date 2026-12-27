@@ -1,0 +1,98 @@
+namespace bloodgate
+
+// `act --failed` and `services:` tests; the container engine is a fake shell script.
+
+priv fn an_sh(cwd: str, script: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("sh", cwd)
+    cmd.args = ["-c", script.clone()]
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        match res.status {
+            .Code(c) => c == 0
+            _ => false
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn an_read(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+priv fn an_status(rep: ActReport, key: str) -> str {
+    for j in rep.jobs {
+        if j.job == key { return "${j.status}|${j.reason}" }
+    }
+    ""
+}
+
+test "act --failed: last run, rerun mask and dependents" {
+    let ledger = "{\"run_id\":\"1\",\"workflow\":\"w\",\"job\":\"a\",\"status\":\"fail\"}\n{\"at_s\":5,\"workflow\":\"w\",\"job\":\"old\"}\n{\"run_id\":\"2\",\"workflow\":\"w\",\"job\":\"a\",\"status\":\"ok\"}\n{\"run_id\":\"2\",\"workflow\":\"w\",\"job\":\"b\",\"status\":\"fail\"}\n{\"run_id\":\"2\",\"workflow\":\"w\",\"job\":\"c\",\"status\":\"skipped\"}\n{\"run_id\":\"2\",\"workflow\":\"w\",\"job\":\"d\",\"status\":\"ok\"}\n"
+    let prev = act_last_run(ledger)
+    assert prev.len() == 4u64 && prev[0].run_id == "2"
+    let jobs = wf_jobs("w", "jobs:\n  a:\n    steps: []\n  b:\n    steps: []\n  c:\n    needs: b\n    steps: []\n  d:\n    steps: []\n  e:\n    needs: d\n    steps: []\n  f:\n    needs: e\n    steps: []\n")
+    let m = act_rerun_mask(jobs, prev)
+    assert !m[0] && m[1] && m[2] && !m[3]
+    assert m[4] && m[5]
+    assert act_last_run("").len() == 0u64
+}
+
+test "act services: parse, ports, run command and health wait" {
+    let jobs = wf_jobs("w", "jobs:\n  t:\n    services:\n      db:\n        image: postgres:16\n        ports: ['5432']\n        env:\n          POSTGRES_PASSWORD: pw\n        options: --health-cmd pg_isready\n      cache: redis:7\n    steps: []\n")
+    let s = jobs[0].svc
+    assert s.len() == 2u64 && s[0].id == "db" && s[0].image == "postgres:16" && s[1].image == "redis:7"
+    assert s[0].ports[0] == "5432" && (kv_get(s[0].env, "POSTGRES_PASSWORD") ?? "") == "pw"
+    assert svc_container_port("127.0.0.1:8080:80/tcp") == "80" && svc_container_port("5432") == "5432"
+    assert svc_host_port("0.0.0.0:49153\n[::]:49153\n") == "49153"
+    let cmd = svc_run_cmd("docker", "n1", s[0])
+    assert cmd == "'docker' run -d --name 'n1' -p '5432' -e 'POSTGRES_PASSWORD=pw' --health-cmd pg_isready 'postgres:16'"
+    assert std.text.contains(svc_wait_cmd("docker", "n1", 5u64), "-lt 5 ")
+    let c = AxCtx { vars: Map.new() }
+    c.vars.insert("job.services.db.ports.5432", "49153")
+    assert ax_eval("job.services.db.ports[5432]", c) == "49153"
+    assert ax_eval("job.services.db.ports['5432']", c) == "49153"
+}
+
+test "act services start through the engine, feed ports to steps and are removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-svc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        let fake = std.path.join(dir, "fake-engine")
+        let calls = std.path.join(dir, "calls.log")
+        std.sys.write_text(fake, "#!/bin/sh\necho \"$$*\" >> '$calls'\ncase \"$$1\" in run) echo cid-1;; port) echo 0.0.0.0:49153;; inspect) echo healthy;; esac\n")?
+        assert an_sh(dir, "chmod +x fake-engine")
+        let job = wf_jobs("w.yml", "jobs:\n  t:\n    services:\n      db:\n        image: postgres:16\n        ports: ['5432']\n        options: --health-cmd true\n    steps:\n      - run: echo \"$${{ job.services.db.ports[5432] }}\" > port.txt\n")[0]
+        let host = ActHost { root: dir.clone(), state_dir: std.path.join(dir, ".state"), env: ["PATH=/usr/bin:/bin", "BLOODGATE_CONTAINER_ENGINE=$fake"], run_id: "7" }
+        let res = act_run_job(host, job, [])
+        assert res.status == "ok"
+        assert std.text.trim(an_read(std.path.join(dir, "port.txt"))) == "49153"
+        let log = an_read(calls)
+        assert std.text.contains(log, "run -d --name bloodgate-act-7-")
+        assert std.text.contains(log, "rm -f -v bloodgate-act-7-")
+        let off = host.clone()
+        off.services = false
+        let r2 = act_run_job(off, job, [])
+        assert r2.notes.len() == 1u64 && std.text.contains(r2.notes[0], "--no-services")
+    }
+}
+
+test "act --failed re-runs only failed jobs and their dependents" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-actf-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(std.path.join(dir, ".github/workflows"))?
+        assert an_sh(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && touch fail")
+        std.sys.write_text(std.path.join(dir, ".github/workflows/ci.yml"), "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo a >> runs.txt\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: test ! -f fail && echo b >> runs.txt\n  c:\n    needs: b\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo c >> runs.txt\n")?
+        let r1 = run_act(dir, ActOptions { width: 1u64 })
+        assert !r1.ok && an_status(r1, "c").starts_with("skipped")
+        assert an_sh(dir, "rm fail")
+        let r2 = run_act(dir, ActOptions { width: 1u64, failed: true })
+        assert r2.ok && r2.reran_from == r1.run_id
+        assert an_status(r2, "a").starts_with("ok|passed in run")
+        assert std.text.trim(an_read(std.path.join(dir, "runs.txt"))) == "a\nb\nc"
+    }
+}

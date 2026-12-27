@@ -37,6 +37,8 @@ pub struct ActReport {
     pub ms: u64 = 0
     pub jobs: Vec<ActJobResult> = []
     pub ledger: str = ""
+    pub run_id: str = ""
+    pub reran_from: str = ""
 }
 
 pub struct ActOptions {
@@ -47,6 +49,8 @@ pub struct ActOptions {
     pub isolate: bool = false
     pub list: bool = false
     pub force: bool = false
+    pub failed: bool = false
+    pub services: bool = true
 }
 
 // Facts about the repo and machine shared by every job of one run.
@@ -63,6 +67,7 @@ pub struct ActHost {
     pub run_id: str = ""
     pub isolate: bool = false
     pub force: bool = false
+    pub services: bool = true
 }
 
 // One job's mutable state while its steps run.
@@ -77,6 +82,7 @@ pub struct ActRun {
     pub log: Vec<str> = []
     pub n: u64 = 0
     pub notes: Vec<str> = []
+    pub services_up: Vec<str> = []
 }
 
 pub fn runner_os() -> str { if std.os.macos() { "macOS" } else if std.os.windows() { "Windows" } else { "Linux" } }
@@ -266,7 +272,6 @@ priv fn act_runs_on_skip(runs_on: str) -> str {
 priv fn act_job_notes(j: ActJob) -> Vec<str> {
     let notes: Vec<str> = []
     if !j.container.is_empty() { notes.push("ran on this machine, not in container ${j.container}") }
-    if j.services.len() > 0u64 { notes.push("services not started (need Docker): ${std.text.join(j.services.clone(), ", ")}") }
     notes
 }
 
@@ -301,7 +306,13 @@ pub fn act_run_job(host: ActHost, j: ActJob, needs_results: [str]) -> ActJobResu
     // A job that runs anyway (`if: failure()` / `always()`) starts its own steps from success.
     r.ctx.status = "success"
     let res = ActJobResult { workflow: j.workflow.clone(), job: j.key.clone(), label: j.label.clone(), matrix: j.matrix.clone(), notes: act_job_notes(j) }
-    for st in j.steps {
+    let svc_err = act_services_up(mut r, slug)
+    if !svc_err.is_empty() {
+        r.ctx.status = "failure"
+        res.reason = svc_err.clone()
+        res.tail = px_tail(last_or(r.log, ""), 20u64)
+    }
+    for st in (if svc_err.is_empty() { j.steps.clone() } else { [] }) {
         if !act_step(mut r, st, "", mut res.steps) && r.ctx.status == "success" {
             r.ctx.status = "failure"
             let last = res.steps[res.steps.len() - 1u64]
@@ -310,6 +321,7 @@ pub fn act_run_job(host: ActHost, j: ActJob, needs_results: [str]) -> ActJobResu
         }
     }
     if r.ctx.status != "success" && !j.continue_on_error { res.status = "fail" }
+    act_services_down(r)
     for n in r.notes { res.notes.push(n.clone()) }
     res.log = std.path.join(r.tmp, "job.log")
     let _l = try { std.sys.write_text(res.log, std.text.join(r.log.clone(), "\n"))?; true } catch { std.sys.IoError { .. } => false }

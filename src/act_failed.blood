@@ -1,0 +1,68 @@
+namespace bloodgate
+
+// `bloodgate act --failed`: re-runs only the jobs that failed in the last recorded run, plus every
+// job that needs one of them. Jobs that passed last time are reused as success, so their outputs
+// do not run again; `needs.<job>.result` still reads `success` for them.
+
+@derive(std.Json, Eq, Show)
+pub struct ActLedgerLine {
+    pub run_id: str = ""
+    pub workflow: str = ""
+    pub job: str = ""
+    pub status: str = ""
+}
+
+pub fn act_ledger_path(state_dir: str) -> str { std.path.join(std.path.join(state_dir, "act"), "runs.jsonl") }
+
+// Lines of the newest run in a ledger (the run id on the last line that has one).
+pub fn act_last_run(text: str) -> Vec<ActLedgerLine> {
+    let all: Vec<ActLedgerLine> = []
+    for l in px_nonempty_lines(text) {
+        let rec = try { std.json.decode<ActLedgerLine>(l)? } catch { std.json.Bad { .. } => { continue } }
+        if !rec.run_id.is_empty() { all.push(rec) }
+    }
+    if all.len() == 0u64 { return [] }
+    let last = all[all.len() - 1u64].run_id.clone()
+    let out: Vec<ActLedgerLine> = []
+    for r in all {
+        if r.run_id == last { out.push(r.clone()) }
+    }
+    out
+}
+
+priv fn act_line_of(prev: [ActLedgerLine], j: ActJob) -> Option<ActLedgerLine> {
+    for p in prev {
+        if p.workflow == j.workflow && p.job == j.label { return .Some(p.clone()) }
+    }
+    .None
+}
+
+// Per job: true when it must run again (it failed, never ran, or needs a job that runs again).
+pub fn act_rerun_mask(jobs: [ActJob], prev: [ActLedgerLine]) -> Vec<bool> {
+    let mask: Vec<bool> = []
+    for j in jobs {
+        let p = act_line_of(prev, j)
+        mask.push(if p is .Some(x) { x.status != "ok" } else { true })
+    }
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0u64..jobs.len() {
+            if mask[i] || !act_needs_rerun(jobs, mask, jobs[i]) { continue }
+            mask[i] = true
+            grew = true
+        }
+    }
+    mask
+}
+
+priv fn act_needs_rerun(jobs: [ActJob], mask: [bool], j: ActJob) -> bool {
+    for k in 0u64..jobs.len() {
+        if mask[k] && jobs[k].workflow == j.workflow && list_has(j.needs, jobs[k].key) { return true }
+    }
+    false
+}
+
+pub fn act_reused_result(j: ActJob, run_id: str) -> ActJobResult {
+    ActJobResult { workflow: j.workflow.clone(), job: j.key.clone(), label: j.label.clone(), matrix: j.matrix.clone(), status: "ok", reason: "passed in run $run_id; reused (--failed)" }
+}

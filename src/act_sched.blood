@@ -113,7 +113,7 @@ priv fn act_host(root: str, opts: ActOptions) -> ActHost needs { std.sys.Env, st
         root: root.clone(), state_dir: resolve_state_dir(root), env, sha: px_git_out(root, ["rev-parse", "HEAD"]),
         branch: px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"]), repository: repo,
         actor: if actor.is_empty() { "local" } else { actor }, event: opts.event.clone(),
-        run_id: "${now_epoch_s()}", isolate: opts.isolate, force: opts.force
+        run_id: "${now_epoch_s() * 1000u64 + (std.sys.Clock.now() / 1000000u64) % 1000u64}", isolate: opts.isolate, force: opts.force, services: opts.services
     }
 }
 
@@ -130,7 +130,11 @@ pub fn run_act(root: str, opts: ActOptions) -> ActReport needs { std.sys.Fs, std
     let jobs = act_select(act_load_jobs(root, opts.workflow, opts.event, px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"])), opts.job)
     let rep = ActReport { event: opts.event.clone() }
     let host = act_host(root, opts)
+    rep.run_id = host.run_id.clone()
+    rep.ledger = act_ledger_path(host.state_dir)
     let done: Vec<ActJobResult> = [ActJobResult { status: "pending" } for _ in jobs]
+    let run_mask: Vec<bool> = [true for _ in jobs]
+    if opts.failed { run_mask = act_prepare_failed(mut rep, jobs, mut done) }
     let lv = act_levels(jobs)
     let max = 0u64
     for l in lv {
@@ -139,19 +143,29 @@ pub fn run_act(root: str, opts: ActOptions) -> ActReport needs { std.sys.Fs, std
     for wave in 0u64..(max + 1u64) {
         let idx: Vec<u64> = []
         for i in 0u64..jobs.len() {
-            if lv[i] == wave { idx.push(i) }
+            if lv[i] == wave && run_mask[i] { idx.push(i) }
         }
         if idx.len() > 0u64 { act_run_wave(host, jobs, mut done, idx, opts.width) }
     }
-    rep.ledger = std.path.join(std.path.join(host.state_dir, "act"), "runs.jsonl")
     for i in 0u64..jobs.len() {
         let r = if lv[i] == 18446744073709551615u64 { act_cycle_result(jobs[i]) } else { done[i].clone() }
         if r.status == "fail" { rep.ok = false }
-        append_line(rep.ledger, "{\"at_s\":${now_epoch_s()},\"sha\":\"${host.sha}\",\"event\":\"${opts.event}\",\"workflow\":${std.json.encode(r.workflow)},\"job\":${std.json.encode(r.label)},\"matrix\":${std.json.encode(r.matrix)},\"status\":\"${r.status}\",\"ms\":${r.ms},\"reason\":${std.json.encode(r.reason)}}")
+        append_line(rep.ledger, "{\"run_id\":\"${host.run_id}\",\"at_s\":${now_epoch_s()},\"sha\":\"${host.sha}\",\"event\":\"${opts.event}\",\"workflow\":${std.json.encode(r.workflow)},\"job\":${std.json.encode(r.label)},\"matrix\":${std.json.encode(r.matrix)},\"status\":\"${r.status}\",\"ms\":${r.ms},\"reason\":${std.json.encode(r.reason)}}")
         rep.jobs.push(r)
     }
     rep.ms = (std.sys.Clock.now() - t0) / 1000000u64
     rep
+}
+
+// For --failed: marks jobs that passed last run as reused and returns which jobs still run.
+priv fn act_prepare_failed(mut rep: ActReport, jobs: [ActJob], mut done: Vec<ActJobResult>) -> Vec<bool> needs { std.sys.Fs } {
+    let prev = act_last_run(read_text_or_empty(rep.ledger))
+    rep.reran_from = if prev.len() > 0u64 { prev[0].run_id.clone() } else { "" }
+    let mask = act_rerun_mask(jobs, prev)
+    for i in 0u64..jobs.len() {
+        if !mask[i] { done[i] = act_reused_result(jobs[i], rep.reran_from) }
+    }
+    mask
 }
 
 priv fn act_cycle_result(j: ActJob) -> ActJobResult {
@@ -174,6 +188,7 @@ pub fn format_act_text(rep: ActReport) -> str {
         if j.status == "ok" { ok = ok + 1u64 } else if j.status == "fail" { failed = failed + 1u64 } else { skipped = skipped + 1u64 }
     }
     out.push_line("act: ${rep.event}, ${rep.jobs.len()} job(s): $ok ok, $failed failed, $skipped skipped in ${rep.ms} ms")
+    if !rep.reran_from.is_empty() { out.push_line("re-ran failed jobs of run ${rep.reran_from} and the jobs that need them") }
     for j in rep.jobs {
         let why = if j.reason.is_empty() { "" } else { "  ${j.reason}" }
         out.push_line("${act_tag(j.status)} ${(std.path.file_name(j.workflow) ?? "")}  ${j.label}  ${j.ms} ms$why")
