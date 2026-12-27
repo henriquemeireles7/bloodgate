@@ -472,6 +472,20 @@ priv struct GitFacts {
     idx: InputIndex
 }
 
+priv fn git_if(want: bool, root: str, move args: Vec<str>, genv: Option<Vec<str>>) -> (bool, str) needs { std.sys.Process } {
+    if want { run_git_env(root, move args, genv) } else { (false, "") }
+}
+
+priv fn index_if_cached(root: str, cached: Option<str>, steps: [StepConfig], tk: [u8]) -> InputIndex needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if cached is .Some(l) { index_from_listing(root, true, l, steps, tk) } else { empty_input_index() }
+}
+
+// The state dir env var first, then the common dir read from files, then git's answer.
+priv fn facts_state_dir(env_state: Option<str>, common: str, root: str, cok: bool, cout: str) -> str {
+    if env_state is .Some(v) { return v.clone() }
+    if common.is_empty() { state_dir_from(root, cok, cout) } else { std.path.join(common, "bloodgate") }
+}
+
 // With a cached listing, the input index is hashed while `git status` runs; it is only used if the tree
 // turns out clean. Status takes no optional index lock, so a gate never makes an agent's own `git commit`
 // fail on `index.lock`, and it skips the ahead/behind walk the gate never reads.
@@ -489,18 +503,15 @@ priv fn gate_git_facts(root: str, want_listing: bool, tk: [u8], steps: [StepConf
     let listing = ""
     scope {
         let ts = fork { run_git_env(root, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=normal"], genv) }
-        let tc = fork { if need_common { run_git_env(root, ["rev-parse", "--git-common-dir"], genv) } else { (false, "") } }
-        let tl = fork { if need_listing { run_git_env(root, ["ls-files", "-z"], genv) } else { (false, "") } }
-        let ti = fork { if cached is .Some(l) { index_from_listing(root, true, l, steps, tk) } else { empty_input_index() } }
+        let tc = fork { git_if(need_common, root, ["rev-parse", "--git-common-dir"], genv) }
+        let tl = fork { git_if(need_listing, root, ["ls-files", "-z"], genv) }
+        let ti = fork { index_if_cached(root, cached, steps, tk) }
         let (sok, sout) = std.tasks.Task.join_ok(move ts)
         let (clean, head) = status_v2_facts(sok, sout)
         facts.clean = clean
         facts.head = head
         let (cok, cout) = std.tasks.Task.join_ok(move tc)
-        facts.state_dir = match env_state {
-            .Some(v) => v,
-            .None => if common.is_empty() { state_dir_from(root, cok, cout) } else { std.path.join(common, "bloodgate") }
-        }
+        facts.state_dir = facts_state_dir(env_state, common, root, cok, cout)
         let (lo, ls) = std.tasks.Task.join_ok(move tl)
         lok = lo
         listing = ls

@@ -46,7 +46,9 @@ pub fn load_hash_cache(tk: [u8], path: str, root: str) -> Map<str, str> needs { 
     m
 }
 
-priv fn save_hash_cache(tk: [u8], path: str, root: str, lines: [str]) needs { std.sys.Fs } {
+// Entries are written sorted, so the same set always signs the same bytes.
+priv fn save_hash_cache(tk: [u8], path: str, root: str, move lines: Vec<str>) needs { std.sys.Fs } {
+    lines.sort_by { (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) }
     let body = hc_body(root, lines)
     let _ = try {
         std.sys.Fs.write_atomic(path, std.bytes.of_str("${body}mac=${trust_mac(tk, std.bytes.of_str(body))}\n"))?
@@ -54,6 +56,19 @@ priv fn save_hash_cache(tk: [u8], path: str, root: str, lines: [str]) needs { st
     } catch {
         std.sys.IoError { .. } => false
     }
+}
+
+// Cacheable: a regular file whose mtime and ctime are both before `limit`, with no tab or newline in its path
+// (the cache file is tab- and line-separated).
+priv fn hc_stable(st: std.sys.Stat, rel: str, limit: i64) -> bool {
+    st.kind == .File && st.changed.ns > 0 && st.changed.ns < limit && st.modified.ns < limit && !rel.contains("\t") && !rel.contains("\n")
+}
+
+// The signed hash for `rel` when its entry carries exactly this stat signature.
+priv fn hc_cached_sha(cache: Map<str, str>, rel: str, sig: str) -> Option<str> {
+    let .Some(v) = cache.lookup_str(rel) else { return .None }
+    let parts = std.text.split(v, "\t")
+    if parts.len() == 2u64 && parts[0] == sig { .Some(parts[1].clone()) } else { .None }
 }
 
 // Same result as hash_files_parallel; files with a matching signed stat entry skip the read. Each file is
@@ -73,16 +88,12 @@ pub fn hash_files_cached_before(root: str, files: [str], workers: u64, tk: [u8],
     let keep: Vec<str> = []
     for rel in files {
         let st = try { std.sys.Fs.stat("${root_slash}${rel}")? } catch { std.sys.IoError { .. } => { misses.push(rel.clone()); continue } }
-        let stable = st.kind == .File && st.changed.ns > 0 && st.changed.ns < limit && st.modified.ns < limit && !rel.contains("\t") && !rel.contains("\n")
-        if !stable { misses.push(rel.clone()); continue }
+        if !hc_stable(st, rel, limit) { misses.push(rel.clone()); continue }
         let sig = hc_sig(st)
-        if cache.lookup_str(rel) is .Some(v) {
-            let parts = std.text.split(v, "\t")
-            if parts.len() == 2u64 && parts[0] == sig {
-                entries.push(HashedEntry { file: rel.clone(), sha256: parts[1].clone() })
-                keep.push("${rel}\t${v}")
-                continue
-            }
+        if hc_cached_sha(cache, rel, sig) is .Some(sha) {
+            keep.push("${rel}\t${sig}\t${sha}")
+            entries.push(HashedEntry { file: rel.clone(), sha256: move sha })
+            continue
         }
         sigs.insert(rel.clone(), sig)
         misses.push(rel.clone())
@@ -96,10 +107,7 @@ pub fn hash_files_cached_before(root: str, files: [str], workers: u64, tk: [u8],
         }
         entries.push(move e)
     }
-    if dirty {
-        keep.sort_by { (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) }
-        save_hash_cache(tk, cache_path, root, keep)
-    }
+    if dirty { save_hash_cache(tk, cache_path, root, move keep) }
     entries.sort_by { (a: HashedEntry, b: HashedEntry) -> std.Ordering => std.bytes.cmp(a.file, b.file) }
     entries
 }
