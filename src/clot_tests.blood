@@ -84,6 +84,24 @@ test "hostile inputs: binary NUL bytes, path traversal, and exotic line breaks" 
     assert count_lines_only(b"a\nb\nc") == 3u64
 }
 
+test "a listing keeps the same files a directory walk keeps" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let listing: Vec<str> = ["app.ts", "node_modules.ts", "notes.bin", "src/a.ts", "src/deep/b.py", "node_modules/pkg/c.ts", "web/node_modules/d.ts", "web/dist/e.ts"]
+        for f in listing {
+            let dir = std.path.parent("/lr/${f}") ?? "/lr"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("/lr/${f}", "x\n")?
+        }
+        let cfg = default_config()
+        let walked = discover_files("/lr", cfg, true, false)
+        let listed = filter_listed_walk(listing, cfg)
+        listed.sort()
+        assert walked.len() >= 4u64
+        assert listed == walked
+        assert !listed.contains("web/node_modules/d.ts") && listed.contains("node_modules.ts")
+    }
+}
+
 test "MemFs end-to-end directory discovery and scan" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/repo/src")?

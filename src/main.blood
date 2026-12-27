@@ -235,8 +235,10 @@ priv fn cmd_paths(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
             return 2u8
         }
     }
+    // A whole-tree scan reads git's listing, already in hand, instead of walking every directory.
+    let whole_tree = p.listing_path.is_empty() && p.files_list.is_empty() && !p.staged && p.changed_ref.is_empty()
     let files = try {
-        collect_target_files(p, cfg, false)?
+        if whole_tree { filter_listed_walk(listing, cfg) } else { collect_target_files(p, cfg, false)? }
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => {
             emit_cli_error(p.format, "scan_failed", "Could not enumerate files for paths scan.", "Verify target path or --files list.")
