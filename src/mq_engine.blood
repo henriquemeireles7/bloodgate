@@ -28,6 +28,8 @@ priv struct TrainCtx {
     opts: TrainOptions
     // Original heads of cars already landed in this train: a stacked car skips their commits.
     landed: Vec<str> = []
+    // Each queued car's commits over the train's first base (base..head, no merges), by head; read once.
+    lists: Map<str, Vec<str>> = Map.new()
 }
 
 @derive(Eq, Show)
@@ -236,13 +238,26 @@ priv fn mq_wt_path(state_dir: str, k: u64) -> str {
     std.path.join(state_dir, if k == 0u64 { "train-wt" } else { "train-wt-$k" })
 }
 
+// A linked worktree's own git dir, from its ".git" file; "" when that is not readable as one.
+priv fn mq_wt_gitdir(wt: str) -> str needs { std.sys.Fs } {
+    let link = read_text_or_empty(std.path.join(wt, ".git"))
+    if !link.starts_with("gitdir: ") { return "" }
+    let rel = std.text.trim(glob.drop_bytes(link, 8u64))
+    if rel.starts_with("/") { rel } else { std.path.join(wt, rel) }
+}
+
+// The detached HEAD of a train worktree read off its HEAD file, else asked of git.
+priv fn mq_wt_head(wt: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let gd = mq_wt_gitdir(wt)
+    let head = if gd.is_empty() { "" } else { std.text.trim(read_text_or_empty(std.path.join(gd, "HEAD"))) }
+    if is_object_id(head) { head } else { git_rev(wt, "HEAD") }
+}
+
 // A cherry-pick or merge left half done in a train worktree (a killed train): read off its own git dir,
 // so the usual clean worktree costs no git call. Unreadable means "maybe": abort to be safe.
 priv fn mq_op_pending(wt: str) -> bool needs { std.sys.Fs } {
-    let link = read_text_or_empty(std.path.join(wt, ".git"))
-    if !link.starts_with("gitdir: ") { return true }
-    let rel = std.text.trim(glob.drop_bytes(link, 8u64))
-    let gd = if rel.starts_with("/") { rel } else { std.path.join(wt, rel) }
+    let gd = mq_wt_gitdir(wt)
+    if gd.is_empty() { return true }
     for m in ["sequencer", "CHERRY_PICK_HEAD", "MERGE_HEAD", "REVERT_HEAD"] {
         if std.sys.Fs.exists(std.path.join(gd, m)) ?? true { return true }
     }
@@ -263,8 +278,39 @@ priv fn mq_prepare_wt(root: str, wt: str, rev: str) -> bool needs { std.sys.Fs, 
     cok
 }
 
+// Lists every queued car's commits over the first base, side by side, before any car is applied.
+priv fn mq_list_commits(mut ctx: TrainCtx, cars: [TrainCar], order: [u64]) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.sys.Env } {
+    let jobs: Vec<PxJob> = [PxJob { id: cars[i].head.clone(), cwd: ctx.root.clone(), script: "git rev-list --reverse --no-merges ${sh_quote("${ctx.base}..${cars[i].head}")}", timeout_ms: 60000u64 } for i in order]
+    for r in px_run_all(jobs, std.tasks.Tasks.width()) {
+        if r.ok { ctx.lists.insert(r.id.clone(), px_nonempty_lines(r.out)) }
+    }
+}
+
+// The car's commits from the lists read up front: its list less every commit on a prior car's list.
+// Exact while the base moves only by this train's own landings, whose new commits no car holds and whose
+// cars are all in `prior`. .None when a head was not listed.
+priv fn mq_listed_commits(ctx: TrainCtx, head: str, prior: [str]) -> Option<Vec<str>> {
+    let own = match ctx.lists.get_cloned_str(head) {
+        .Some(l) => l
+        .None => { return .None }
+    }
+    let seen: Map<str, u64> = Map.new()
+    for p in prior {
+        match ctx.lists.get_cloned_str(p) {
+            .Some(l) => { for c in l { seen.insert(c.clone(), 1u64) } }
+            .None => { return .None }
+        }
+    }
+    let out: Vec<str> = []
+    for c in own {
+        if seen.get_cloned_str(c).is_none() { out.push(c.clone()) }
+    }
+    .Some(out)
+}
+
 // The car's own commits: base..head, no merges, none reachable from `prior` cars.
 priv fn mq_car_commits(ctx: TrainCtx, car: TrainCar, prior: [str]) -> Result<Vec<str>, str> needs { std.sys.Process, std.sys.Env } {
+    if mq_listed_commits(ctx, car.head, prior) is .Some(l) { return .Ok(l) }
     let ra: Vec<str> = ["rev-list", "--reverse", "--no-merges", "${ctx.base}..${car.head}"]
     for p in prior { ra.push("^$p") }
     let (ok, list) = run_git_ok(ctx.root, move ra)
@@ -366,14 +412,14 @@ priv fn tr_mark(mut cars: Vec<TrainCar>, idx: [u64], status: str, detail: str) {
 
 // Applies the cars in order on a worktree reset to `start`; returns the indices that applied and the
 // new tip, recording each car's sha on it. A failed car leaves the worktree at the tip before it.
-priv fn mq_apply_group(ctx: TrainCtx, wt: str, mut cars: Vec<TrainCar>, idx: [u64], prior0: [str], start: str) -> (Vec<u64>, str) needs { std.sys.Process, std.sys.Env } {
+priv fn mq_apply_group(ctx: TrainCtx, wt: str, mut cars: Vec<TrainCar>, idx: [u64], prior0: [str], start: str) -> (Vec<u64>, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let applied: Vec<u64> = []
     let prior = prior0.to_vec()
     let tip = start.clone()
     for i in idx {
         let err = mq_apply(ctx, wt, cars[i], prior, tip)
         if err.is_empty() {
-            tip = git_rev(wt, "HEAD")
+            tip = mq_wt_head(wt)
             cars[i].landed_sha = tip.clone()
             prior.push(cars[i].head.clone())
             applied.push(i)
@@ -672,6 +718,7 @@ priv fn mq_initial_groups(mut ctx: TrainCtx, cars: [TrainCar], order: [u64]) -> 
 
 // Lands `order` (indexes of queued cars) in windows until the queue is empty or a push was refused.
 priv fn mq_run(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, order: [u64]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    mq_list_commits(mut ctx, cars, order)
     let pending = mq_initial_groups(mut ctx, cars, order)
     // Every round decides or halves a group, so this bound is never reached by a sound queue.
     let rounds = 0u64

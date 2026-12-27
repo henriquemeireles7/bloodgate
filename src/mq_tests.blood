@@ -54,6 +54,19 @@ test "resolve lands the green prefix and lets a later green tip clear a red with
     assert mq_resolve([], [], 3u64) == (0u64, 0u64)
 }
 
+test "a car's commits come off the up-front lists less every prior car's, else from git" {
+    let ctx = TrainCtx { root: "", state_dir: "", base: "b0", opts: TrainOptions {} }
+    ctx.lists.insert("ha", ["x", "y"])
+    ctx.lists.insert("hb", ["x", "y", "z"])
+    assert mq_listed_commits(ctx, "hb", ["ha"]) == .Some(["z"])
+    assert mq_listed_commits(ctx, "hb", []) == .Some(["x", "y", "z"])
+    let none: Option<Vec<str>> = .None
+    assert mq_listed_commits(ctx, "hc", []) == none
+    assert mq_listed_commits(ctx, "hb", ["hc"]) == none
+    assert is_object_id(std.text.repeat("a", 40u64)) && is_object_id(std.text.repeat("0", 64u64))
+    assert !is_object_id("ref: refs/heads/main") && !is_object_id(std.text.repeat("A", 40u64))
+}
+
 test "a window takes up to parallel groups from each of the first four chains" {
     let pending: Vec<MqGroup> = [MqGroup { cars: [0u64], chain: 0u64 }, MqGroup { cars: [1u64], chain: 0u64 }, MqGroup { cars: [2u64], chain: 1u64 }, MqGroup { cars: [3u64], chain: 0u64 }]
     let (win, rest) = mq_take_window(pending, 2u64)

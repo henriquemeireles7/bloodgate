@@ -18,9 +18,13 @@ priv fn tr_pair_conflicted(r: PxResult) -> bool {
     if r.ok || r.code != 1u64 { return false }
     let ls = std.text.lines(r.out)
     if ls.len() == 0u64 { return false }
-    let first = std.text.trim(ls[0])
-    if first.len() != 40u64 && first.len() != 64u64 { return false }
-    let bs: [u8] = first
+    is_object_id(std.text.trim(ls[0]))
+}
+
+// A full SHA-1 or SHA-256 object id as git prints it: 40 or 64 lowercase hex digits.
+pub fn is_object_id(s: str) -> bool {
+    if s.len() != 40u64 && s.len() != 64u64 { return false }
+    let bs: [u8] = s
     for c in bs {
         if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
     }
