@@ -15,14 +15,14 @@ pub fn commit_message_findings(msg: str, conventional: bool, trailers: [str], ru
     out
 }
 
-priv struct CommitPolicy {
+pub struct CommitPolicy {
     on: bool = false
     cfg: Config
     rules: CommitRulesCfg = CommitRulesCfg {}
 }
 
 // The commit rules written on `rev` itself; off when `rev` has no clot.json or does not ask for land checks.
-priv fn commit_policy_at(root: str, rev: str) -> CommitPolicy needs { std.sys.Process, std.sys.Env } {
+pub fn commit_policy_at(root: str, rev: str) -> CommitPolicy needs { std.sys.Process, std.sys.Env } {
     let (ok, raw) = git_show_config(root, rev)
     if !ok { return CommitPolicy { cfg: default_config() } }
     let cfg = try { std.json.decode<Config>(raw)? } catch { std.json.Bad { .. } => default_config() }
@@ -57,7 +57,11 @@ priv fn commit_records(root: str, range: str) -> Vec<std.text.Pair> needs { std.
 
 // Why commits in `range` break the commit rules written on `rev`: one line per bad commit, at most five.
 pub fn audit_commits(root: str, rev: str, range: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
-    let pol = commit_policy_at(root, rev)
+    audit_commits_with(root, commit_policy_at(root, rev), range)
+}
+
+// The same audit under a policy already read, so a train reads the target's clot.json once, not per car.
+pub fn audit_commits_with(root: str, pol: CommitPolicy, range: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
     let out: Vec<str> = []
     if !pol.on { return out }
     for rec in commit_records(root, range) {

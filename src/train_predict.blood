@@ -5,22 +5,91 @@ namespace clot
 // with the fewest others go first, so one branch that conflicts with many does not push the rest
 // out of the train. `train --predict` prints the pairs and lands nothing.
 
-// Index pairs (i < j) of heads whose changes conflict with each other.
+// Pairs merged by one `git merge-tree --stdin` process; batches run side by side.
+priv const TR_PAIRS_PER_BATCH: u64 = 128
+
+priv fn tr_pair_script(heads: [str], i: u64, j: u64) -> str {
+    "git merge-tree --write-tree --no-messages --name-only ${sh_quote(heads[i])} ${sh_quote(heads[j])}"
+}
+
+// Exit 1 alone is not a conflict: git also exits 1 on a ref it cannot merge. A conflicted merge still
+// prints the tree it wrote, so its first line is an object id.
+priv fn tr_pair_conflicted(r: PxResult) -> bool {
+    if r.ok || r.code != 1u64 { return false }
+    let ls = std.text.lines(r.out)
+    if ls.len() == 0u64 { return false }
+    let first = std.text.trim(ls[0])
+    if first.len() != 40u64 && first.len() != 64u64 { return false }
+    let bs: [u8] = first
+    for c in bs {
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+priv fn tr_batch_script(heads: [str], pairs: [(u64, u64)]) -> str {
+    let lines: Vec<str> = [sh_quote("${heads[p.0]} ${heads[p.1]}") for p in pairs]
+    "printf '%s\\n' ${std.text.join(lines, " ")} | git merge-tree --stdin --write-tree --no-messages --name-only"
+}
+
+// Per merge of a --stdin run, whether it conflicted: records are "status\0tree\0[file\0...]\0", status 0
+// on a conflict. .None when the output does not hold exactly `want` records.
+pub fn tr_parse_stdin_merges(raw: str, want: u64) -> Option<Vec<bool>> {
+    let f = std.text.split(raw, "\0")
+    let out: Vec<bool> = []
+    let i = 0u64
+    while i + 1u64 < f.len() && out.len() < want {
+        if f[i] != "0" && f[i] != "1" { return .None }
+        out.push(f[i] == "0")
+        let j = i + 2u64
+        while j < f.len() && !f[j].is_empty() { j = j + 1u64 }
+        i = j + 1u64
+    }
+    if out.len() == want { .Some(out) } else { .None }
+}
+
+// The pairs cut into one batch per worker, 16 to TR_PAIRS_PER_BATCH pairs each.
+priv fn tr_batches(pairs: [(u64, u64)], width: u64) -> Vec<Vec<(u64, u64)>> {
+    let per = (pairs.len() + width - 1u64) / width
+    let size = if per < 16u64 { 16u64 } else if per > TR_PAIRS_PER_BATCH { TR_PAIRS_PER_BATCH } else { per }
+    let batches: Vec<Vec<(u64, u64)>> = []
+    let k = 0u64
+    while k < pairs.len() {
+        let e = if k + size < pairs.len() { k + size } else { pairs.len() }
+        batches.push(pairs[k..e].to_vec())
+        k = e
+    }
+    batches
+}
+
+// Index pairs (i < j) of heads whose changes conflict with each other: every pair merged in memory, in
+// batches of one git process each. A batch git cannot run (git before 2.40, a bad ref) falls back to one
+// process per pair, where only a merge that wrote a conflicted tree counts and anything else predicts nothing.
 pub fn tr_conflict_pairs(root: str, heads: [str]) -> Vec<(u64, u64)> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.sys.Env } {
-    let jobs: Vec<PxJob> = []
     let pairs: Vec<(u64, u64)> = []
     for i in 0u64..heads.len() {
-        for j in (i + 1u64)..heads.len() {
-            jobs.push(PxJob { id: "$i:$j", cwd: root.clone(), script: "git merge-tree --write-tree --no-messages --name-only ${sh_quote(heads[i])} ${sh_quote(heads[j])} >/dev/null", timeout_ms: 60000u64 })
-            pairs.push((i, j))
+        for j in (i + 1u64)..heads.len() { pairs.push((i, j)) }
+    }
+    let width = std.tasks.Tasks.width()
+    let batches = tr_batches(pairs, width)
+    let jobs: Vec<PxJob> = [PxJob { id: "b${b}", cwd: root.clone(), script: tr_batch_script(heads, batches[b]), timeout_ms: 60000u64 } for b in 0u64..batches.len()]
+    let res = px_run_all(jobs, width)
+    let out: Vec<(u64, u64)> = []
+    let retry: Vec<(u64, u64)> = []
+    for b in 0u64..res.len() {
+        let got: Option<Vec<bool>> = if res[b].ok { tr_parse_stdin_merges(res[b].out, batches[b].len()) } else { .None }
+        match got {
+            .Some(c) => { for x in 0u64..c.len() { if c[x] { out.push(batches[b][x]) } } }
+            .None => { for p in batches[b] { retry.push(p) } }
         }
     }
-    let out: Vec<(u64, u64)> = []
-    let res = px_run_all(jobs, std.tasks.Tasks.width())
-    for k in 0u64..res.len() {
-        // Exit 1 is "merged with conflicts"; anything else (old git, bad ref) predicts nothing.
-        if !res[k].ok && res[k].code == 1u64 { out.push(pairs[k]) }
+    if retry.len() == 0u64 { return out }
+    let one: Vec<PxJob> = [PxJob { id: "${p.0}:${p.1}", cwd: root.clone(), script: tr_pair_script(heads, p.0, p.1), timeout_ms: 60000u64 } for p in retry]
+    let rr = px_run_all(one, width)
+    for x in 0u64..rr.len() {
+        if tr_pair_conflicted(rr[x]) { out.push(retry[x]) }
     }
+    out.sort()
     out
 }
 

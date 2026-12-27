@@ -236,6 +236,19 @@ priv fn mq_wt_path(state_dir: str, k: u64) -> str {
     std.path.join(state_dir, if k == 0u64 { "train-wt" } else { "train-wt-$k" })
 }
 
+// A cherry-pick or merge left half done in a train worktree (a killed train): read off its own git dir,
+// so the usual clean worktree costs no git call. Unreadable means "maybe": abort to be safe.
+priv fn mq_op_pending(wt: str) -> bool needs { std.sys.Fs } {
+    let link = read_text_or_empty(std.path.join(wt, ".git"))
+    if !link.starts_with("gitdir: ") { return true }
+    let rel = std.text.trim(glob.drop_bytes(link, 8u64))
+    let gd = if rel.starts_with("/") { rel } else { std.path.join(wt, rel) }
+    for m in ["sequencer", "CHERRY_PICK_HEAD", "MERGE_HEAD", "REVERT_HEAD"] {
+        if std.sys.Fs.exists(std.path.join(gd, m)) ?? true { return true }
+    }
+    false
+}
+
 priv fn mq_prepare_wt(root: str, wt: str, rev: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let exists = std.sys.Fs.exists(std.path.join(wt, ".git")) ?? false
     if !exists {
@@ -243,7 +256,7 @@ priv fn mq_prepare_wt(root: str, wt: str, rev: str) -> bool needs { std.sys.Fs, 
         let (ok, _) = run_git_ok(root, ["worktree", "add", "--detach", "--force", wt.clone(), rev.clone()])
         return ok
     }
-    let _ = run_git_ok(wt, ["cherry-pick", "--abort"])
+    if mq_op_pending(wt) { let _ = run_git_ok(wt, ["cherry-pick", "--abort"]) }
     let (ok, _) = run_git_ok(wt, ["reset", "--hard", "--quiet", rev.clone()])
     if !ok { return false }
     let (cok, _) = run_git_ok(wt, ["clean", "-ffdq", "-e", "build/", "-e", "node_modules/"])
@@ -332,13 +345,13 @@ priv fn mq_apply_merge(ctx: TrainCtx, wt: str, car: TrainCar, shas: [str], pre: 
     if ok { "" } else { mq_undo(wt, msg, "merge", pre) }
 }
 
-priv fn mq_apply(ctx: TrainCtx, wt: str, car: TrainCar, prior: [str]) -> str needs { std.sys.Process, std.sys.Env } {
+// `pre` is the worktree's HEAD as the caller left it, so no rev-parse is spent on it.
+priv fn mq_apply(ctx: TrainCtx, wt: str, car: TrainCar, prior: [str], pre: str) -> str needs { std.sys.Process, std.sys.Env } {
     let shas = match mq_car_commits(ctx, car, prior) {
         .Ok(s) => s
         .Err(m) => { return "could not list commits: $m" }
     }
     if shas.len() == 0u64 { return "" }
-    let pre = git_rev(wt, "HEAD")
     if car.method == "squash" { return mq_apply_squash(ctx, wt, shas, pre) }
     if car.method == "merge" { return mq_apply_merge(ctx, wt, car, shas, pre) }
     mq_apply_rebase(wt, shas, pre)
@@ -351,14 +364,17 @@ priv fn tr_mark(mut cars: Vec<TrainCar>, idx: [u64], status: str, detail: str) {
     }
 }
 
-// Applies the cars in order; returns the indices that applied, recording each car's sha on the tip.
-priv fn mq_apply_group(ctx: TrainCtx, wt: str, mut cars: Vec<TrainCar>, idx: [u64], prior0: [str]) -> Vec<u64> needs { std.sys.Process, std.sys.Env } {
+// Applies the cars in order on a worktree reset to `start`; returns the indices that applied and the
+// new tip, recording each car's sha on it. A failed car leaves the worktree at the tip before it.
+priv fn mq_apply_group(ctx: TrainCtx, wt: str, mut cars: Vec<TrainCar>, idx: [u64], prior0: [str], start: str) -> (Vec<u64>, str) needs { std.sys.Process, std.sys.Env } {
     let applied: Vec<u64> = []
     let prior = prior0.to_vec()
+    let tip = start.clone()
     for i in idx {
-        let err = mq_apply(ctx, wt, cars[i], prior)
+        let err = mq_apply(ctx, wt, cars[i], prior, tip)
         if err.is_empty() {
-            cars[i].landed_sha = git_rev(wt, "HEAD")
+            tip = git_rev(wt, "HEAD")
+            cars[i].landed_sha = tip.clone()
             prior.push(cars[i].head.clone())
             applied.push(i)
         } else {
@@ -366,7 +382,7 @@ priv fn mq_apply_group(ctx: TrainCtx, wt: str, mut cars: Vec<TrainCar>, idx: [u6
             cars[i].detail = err
         }
     }
-    applied
+    (applied, tip)
 }
 
 priv fn mq_verdict(rep: GateReport, pol: BranchPolicyCfg) -> MqGate {
@@ -445,8 +461,9 @@ priv fn mq_build(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, win: [MqGroup]) -> 
             ctx.stop = true
             return slots
         }
-        slot.applied = mq_apply_group(ctx, slot.wt, mut cars, win[k].cars, prior)
-        if slot.applied.len() > 0u64 { slot.tip = git_rev(slot.wt, "HEAD") }
+        let (applied, tip) = mq_apply_group(ctx, slot.wt, mut cars, win[k].cars, prior, start)
+        slot.applied = applied
+        slot.tip = tip
         slots.push(move slot)
     }
     slots
@@ -495,14 +512,14 @@ priv fn mq_replay(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, wt: str, g: MqGrou
         mq_requeue(mut cars, g, mut back)
         return
     }
-    let applied = mq_apply_group(ctx, wt, mut cars, g.cars, ctx.landed)
+    let (applied, tip) = mq_apply_group(ctx, wt, mut cars, g.cars, ctx.landed, ctx.base)
     ctx.gate_runs = ctx.gate_runs + 1u64
     let gate = if applied.len() == g.cars.len() { mq_gate_at(wt, ctx.policy, ctx.opts.gate) } else { MqGate {} }
     if !gate.ok {
         mq_requeue(mut cars, g, mut back)
         return
     }
-    let _ = mq_land(mut ctx, mut cars, git_rev(wt, "HEAD"), applied)
+    let _ = mq_land(mut ctx, mut cars, tip, applied)
 }
 
 // Lands the first `land` slots of a chain: their tip as gated, or replayed when another chain moved first.

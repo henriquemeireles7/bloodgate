@@ -65,7 +65,19 @@ test "train predict: merge-tree finds clashing branches and the clashing car goe
         assert order == [2u64, 0u64, 1u64]
         assert cars[0].conflicts_with == ["b"] && cars[1].conflicts_with == ["a"] && cars[2].conflicts_with.len() == 0u64
         assert tr_predict(repo, mut cars, false) == [0u64, 1u64, 2u64]
+        // A head git cannot read sinks its batch; the pairs are merged one by one and the bad one predicts nothing.
+        let bad: Vec<str> = [heads[0].clone(), "0123456789012345678901234567890123456789", heads[1].clone()]
+        assert tr_conflict_pairs(repo, bad) == [(0u64, 2u64)]
     }
+}
+
+test "train predict: merge-tree --stdin records parse, a short or odd output does not" {
+    let t = std.text.repeat("a", 40u64)
+    assert tr_parse_stdin_merges("0\0$t\0f.txt\0g.txt\0\01\0$t\0\0", 2u64) == .Some([true, false])
+    let none: Option<Vec<bool>> = .None
+    assert tr_parse_stdin_merges("1\0$t\0\0", 2u64) == none
+    assert tr_parse_stdin_merges("fatal: bad\0", 1u64) == none
+    assert tr_parse_stdin_merges("", 0u64) == .Some([])
 }
 
 test "stack: new, list, restack after the parent moves, and re-parent after landing" {
