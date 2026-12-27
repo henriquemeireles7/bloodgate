@@ -11,10 +11,12 @@ priv fn scan_one_file(lits: DefaultLits, root_slash: str, idx: u64, rel: str, cf
     let data = buf.view_of()
     if cfg.max_file_bytes > 0u64 && data.len() > cfg.max_file_bytes {
         stats.skipped_large = stats.skipped_large + 1u64
+        stats.kinds.push(idx * 4u64 + 1u64)
         return
     }
     if looks_binary(data) {
         stats.skipped_binary = stats.skipped_binary + 1u64
+        stats.kinds.push(idx * 4u64 + 2u64)
         if cfg.defaults && cfg.hygiene && cfg.max_binary_bytes > 0u64 && data.len() > cfg.max_binary_bytes {
             stats.findings.push(Finding {
                 rule: "hygiene/oversized-binary"
@@ -29,6 +31,7 @@ priv fn scan_one_file(lits: DefaultLits, root_slash: str, idx: u64, rel: str, cf
         return
     }
     stats.files_scanned = stats.files_scanned + 1u64
+    stats.kinds.push(idx * 4u64 + 3u64)
     stats.bytes_scanned = stats.bytes_scanned + data.len()
     scan_file_bytes_with(lits, rel, data, cfg, mut stats.findings)
     if cfg.duplication && !is_test_path(rel) && !rel.ends_with(".json") && !rel.ends_with(".lock") {
@@ -69,7 +72,7 @@ priv fn scan_worker(root_slash: str, files: [str], cfg: Config, pow_top: u64, ne
     stats
 }
 
-priv fn cmp_finding(a: Finding, b: Finding) -> std.Ordering {
+pub fn cmp_finding(a: Finding, b: Finding) -> std.Ordering {
     let c1 = std.bytes.cmp(a.file, b.file)
     if c1 != .Equal { return c1 }
     if a.line < b.line { return .Less }
@@ -85,6 +88,7 @@ priv fn merge_scan_part(mut out: ScanStats, part: ScanStats) {
     out.skipped_large = out.skipped_large + part.skipped_large
     for f in part.findings { out.findings.push(f.clone()) }
     for d in part.export_decls { out.export_decls.push(d.clone()) }
+    for k in part.kinds { out.kinds.push(k) }
 }
 
 pub fn run_scan(root: str, files: [str], cfg: Config, workers: u64) -> ScanStats needs { std.sys.Fs, std.tasks.Tasks } {

@@ -1,0 +1,179 @@
+namespace clot
+
+// A signed per-file cache of `check` results. A file whose stat signature (size, mtime, ctime, inode, device)
+// matches its entry is neither read nor scanned again: its findings and counts come from the entry. It shares
+// the hash cache's format, HMAC and racy-clean rule, sits in the worktree's git dir, and its header names the
+// config and the clot binary, so a new rule, config or build starts it empty. Duplication and unused-export
+// scans need every file's bytes and skip it, as does CLOT_NO_SCAN_CACHE=1. clot-scan never caches.
+
+@derive(std.Json)
+priv struct KcEntry {
+    k: u64
+    n: u64
+    f: Vec<Finding> = []
+}
+
+// The config and this exact binary; "" when the binary cannot be named, which turns the cache off.
+priv fn kc_tag(cfg: Config) -> str needs { std.sys.Fs, std.sys.Env } {
+    let exe = self_exe()
+    if exe.is_empty() { return "" }
+    let es = try { hc_sig(std.sys.Fs.stat(exe)?) } catch { std.sys.IoError { .. } => "" }
+    if es.is_empty() { "" } else { sha256_hex(std.bytes.of_str("${VERSION}\n${es}\n${std.json.encode(cfg)}")) }
+}
+
+priv fn kc_off(cfg: Config) -> bool needs { std.sys.Env } {
+    if cfg.duplication || cfg.unused_exports { return true }
+    match env_var("NO_SCAN_CACHE") {
+        .Some(v) => v != "0"
+        .None => false
+    }
+}
+
+// An entry is `kind:size` for a file with no findings (almost every file) and the JSON of KcEntry otherwise.
+priv fn kc_encode(k: u64, n: u64, move fs: Vec<Finding>) -> str {
+    if fs.is_empty() { "${k}:${n}" } else { std.json.encode(KcEntry { k, n, f: move fs }) }
+}
+
+priv fn kc_decode(payload: str) -> Option<KcEntry> {
+    if payload.starts_with("{") {
+        return try { .Some(std.json.decode<KcEntry>(payload)?) } catch { std.json.Bad { .. } => .None }
+    }
+    let p = try { std.text.split_once(payload, ":")? } catch { std.NotFound { .. } => { return .None } }
+    let k = try { std.num.parse_u64(p.before)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    let n = try { std.num.parse_u64(p.after)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    .Some(KcEntry { k, n })
+}
+
+// The entry for `rel` when it carries exactly this stat signature (no split, no copy of the line).
+priv fn kc_hit(cache: Map<str, str>, rel: str, sig: str) -> Option<str> {
+    let .Some(v) = cache.get_view_str(rel) else { return .None }
+    let n = sig.len()
+    if v.len() > n && v.starts_with(sig) && v.byte(n) == 9u8 { .Some(v[(n + 1u64)..v.len()].clone()) } else { .None }
+}
+
+// Adds one cached file's counts and findings; false when the entry does not decode.
+priv fn kc_apply(payload: str, mut out: ScanStats) -> bool {
+    let .Some(e) = kc_decode(payload) else { return false }
+    if e.k == 1u64 {
+        out.skipped_large = out.skipped_large + 1u64
+    } else if e.k == 2u64 {
+        out.skipped_binary = out.skipped_binary + 1u64
+    } else if e.k == 3u64 {
+        out.files_scanned = out.files_scanned + 1u64
+        out.bytes_scanned = out.bytes_scanned + e.n
+    } else {
+        return false
+    }
+    for f in e.f { out.findings.push(f.clone()) }
+    true
+}
+
+priv fn kc_merge_fresh(mut out: ScanStats, fresh: ScanStats) {
+    out.files_scanned = out.files_scanned + fresh.files_scanned
+    out.bytes_scanned = out.bytes_scanned + fresh.bytes_scanned
+    out.skipped_binary = out.skipped_binary + fresh.skipped_binary
+    out.skipped_large = out.skipped_large + fresh.skipped_large
+    for f in fresh.findings { out.findings.push(f.clone()) }
+}
+
+// Cache lines for the freshly scanned files that may be cached (non-empty signature, read without error).
+priv fn kc_fresh_lines(misses: [str], sigs: [str], sizes: [u64], fresh: ScanStats, mut keep: Vec<str>) -> u64 {
+    let kind: Vec<u64> = []
+    for _i in 0..misses.len() { kind.push(0u64) }
+    for k in fresh.kinds { kind[k / 4u64] = k % 4u64 }
+    let by_file: Map<str, Vec<Finding>> = Map.new()
+    for f in fresh.findings { by_file.push_entry(f.file.clone(), f.clone()) }
+    let added: u64 = 0
+    for i in 0..misses.len() {
+        if sigs[i].is_empty() || kind[i] == 0u64 { continue }
+        let fs: Vec<Finding> = by_file.lookup_str(misses[i]) ?? []
+        keep.push("${misses[i]}\t${sigs[i]}\t${kc_encode(kind[i], sizes[i], move fs)}")
+        added = added + 1u64
+    }
+    added
+}
+
+// Entries of files this (partial) run did not look at, so a staged or --changed check keeps the rest.
+priv fn kc_keep_unseen(cache: Map<str, str>, files: [str], mut keep: Vec<str>) {
+    let seen: Map<str, bool> = Map.with_capacity(files.len())
+    for rel in files { seen.insert(rel.clone(), true) }
+    let ks = cache.keys_view()
+    let vs = cache.values_view()
+    for i in 0..ks.len() {
+        if !seen.contains_str(ks[i]) { keep.push("${ks[i]}\t${vs[i]}") }
+    }
+}
+
+// Same result as run_scan. `full`: `files` is the whole repo, so entries of files not in it are dropped.
+pub fn run_scan_cached(root: str, files: [str], cfg: Config, workers: u64, full: bool) -> ScanStats needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if kc_off(cfg) { return run_scan(root, files, cfg, workers) }
+    // One file per scanned root, so `check .` and `check src` do not evict each other.
+    let path = hash_cache_path(root, "scan-${sha256_hex(std.bytes.of_str(root))[0u64..12u64]}")
+    let tag = if path.is_empty() { "" } else { kc_tag(cfg) }
+    let tk = if tag.is_empty() { [] } else { trust_key() }
+    if tk.len() != 32u64 { return run_scan(root, files, cfg, workers) }
+    run_scan_cached_before(root, files, cfg, workers, full, tk, path, tag, std.sys.Clock.wall().ns - HC_RACY_NS)
+}
+
+// Files split into cache hits (indexes into `files`, already added to the output) and files to scan.
+priv struct KcPlan {
+    hits: Vec<u64> = []
+    misses: Vec<str> = []
+    // Aligned with misses: the stat signature ("" = do not cache) and size of each.
+    sigs: Vec<str> = []
+    sizes: Vec<u64> = []
+}
+
+priv fn kc_stat_sig(path: str, rel: str, limit: i64) -> (str, u64) needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return ("", 0u64) } }
+    (if hc_stable(st, rel, limit) { hc_sig(st) } else { "" }, st.len)
+}
+
+priv fn kc_plan(root_slash: str, files: [str], cache: Map<str, str>, limit: i64, mut out: ScanStats) -> KcPlan needs { std.sys.Fs } {
+    let plan = KcPlan {}
+    for i in 0..files.len() {
+        let rel = files[i]
+        let (sig, size) = kc_stat_sig("${root_slash}${rel}", rel, limit)
+        let hit: Option<str> = if sig.is_empty() { .None } else { kc_hit(cache, rel, sig) }
+        if hit is .Some(payload) {
+            if kc_apply(payload, mut out) { plan.hits.push(i); continue }
+        }
+        plan.misses.push(rel.clone())
+        plan.sigs.push(sig)
+        plan.sizes.push(size)
+    }
+    plan
+}
+
+// Hits keep their signed line, fresh files add theirs, and a partial run keeps the files it did not look at.
+priv fn kc_save(tk: [u8], path: str, key_root: str, cache: Map<str, str>, files: [str], hits: [u64], full: bool, move keep: Vec<str>) needs { std.sys.Fs } {
+    for i in hits {
+        if cache.get_view_str(files[i]) is .Some(v) { keep.push("${files[i]}\t${v}") }
+    }
+    if !full { kc_keep_unseen(cache, files, mut keep) }
+    save_hash_cache(tk, path, key_root, move keep)
+}
+
+// Only files whose mtime and ctime are both older than `limit` (ns since the epoch) are cached.
+pub fn run_scan_cached_before(root: str, files: [str], cfg: Config, workers: u64, full: bool, tk: [u8], path: str, tag: str, limit: i64) -> ScanStats needs { std.sys.Fs, std.tasks.Tasks } {
+    let key_root = "${root} scan=${tag}"
+    let cache = load_hash_cache(tk, path, key_root)
+    let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    let out = ScanStats {}
+    let plan = kc_plan(root_slash, files, cache, limit, mut out)
+    // Lines are only built when the cache must be written; a run where every file hits writes nothing.
+    let keep: Vec<str> = []
+    let added: u64 = 0
+    if !plan.misses.is_empty() {
+        let fresh = run_scan(root, plan.misses, cfg, workers)
+        added = kc_fresh_lines(plan.misses, plan.sigs, plan.sizes, fresh, mut keep)
+        kc_merge_fresh(mut out, fresh)
+    }
+    if added > 0u64 || (full && plan.hits.len() != cache.len()) {
+        kc_save(tk, path, key_root, cache, files, plan.hits, full, move keep)
+    }
+    if out.findings.len() > 1u64 {
+        out.findings.sort_by { (a: Finding, b: Finding) -> std.Ordering => cmp_finding(a, b) }
+    }
+    out
+}

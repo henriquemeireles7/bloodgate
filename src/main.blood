@@ -29,7 +29,7 @@ priv fn run_check_report(p: ParsedArgs, cfg: Config, baseline_opt: Option<Baseli
     let listed = listed_paths(p)?
     let from_list = p.files_list.is_empty() && (p.staged || !p.changed_ref.is_empty())
     let files = if from_list { filter_scannable(listed.clone(), cfg) } else { collect_target_files(p, cfg, false)? }
-    let stats = run_scan(p.root, files, cfg, workers)
+    let stats = run_scan_cached(p.root, files, cfg, workers, !from_list && p.files_list.is_empty())
     append_extra_findings(p, cfg, listed, mut stats)
     build_report(p, move stats, workers, (std.sys.Clock.now() - t0).to_f64() / 1000000.0, baseline_opt)
 }

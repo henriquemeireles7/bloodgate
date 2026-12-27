@@ -1,0 +1,110 @@
+namespace clot
+
+// The check cache must never change a verdict: a warm run equals a plain scan, a forged or foreign cache is
+// ignored, an edit that restores the old mtime is scanned again, and partial runs keep the other entries.
+
+priv fn kc_key(seed: u64) -> Vec<u8> {
+    let k: Vec<u8> = []
+    for i in 0u64..32u64 { k.push((i * 7u64 + seed).to_u8()) }
+    k
+}
+
+priv fn kc_same(a: ScanStats, b: ScanStats) -> bool {
+    a.files_scanned == b.files_scanned && a.bytes_scanned == b.bytes_scanned && a.skipped_binary == b.skipped_binary && a.skipped_large == b.skipped_large && a.findings == b.findings
+}
+
+priv fn kc_cfg() -> Config {
+    let c = default_config()
+    c.max_file_bytes = 200u64
+    c
+}
+
+priv fn kc_repo(dir: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    sh_ok(dir, "mkdir -p src && printf 'export const a = 1\\n' > src/a.ts && printf 'console.log(\"debug\")\\n' > src/b.ts && printf '\\000\\001\\002\\003' > src/c.bin && head -c 300 /dev/zero | tr '\\000' 'x' > src/big.ts")
+}
+
+priv fn kc_run(dir: str, files: [str], tk: [u8], cp: str, tag: str, full: bool) -> ScanStats needs { std.sys.Fs, std.tasks.Tasks } {
+    run_scan_cached_before(dir, files, kc_cfg(), 2u64, full, tk, cp, tag, std.i64.MAX)
+}
+
+test "a warm check equals a plain scan, and a cache signed with another key or tag is ignored" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-sc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        assert kc_repo(dir)
+        let files: Vec<str> = ["src/a.ts", "src/b.ts", "src/big.ts", "src/c.bin"]
+        let cp = std.path.join(dir, "cache")
+        let tk = kc_key(1u64)
+        let plain = run_scan(dir, files, kc_cfg(), 2u64)
+        assert plain.findings.len() > 0u64 && plain.skipped_binary == 1u64 && plain.skipped_large == 1u64
+        assert kc_same(kc_run(dir, files, tk, cp, "t1", true), plain)
+        assert load_hash_cache(tk, cp, "${dir} scan=t1").len() == 4u64
+        assert kc_same(kc_run(dir, files, tk, cp, "t1", true), plain)
+        // A cache entry that hides b.ts's finding, signed with another key, is not trusted.
+        let sig = hc_sig(std.sys.Fs.stat(std.path.join(dir, "src/b.ts"))?)
+        save_hash_cache(kc_key(2u64), cp, "${dir} scan=t1", ["src/b.ts\t${sig}\t3:18"])
+        assert kc_same(kc_run(dir, files, tk, cp, "t1", true), plain)
+        // Another config or binary (tag) starts empty instead of reusing the entries.
+        save_hash_cache(tk, cp, "${dir} scan=t1", ["src/b.ts\t${sig}\t3:18"])
+        assert kc_same(kc_run(dir, files, tk, cp, "t2", true), plain)
+        assert load_hash_cache(tk, cp, "${dir} scan=t1").len() == 0u64
+    }
+}
+
+test "an edit that restores the old mtime is scanned again, and fresh files are never cached" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-sc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        assert sh_ok(dir, "printf 'export const a = 1\\n' > a.ts && touch -m -d '2020-01-01 00:00:00' a.ts")
+        let files: Vec<str> = ["a.ts"]
+        let cp = std.path.join(dir, "cache")
+        let tk = kc_key(3u64)
+        assert kc_run(dir, files, tk, cp, "t", true).findings.len() == 0u64
+        assert sh_ok(dir, "sleep 0.05 && printf 'try { a() } catch (e) {}\\n' > a.ts && touch -m -d '2020-01-01 00:00:00' a.ts")
+        let after = kc_run(dir, files, tk, cp, "t", true)
+        assert after.findings.len() > 0u64 && kc_same(after, run_scan(dir, files, kc_cfg(), 1u64))
+        let fresh = std.path.join(dir, "fresh")
+        let r = run_scan_cached_before(dir, files, kc_cfg(), 1u64, true, tk, fresh, "t", 0)
+        assert kc_same(r, after) && load_hash_cache(tk, fresh, "${dir} scan=t").len() == 0u64
+    }
+}
+
+test "a partial check keeps the other entries and a full check drops deleted files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-sc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        assert kc_repo(dir)
+        let all: Vec<str> = ["src/a.ts", "src/b.ts", "src/big.ts", "src/c.bin"]
+        let cp = std.path.join(dir, "cache")
+        let tk = kc_key(4u64)
+        let _ = kc_run(dir, all, tk, cp, "t", true)
+        assert sh_ok(dir, "sleep 0.05 && printf 'export const b = 2\\n' > src/b.ts")
+        let part: Vec<str> = ["src/b.ts"]
+        assert kc_run(dir, part, tk, cp, "t", false).findings.len() == 0u64
+        assert load_hash_cache(tk, cp, "${dir} scan=t").len() == 4u64
+        let three: Vec<str> = ["src/a.ts", "src/b.ts", "src/c.bin"]
+        assert kc_same(kc_run(dir, three, tk, cp, "t", true), run_scan(dir, three, kc_cfg(), 1u64))
+        assert load_hash_cache(tk, cp, "${dir} scan=t").len() == 3u64
+    }
+}
+
+test "the hash cache loader skips malformed lines and refuses a cut tag" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-sc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let cp = std.path.join(dir, "cache")
+        let tk = kc_key(5u64)
+        save_hash_cache(tk, cp, "/r", ["a\t1\tx", "bad-no-tabs", "c\t2\ty\tz", "d\t3\tw"])
+        let m = load_hash_cache(tk, cp, "/r")
+        assert m.len() == 2u64 && (m.lookup_str("a") ?? "") == "1\tx" && (m.lookup_str("d") ?? "") == "3\tw"
+        save_hash_cache(tk, cp, "/r", [])
+        assert load_hash_cache(tk, cp, "/r").len() == 0u64
+        let text = read_text_or_empty(cp)
+        std.sys.Fs.write_atomic(cp, std.bytes.of_str(text[0u64..(text.len() - 2u64)]))?
+        assert load_hash_cache(tk, cp, "/r").len() == 0u64
+    }
+}
