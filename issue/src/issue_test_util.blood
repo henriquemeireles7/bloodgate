@@ -1,0 +1,16 @@
+namespace clot
+
+// Throwaway-repo helpers for the tracker's real-git tests.
+priv fn it_sh_ok(cwd: str, script: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("sh", cwd)
+    cmd.args = ["-c", script.clone()]
+    try { std.sys.Process.run_status(cmd)?.status is .Code(0) } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn it_git_init(dir: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    it_sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false")
+}
+
+priv fn it_commit_file(dir: str, rel: str, body: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    it_sh_ok(dir, "mkdir -p \"$(dirname '$rel')\" && printf '%s\\n' '$body' > '$rel' && git add -A && git commit -qm 'chore: $rel'")
+}

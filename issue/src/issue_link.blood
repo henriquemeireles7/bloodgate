@@ -45,7 +45,7 @@ priv fn commit_task_of(msg: str) -> str {
 priv const LOG_FMT: str = "--format=%H%x1f%an%x1f%ct%x1f%B%x1e"
 
 // Records the verdict on `sha` and, when it passed, indexes every commit since the last indexed one.
-pub fn issue_index_ci(root: str, sha: str, status: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub fn issue_index_local(root: str, sha: str, status: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if sha.is_empty() || (env_var("NO_ISSUES") ?? "") == "1" { return }
     let ctx = issue_ctx(root, "clot-ci")
     let db = try { issue_open(ctx.db_path)? } catch { _ => { return } }
@@ -130,7 +130,7 @@ pub fn issue_commits_of(mut db: bsqlite.Database, id: str) -> Vec<CommitRow> nee
 }
 
 // The issue this worktree holds, for the prepare-commit-msg hook; "" without a store (the hook never makes one).
-pub fn issue_held_here(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub fn issue_held_local(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let .Some(db) = issue_open_existing(issue_db_path(root)) else { return "" }
     defer { bsqlite.Database.close(move db) }
     try { issue_held_in(mut db, root)? } catch { _ => "" }

@@ -13,7 +13,7 @@ pub fn is_ext_command(args: [str]) -> bool {
     a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready"
 }
 
-priv fn ext_bool_flags() -> Vec<str> {
+pub fn ext_bool_flags() -> Vec<str> {
     ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch"]
 }
 
@@ -33,7 +33,7 @@ pub fn ext_root(mut a: ExtArgs) -> str needs { std.sys.Fs, std.sys.Process, std.
     out[0].clone()
 }
 
-priv fn ext_root_plain(a: ExtArgs) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn ext_root_plain(a: ExtArgs) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let given = a.get("root")
     let start = if given.is_empty() { "." } else { given }
     let near = git_toplevel_native(start)
@@ -325,16 +325,15 @@ priv fn takes_plain_words(first: str) -> bool { first == "test" || first == "iss
 
 pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let first = args[0]
-    let bare_issue = first == "issue" && (args.len() < 2u64 || args[1].starts_with("-"))
-    let sub = if first == "ready" { "ready" } else if bare_issue { "list" } else if args.len() > 1u64 { args[1].clone() } else { "" }
-    let a = parse_ext_args(args, if bare_issue { 1u64 } else { ext_sub_start(first) }, ext_bool_flags())
+    if first == "issue" || first == "ready" { return cmd_issue_exec(args) }
+    let sub = if args.len() > 1u64 { args[1].clone() } else { "" }
+    let a = parse_ext_args(args, ext_sub_start(first), ext_bool_flags())
     if !a.error.is_empty() {
         emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `clot --help` to see valid commands and flags.")
         return 2u8
     }
     if first == "verify-release" { return cmd_verify_release(a) }
     let root = if takes_plain_words(first) { ext_root_plain(a) } else { ext_root(mut a) }
-    if first == "issue" || first == "ready" { return cmd_issue(a, sub, root) }
     let ext = match load_ext_config(root) {
         .Ok(c) => c
         .Err(msg) => {

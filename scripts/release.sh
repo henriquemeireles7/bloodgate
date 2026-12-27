@@ -53,24 +53,25 @@ if [ ! -f "$assets/SHA256SUMS" ] || [ "$(cat "$out/sha" 2>/dev/null)" != "$sha" 
     mkdir -p "$d"
     blood build clot.main -o "$d/clot" "$@"
     blood build clot.scan.main -o "$d/clot-scan" "$@"
+    blood build clot.issue.main -o "$d/clot-issue" "$@"
   }
   BLOOD_CC=${BLOOD_CC_LINUX:-${BLOOD_CC:-clang}} build linux
   "$out/dist/linux/clot" version | grep -qx "clot $want" || { echo "release: linux binary is not $want"; exit 1; }
   BLOOD_CC="$root/scripts/zig-cc-macos.sh" build macos --target aarch64-apple-darwin
-  for b in clot clot-scan; do
+  for b in clot clot-scan clot-issue; do
     file "$out/dist/macos/$b" | grep -q 'Mach-O 64-bit.*arm64' || { echo "release: macos $b is not a Mach-O arm64 binary"; exit 1; }
   done
   cp install.sh "$out/install.sh"
   mkdir -p "$assets"
-  tar -czf "$assets/clot-linux-x86_64.tar.gz" -C "$out/dist/linux" clot clot-scan
-  tar -czf "$assets/clot-macos-arm64.tar.gz" -C "$out/dist/macos" clot clot-scan
+  tar -czf "$assets/clot-linux-x86_64.tar.gz" -C "$out/dist/linux" clot clot-scan clot-issue
+  tar -czf "$assets/clot-macos-arm64.tar.gz" -C "$out/dist/macos" clot clot-scan clot-issue
   # Installers fetched before the rename ask for bloodgate-*.tar.gz holding bloodgate + bloodgate-scan.
   for p in linux macos; do
     mkdir -p "$out/legacy/$p"
-    cp "$out/dist/$p/clot" "$out/legacy/$p/bloodgate"; cp "$out/dist/$p/clot-scan" "$out/legacy/$p/bloodgate-scan"
+    cp "$out/dist/$p/clot" "$out/legacy/$p/bloodgate"; cp "$out/dist/$p/clot-scan" "$out/legacy/$p/bloodgate-scan"; cp "$out/dist/$p/clot-issue" "$out/legacy/$p/clot-issue"
   done
-  tar -czf "$assets/bloodgate-linux-x86_64.tar.gz" -C "$out/legacy/linux" bloodgate bloodgate-scan
-  tar -czf "$assets/bloodgate-macos-arm64.tar.gz" -C "$out/legacy/macos" bloodgate bloodgate-scan
+  tar -czf "$assets/bloodgate-linux-x86_64.tar.gz" -C "$out/legacy/linux" bloodgate bloodgate-scan clot-issue
+  tar -czf "$assets/bloodgate-macos-arm64.tar.gz" -C "$out/legacy/macos" bloodgate bloodgate-scan clot-issue
   (cd "$assets" && sha256sum *.tar.gz > SHA256SUMS)
   echo "$sha" > "$out/sha"
 fi

@@ -47,10 +47,15 @@ pub fn x_parse(args: [std.bytes.Bytes]) -> XOpts {
 // The compiler on PATH (or $CLOT_BLOOD), followed through its symlinks, so switching toolchains changes the key.
 pub fn x_blood() -> str needs { std.sys.Fs, std.sys.Env } {
     if std.sys.Env.var_non_empty("CLOT_BLOOD") is .Some(b) { return b.clone() }
+    x_which("blood")
+}
+
+// The first PATH entry holding NAME as a file or a symlink, or "".
+pub fn x_which(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
     for d in std.text.split(path, ":") {
         if d.is_empty() { continue }
-        let p = std.path.join(d, "blood")
+        let p = std.path.join(d, name)
         let st = try { std.sys.Fs.stat(p)? } catch { std.sys.IoError { .. } => continue }
         if st.kind == .File || st.kind == .Symlink { return p }
     }
@@ -109,7 +114,7 @@ priv fn x_exit(e: std.sys.Exit) -> u8 {
     }
 }
 
-priv fn x_exec(move argv: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Process } {
+pub fn x_exec(move argv: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Process } {
     let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
     let e = try { std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), opts)? } catch { std.sys.IoError { .. } => return 127u8 }
     x_exit(e)

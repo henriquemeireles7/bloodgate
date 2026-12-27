@@ -158,6 +158,11 @@ if [ -f "$TMP/$NAME-scan" ]; then
   mv -f "$TMP/$NAME-scan" "$PREFIX/bin/clot-scan"
   ln -sf clot-scan "$PREFIX/bin/bloodgate-scan"
 fi
+# The issue tracker ships as its own binary so `clot` stays small; `clot issue` runs it.
+if [ -f "$TMP/clot-issue" ]; then
+  chmod 755 "$TMP/clot-issue"
+  mv -f "$TMP/clot-issue" "$PREFIX/bin/clot-issue"
+fi
 # The old command name keeps working for scripts, hooks and CI written before the rename.
 ln -sf clot "$PREFIX/bin/bloodgate"
 

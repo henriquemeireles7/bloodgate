@@ -7,6 +7,7 @@
 set -eu
 bin=${1:-./build/clot-next}
 scan=${2:-./build/clot-scan-next}
+issue=${3:-./build/clot-issue-next}
 case "$(uname -s):$(uname -m)" in
   Linux:x86_64) asset=clot-linux-x86_64.tar.gz ;;
   Darwin:arm64) asset=clot-macos-arm64.tar.gz ;;
@@ -20,7 +21,8 @@ inst() { CLOT_INSTALL_BASE_URL="file://$tmp/mirror" sh "$root/install.sh" --pref
 mkdir -p "$tmp/pack" "$tmp/mirror"
 cp "$bin" "$tmp/pack/clot"
 cp "$scan" "$tmp/pack/clot-scan"
-tar -czf "$tmp/mirror/$asset" -C "$tmp/pack" clot clot-scan
+cp "$issue" "$tmp/pack/clot-issue"
+tar -czf "$tmp/mirror/$asset" -C "$tmp/pack" clot clot-scan clot-issue
 (cd "$tmp/mirror" && { sha256sum "$asset" 2>/dev/null || shasum -a 256 "$asset"; } > SHA256SUMS)
 
 signed=skipped
@@ -65,6 +67,8 @@ CLOT_REQUIRE_SIG=0 inst prefix || { cat "$tmp/prefix.log"; fail "install failed"
 grep -q 'warning: this release is not signed' "$tmp/prefix.log" || fail "an unsigned mirror gave no warning"
 "$tmp/prefix/bin/clot" version | grep -q "^clot "
 "$tmp/prefix/bin/clot-scan" --version >/dev/null
+[ -x "$tmp/prefix/bin/clot-issue" ] || fail "clot-issue was not installed"
+(cd "$tmp" && env -u CLOT_ISSUE_BIN CLOT_DB="$tmp/issues.db" PATH=/usr/bin:/bin "$tmp/prefix/bin/clot" ready --json >"$tmp/issue.out" 2>&1) || { cat "$tmp/issue.out"; fail "clot ready did not run clot-issue from next to clot"; }
 "$tmp/prefix/bin/bloodgate" version | grep -q "^clot " || fail "the bloodgate alias does not run clot"
 "$tmp/prefix/bin/bloodgate-scan" --version >/dev/null || fail "the bloodgate-scan alias does not run"
 printf 'x' >> "$tmp/mirror/$asset"

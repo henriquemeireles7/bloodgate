@@ -73,21 +73,21 @@ test "a passing CI verdict indexes commits, links their issues and closes what t
         let tmp = std.test.TempDir.with_prefix("clot-issue-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let repo = std.test.TempDir.join(tmp, "app")?
-        assert sh_ok(std.test.TempDir.path(tmp), "mkdir app") && git_init_repo(repo) && commit_file(repo, "a.txt", "a")
+        assert it_sh_ok(std.test.TempDir.path(tmp), "mkdir app") && it_git_init(repo) && it_commit_file(repo, "a.txt", "a")
         let ctx = issue_ctx(repo, "ann")
         assert ctx.repo == "app" && ctx.db_path.ends_with("/issues.db")
         let id = it_file_and_claim(ctx)?
-        assert issue_held_here(repo) == id
-        assert sh_ok(repo, "echo b > b.txt && git add -A && git commit -qm 'fix: b' -m 'Task: $id' -m 'Closes: $id, cl-none'")
+        assert issue_held_local(repo) == id
+        assert it_sh_ok(repo, "echo b > b.txt && git add -A && git commit -qm 'fix: b' -m 'Task: $id' -m 'Closes: $id, cl-none'")
         let sha = git_rev(repo, "HEAD")
-        issue_index_ci(repo, sha, "fail")
+        issue_index_local(repo, sha, "fail")
         assert it_log(ctx, "")?.len() == 0u64
-        issue_index_ci(repo, sha, "pass")
+        issue_index_local(repo, sha, "pass")
         let log = it_log(ctx, "")?
         assert log.len() == 2u64 && log[0u64].sha == sha && log[0u64].ci == "pass" && log[0u64].task == id && log[0u64].issues == [id.clone()]
         let (it, commits) = it_issue(ctx, id)?
         assert it.status == "closed" && it.reason.starts_with("landed in ") && commits == 1u64
-        issue_index_ci(repo, sha, "pass")
+        issue_index_local(repo, sha, "pass")
         assert it_log(ctx, id)?.len() == 1u64
     }
 }

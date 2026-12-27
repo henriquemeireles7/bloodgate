@@ -37,21 +37,21 @@
   "steps": [
     {
       "id": "caps",
-      "cmd": "! grep -n 'caps:.*\\.Net' package.blood workspace.blood core/package.blood scan/package.blood && ! grep -n 'caps:.*\\.Process' core/package.blood scan/package.blood",
-      "inputs": ["package.blood", "workspace.blood", "core/package.blood", "scan/package.blood"],
+      "cmd": "! grep -n 'caps:.*\\.Net' package.blood workspace.blood core/package.blood scan/package.blood issue/package.blood && ! grep -n 'caps:.*\\.Process' core/package.blood scan/package.blood",
+      "inputs": ["package.blood", "workspace.blood", "core/package.blood", "scan/package.blood", "issue/package.blood"],
       "timeout_s": 10
     },
     {
       "id": "blood-check",
       "cmd": "blood check",
-      "inputs": ["src/", "core/", "scan/", "package.blood", "package.lock", "workspace.blood"],
+      "inputs": ["src/", "core/", "scan/", "issue/", "package.blood", "package.lock", "workspace.blood"],
       "timeout_s": 300
     },
     {
       "id": "blood-test",
       "cmd": "blood test",
       "after": ["blood-check"],
-      "inputs": ["src/", "core/", "scan/", "package.blood", "package.lock", "workspace.blood"],
+      "inputs": ["src/", "core/", "scan/", "issue/", "package.blood", "package.lock", "workspace.blood"],
       "timeout_s": 900,
       "min_tests": 186
     },
@@ -63,9 +63,9 @@
     {
       "id": "build",
       "after": ["blood-test"],
-      "cmd": "mkdir -p build && blood build clot.main -o build/clot-next && blood build clot.scan.main -o build/clot-scan-next",
-      "inputs": ["src/", "core/", "scan/", "package.blood", "package.lock", "workspace.blood"],
-      "outputs": ["build/clot-next", "build/clot-scan-next"],
+      "cmd": "mkdir -p build && blood build clot.main -o build/clot-next && blood build clot.scan.main -o build/clot-scan-next && blood build clot.issue.main -o build/clot-issue-next",
+      "inputs": ["src/", "core/", "scan/", "issue/", "package.blood", "package.lock", "workspace.blood"],
+      "outputs": ["build/clot-next", "build/clot-scan-next", "build/clot-issue-next"],
       "timeout_s": 900
     },
     {
@@ -82,9 +82,9 @@
     },
     {
       "id": "install",
-      "cmd": "sh scripts/test-install.sh ./build/clot-next ./build/clot-scan-next",
+      "cmd": "sh scripts/test-install.sh ./build/clot-next ./build/clot-scan-next ./build/clot-issue-next",
       "after": ["build"],
-      "inputs": ["install.sh", "scripts/test-install.sh", "src/", "core/", "scan/", "package.blood", "package.lock", "workspace.blood"],
+      "inputs": ["install.sh", "scripts/test-install.sh", "src/", "core/", "scan/", "issue/", "package.blood", "package.lock", "workspace.blood"],
       "timeout_s": 60
     }
   ],

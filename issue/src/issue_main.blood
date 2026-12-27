@@ -1,0 +1,24 @@
+namespace clot
+
+// `clot-issue`'s command line: what `clot issue …` and `clot ready` hand over, plus the two internal
+// commands `clot` uses on commit (`__held ROOT`) and on a CI verdict (`__index-ci ROOT SHA STATUS`).
+pub fn issue_main(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    if args.len() == 0u64 { return issue_main(["issue"]) }
+    let first = args[0]
+    if first == "__held" && args.len() == 2u64 {
+        write_stdout(issue_held_local(args[1]))
+        return 0u8
+    }
+    if first == "__index-ci" && args.len() == 4u64 {
+        issue_index_local(args[1], args[2], args[3])
+        return 0u8
+    }
+    let bare_issue = first == "issue" && (args.len() < 2u64 || args[1].starts_with("-"))
+    let sub = if first == "ready" { "ready" } else if bare_issue { "list" } else if args.len() > 1u64 { args[1].clone() } else { "" }
+    let a = parse_ext_args(args, if bare_issue || first == "ready" { 1u64 } else { 2u64 }, ext_bool_flags())
+    if !a.error.is_empty() {
+        emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `clot --help` to see valid commands and flags.")
+        return 2u8
+    }
+    cmd_issue(a, sub, ext_root_plain(a))
+}

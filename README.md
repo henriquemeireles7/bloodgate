@@ -82,6 +82,7 @@ blood check
 blood test
 blood build clot.main -o build/clot
 blood build clot.scan.main -o build/clot-scan
+blood build clot.issue.main -o build/clot-issue   # the issue tracker; `clot issue` runs it
 ./build/clot gate .   # what CI runs: check, test, bandage, build, self-check
 ```
 
@@ -243,7 +244,7 @@ On clot itself, a cold `clot gate .` (check, 183 tests, bandage, both builds, se
 
 ## Issues: one local tracker for tasks and commits
 
-Agents need a queue of work they can read and claim in milliseconds, without a hosted tracker or a network call. `clot issue` keeps issues, dependencies, claims, comments and an index of landed commits in one SQLite file under the clone's git dir (`.git/clot/issues.db`, written by [bsqlite](https://github.com/anomalyco/blood), SQLite in Blood), shared by every worktree. The idea comes from [beads](https://github.com/steveyegge/beads) and [beads_rust](https://github.com/Dicklesworthstone/beads_rust), and the export is their JSONL format.
+Agents need a queue of work they can read and claim in milliseconds, without a hosted tracker or a network call. `clot issue` keeps issues, dependencies, claims, comments and an index of landed commits in one SQLite file under the clone's git dir (`.git/clot/issues.db`, written by [bsqlite](https://github.com/anomalyco/blood), SQLite in Blood), shared by every worktree. The idea comes from [beads](https://github.com/steveyegge/beads) and [beads_rust](https://github.com/Dicklesworthstone/beads_rust), and the export is their JSONL format. The tracker ships as its own binary, `clot-issue`, installed next to `clot`, so the SQLite engine (about half the code) stays out of every other command: `clot` is 3.7 MB instead of 9 MB.
 
 ```sh
 clot issue create "Rate-limit the login route" --priority 1 --kind bug --label auth

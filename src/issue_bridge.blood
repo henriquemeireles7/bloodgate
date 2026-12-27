@@ -1,0 +1,76 @@
+namespace clot
+
+// The issue tracker lives in its own binary, `clot-issue`, so the SQLite engine it carries (about half
+// of the code) stays out of `clot`. `clot issue …` and `clot ready` hand their arguments to it; commits
+// and CI verdicts reach the store through two internal commands, only when the store is there.
+
+pub fn issue_db_path(root: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if env_var("DB") is .Some(p) { if !p.is_empty() { return p } }
+    std.path.join(resolve_state_dir(root), "issues.db")
+}
+
+priv fn is_file_at(p: str) -> bool needs { std.sys.Fs } {
+    if p.is_empty() { return false }
+    let st = try { std.sys.Fs.stat(p)? } catch { std.sys.IoError { .. } => return false }
+    st.kind == .File || st.kind == .Symlink
+}
+
+// This program's own path with its symlinks followed (a `bloodgate` link finds the real `clot`).
+priv fn self_exe() -> str needs { std.sys.Fs, std.sys.Env } {
+    let linux = try { std.path.resolve("/proc/self/exe")? } catch { std.sys.IoError { .. } => "" }
+    if !linux.is_empty() { return linux }
+    let a0 = match std.os.argv0_bytes() {
+        .Some(b) => try { b.to_str()? } catch { _ => "" }
+        .None => ""
+    }
+    let p = if a0.contains("/") { a0 } else if a0.is_empty() { "" } else { x_which(a0) }
+    if p.is_empty() { return "" }
+    try { std.path.resolve(p)? } catch { std.sys.IoError { .. } => p.clone() }
+}
+
+// $CLOT_ISSUE_BIN, else `clot-issue` next to this binary, else on PATH; "" when none is installed.
+pub fn issue_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("CLOT_ISSUE_BIN") is .Some(b) { return b.clone() }
+    let me = self_exe()
+    let dir = if me.is_empty() { "" } else { std.path.parent(me) ?? "" }
+    let near = if dir.is_empty() { "" } else { std.path.join(dir, "clot-issue") }
+    if is_file_at(near) { return near }
+    x_which("clot-issue")
+}
+
+pub fn cmd_issue_exec(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let bin = issue_bin()
+    if bin.is_empty() {
+        std.sys.Stdio.eprintln("clot issue: clot-issue is not installed next to clot or on PATH; reinstall clot (install.sh ships both)")
+        return 127u8
+    }
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(bin))]
+    for a in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    x_exec(move argv)
+}
+
+// stdout of `clot-issue ARGS` run in root, trimmed; "" when it is missing or fails.
+priv fn issue_call(root: str, move args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let bin = issue_bin()
+    if bin.is_empty() { return "" }
+    let cmd = px_command(bin, root)
+    cmd.args = move args
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        if res.status is .Code(0) { res.stdout.trim() } else { "" }
+    } catch {
+        std.sys.IoError { .. } => ""
+    }
+}
+
+// The issue this worktree holds a claim on, for the Task: trailer; no store means no spawn.
+pub fn issue_held_here(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !is_file_at(issue_db_path(root)) { return "" }
+    issue_call(root, ["__held", root.clone()])
+}
+
+// Index the commits a CI verdict covers into the store, so `clot issue` knows what landed green.
+pub fn issue_index_ci(root: str, sha: str, status: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if sha.is_empty() || (env_var("NO_ISSUES") ?? "") == "1" { return }
+    let _ = issue_call(root, ["__index-ci", root.clone(), sha.clone(), status.clone()])
+}
