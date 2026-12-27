@@ -15,6 +15,8 @@ pub struct ExtArgs {
     pub words: Vec<str> = []
     pub flags: Vec<ExtFlag> = []
     pub error: str = ""
+    // The words after `--` (also at the end of `words`).
+    pub rest: Vec<str> = []
 }
 
 priv fn short_flag_name(a: str) -> str {
@@ -25,7 +27,7 @@ priv fn short_flag_name(a: str) -> str {
 }
 
 priv fn push_rest_words(args: [str], from: u64, mut out: ExtArgs) {
-    for j in from..args.len() { out.words.push(args[j].clone()) }
+    for j in from..args.len() { out.words.push(args[j].clone()); out.rest.push(args[j].clone()) }
 }
 
 priv fn split_long_flag(a: str) -> (str, Option<str>) {

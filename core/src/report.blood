@@ -16,6 +16,10 @@ pub fn write_stdout(s: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
 }
 
+pub fn write_stderr(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_err_bytes(s)? } catch { std.sys.IoError { .. } => () }
+}
+
 pub fn resolve_config_or_emit(p: ParsedArgs) -> Option<Config> needs { std.sys.Fs, std.sys.Stdio } {
     // A typo'd or file DIR scanned 0 files and passed; a gate that cannot see its target fails instead.
     let is_dir = try { std.sys.Fs.stat(p.root)?.kind is .Dir } catch { std.sys.IoError { .. } => false }

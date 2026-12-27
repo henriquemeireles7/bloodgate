@@ -234,14 +234,14 @@ Every release's `SHA256SUMS` is signed twice on the maintainer's own machine, wh
 
 ### How clot tests and releases itself
 
-clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 190 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download, a bad signature or a stripped one is refused.
+clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 196 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download, a bad signature or a stripped one is refused.
 
 - **Landing:** `clot land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
 - **GitHub is a mirror:** we push there for discovery and backup only, so there are no Actions, checks or statuses. Verdicts live in the signed ledger `.git/clot/ci.jsonl` (`clot ci status`). `ci_on_result` runs [`scripts/on-red.sh`](scripts/on-red.sh), which only acts on a red-main bisect.
 - **Releases:** [`scripts/release.sh`](scripts/release.sh) builds a tag only when our CI passed it. It builds Linux x86-64 natively and cross-builds macOS arm64 with zig ([`scripts/zig-cc-macos.sh`](scripts/zig-cc-macos.sh)), stops for `SHA256SUMS` to be signed on the maintainer machine, checks both signatures with the tag's own binary, uploads a signed draft, and installs it through `install.sh` with signatures required. After a smoke test on a real Mac, `--publish` makes it the latest release.
 - **Forks:** pull requests from forks get no automatic CI, so the server never runs untrusted code. A maintainer runs `clot ci run --sha <commit>` after reading the change.
 
-On clot itself, a cold `clot gate .` (check, 190 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
+On clot itself, a cold `clot gate .` (check, 196 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
 
 ## Issues: one local tracker for tasks and commits
 
@@ -378,8 +378,16 @@ clot hooks migrate --dry-run
 clot hooks stats
 clot branch-check                     # branch_rules: naming pattern, protected names, length
 
-# Tasks across workspace packages, cached by inputs, ^build runs dependencies first
+# Tasks across workspace packages, cached by inputs, ^build runs dependencies first (Turborepo-style)
 clot task build test --affected --explain
+clot task build --filter '...[origin/main]' --filter '!docs'   # changed since main, plus dependents
+clot task web#build --only -- --minify   # one package's task, no deps, extra args to the script
+clot task test --fail-fast --summarize   # stop on the first failure; run JSON under the state dir
+clot task build --graph --mermaid        # the task graph (dot without --mermaid); runs nothing
+clot task test --watch                   # run again whenever an input file changes
+clot ls --filter 'web...'                # packages, dirs, dependencies and tasks
+clot prune web --docker --out out        # web + its workspace deps + root files: out/json, out/full
+clot boundaries                          # imports that leave their package or skip package.json
 
 # Copy-paste by tokens (formatting-proof), and structural rules that repair
 clot dup --renamed --threshold 3      # also matches renamed variables; fails over 3%
@@ -442,6 +450,8 @@ clot submit --status                  # position and ETA from recent train times
 - **`hooks doctor`** checks each hook script (installed, ours, executable, a leftover backup), `core.hooksPath`, that the clot binary is on PATH, and that every job's tool can be found. It exits 1 on a failure.
 - **`cache stats`** shows the step and lint caches by size and last use; **`cache prune`** removes entries older than `--max-age-d`, then the least recently used until the rest fits `--max-size`. **`--base last-green`** (affected, task, lint) diffs from the newest commit the local CI ledger marks green.
 - **Strict task env:** `"env_mode": "strict"` runs a task with only PATH, HOME, TMPDIR, LANG, TERM, USER, SHELL, its `env` and `pass_env` names, so an undeclared variable cannot change a cached result.
+- **`task --filter`** takes Turborepo's selectors: a name or `@scope/*`, a dir (`./apps/*` or `{./apps/*}`), `web...` (with its dependencies), `...web` (with its dependents), `^` to leave the package itself out, `[ref]` or `[a...b]` for packages a git range changed, and `!` to exclude. Selectors combine (`...{./apps/*}[main]`); a plain name that matches no package is an error, not an empty run. `pkg#task` runs one package's task, in `depends_on` too, and `//#task` is a root package.json script. `env` and `pass_env` take `NEXT_PUBLIC_*` wildcards and `!NAME`; `inputs` takes `$default` (all package files) and `!` globs. `task_global_inputs` and `task_global_env` in `clot.json` go into every task's key. A package can replace a task for itself with `"clot": { "tasks": [...] }` in its package.json. Tasks get `CLOT_TASK_HASH`. `--force` skips cache reads (results are still saved); `--continue never|dependencies-successful|always` (default: dependencies-successful, `--fail-fast` = never).
+- **`prune`** copies the named packages, every workspace package they depend on and the files at the repo root, and cuts `workspace.blood` members down to them. `--docker` splits it into `json/` (manifests and lockfiles, for the install layer) and `full/`. Lockfiles are copied whole, not pruned. **`boundaries`** reads every JS/TS file in a workspace package and reports relative imports that reach into another package and imports of a workspace package that its package.json does not list. Neither has tags yet.
 - **`gate --explain`** prints why each step ran: the files that changed since its last pass, a new command, no earlier pass, an audit sample, or receipts being off on a dirty tree. **`gate --stats`** reads the last 100 runs: p50/p95 per step and overall, cache-hit rate and failures. Step logs stored in the cache have known-format secrets replaced by `***`.
 - **`submit --priority high`** puts a branch ahead of the normal lane; **`--cancel`** removes your queued branch; **`--status`** shows each queued branch's position and an ETA from the last train times.
 - **`wt checkpoint`** saves staged, unstaged and untracked work as a commit under `refs/clot/checkpoints/<branch>/` through a throwaway index: HEAD, the index and the stash are not touched. **`wt restore`** (latest, a name, or a commit) writes the files back without moving HEAD, and checkpoints a dirty tree first, so nothing is lost. **`wt lease`** records advisory path leases in the shared git dir (TTL `--ttl-h`, default 24); taking a path someone else holds is refused unless `--force`, and `wt conflicts` and the pre-commit hook print a warning when a change touches one. Leases never block. **`wt sync`** fetches once and rebases each clean linked worktree that is behind; dirty, detached and mid-rebase worktrees are skipped, a conflicting rebase is aborted so the branch stays as it was, and the main worktree is never touched.

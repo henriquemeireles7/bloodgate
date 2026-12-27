@@ -1,0 +1,300 @@
+namespace clot
+
+// Workspace tools next to `clot task`:
+//   clot ls [--filter F] [--affected]       packages, dirs, dependencies and the tasks each can run
+//   clot prune PKG... [--docker] [--out D]  a package, its workspace dependencies and the root files,
+//                                           copied to D (default out/) for a slim Docker build context
+//   clot boundaries                         JS/TS imports that reach into another package's files, or
+//                                           use a workspace package the importer does not declare
+
+@derive(std.Json, Eq, Show)
+pub struct LsPkg {
+    pub name: str
+    pub dir: str
+    pub deps: Vec<str> = []
+    pub tasks: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LsReport {
+    pub ok: bool = true
+    pub packages: Vec<LsPkg> = []
+    pub errors: Vec<str> = []
+}
+
+priv fn ls_tasks(w: TaskWorld, pi: u64) -> Vec<str> {
+    let out: Vec<str> = [kv_key(kv) for kv in w.scripts[pi]]
+    for c in w.cfgs {
+        if !c.cmd.is_empty() && !out.contains(c.name) { out.push(c.name.clone()) }
+    }
+    for c in w.pkg_cfgs[pi] {
+        if !out.contains(c.name) { out.push(c.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+pub fn run_ls(root: str, ext: ExtConfig, opts: TaskOpts) -> LsReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let w = task_world(root, ext)
+    let (sel, errors) = task_select(w, opts)
+    let rep = LsReport { ok: errors.len() == 0u64, errors }
+    for i in sel {
+        let p = w.pkgs[i]
+        rep.packages.push(LsPkg { name: p.name.clone(), dir: p.dir.clone(), deps: p.deps.clone(), tasks: ls_tasks(w, i) })
+    }
+    rep
+}
+
+pub fn format_ls_text(rep: LsReport) -> str {
+    let out = std.text.Builder.new()
+    for e in rep.errors { out.push_line("error: $e") }
+    out.push_line("${rep.packages.len()} package(s)")
+    for p in rep.packages {
+        let deps = if p.deps.len() == 0u64 { "" } else { "  deps: ${std.text.join(p.deps.clone(), ", ")}" }
+        let tasks = if p.tasks.len() == 0u64 { "" } else { "  tasks: ${std.text.join(p.tasks.clone(), " ")}" }
+        out.push_line("  ${p.name} (${p.dir})$deps$tasks")
+    }
+    out.finish()
+}
+
+// The selection options `ls` shares with `task`: --filter (with git ranges) and --affected.
+pub fn ws_select_opts(a: ExtArgs, root: str) -> TaskOpts needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let opts = TaskOpts { filter: a.all("filter"), affected: a.has("affected") }
+    if opts.affected { opts.changed = ext_changed_files(a, root).1 }
+    opts.ranges = filter_changed(root, filter_ranges([filter_parse(f) for f in opts.filter]))
+    opts
+}
+
+pub fn cmd_ls(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let rep = run_ls(root, ext, ws_select_opts(a, root))
+    ext_emit(a, std.json.encode(rep), format_ls_text(rep))
+    if rep.ok { 0u8 } else { 2u8 }
+}
+
+// ---- prune ----
+
+@derive(std.Json, Eq, Show)
+pub struct PruneReport {
+    pub ok: bool = true
+    pub out: str = ""
+    pub docker: bool = false
+    pub packages: Vec<str> = []
+    pub files: u64 = 0
+    pub errors: Vec<str> = []
+    pub notes: Vec<str> = []
+}
+
+// The named packages and everything they depend on, transitively.
+pub fn prune_closure(pkgs: [WsPackage], targets: [str]) -> (Vec<bool>, Vec<str>) {
+    let seed: Vec<bool> = [false for _ in pkgs]
+    let errors: Vec<str> = []
+    for t in targets {
+        match ws_find(pkgs, t) {
+            .Some(i) => seed[i] = true
+            .None => errors.push("no workspace package named $t")
+        }
+    }
+    (ws_closure(pkgs, seed, true), errors)
+}
+
+// Tracked files to copy: everything under a kept package, and the files at the repository root.
+pub fn prune_files(pkgs: [WsPackage], keep: [bool], listed: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in listed {
+        if !std.text.contains(f, "/") { out.push(f.clone()); continue }
+        if owner_of(pkgs, f) is .Some(i) && keep[i] { out.push(f.clone()) }
+    }
+    out
+}
+
+// The files a dependency install needs: root files plus each kept package's manifest.
+pub fn prune_manifest(f: str) -> bool {
+    let base = match std.bytes.rfind_byte(f, 47u8) { .Some(i) => glob.drop_bytes(f, i + 1u64), .None => f.clone() }
+    if !std.text.contains(f, "/") { return is_global_input(f) || base == "clot.json" || base == ".npmrc" }
+    base == "package.json" || base == "package.blood" || base == "package.manifest.json"
+}
+
+// workspace.blood with `members` cut down to the kept member dirs.
+pub fn prune_workspace_blood(src: str, keep_dirs: [str]) -> str {
+    let at = text_find(src, "members") ?? src.len()
+    let b: [u8] = src
+    let open = std.bytes.find_byte(b, at, b.len(), 91u8)
+    let close = std.bytes.find_byte(b, open, b.len(), 93u8)
+    if close >= b.len() { return src.clone() }
+    let kept: Vec<str> = ["\"$m\"" for m in ws_blood_members(src) if list_has(keep_dirs, m)]
+    "${src[0u64..(open + 1u64)]}${std.text.join(kept, ", ")}${src[close..src.len()]}"
+}
+
+priv fn prune_copy(root: str, f: str, dest_root: str, keep_dirs: [str]) -> bool needs { std.sys.Fs } {
+    let dest = std.path.join(dest_root, f)
+    let parent = match std.bytes.rfind_byte(dest, 47u8) { .Some(i) => dest[0u64..i].clone(), .None => "." }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        if f == "workspace.blood" {
+            std.sys.write_text(dest, prune_workspace_blood(std.sys.Fs.read_text(std.path.join(root, f))?, keep_dirs))?
+        } else {
+            let _ = std.sys.Fs.copy_file(std.path.join(root, f), dest)?
+        }
+        true
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+}
+
+priv fn prune_out_busy(out: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.list(out)?.len() > 0u64 } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn run_prune(root: str, targets: [str], out: str, docker: bool) -> PruneReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let rep = PruneReport { out: out.clone(), docker }
+    let g = ws_load_graph(root)
+    let (keep, errors) = prune_closure(g.packages, targets)
+    rep.errors = errors
+    if targets.len() == 0u64 { rep.errors.push("prune needs a package name") }
+    if prune_out_busy(out) { rep.errors.push("$out is not empty; pass --out to an empty or new directory") }
+    if rep.errors.len() > 0u64 { rep.ok = false; return rep }
+    let keep_dirs: Vec<str> = [g.packages[i].dir.clone() for i in 0u64..g.packages.len() if keep[i]]
+    keep_dirs.push(".")
+    rep.packages = [g.packages[i].name.clone() for i in 0u64..g.packages.len() if keep[i]]
+    let files = prune_files(g.packages, keep, px_nonempty_lines(px_git_out(root, ["ls-files", "--cached"])))
+    let full = if docker { std.path.join(out, "full") } else { out.clone() }
+    for f in files {
+        if !prune_copy(root, f, full, keep_dirs) { rep.errors.push("could not copy $f") }
+        if docker && prune_manifest(f) && !prune_copy(root, f, std.path.join(out, "json"), keep_dirs) { rep.errors.push("could not copy $f to json/") }
+    }
+    rep.files = files.len()
+    rep.ok = rep.errors.len() == 0u64
+    rep.notes.push("lockfiles are copied whole, not cut down: run a non-frozen install, or keep the extra entries (they are not installed)")
+    rep
+}
+
+pub fn format_prune_text(rep: PruneReport) -> str {
+    let out = std.text.Builder.new()
+    for e in rep.errors { out.push_line("error: $e") }
+    if rep.ok {
+        let layout = if rep.docker { " (json/ for the install layer, full/ for the build)" } else { "" }
+        out.push_line("pruned ${std.text.join(rep.packages.clone(), ", ")}: ${rep.files} file(s) to ${rep.out}$layout")
+        for n in rep.notes { out.push_line("note: $n") }
+    }
+    out.finish()
+}
+
+pub fn cmd_prune(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let given = a.get("out")
+    let out = if given.is_empty() { std.path.join(root, "out") } else if given.starts_with("/") { given } else { std.path.join(root, given) }
+    let rep = run_prune(root, a.words, out, a.has("docker"))
+    ext_emit(a, std.json.encode(rep), format_prune_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+// ---- boundaries ----
+
+@derive(std.Json, Eq, Show)
+pub struct BoundaryFinding {
+    pub file: str
+    pub line: u64
+    pub spec: str
+    // "outside-package" or "undeclared-dependency".
+    pub kind: str
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoundaryReport {
+    pub ok: bool = true
+    pub files: u64 = 0
+    pub findings: Vec<BoundaryFinding> = []
+    pub errors: Vec<str> = []
+}
+
+pub fn is_js_source(f: str) -> bool {
+    for e in [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"] {
+        if f.ends_with(e) { return true }
+    }
+    false
+}
+
+// `@scope/name/deep` -> `@scope/name`, `name/deep` -> `name`.
+pub fn bare_package_name(spec: str) -> str {
+    let parts = std.text.split(spec, "/")
+    if spec.starts_with("@") && parts.len() > 1u64 { return "${parts[0]}/${parts[1]}" }
+    parts[0].clone()
+}
+
+// Repo-relative target of a relative import, or "" when it climbs above the repository.
+pub fn resolve_rel_import(file: str, spec: str) -> str {
+    let stack: Vec<str> = []
+    let parts = std.text.split(file, "/")
+    for i in 0u64..(parts.len() - 1u64) { stack.push(parts[i].clone()) }
+    for s in std.text.split(spec, "/") {
+        if s == "." || s.is_empty() { continue }
+        if s != ".." { stack.push(s.clone()); continue }
+        if stack.len() == 0u64 { return "" }
+        stack = [stack[j].clone() for j in 0u64..(stack.len() - 1u64)]
+    }
+    std.text.join(stack, "/")
+}
+
+// Findings for one import of `file`, which belongs to package `p` (declaring `declared`).
+pub fn boundary_check(p: WsPackage, names: [str], declared: [str], file: str, e: ArchEdge) -> Option<BoundaryFinding> {
+    if e.spec.starts_with(".") {
+        let to = resolve_rel_import(file, e.spec)
+        if to == p.dir || to.starts_with("${p.dir}/") { return .None }
+        return .Some(BoundaryFinding { file: file.clone(), line: e.line, spec: e.spec.clone(), kind: "outside-package", message: "reaches outside ${p.dir}; import the other package by name instead" })
+    }
+    let name = bare_package_name(e.spec)
+    if name == p.name || !list_has(names, name) || list_has(declared, name) { return .None }
+    .Some(BoundaryFinding { file: file.clone(), line: e.line, spec: e.spec.clone(), kind: "undeclared-dependency", message: "uses workspace package $name, which ${p.dir}/package.json does not list" })
+}
+
+priv fn boundary_declared(root: str, p: WsPackage) -> Vec<str> needs { std.sys.Fs } {
+    let doc = ws_read_doc(root, std.path.join(p.dir, "package.json"))
+    let out: Vec<str> = []
+    for sec in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+        for e in doc.get(sec).entries() { out.push(e.key.clone()) }
+    }
+    out
+}
+
+pub fn run_boundaries(root: str) -> BoundaryReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let rep = BoundaryReport {}
+    let pkgs: Vec<WsPackage> = [p.clone() for p in ws_load_graph(root).packages if p.dir != "." && p.manifest.ends_with("package.json")]
+    let names: Vec<str> = [p.name.clone() for p in pkgs]
+    let declared: Vec<Vec<str>> = [boundary_declared(root, p) for p in pkgs]
+    for f in px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard"])) {
+        if !is_js_source(f) { continue }
+        let .Some(i) = owner_of(pkgs, f) else { continue }
+        rep.files = rep.files + 1u64
+        match arch_scan_js_edges(f, read_text_or_empty(std.path.join(root, f))) {
+            .Ok(edges) => {
+                for e in edges {
+                    if boundary_check(pkgs[i], names, declared[i], f, e) is .Some(x) { rep.findings.push(x) }
+                }
+            }
+            .Err(msg) => rep.errors.push(msg)
+        }
+    }
+    rep.ok = rep.findings.len() == 0u64
+    rep
+}
+
+pub fn format_boundaries_text(rep: BoundaryReport) -> str {
+    let out = std.text.Builder.new()
+    for f in rep.findings { out.push_line("${f.file}:${f.line}: ${f.kind}: '${f.spec}' ${f.message}") }
+    for e in rep.errors { out.push_line("skipped: $e") }
+    out.push_line("clot boundaries: ${rep.findings.len()} finding(s) in ${rep.files} file(s)")
+    out.finish()
+}
+
+pub fn cmd_boundaries(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let rep = run_boundaries(root)
+    ext_emit(a, std.json.encode(rep), format_boundaries_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+pub fn is_ws_command(first: str) -> bool { first == "task" || first == "ls" || first == "prune" || first == "boundaries" }
+
+pub fn cmd_ws(first: str, a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    if first == "ls" { return cmd_ls(a, root, ext) }
+    if first == "prune" { return cmd_prune(a, root) }
+    if first == "boundaries" { return cmd_boundaries(a, root) }
+    cmd_task(a, root, ext)
+}

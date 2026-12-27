@@ -20,42 +20,93 @@ pub struct TaskReport {
     pub nodes: Vec<TaskNode> = []
     pub errors: Vec<str> = []
     pub ms: u64 = 0
+    // Where `--summarize` wrote the run summary.
+    pub summary: str = ""
+}
+
+// What a failure does to the rest of the run (`--continue`): `DepsOk` blocks only the tasks that
+// depend on it, `Never` (`--fail-fast`) starts nothing new, `Always` runs dependents anyway.
+@derive(Eq, Show)
+pub enum ContinueMode {
+    DepsOk
+    Never
+    Always
+}
+
+pub fn continue_mode(s: str) -> Option<ContinueMode> {
+    if s.is_empty() || s == "dependencies-successful" { return .Some(.DepsOk) }
+    if s == "never" { return .Some(.Never) }
+    if s == "always" { return .Some(.Always) }
+    .None
 }
 
 pub struct TaskOpts {
     pub tasks: Vec<str> = []
     pub filter: Vec<str> = []
+    // Files each `--filter [range]` changed, keyed by the range.
+    pub ranges: Map<str, Vec<str>> = Map.new()
     pub affected: bool = false
     pub changed: Vec<str> = []
     pub dry_run: bool = false
     pub no_cache: bool = false
     pub width: u64 = 4
+    // `--only`: run the named tasks, not what they depend on (whose outputs are used as they are).
+    pub only: bool = false
+    // Words after `--`, appended (shell-quoted) to the commands of the named tasks and hashed with them.
+    pub args: Vec<str> = []
+    pub cont: ContinueMode = ContinueMode.DepsOk
+    pub summarize: bool = false
 }
 
-pub fn task_world(root: str, cfgs: [TaskCfg]) -> TaskWorld needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+// The `clot` section a package.json may carry: `"clot": { "tasks": [...] }`.
+@derive(std.Json, Eq, Show)
+pub struct PkgClotSection {
+    pub tasks: Vec<TaskCfg> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PkgClotDoc {
+    pub clot: PkgClotSection = PkgClotSection {}
+}
+
+// A package's own task entries; empty when it has none or they do not parse.
+pub fn task_pkg_cfgs(text: str) -> Vec<TaskCfg> {
+    if !std.text.contains(text, "\"clot\"") { return [] }
+    try { std.json.decode<PkgClotDoc>(strip_jsonc(text))?.clot.tasks } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn task_world(root: str, ext: ExtConfig) -> TaskWorld needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let g = ws_load_graph(root)
-    let w = TaskWorld { pkgs: g.packages.clone(), cfgs: cfgs.to_vec(), runner: task_runner(root) }
-    if w.pkgs.len() == 0u64 {
-        let n = ws_read_doc(root, "package.json").get("name").str_val()
-        w.pkgs.push(WsPackage { name: if n.is_empty() { "root" } else { n }, dir: ".", manifest: "package.json" })
-    }
+    let w = TaskWorld { pkgs: g.packages.clone(), cfgs: ext.tasks.clone(), runner: task_runner(root), global_inputs: ext.task_global_inputs.clone(), global_env: ext.task_global_env.clone() }
+    task_add_root_pkg(root, mut w)
     for p in w.pkgs {
+        let text = read_text_or_empty(std.path.join(root, task_rel(p.dir, "package.json")))
         let kvs: Vec<str> = []
-        for e in ws_read_doc(root, task_rel(p.dir, "package.json")).get("scripts").entries() { kvs.push("${e.key}=${e.val.str_val()}") }
+        if !text.is_empty() {
+            for e in yml.parse(strip_jsonc(text)).get("scripts").entries() { kvs.push("${e.key}=${e.val.str_val()}") }
+        }
         w.scripts.push(kvs)
+        w.pkg_cfgs.push(task_pkg_cfgs(text))
     }
     w
 }
 
-pub fn task_select(w: TaskWorld, opts: TaskOpts) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let marks = if opts.affected { affected_marks(w.pkgs, opts.changed) } else { [1u8 for _ in w.pkgs] }
-    for i in 0u64..w.pkgs.len() {
-        let p = w.pkgs[i]
-        let picked = if opts.filter.len() > 0u64 { list_has(opts.filter, p.name) || list_has(opts.filter, p.dir) } else { marks[i] != 0u8 }
-        if picked { out.push(i) }
+// Without workspaces the root is the one package; with them it is `//`, run only as `//#task`.
+priv fn task_add_root_pkg(root: str, mut w: TaskWorld) needs { std.sys.Fs } {
+    for p in w.pkgs {
+        if p.dir == "." { return }
     }
-    out
+    let n = ws_read_doc(root, "package.json").get("name").str_val()
+    let name = if w.pkgs.len() > 0u64 { "//" } else if n.is_empty() { "root" } else { n }
+    w.pkgs.push(WsPackage { name, dir: ".", manifest: "package.json" })
+}
+
+// Selected package indexes, and why a `--filter` could not be read. `//` runs only when named.
+pub fn task_select(w: TaskWorld, opts: TaskOpts) -> (Vec<u64>, Vec<str>) {
+    let marks = if opts.affected { affected_marks(w.pkgs, opts.changed) } else { [1u8 for _ in w.pkgs] }
+    let pick = if opts.filter.len() > 0u64 { filter_pick(w.pkgs, [filter_parse(f) for f in opts.filter], opts.ranges) } else { FilterPick { picked: [true for _ in w.pkgs] } }
+    let out: Vec<u64> = [i for i in 0u64..w.pkgs.len() if w.pkgs[i].name != "//" && marks[i] != 0u8 && pick.picked[i]]
+    (out, pick.errors)
 }
 
 // Files per package index; the last group holds files no package owns (the root package's).
@@ -90,17 +141,55 @@ priv fn task_entries(files: [str], hashes: Map<str, str>) -> Vec<HashedEntry> {
     out
 }
 
-priv fn task_global_digest(root: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+// Variable names from `env` patterns: exact names, `PREFIX_*` wildcards over the current
+// environment, and `!PATTERN` to take names out again. Sorted, each once.
+pub fn task_env_names(pats: [str], vars: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    let drop: Vec<str> = [glob.drop_bytes(p, 1u64) for p in pats if p.starts_with("!")]
+    for p in pats {
+        if p.starts_with("!") { continue }
+        if !std.text.contains(p, "*") { out.push(p.clone()); continue }
+        for v in vars {
+            if wild_match(p, v.0) { out.push(v.0.clone()) }
+        }
+    }
+    let kept: Vec<str> = [n.clone() for n in out if !task_env_dropped(drop, n)]
+    kept.sort()
+    kept.dedup()
+    kept
+}
+
+priv fn task_env_dropped(drop: [str], name: str) -> bool {
+    for d in drop {
+        if wild_match(d, name) { return true }
+    }
+    false
+}
+
+priv fn task_env_vals(names: [str]) -> Vec<str> needs { std.sys.Env } {
+    ["$v=${std.sys.Env.var_non_empty(v) ?? ""}" for v in names]
+}
+
+// Root lockfiles and manifests, the `task_global_inputs` files and `task_global_env` values.
+priv fn task_global_digest(root: str, w: TaskWorld, files: [str], vars: [(str, str)], width: u64) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let present: Vec<str> = []
     for f in ["package.json", "bun.lock", "bun.lockb", "pnpm-lock.yaml", "pnpm-workspace.yaml", "package-lock.json", "yarn.lock", "tsconfig.base.json", "workspace.blood"] {
         if std.sys.Fs.exists(std.path.join(root, f)) ?? false { present.push(f.clone()) }
     }
-    digest_hashed_entries("global", hash_files_parallel(root, present, 1u64))
+    if w.global_inputs.len() > 0u64 {
+        for f in files {
+            if glob.matches_list(w.global_inputs, f) && !present.contains(f) { present.push(f.clone()) }
+        }
+    }
+    let d = digest_hashed_entries("global", hash_files_parallel(root, present, width))
+    let envs = task_env_vals(task_env_names(w.global_env, vars))
+    if envs.len() == 0u64 { d } else { sha256_hex("$d\n${std.text.join(envs, "\n")}") }
 }
 
 // Fills every node's key and returns the manifests that explain them.
 pub fn task_keys(root: str, w: TaskWorld, mut plan: TaskPlan, width: u64) -> Vec<TaskManifest> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
-    let groups = task_file_groups(w.pkgs, px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard"])))
+    let listed = px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard"]))
+    let groups = task_file_groups(w.pkgs, listed)
     let per: Vec<Vec<str>> = []
     let union: Vec<str> = []
     for n in plan.nodes {
@@ -112,14 +201,16 @@ pub fn task_keys(root: str, w: TaskWorld, mut plan: TaskPlan, width: u64) -> Vec
     union.dedup()
     let hashes: Map<str, str> = Map.new()
     for e in hash_files_parallel(root, union, width) { hashes.insert(e.file.clone(), e.sha256.clone()) }
-    let global = task_global_digest(root)
+    let vars = std.sys.Env.vars()
+    let global = task_global_digest(root, w, listed, vars, width)
     let out: Vec<TaskManifest> = []
     for k in 0u64..plan.nodes.len() {
+        plan.nodes[k].env = task_env_names(plan.nodes[k].env, vars)
+        plan.nodes[k].pass_env = task_env_names(plan.nodes[k].pass_env, vars)
         let n = plan.nodes[k].clone()
         let entries = task_entries(per[k], hashes)
         let deps: Vec<str> = ["${plan.nodes[d].id}=${plan.nodes[d].key}" for d in n.deps]
-        let envs: Vec<str> = ["$v=${std.sys.Env.var_non_empty(v) ?? ""}" for v in n.env]
-        plan.nodes[k].key = task_key(n, entries, deps, envs, global)
+        plan.nodes[k].key = task_key(n, entries, deps, task_env_vals(n.env), global)
         out.push(TaskManifest { id: n.id.clone(), key: plan.nodes[k].key.clone(), cmd: n.cmd.clone(), files: entries, deps })
     }
     out
@@ -170,11 +261,12 @@ pub fn task_miss_reason(prev: Option<TaskManifest>, cur: TaskManifest) -> str {
     "env, outputs or root lockfiles changed"
 }
 
-priv fn task_dep_state(nodes: [TaskNode], k: u64) -> DepState {
+priv fn task_dep_state(nodes: [TaskNode], k: u64, cont: ContinueMode) -> DepState {
     let st = DepState.Ready
     for d in nodes[k].deps {
         let s = nodes[d].status
-        let one = if s == "failed" || s == "blocked" { DepState.Blocked } else if s.is_empty() { DepState.Waiting } else { DepState.Ready }
+        let bad = (s == "failed" || s == "blocked") && cont != .Always
+        let one = if bad { DepState.Blocked } else if s.is_empty() { DepState.Waiting } else { DepState.Ready }
         st = dep_state_join(st, one)
     }
     st
@@ -216,7 +308,7 @@ pub fn task_strict_env(n: TaskNode, lookup: (str) -> Option<str>, extra: [str]) 
 }
 
 priv fn task_job(root: str, n: TaskNode) -> PxJob needs { std.sys.Env } {
-    let extra: Vec<str> = ["CLOT_PACKAGE=${n.pkg}", "CLOT_PACKAGE_DIR=${n.dir}", "CLOT_TASK=${n.task}", "BLOODGATE_PACKAGE=${n.pkg}", "BLOODGATE_PACKAGE_DIR=${n.dir}", "BLOODGATE_TASK=${n.task}"]
+    let extra: Vec<str> = ["CLOT_PACKAGE=${n.pkg}", "CLOT_PACKAGE_DIR=${n.dir}", "CLOT_TASK=${n.task}", "CLOT_TASK_HASH=${n.key}", "BLOODGATE_PACKAGE=${n.pkg}", "BLOODGATE_PACKAGE_DIR=${n.dir}", "BLOODGATE_TASK=${n.task}"]
     let env = if n.strict_env { task_strict_env(n, { v: str => std.sys.Env.var(v) }, extra) } else { px_env_with(extra) }
     PxJob { id: n.id.clone(), cwd: std.path.join(root, n.dir), script: n.cmd.clone(), env: .Some(env) }
 }
@@ -236,7 +328,7 @@ priv fn task_wave(root: str, state_dir: str, mut nodes: Vec<TaskNode>, opts: Tas
     let moved = false
     for k in 0u64..nodes.len() {
         if !nodes[k].status.is_empty() { continue }
-        let st = task_dep_state(nodes, k)
+        let st = task_dep_state(nodes, k, opts.cont)
         if st == .Waiting { continue }
         moved = true
         if st == .Blocked { nodes[k].status = "blocked"; nodes[k].reason = "a task it depends on failed"; continue }
@@ -250,21 +342,47 @@ priv fn task_wave(root: str, state_dir: str, mut nodes: Vec<TaskNode>, opts: Tas
     // One compiled rule pack per wave: compiling it per task cost more than the scrub itself.
     let pack = secrets_pack()
     for i in 0u64..idx.len() { task_finish(root, state_dir, pack, mut nodes[idx[i]], results[i]) }
+    if opts.cont == .Never && results.any({ r: PxResult => !r.ok }) { task_skip_pending(mut nodes, "--continue never: an earlier task failed") }
     moved
+}
+
+priv fn task_skip_pending(mut nodes: Vec<TaskNode>, why: str) {
+    for k in 0u64..nodes.len() {
+        if nodes[k].status.is_empty() { nodes[k].status = "skipped"; nodes[k].reason = why.clone() }
+    }
+}
+
+// Plain task names no package can run (`pkg#task` names are checked by the planner).
+priv fn task_unknown(w: TaskWorld, tasks: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tasks {
+        if std.text.contains(t, "#") || !task_cfg(w.cfgs, t).cmd.is_empty() { continue }
+        let any = false
+        for i in 0u64..w.pkgs.len() { if w.pkgs[i].name != "//" && task_cmd(w, i, t) != "" { any = true } }
+        if !any { out.push("no package has a '$t' script and clot.json tasks gives it no cmd") }
+    }
+    out
+}
+
+// The world and the task graph a run would execute, with `--` arguments applied to the named tasks.
+pub fn task_plan_for(root: str, ext: ExtConfig, opts: TaskOpts) -> (TaskWorld, TaskPlan) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let w = task_world(root, ext)
+    let (sel, ferr) = task_select(w, opts)
+    let plan = task_plan(w, sel, opts.tasks)
+    for e in ferr { plan.errors.push(e.clone()) }
+    for e in task_unknown(w, opts.tasks) { plan.errors.push(e.clone()) }
+    if opts.args.len() > 0u64 {
+        let tail = sh_join(opts.args)
+        for k in plan.roots { plan.nodes[k].cmd = "${plan.nodes[k].cmd} $tail" }
+    }
+    (w, plan)
 }
 
 pub fn run_tasks(root: str, ext: ExtConfig, opts: TaskOpts) -> TaskReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
-    let w = task_world(root, ext.tasks)
-    let plan = task_plan(w, task_select(w, opts), opts.tasks)
+    let (w, plan) = task_plan_for(root, ext, opts)
     let rep = TaskReport { tasks: opts.tasks.clone(), dry_run: opts.dry_run, errors: plan.errors.clone() }
-    for t in opts.tasks {
-        if !task_cfg(ext.tasks, t).cmd.is_empty() { continue }
-        let any = false
-        for i in 0u64..w.pkgs.len() { if task_cmd(w, i, t) != "" { any = true } }
-        if !any { rep.errors.push("no package has a '$t' script and clot.json tasks gives it no cmd") }
-    }
-    if plan.nodes.len() == 0u64 {
+    if plan.nodes.len() == 0u64 || rep.errors.len() > 0u64 {
         rep.ok = false
         return rep
     }
@@ -272,15 +390,46 @@ pub fn run_tasks(root: str, ext: ExtConfig, opts: TaskOpts) -> TaskReport needs 
     let mans = task_keys(root, w, mut plan, opts.width)
     let prev: Vec<Option<TaskManifest>> = [task_manifest_load(state, n.id) for n in plan.nodes]
     for k in 0u64..plan.nodes.len() { plan.nodes[k].reason = task_miss_reason(prev[k], mans[k]) }
+    if opts.only {
+        for k in 0u64..plan.nodes.len() {
+            if !plan.roots.contains(k) { plan.nodes[k].status = "skipped"; plan.nodes[k].reason = "--only: not run; its outputs are used as they are" }
+        }
+    }
     while task_wave(root, state, mut plan.nodes, opts) {}
     if !opts.dry_run { task_save_manifests(state, plan.nodes, mans, prev) }
     rep.nodes = plan.nodes
-    for n in rep.nodes {
-        if n.status == "failed" || n.status == "blocked" { rep.ok = false }
-    }
-    if rep.errors.len() > 0u64 { rep.ok = false }
+    rep.ok = !rep.nodes.any({ n: TaskNode => n.status == "failed" || n.status == "blocked" })
     rep.ms = ms_since(t0)
+    if opts.summarize && !opts.dry_run { rep.summary = task_write_summary(state, rep) }
     rep
+}
+
+// `--summarize`: the run as JSON under the state dir's runs/, without task logs (they stay in the cache).
+priv fn task_write_summary(state_dir: str, rep: TaskReport) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let s = rep.clone()
+    for k in 0u64..s.nodes.len() { s.nodes[k].output = "" }
+    let dir = std.path.join(state_dir, "runs")
+    let path = std.path.join(dir, "${std.sys.Clock.wall().ns}.json")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path, std.json.encode(s))?
+        path
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+// The task graph, each task pointing at what it depends on: Graphviz dot, or Mermaid.
+pub fn format_task_graph(plan: TaskPlan, mermaid: bool) -> str {
+    let out = std.text.Builder.new()
+    out.push_line(if mermaid { "graph TD" } else { "digraph tasks {" })
+    for k in 0u64..plan.nodes.len() {
+        let n = plan.nodes[k]
+        if mermaid { out.push_line("  n$k[\"${n.id}\"]") } else { out.push_line("  \"${n.id}\";") }
+        for d in n.deps {
+            if mermaid { out.push_line("  n$k --> n$d") } else { out.push_line("  \"${n.id}\" -> \"${plan.nodes[d].id}\";") }
+        }
+    }
+    if !mermaid { out.push_line("}") }
+    out.finish()
 }
 
 // A manifest is rewritten only when it would read differently: a new key, or a new pass/fail outcome
@@ -293,7 +442,7 @@ pub fn task_manifest_stale(prev: Option<TaskManifest>, key: str, status: str) ->
 priv fn task_save_manifests(state_dir: str, nodes: [TaskNode], mans: [TaskManifest], prev: [Option<TaskManifest>]) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.make_dir_all(std.path.join(state_dir, "tasks"))?; true } catch { std.sys.IoError { .. } => false }
     for k in 0u64..nodes.len() {
-        if !task_manifest_stale(prev[k], mans[k].key, nodes[k].status) { continue }
+        if nodes[k].status == "skipped" || !task_manifest_stale(prev[k], mans[k].key, nodes[k].status) { continue }
         let m = mans[k].clone()
         m.status = nodes[k].status.clone()
         let _ = try { std.sys.write_text(task_manifest_path(state_dir, m.id), std.json.encode(m))?; true } catch { std.sys.IoError { .. } => false }
@@ -311,8 +460,11 @@ priv fn task_count(rep: TaskReport, status: str) -> u64 {
 pub fn format_task_text(rep: TaskReport, explain: bool, logs: bool) -> str {
     let out = std.text.Builder.new()
     let ran = if rep.dry_run { "${task_count(rep, "would-run")} would run" } else { "${task_count(rep, "passed") + task_count(rep, "failed")} ran" }
-    out.push_line("clot task ${std.text.join(rep.tasks.clone(), " ")}: ${rep.nodes.len()} task(s), ${task_count(rep, "cached")} cached, $ran, ${task_count(rep, "failed")} failed, ${task_count(rep, "blocked")} blocked in ${rep.ms} ms")
+    let skipped = task_count(rep, "skipped")
+    let sk = if skipped > 0u64 { ", $skipped skipped" } else { "" }
+    out.push_line("clot task ${std.text.join(rep.tasks.clone(), " ")}: ${rep.nodes.len()} task(s), ${task_count(rep, "cached")} cached, $ran, ${task_count(rep, "failed")} failed, ${task_count(rep, "blocked")} blocked$sk in ${rep.ms} ms")
     for e in rep.errors { out.push_line("  error: $e") }
+    if !rep.summary.is_empty() { out.push_line("  summary: ${rep.summary}") }
     for n in rep.nodes {
         let why = if explain || n.status == "would-run" { "  (${n.reason})" } else { "" }
         out.push_line("  ${pad_right(n.status, 9u64)} ${n.id}  ${n.ms} ms$why")
@@ -328,12 +480,61 @@ pub fn cmd_task(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs,
         emit_cli_error(ext_format(a), "task needs a task name", "Nothing to run.", "Run `clot task build [test ...] [--affected] [--filter PKG]`.")
         return 2u8
     }
+    let cont: Option<ContinueMode> = if a.has("fail-fast") { .Some(.Never) } else { continue_mode(a.get("continue")) }
+    let .Some(mode) = cont else {
+        emit_cli_error(ext_format(a), "bad --continue", "--continue takes never, dependencies-successful or always.", "Run `clot task build --continue never`.")
+        return 2u8
+    }
+    let named: Vec<str> = [a.words[i].clone() for i in 0u64..(a.words.len() - a.rest.len())]
     let opts = TaskOpts {
-        tasks: a.words.clone(), filter: a.all("filter"), affected: a.has("affected"), dry_run: a.has("dry-run"),
-        no_cache: a.has("no-cache"), width: a.num("jobs", std.tasks.Tasks.width())
+        tasks: named, filter: a.all("filter"), affected: a.has("affected"), dry_run: a.has("dry-run"),
+        no_cache: a.has("no-cache") || a.has("force"), width: a.num("jobs", std.tasks.Tasks.width()),
+        only: a.has("only"), args: a.rest.clone(), cont: mode, summarize: a.has("summarize")
     }
     if opts.affected { opts.changed = ext_changed_files(a, root).1 }
-    let rep = run_tasks(root, ext, opts)
-    ext_emit(a, std.json.encode(rep), format_task_text(rep, a.has("explain"), a.has("logs")))
-    if rep.ok { 0u8 } else { 1u8 }
+    opts.ranges = filter_changed(root, filter_ranges([filter_parse(f) for f in opts.filter]))
+    if a.has("graph") {
+        let (_, plan) = task_plan_for(root, ext, opts)
+        for e in plan.errors { write_stderr("clot task: $e\n") }
+        write_stdout(format_task_graph(plan, a.has("mermaid")))
+        return if plan.errors.len() == 0u64 { 0u8 } else { 1u8 }
+    }
+    task_run_loop(a, root, ext, opts)
+}
+
+// Runs once, or with `--watch` again after every change to an input file (`--watch-runs N` stops
+// after N runs). The exit code is the last run's.
+priv fn task_run_loop(a: ExtArgs, root: str, ext: ExtConfig, opts: TaskOpts) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let limit = a.num("watch-runs", 0u64)
+    let runs = 0u64
+    while true {
+        let rep = run_tasks(root, ext, opts)
+        ext_emit(a, std.json.encode(rep), format_task_text(rep, a.has("explain"), a.has("logs")))
+        runs = runs + 1u64
+        if !a.has("watch") || (limit > 0u64 && runs >= limit) { return if rep.ok { 0u8 } else { 1u8 } }
+        task_wait_change(root, ext, opts, a.num("watch-ms", 300u64))
+    }
+    0u8
+}
+
+// Polls the size and modification time of every input file of the planned tasks until one differs.
+priv fn task_wait_change(root: str, ext: ExtConfig, opts: TaskOpts, every_ms: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let first = task_watch_digest(root, ext, opts)
+    write_stderr("clot task: watching for changes (Ctrl-C stops)\n")
+    while task_watch_digest(root, ext, opts) == first {
+        std.sys.Clock.sleep(std.time.millis(every_ms.to_i64()))
+    }
+}
+
+pub fn task_watch_digest(root: str, ext: ExtConfig, opts: TaskOpts) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let (w, plan) = task_plan_for(root, ext, opts)
+    let groups = task_file_groups(w.pkgs, px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard"])))
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    for n in plan.nodes {
+        for f in task_node_files(groups, task_group_of(w.pkgs, n), n) {
+            let st = try { let s = std.sys.Fs.stat(std.path.join(root, f))?; "${s.len}:${s.modified.ns}" } catch { std.sys.IoError { .. } => "gone" }
+            b.push_str("$f:$st\n")
+        }
+    }
+    sha256_hex(b.view_of())
 }

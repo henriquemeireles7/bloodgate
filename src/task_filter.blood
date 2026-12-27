@@ -1,0 +1,203 @@
+namespace clot
+
+// `--filter` selectors in Turborepo's grammar, for `clot task`, `clot ls` and `clot affected`:
+//
+//   web              the package named web (a bare word also matches a package dir, as before)
+//   @acme/*          names by wildcard (`*` matches any characters)
+//   ./apps/*  {./apps/*}   packages whose dir matches the path glob
+//   web...           web and everything it depends on      web^...   only its dependencies
+//   ...web           web and everything that depends on it  ...^web   only its dependents
+//   [main]           packages with files changed since main (committed, staged, unstaged, untracked)
+//   [a...b]          packages changed between the merge base of a and b, and b
+//   web[main]  {./apps/*}[main]  ...[main]   the forms combine; a root lockfile change marks every package
+//   !web             leaves web out of what the other selectors picked (alone: every package but web)
+
+@derive(Eq, Show)
+pub struct FilterSel {
+    pub raw: str = ""
+    pub neg: bool = false
+    pub name: str = ""
+    pub dir: str = ""
+    pub range: str = ""
+    pub deps: bool = false
+    pub dependents: bool = false
+    pub no_self: bool = false
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub struct FilterPick {
+    pub picked: Vec<bool> = []
+    pub errors: Vec<str> = []
+}
+
+// `*` matches any run of characters (including `/`); everything else is literal.
+pub fn wild_match(pat: str, s: str) -> bool {
+    let p: [u8] = pat
+    let t: [u8] = s
+    let pi = 0u64
+    let ti = 0u64
+    let star = p.len()
+    let mark = 0u64
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == 42u8 { star = pi; mark = ti; pi = pi + 1u64; continue }
+        if pi < p.len() && p[pi] == t[ti] { pi = pi + 1u64; ti = ti + 1u64; continue }
+        if star == p.len() { return false }
+        pi = star + 1u64
+        mark = mark + 1u64
+        ti = mark
+    }
+    while pi < p.len() && p[pi] == 42u8 { pi = pi + 1u64 }
+    pi == p.len()
+}
+
+priv fn fs_strip_dir(d: str) -> str {
+    if d == "." || d == "./" { return "." }
+    let s = if d.starts_with("./") { glob.drop_bytes(d, 2u64) } else { d.clone() }
+    if s.ends_with("/") { s[0u64..(s.len() - 1u64)].clone() } else { s }
+}
+
+priv fn fs_cut_suffix(s: str, k: u64) -> str { s[0u64..(s.len() - k)].clone() }
+
+// Splits `core[range]` and fills name or dir from the core.
+priv fn fs_core(mut sel: FilterSel, body: str) {
+    let core = body.clone()
+    if core.ends_with("]") {
+        let at = text_find(core, "[") ?? core.len()
+        if at == core.len() { sel.error = "--filter ${sel.raw}: ']' without '['"; return }
+        sel.range = core[(at + 1u64)..(core.len() - 1u64)].clone()
+        if sel.range.is_empty() { sel.error = "--filter ${sel.raw}: empty git range []"; return }
+        core = core[0u64..at].clone()
+    }
+    if core.starts_with("{") && core.ends_with("}") {
+        sel.dir = fs_strip_dir(core[1u64..(core.len() - 1u64)].clone())
+    } else if core.starts_with("./") || core.starts_with("../") || core == "." {
+        sel.dir = fs_strip_dir(core)
+    } else {
+        sel.name = core
+    }
+    if sel.name.is_empty() && sel.dir.is_empty() && sel.range.is_empty() {
+        sel.error = "--filter ${sel.raw}: nothing to select"
+    }
+}
+
+pub fn filter_parse(raw: str) -> FilterSel {
+    let sel = FilterSel { raw: raw.clone() }
+    let s = std.text.trim(raw)
+    if s.starts_with("!") { sel.neg = true; s = glob.drop_bytes(s, 1u64) }
+    if s.starts_with("...") { sel.dependents = true; s = glob.drop_bytes(s, 3u64) }
+    if sel.dependents && s.starts_with("^") { sel.no_self = true; s = glob.drop_bytes(s, 1u64) }
+    if s.ends_with("...") && !s.ends_with("]") { sel.deps = true; s = fs_cut_suffix(s, 3u64) }
+    if sel.deps && s.ends_with("^") { sel.no_self = true; s = fs_cut_suffix(s, 1u64) }
+    fs_core(mut sel, s)
+    sel
+}
+
+// The git ranges the selectors name, each once, in order.
+pub fn filter_ranges(sels: [FilterSel]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in sels {
+        if !s.range.is_empty() && !list_has(out, s.range) { out.push(s.range.clone()) }
+    }
+    out
+}
+
+priv fn fs_changed_pkgs(pkgs: [WsPackage], files: [str]) -> Vec<bool> {
+    let out: Vec<bool> = [false for _ in pkgs]
+    for f in files {
+        if is_global_input(f) { return [true for _ in pkgs] }
+        if owner_of(pkgs, f) is .Some(i) { out[i] = true }
+    }
+    out
+}
+
+priv fn fs_core_match(p: WsPackage, s: FilterSel) -> bool {
+    if !s.name.is_empty() { return wild_match(s.name, p.name) || p.dir == s.name }
+    if !s.dir.is_empty() { return p.dir == s.dir || glob.matches(s.dir, p.dir) }
+    true
+}
+
+// Grows `seed` along dependency edges: towards what each package depends on (`down`), or
+// towards the packages that depend on it.
+pub fn ws_closure(pkgs: [WsPackage], seed: [bool], down: bool) -> Vec<bool> {
+    let m = seed.to_vec()
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0u64..pkgs.len() {
+            for d in pkgs[i].deps {
+                let j = ws_find(pkgs, d) ?? pkgs.len()
+                if j == pkgs.len() { continue }
+                let (from, to) = if down { (i, j) } else { (j, i) }
+                if m[from] && !m[to] { m[to] = true; grew = true }
+            }
+        }
+    }
+    m
+}
+
+priv fn fs_set(pkgs: [WsPackage], s: FilterSel, changed: Map<str, Vec<str>>) -> Vec<bool> {
+    let hit = if s.range.is_empty() { [true for _ in pkgs] } else { fs_changed_pkgs(pkgs, changed.get_cloned(s.range) ?? []) }
+    let base: Vec<bool> = [fs_core_match(pkgs[i], s) && hit[i] for i in 0u64..pkgs.len()]
+    let out: Vec<bool> = [!s.no_self && base[i] for i in 0u64..pkgs.len()]
+    if s.deps { fs_or(mut out, fs_without(ws_closure(pkgs, base, true), base, s.no_self)) }
+    if s.dependents { fs_or(mut out, fs_without(ws_closure(pkgs, base, false), base, s.no_self)) }
+    out
+}
+
+priv fn fs_without(grown: [bool], base: [bool], drop_base: bool) -> Vec<bool> {
+    [grown[i] && !(drop_base && base[i]) for i in 0u64..grown.len()]
+}
+
+priv fn fs_or(mut acc: Vec<bool>, add: [bool]) {
+    for i in 0u64..acc.len() {
+        if add[i] { acc[i] = true }
+    }
+}
+
+// A plain name (no wildcard, no range) that no package has: almost always a typo.
+priv fn fs_unknown_name(pkgs: [WsPackage], s: FilterSel) -> bool {
+    if s.name.is_empty() || !s.range.is_empty() || std.text.contains(s.name, "*") { return false }
+    for p in pkgs {
+        if fs_core_match(p, s) { return false }
+    }
+    true
+}
+
+// Positive selectors are unioned (none: every package), then negated ones are taken out.
+// `changed` maps each git range to the files it changed. A plain name that matches no package is an
+// error, so a typo does not silently run nothing.
+pub fn filter_pick(pkgs: [WsPackage], sels: [FilterSel], changed: Map<str, Vec<str>>) -> FilterPick {
+    let r = FilterPick {}
+    let inc: Vec<bool> = [false for _ in pkgs]
+    let exc: Vec<bool> = [false for _ in pkgs]
+    let any_pos = false
+    for s in sels {
+        if !s.error.is_empty() { r.errors.push(s.error.clone()); continue }
+        let set = fs_set(pkgs, s, changed)
+        if fs_unknown_name(pkgs, s) { r.errors.push("--filter ${s.raw}: no package named ${s.name}") }
+        if s.neg { fs_or(mut exc, set) } else { any_pos = true; fs_or(mut inc, set) }
+    }
+    r.picked = [(inc[i] || !any_pos) && !exc[i] for i in 0u64..pkgs.len()]
+    r
+}
+
+// Files each range changed, from git: `[ref]` compares the working tree (plus untracked files) with
+// ref, `[a...b]` is git's merge-base diff.
+pub fn filter_changed(root: str, ranges: [str]) -> Map<str, Vec<str>> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out: Map<str, Vec<str>> = Map.new()
+    let untracked: Vec<str> = []
+    let need_untracked = false
+    for r in ranges {
+        if !std.text.contains(r, "...") { need_untracked = true }
+    }
+    if need_untracked { untracked = px_nonempty_lines(px_git_out(root, ["ls-files", "--others", "--exclude-standard"])) }
+    for r in ranges {
+        let files = px_nonempty_lines(px_git_out(root, ["diff", "--name-only", r.clone()]))
+        if !std.text.contains(r, "...") {
+            for u in untracked { files.push(u.clone()) }
+        }
+        out.insert(r.clone(), files)
+    }
+    out
+}

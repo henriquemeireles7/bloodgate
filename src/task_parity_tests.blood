@@ -1,0 +1,142 @@
+namespace clot
+
+// Turborepo-parity pieces of `clot task`, `ls`, `prune` and `boundaries`; the last test runs them in a
+// temp workspace.
+
+priv fn tp_pkgs() -> Vec<WsPackage> {
+    let w = tt_world()
+    let out = w.pkgs.clone()
+    out.push(WsPackage { name: "@acme/docs", dir: "apps/docs", manifest: "apps/docs/package.json", deps: ["ui"] })
+    out
+}
+
+priv fn tp_pick(sels: [str], changed: Map<str, Vec<str>>) -> Vec<str> {
+    let pkgs = tp_pkgs()
+    let r = filter_pick(pkgs, [filter_parse(s) for s in sels], changed)
+    [pkgs[i].name.clone() for i in 0u64..pkgs.len() if r.picked[i]]
+}
+
+test "filter grammar: names, dirs, graph walks, negation and ranges" {
+    let none: Map<str, Vec<str>> = Map.new()
+    assert tp_pick(["web"], none) == ["web"]
+    assert tp_pick(["apps/web"], none) == ["web"]
+    assert tp_pick(["@acme/*"], none) == ["@acme/docs"]
+    assert tp_pick(["./apps/*"], none) == ["web", "@acme/docs"]
+    assert tp_pick(["{./packages/*}"], none) == ["core", "ui"]
+    assert tp_pick(["web..."], none) == ["core", "ui", "web"]
+    assert tp_pick(["web^..."], none) == ["core", "ui"]
+    assert tp_pick(["...ui"], none) == ["ui", "web", "@acme/docs"]
+    assert tp_pick(["...^ui"], none) == ["web", "@acme/docs"]
+    assert tp_pick(["!web"], none) == ["core", "ui", "@acme/docs"]
+    assert tp_pick(["./apps/*", "!@acme/docs"], none) == ["web"]
+    let ch: Map<str, Vec<str>> = Map.new()
+    ch.insert("main", ["packages/ui/src/a.ts"])
+    ch.insert("a...b", ["bun.lock"])
+    assert tp_pick(["[main]"], ch) == ["ui"]
+    assert tp_pick(["...[main]"], ch) == ["ui", "web", "@acme/docs"]
+    assert tp_pick(["{./apps/*}[main]"], ch) == []
+    assert tp_pick(["[a...b]"], ch).len() == 4u64
+    let s = filter_parse("...^{./apps/*}[HEAD~1]")
+    assert s.dependents && s.no_self && s.dir == "apps/*" && s.range == "HEAD~1" && !s.deps
+    assert filter_ranges([filter_parse("[x]"), filter_parse("web[x]"), filter_parse("[a...b]")]) == ["x", "a...b"]
+    let bad = filter_pick(tp_pkgs(), [filter_parse("wbe"), filter_parse("[]")], none)
+    assert bad.errors.len() == 2u64 && std.text.contains(bad.errors[0], "no package named wbe")
+    assert wild_match("NEXT_PUBLIC_*", "NEXT_PUBLIC_URL") && !wild_match("NEXT_*", "XNEXT_A") && wild_match("*", "") && wild_match("a*b*c", "aXbYbc")
+}
+
+test "pkg#task, //#task, roots and package task overrides" {
+    let w = tt_world()
+    let p = task_plan(w, [], ["ui#build"])
+    assert tt_ids(p) == ["core#build", "ui#build"] && p.roots == [1u64]
+    let x = task_plan(w, [0u64], ["nope#build", "core#lint"])
+    assert x.errors.len() == 2u64 && std.text.contains(x.errors[0], "no package named nope") && std.text.contains(x.errors[1], "no 'lint' script")
+    let wr = tt_world()
+    wr.pkgs.push(WsPackage { name: "//", dir: ".", manifest: "package.json" })
+    wr.scripts.push(["check=tsc -b"])
+    wr.cfgs.push(TaskCfg { name: "lint", cmd: "eslint .", depends_on: ["//#check", "core#build"] })
+    let r = task_plan(wr, [2u64], ["lint"])
+    assert tt_ids(r) == ["//#check", "core#build", "web#lint"]
+    assert r.nodes[0].dir == "." && r.nodes[2].deps == [0u64, 1u64]
+    wr.pkg_cfgs = [[], [], [TaskCfg { name: "build", cmd: "next build", outputs: [".next/"] }], []]
+    let o = task_plan(wr, [2u64], ["build"])
+    assert tt_ids(o) == ["web#build"] && o.nodes[0].cmd == "next build" && o.nodes[0].outputs == ["apps/web/.next/"]
+    assert task_split_id("@a/b#build") == ("@a/b", "build") && task_split_id("build") == ("", "build")
+    let cfgs = task_pkg_cfgs("{\"name\":\"web\",\"scripts\":{\"build\":\"x\"},\"version\":\"1.0.0\",\"clot\":{\"tasks\":[{\"name\":\"build\",\"cmd\":\"y\"}]}}")
+    assert cfgs.len() == 1u64 && cfgs[0].cmd == "y"
+    assert task_pkg_cfgs("{\"name\":\"web\"}").len() == 0u64 && task_pkg_cfgs("{\"clot\": 3}").len() == 0u64
+    let d = TaskNode { id: "a#t", dir: "a", inputs: ["$$TURBO_DEFAULT$$", "!docs/**"] }
+    assert task_input(d, "a/src/x.ts") && !task_input(d, "a/docs/x.md")
+}
+
+test "env patterns, continue modes, graph output and passthrough words" {
+    let vars: Vec<(str, str)> = [("NEXT_PUBLIC_A", "1"), ("NEXT_PUBLIC_SECRET", "2"), ("HOME", "/h")]
+    assert task_env_names(["NEXT_PUBLIC_*", "!*SECRET", "CI"], vars) == ["CI", "NEXT_PUBLIC_A"]
+    assert task_env_names([], vars) == []
+    assert continue_mode("") == .Some(ContinueMode.DepsOk) && continue_mode("never") == .Some(ContinueMode.Never)
+    assert continue_mode("always") == .Some(ContinueMode.Always) && continue_mode("sometimes") == .None
+    let p = task_plan(tt_world(), [1u64], ["build"])
+    assert format_task_graph(p, false) == "digraph tasks {\n  \"core#build\";\n  \"ui#build\";\n  \"ui#build\" -> \"core#build\";\n}\n"
+    assert format_task_graph(p, true) == "graph TD\n  n0[\"core#build\"]\n  n1[\"ui#build\"]\n  n1 --> n0\n"
+    let a = parse_ext_args(["task", "test", "--only", "--", "--watch", "x y"], 1u64, ext_bool_flags())
+    assert a.words == ["test", "--watch", "x y"] && a.rest == ["--watch", "x y"] && a.has("only") && !a.has("watch")
+}
+
+test "prune and boundaries: closure, files, workspace members and import checks" {
+    let pkgs = tp_pkgs()
+    let (keep, errs) = prune_closure(pkgs, ["ui", "zzz"])
+    assert keep == [true, true, false, false] && errs == ["no workspace package named zzz"]
+    let files = prune_files(pkgs, keep, ["package.json", "bun.lock", "packages/core/a.ts", "packages/ui/package.json", "apps/web/b.ts", "scripts/x.sh"])
+    assert files == ["package.json", "bun.lock", "packages/core/a.ts", "packages/ui/package.json"]
+    assert prune_manifest("bun.lock") && prune_manifest("packages/ui/package.json") && !prune_manifest("packages/core/a.ts") && !prune_manifest("README.md")
+    let ws = "Workspace {\n    members: [\"core\", \"scan\", \".\"]\n}\n"
+    assert prune_workspace_blood(ws, ["core", "."]) == "Workspace {\n    members: [\"core\", \".\"]\n}\n"
+    assert resolve_rel_import("apps/web/src/a.ts", "../../ui/x") == "apps/ui/x"
+    assert resolve_rel_import("a.ts", "../x") == ""
+    assert bare_package_name("@acme/docs/deep/x") == "@acme/docs" && bare_package_name("react/jsx-runtime") == "react"
+    let web = pkgs[2].clone()
+    let names: Vec<str> = [p.name.clone() for p in pkgs]
+    let out = boundary_check(web, names, ["ui"], "apps/web/src/a.ts", ArchEdge { line: 3u64, spec: "../../../packages/core/src/x" })
+    assert out is .Some(f) && f.kind == "outside-package"
+    assert boundary_check(web, names, ["ui"], "apps/web/src/a.ts", ArchEdge { line: 1u64, spec: "./b" }) is .None
+    let und = boundary_check(web, names, ["ui"], "apps/web/src/a.ts", ArchEdge { line: 4u64, spec: "core/x" })
+    assert und is .Some(g) && g.kind == "undeclared-dependency"
+    assert boundary_check(web, names, ["ui"], "apps/web/src/a.ts", ArchEdge { line: 5u64, spec: "ui" }) is .None
+    assert boundary_check(web, names, [], "apps/web/src/a.ts", ArchEdge { line: 6u64, spec: "react" }) is .None
+}
+
+test "task parity end to end: fail-fast, only, args, hash, summary, globals, ls, prune, boundaries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-tpar-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        assert sh_ok(dir, "mkdir -p a/src b/src && git init -q -b main . && git config user.name t && git config user.email t@example.invalid && printf '{\"name\":\"r\",\"workspaces\":[\"a\",\"b\"],\"clot\":{\"tasks\":[{\"name\":\"check\",\"cmd\":\"echo root-check\"}]}}' > package.json && printf '{\"name\":\"a\"}' > a/package.json && printf '{\"name\":\"b\",\"dependencies\":{\"a\":\"*\"},\"clot\":{\"tasks\":[{\"name\":\"build\",\"cmd\":\"echo b-own $$CLOT_TASK_HASH\",\"depends_on\":[\"^build\"]}]}}' > b/package.json && echo 1 > a/src/x && echo 'import x from \"../../a/src/x\"' > b/src/i.ts && echo 'import a from \"a\"' > a/src/j.ts && echo g > shared.cfg && echo out/ > .gitignore && git add -A && git commit -qm init")
+        let ext = ExtConfig { tasks: [TaskCfg { name: "build", cmd: "echo a-build $$CLOT_TASK_HASH", depends_on: ["^build"] }, TaskCfg { name: "t", cmd: "test $$CLOT_PACKAGE = b", depends_on: ["^t"] }], task_global_inputs: ["*.cfg"] }
+        let r1 = run_tasks(dir, ext, TaskOpts { tasks: ["build"] })
+        assert r1.ok && tt_status(r1) == "passed,passed"
+        assert r1.nodes[0].output == "a-build ${r1.nodes[0].key}" && r1.nodes[1].output.starts_with("b-own ")
+        assert sh_ok(dir, "echo h > shared.cfg")
+        let r2 = run_tasks(dir, ext, TaskOpts { tasks: ["build"], only: true, filter: ["b"], summarize: true })
+        assert r2.ok && tt_status(r2) == "skipped,passed" && r2.nodes[0].key != r1.nodes[0].key
+        assert std.sys.Fs.exists(r2.summary) ?? false
+        let r3 = run_tasks(dir, ext, TaskOpts { tasks: ["b#build"], args: ["--x", "y z"] })
+        assert r3.nodes[1].cmd == "echo b-own $$CLOT_TASK_HASH '--x' 'y z'"
+        let ff = run_tasks(dir, ext, TaskOpts { tasks: ["t"], cont: .Never, width: 1u64 })
+        assert !ff.ok && tt_status(ff) == "failed,skipped"
+        let al = run_tasks(dir, ext, TaskOpts { tasks: ["t"], cont: .Always })
+        assert !al.ok && tt_status(al) == "failed,passed"
+        let rt = run_tasks(dir, ext, TaskOpts { tasks: ["//#check"] })
+        assert rt.ok && rt.nodes[0].output == "root-check"
+        let ls = run_ls(dir, ext, TaskOpts { filter: ["...a"] })
+        assert ls.packages.len() == 2u64 && ls.packages[1].tasks == ["build", "t"]
+        let pr = run_prune(dir, ["a"], std.path.join(dir, "out"), true)
+        assert pr.ok && pr.packages == ["a"]
+        assert sh_ok(dir, "test -f out/full/a/src/x && test -f out/json/a/package.json && test ! -e out/full/b && test ! -e out/json/a/src/x && test -f out/full/package.json")
+        assert !run_prune(dir, ["a"], std.path.join(dir, "out"), false).ok
+        let bd = run_boundaries(dir)
+        assert !bd.ok && bd.findings.len() == 1u64 && bd.findings[0].kind == "outside-package" && bd.files == 2u64
+        let d1 = task_watch_digest(dir, ext, TaskOpts { tasks: ["build"] })
+        assert sh_ok(dir, "echo 3 >> a/src/x")
+        assert task_watch_digest(dir, ext, TaskOpts { tasks: ["build"] }) != d1
+    }
+}
