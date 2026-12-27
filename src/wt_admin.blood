@@ -1,0 +1,318 @@
+namespace clot
+
+// Worktree upkeep that plain git has and the pool needs too:
+// - `wt open --branch NAME | --sparse a,b | --no-checkout`, then submodules, LFS files and a
+//   worktree-scoped core.hooksPath set up when the repository uses them.
+// - `wt lock PATH [--reason R]`, `wt unlock PATH`: a locked worktree survives gc and pool prune.
+// - `wt move FROM TO`, `wt repair [PATH...]`: git's own move and repair, with the pool record kept right.
+// - `wt orphans [--apply]`: pool folders git no longer knows, and stale `.git/*.lock` files.
+// - `wt config KEY [VALUE] [--path P]`: settings for one worktree only (extensions.worktreeConfig).
+
+@derive(std.Json, Eq, Show)
+pub struct WtAdminReport {
+    pub ok: bool = true
+    pub action: str = ""
+    pub path: str = ""
+    pub detail: str = ""
+    pub items: Vec<str> = []
+    pub ms: u64 = 0
+}
+
+pub fn wt_opts_from(p: ParsedArgs) -> WtOpenOpts {
+    WtOpenOpts { branch: p.branch_name.clone(), sparse: split_csv(p.wt_sparse), no_checkout: p.wt_no_checkout }
+}
+
+// "" when the options are usable. A leading '-' would reach git as a flag, so it is refused here.
+pub fn wt_opts_problem(o: WtOpenOpts) -> str {
+    if o.branch.starts_with("-") || o.branch.contains(" ") || o.branch.contains("..") { return "bad --branch '${o.branch}': use a plain branch name" }
+    for p in o.sparse {
+        if p.starts_with("-") { return "bad --sparse path '$p'" }
+    }
+    if o.no_checkout && o.sparse.len() > 0u64 { return "--sparse already checks out only those folders; drop --no-checkout" }
+    ""
+}
+
+pub fn wt_is_locked(wt: str) -> bool needs { std.sys.Fs } {
+    let gd = git_dir_native(wt)
+    !gd.is_empty() && (std.sys.Fs.exists(std.path.join(gd, "locked")) ?? false)
+}
+
+// git's reason: its first "fatal:" or "error:" line, else its first line.
+priv fn wt_first_line(s: str) -> str {
+    let ls = std.text.lines(std.text.trim(s))
+    for l in ls {
+        if l.starts_with("fatal:") || l.starts_with("error:") { return l.clone() }
+    }
+    if ls.len() == 0u64 { "" } else { ls[0].clone() }
+}
+
+// A worktree-scoped setting lives in config.worktree, which a new worktree does not inherit.
+priv fn wt_copy_hooks_path(wt: str, repo_root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let cfg = std.text.lower(read_text_or_empty(std.path.join(repo_root, ".git/config")))
+    if !cfg.contains("worktreeconfig = true") { return "" }
+    let (ok, hp) = run_git_ok(repo_root, ["config", "--worktree", "--get", "core.hooksPath"])
+    let v = std.text.trim(hp)
+    if !ok || v.is_empty() { return "" }
+    let (ok2, err) = run_git_ok(wt, ["config", "--worktree", "core.hooksPath", v.clone()])
+    if ok2 { "hooksPath" } else { "hooksPath failed: ${wt_first_line(err)}" }
+}
+
+// Submodules, LFS files and hooks for a fresh checkout. Each costs one stat or read when unused.
+pub fn wt_post_open(wt: str, repo_root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let done: Vec<str> = []
+    // `git rm` of the last submodule leaves an empty .gitmodules behind.
+    if std.text.contains(read_text_or_empty(std.path.join(wt, ".gitmodules")), "[submodule") {
+        let (ok, err) = run_git_retry(wt, ["submodule", "update", "--init", "--recursive"])
+        done.push(if ok { "submodules" } else { "submodules failed: ${wt_first_line(err)}" })
+    }
+    if std.text.contains(read_text_or_empty(std.path.join(wt, ".gitattributes")), "filter=lfs") {
+        let (ok, err) = run_git_ok(wt, ["lfs", "pull"])
+        done.push(if ok { "lfs" } else { "lfs failed: ${wt_first_line(err)}" })
+    }
+    let hp = wt_copy_hooks_path(wt, repo_root)
+    if !hp.is_empty() { done.push(hp) }
+    done
+}
+
+priv fn wt_abs_path(p: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if p.is_empty() { return "" }
+    let raw = if std.path.is_abs(p) { p.clone() } else { std.path.join(std.sys.Env.var("PWD") ?? ".", p) }
+    std.path.normalize(raw)
+}
+
+priv fn wt_git_report(root: str, action: str, path: str, args: Vec<str>) -> WtAdminReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let (ok, out) = run_git_retry(root, args)
+    WtAdminReport { ok, action: action.clone(), path: path.clone(), detail: if ok { "" } else { wt_first_line(out) } }
+}
+
+// A linked worktree's own git dir, which holds git's `locked` file; "" for the main worktree or anything odd.
+priv fn wt_linked_git_dir(path: str) -> str needs { std.sys.Fs } {
+    let gd = git_dir_native(path)
+    if gd.contains("/worktrees/") && (std.sys.Fs.exists(gd) ?? false) { gd } else { "" }
+}
+
+pub fn wt_lock(root: str, path: str, reason: str) -> WtAdminReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    // git's lock is this one file holding the reason; writing it saves a git spawn.
+    let gd = wt_linked_git_dir(path)
+    if !gd.is_empty() {
+        let lf = std.path.join(gd, "locked")
+        if std.sys.Fs.exists(lf) ?? false { return WtAdminReport { ok: false, action: "lock", path: path.clone(), detail: "already locked" } }
+        let ok = try { std.sys.Fs.write_atomic(lf, reason)?; true } catch { std.sys.IoError { .. } => false }
+        return WtAdminReport { ok, action: "lock", path: path.clone(), detail: if ok { "" } else { "could not write $lf" } }
+    }
+    let args: Vec<str> = ["worktree", "lock"]
+    if !reason.is_empty() { args.push("--reason"); args.push(reason.clone()) }
+    args.push(path.clone())
+    wt_git_report(root, "lock", path, args)
+}
+
+pub fn wt_unlock(root: str, path: str) -> WtAdminReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let gd = wt_linked_git_dir(path)
+    if !gd.is_empty() {
+        let gone = try { std.sys.Fs.remove(std.path.join(gd, "locked"))?; true } catch { std.sys.IoError { .. } => false }
+        return WtAdminReport { ok: gone, action: "unlock", path: path.clone(), detail: if gone { "" } else { "not locked" } }
+    }
+    wt_git_report(root, "unlock", path, ["worktree", "unlock", path.clone()])
+}
+
+// Rewrites the pool record so `wt finish --recycle` and `wt pool` still find a moved slot.
+priv fn wt_store_rename(root: str, from: str, to: str, pool_override: str) needs { std.sys.Fs, std.sys.Env } {
+    let pool_dir = resolve_wt_pool_dir(root, pool_override)
+    let store_path = std.path.join(pool_dir, "pool.json")
+    if !(std.sys.Fs.exists(store_path) ?? false) { return }
+    let _ = try {
+        std.sys.Fs.with_lock(std.path.join(pool_dir, ".pool.lock"), .Exclusive, { =>
+            let store = load_wt_store(store_path, root)
+            for i in 0u64..store.slots.len() {
+                if store.slots[i].path == from { store.slots[i].path = to.clone() }
+            }
+            save_wt_store(store_path, store)?
+        })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn wt_move(root: str, from: str, to: str, pool_override: str) -> WtAdminReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let rep = wt_git_report(root, "move", to, ["worktree", "move", from.clone(), to.clone()])
+    if rep.ok {
+        wt_store_rename(root, from, to, pool_override)
+        let _ = blood_ws_forget(from)
+    }
+    rep
+}
+
+pub fn wt_repair(root: str, paths: [str]) -> WtAdminReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let args: Vec<str> = ["worktree", "repair"]
+    for p in paths { args.push(p.clone()) }
+    let rep = wt_git_report(root, "repair", root, args)
+    if wt_any_stale_record(wt_common_dir_fast(root)) { let _ = run_git_ok(root, ["worktree", "prune"]) }
+    rep
+}
+
+priv fn wt_mtime_s(path: str) -> u64 needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return 0u64 } }
+    if st.modified.ns > 0i64 { (st.modified.ns / 1000000000i64).to_u64() } else { 0u64 }
+}
+
+// The common git dir from files, else from git.
+pub fn wt_common_dir_fast(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let c = if std.sys.Env.var("GIT_DIR") is .Some(_) { "" } else { git_common_dir_native(git_dir_native(git_toplevel_native(root))) }
+    if c.is_empty() { wt_common_dir(root) } else { c }
+}
+
+// What `git worktree list` names, from files: the main worktree, then each `worktrees/*/gitdir` target's folder.
+pub fn wt_live_paths_fast(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let c = if std.sys.Env.var("GIT_DIR") is .Some(_) { "" } else { git_common_dir_native(git_dir_native(git_toplevel_native(root))) }
+    if c.is_empty() || !c.ends_with("/.git") { return wt_live_paths(root) }
+    let out: Vec<str> = [std.path.parent(c) ?? c.clone()]
+    let wts = std.path.join(c, "worktrees")
+    let kids = try { std.sys.Fs.list(wts)? } catch { std.sys.IoError { .. } => [] }
+    for k in kids {
+        let g = std.text.trim(read_text_or_empty(std.path.join(std.path.join(wts, k.name), "gitdir")))
+        if g.ends_with("/.git") { out.push(std.path.parent(g) ?? g.clone()) }
+    }
+    out
+}
+
+// A worktree record whose folder is gone, so `git worktree prune` has work to do.
+priv fn wt_any_stale_record(common: str) -> bool needs { std.sys.Fs } {
+    let wts = std.path.join(common, "worktrees")
+    let kids = try { std.sys.Fs.list(wts)? } catch { std.sys.IoError { .. } => { return false } }
+    for k in kids {
+        let g = std.text.trim(read_text_or_empty(std.path.join(std.path.join(wts, k.name), "gitdir")))
+        if g.is_empty() || !(std.sys.Fs.exists(g) ?? false) { return true }
+    }
+    false
+}
+
+// A pool folder is an orphan when git lists no worktree there: its `.git` file is gone or points at a
+// worktree record git has dropped.
+pub fn wt_find_orphans(pool_dir: str, live: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let kids = try { std.sys.Fs.list(pool_dir)? } catch { std.sys.IoError { .. } => { return out } }
+    for k in kids {
+        if k.kind != .Dir || k.name.starts_with(".") { continue }
+        let p = std.path.join(pool_dir, k.name)
+        if list_has(live, p) { continue }
+        let gd = git_dir_native(p)
+        if !gd.is_empty() && (std.sys.Fs.exists(gd) ?? false) { continue }
+        out.push(p)
+    }
+    out
+}
+
+// `.git` lock files older than `max_age_s`: left by a git that crashed or was killed.
+pub fn wt_stale_locks(common: str, now_s: u64, max_age_s: u64) -> Vec<str> needs { std.sys.Fs } {
+    let cands: Vec<str> = [std.path.join(common, "index.lock"), std.path.join(common, "HEAD.lock"), std.path.join(common, "config.lock"), std.path.join(common, "packed-refs.lock")]
+    let wts = std.path.join(common, "worktrees")
+    let kids = try { std.sys.Fs.list(wts)? } catch { std.sys.IoError { .. } => [] }
+    for k in kids {
+        cands.push(std.path.join(std.path.join(wts, k.name), "index.lock"))
+        cands.push(std.path.join(std.path.join(wts, k.name), "HEAD.lock"))
+    }
+    let out: Vec<str> = []
+    for c in cands {
+        let m = wt_mtime_s(c)
+        if m > 0u64 && now_s >= m && now_s - m >= max_age_s { out.push(c.clone()) }
+    }
+    out
+}
+
+pub fn wt_orphans(root: str, pool_override: str, apply: bool, min_age_s: u64) -> WtAdminReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let pool_dir = canonical_path_or(resolve_wt_pool_dir(root, pool_override))
+    let live = [canonical_path_or(p) for p in wt_live_paths_fast(root)]
+    let procs = wt_proc_cwds()
+    let now_s = now_epoch_s()
+    let rep = WtAdminReport { action: if apply { "orphans --apply" } else { "orphans" }, path: pool_dir.clone() }
+    for p in wt_find_orphans(pool_dir, live) {
+        let (line, failed) = wt_orphan_one(p, procs, now_s, min_age_s, apply)
+        rep.items.push(line)
+        if failed { rep.ok = false }
+    }
+    let common = wt_common_dir_fast(root)
+    let max_lock_s = try { std.num.parse_u64(env_var("STALE_LOCK_S") ?? "120")? } catch { std.Malformed { .. } | std.Overflow { .. } => 120u64 }
+    for l in wt_stale_locks(common, now_s, max_lock_s) {
+        if !apply { rep.items.push("would clear $l"); continue }
+        let gone = try { std.sys.Fs.remove(l)?; true } catch { std.sys.IoError { .. } => false }
+        rep.items.push(if gone { "cleared $l" } else { "could not clear $l" })
+    }
+    if apply { let _ = run_git_ok(root, ["worktree", "prune"]) }
+    rep.ms = ((std.sys.Clock.now() - t0).to_f64() / 1000000.0).to_u64()
+    rep
+}
+
+// What happens to one orphan folder: the report line, and whether removing it failed.
+priv fn wt_orphan_one(p: str, procs: [(str, str)], now_s: u64, min_age_s: u64, apply: bool) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let pids = wt_pids_under(procs, p)
+    if pids.len() > 0u64 { return ("kept $p: in use by ${std.text.join(pids, ", ")}", false) }
+    let m = wt_mtime_s(p)
+    if m <= now_s && now_s - m < min_age_s { return ("kept $p: changed recently", false) }
+    if !apply { return ("would remove $p", false) }
+    let gone = try { std.sys.Fs.remove_tree(p)?; true } catch { std.sys.IoError { .. } => false }
+    if !gone { return ("could not remove $p", true) }
+    let _ = blood_ws_forget(p)
+    ("removed $p", false)
+}
+
+priv fn canonical_path_or(p: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(p)? } catch { std.sys.IoError { .. } => p.clone() }
+}
+
+// Reads or sets a setting for one worktree. Turning on extensions.worktreeConfig is git's own
+// switch for this and changes nothing for the other worktrees.
+pub fn wt_config(path: str, key: str, value: str) -> WtAdminReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if key.is_empty() || key.starts_with("-") { return WtAdminReport { ok: false, action: "config", path: path.clone(), detail: "wt config needs KEY [VALUE]" } }
+    if value.is_empty() {
+        let (ok, out) = run_git_ok(path, ["config", "--worktree", "--get", key.clone()])
+        return WtAdminReport { ok, action: "config", path: path.clone(), detail: std.text.trim(out), items: [key.clone()] }
+    }
+    let cfg = std.text.lower(read_text_or_empty(std.path.join(wt_common_dir_fast(path), "config")))
+    if !cfg.contains("worktreeconfig = true") {
+        let (ok0, err0) = run_git_ok(path, ["config", "extensions.worktreeConfig", "true"])
+        if !ok0 { return WtAdminReport { ok: false, action: "config", path: path.clone(), detail: wt_first_line(err0) } }
+    }
+    let (ok, err) = run_git_ok(path, ["config", "--worktree", key.clone(), value.clone()])
+    WtAdminReport { ok, action: "config", path: path.clone(), detail: if ok { "$key=$value" } else { wt_first_line(err) }, items: [key.clone()] }
+}
+
+pub fn wt_admin_sub(sub: str) -> bool {
+    sub == "lock" || sub == "unlock" || sub == "move" || sub == "repair" || sub == "orphans" || sub == "config"
+}
+
+pub fn format_wt_admin_text(r: WtAdminReport) -> str {
+    let b = std.bytes.Bytes.new()
+    let head = if r.ok { "ok" } else { "failed" }
+    b.push_str("wt ${r.action}: $head ${r.path}")
+    if !r.detail.is_empty() { b.push_str(" (${r.detail})") }
+    b.push_str("\n")
+    for it in r.items {
+        if r.action != "config" { b.push_str("  $it\n") }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn wt_admin_usage(sub: str) -> str {
+    if sub == "move" { return "Run `clot wt move <from> <to>`." }
+    if sub == "config" { return "Run `clot wt config core.hooksPath .githooks --path <worktree>`." }
+    "Run `clot wt $sub <worktree-path>`."
+}
+
+pub fn cmd_wt_admin(a: ExtArgs, sub: str, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let w0 = wt_abs_path(a.word(0u64, ""))
+    let need = if sub == "move" { 2u64 } else if sub == "lock" || sub == "unlock" || sub == "config" { 1u64 } else { 0u64 }
+    if a.words.len() < need {
+        emit_cli_error(ext_format(a), "wt $sub needs $need argument(s)", "A worktree command names the worktree it changes.", wt_admin_usage(sub))
+        return 2u8
+    }
+    let rep = if sub == "lock" { wt_lock(root, w0, a.get("reason")) }
+        else if sub == "unlock" { wt_unlock(root, w0) }
+        else if sub == "move" { wt_move(root, w0, wt_abs_path(a.word(1u64, "")), a.get("pool-dir")) }
+        else if sub == "repair" { wt_repair(root, [wt_abs_path(w) for w in a.words]) }
+        else if sub == "orphans" { wt_orphans(root, a.get("pool-dir"), a.has("apply"), a.num("min-age-min", 10u64) * 60u64) }
+        else { wt_config(if a.get("path").is_empty() { root } else { wt_abs_path(a.get("path")) }, a.word(0u64, ""), a.word(1u64, "")) }
+    ext_emit(a, std.json.encode(rep), format_wt_admin_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}

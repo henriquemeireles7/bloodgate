@@ -9,12 +9,12 @@ pub fn is_ext_command(args: [str]) -> bool {
     let b = if args.len() > 1u64 { args[1].clone() } else { "" }
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" || b == "doctor" }
     if a == "queue" { return b == "approve" || b == "train" || b == "pause" || b == "resume" }
-    if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" || b == "checkpoint" || b == "restore" || b == "lease" || b == "sync" }
+    if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" || b == "checkpoint" || b == "restore" || b == "lease" || b == "sync" || wt_admin_sub(b) }
     a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "arch" || a == "pulse" || a == "tools" || a == "coverage" || is_ws_command(a)
 }
 
 pub fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch", "skip-tests", "by-dir", "line-blocks", "stdin", "gate-only", "text", "fallback", "only", "fail-fast", "summarize", "watch", "graph", "mermaid", "docker", "heal", "ignore-pause", "allow-high"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch", "skip-tests", "by-dir", "line-blocks", "stdin", "gate-only", "text", "fallback", "only", "fail-fast", "summarize", "watch", "graph", "mermaid", "docker", "heal", "ignore-pause", "allow-high", "apply"]
 }
 
 priv fn ext_sub_start(first: str) -> u64 {
@@ -226,6 +226,7 @@ priv fn cmd_wt_ext(a: ExtArgs, sub: str, root: str, ext: ExtConfig) -> u8 needs 
         return 0u8
     }
     if sub == "checkpoint" || sub == "restore" || sub == "lease" || sub == "sync" { return cmd_wt_more(a, sub, root) }
+    if wt_admin_sub(sub) { return cmd_wt_admin(a, sub, root) }
     if sub == "conflicts" {
         let rep = wt_conflicts(root, a.get("base"), a.has("all"))
         ext_emit(a, std.json.encode(rep), format_wt_conflicts_text(rep))
@@ -409,7 +410,7 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
         emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `clot --help` to see valid commands and flags.")
         return 2u8
     }
-    let root = if takes_plain_words(first) { ext_root_plain(a) } else { ext_root(mut a) }
+    let root = if takes_plain_words(first) || (first == "wt" && wt_admin_sub(sub)) { ext_root_plain(a) } else { ext_root(mut a) }
     let cfg_override = a.get("config")
     let ext = match if cfg_override.is_empty() { load_ext_config(root) } else { load_ext_config_path(cfg_override) } {
         .Ok(c) => c

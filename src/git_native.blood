@@ -150,7 +150,7 @@ pub fn git_ref_native(common: str, name: str) -> str needs { std.sys.Fs } {
 
 // The common git dir when refs are plain files clot can read: "" with GIT_DIR set, a reftable store,
 // or no .git at the root.
-priv fn git_files_common(root: str) -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+pub fn git_files_common(root: str) -> (str, str) needs { std.sys.Fs, std.sys.Env } {
     if std.sys.Env.var("GIT_DIR") is .Some(_) { return ("", "") }
     let gd = git_dir_native(root)
     let common = git_common_dir_native(gd)
@@ -171,6 +171,38 @@ pub fn git_head_native(root: str) -> Option<(str, str)> needs { std.sys.Fs, std.
     let sha = git_ref_native(common, name)
     if sha.is_empty() { return .None }
     .Some((name[11u64..name.len()].clone(), sha))
+}
+
+// What `git rev-parse --show-toplevel REF` prints, from files: rev-parse's own order (refs/R,
+// refs/tags/R, refs/heads/R, refs/remotes/R, refs/remotes/R/HEAD). .None (ask git) for HEAD on an unborn
+// branch, a raw object id git must check, ref syntax such as R~1, or a symbolic ref on the way.
+pub fn git_toplevel_ref_native(start: str, r: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let top = git_toplevel_native(start)
+    if top.is_empty() { return .None }
+    if r.is_empty() || r == "HEAD" {
+        return match git_head_native(top) { .Some((_, sha)) => .Some((top, sha)), .None => .None }
+    }
+    if r.starts_with("-") || git_is_oid(r) || !git_plain_ref_word(r) { return .None }
+    let (_gd, common) = git_files_common(top)
+    if common.is_empty() { return .None }
+    for name in ["refs/$r", "refs/tags/$r", "refs/heads/$r", "refs/remotes/$r", "refs/remotes/$r/HEAD"] {
+        let loose = std.text.trim(read_text_or_empty(std.path.join(common, name)))
+        if !loose.is_empty() && !git_is_oid(loose) { return .None }
+        let sha = git_ref_native(common, name)
+        if !sha.is_empty() { return .Some((top, sha)) }
+    }
+    .None
+}
+
+// Letters, digits and "/._-" with no "..": a ref name, not an expression such as main~2 or @{u}.
+pub fn git_plain_ref_word(r: str) -> bool {
+    if r.contains("..") || r.contains("//") || r.ends_with("/") || r.ends_with(".lock") || r.starts_with("/") || r.starts_with(".") { return false }
+    let b: [u8] = r
+    for c in b {
+        let ok = c >= 48u8 && c <= 57u8 || c >= 65u8 && c <= 90u8 || c >= 97u8 && c <= 122u8 || c == 47u8 || c == 46u8 || c == 95u8 || c == 45u8
+        if !ok { return false }
+    }
+    b.len() > 0u64
 }
 
 // What `git symbolic-ref --short refs/remotes/origin/HEAD` names after "origin/": "" when origin has no

@@ -73,7 +73,7 @@ pub fn wt_read_meta(wt: str) -> WtMeta needs { std.sys.Fs } {
     try { std.json.decode<WtMeta>(raw)? } catch { std.json.Bad { .. } => WtMeta {} }
 }
 
-priv fn wt_common_dir(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn wt_common_dir(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let d = px_git_out(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
     if d.is_empty() { std.path.join(root, ".git") } else { d }
 }
@@ -92,7 +92,7 @@ pub fn wt_pick_block(reg: PortRegistry, path: str, base: u64, span: u64, live: [
     base + k * span
 }
 
-priv fn wt_live_paths(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn wt_live_paths(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let out: Vec<str> = []
     for l in px_nonempty_lines(px_git_out(root, ["worktree", "list", "--porcelain"])) {
         if l.starts_with("worktree ") { out.push(glob.drop_bytes(l, 9u64)) }

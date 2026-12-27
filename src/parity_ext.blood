@@ -122,17 +122,28 @@ pub fn wt_ssh_mux(cmdline: str) -> bool {
 }
 
 // Live processes (excluding self) whose cwd is inside `dir` (Linux /proc).
-pub fn wt_active_pids_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let found: Vec<str> = []
-    if !std.os.linux() { return found }
-    let resolved = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => dir.clone() }
-    let prefix = if resolved.ends_with("/") { resolved.clone() } else { "$resolved/" }
+pub fn wt_active_pids_in(dir: str) -> Vec<str> needs { std.sys.Fs } { wt_pids_under(wt_proc_cwds(), dir) }
+
+// Every live process (excluding self) and its cwd: one /proc walk for many folders.
+pub fn wt_proc_cwds() -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    if !std.os.linux() { return out }
     let me = self_pid_str()
-    let entries = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => { return found } }
+    let entries = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => { return out } }
     for ent in entries {
         let name = ent.name
         if !is_all_digits(name) || name == me { continue }
         let cwd = try { std.sys.Fs.read_link("/proc/$name/cwd")? } catch { std.sys.IoError { .. } => { continue } }
+        out.push((name.clone(), cwd))
+    }
+    out
+}
+
+pub fn wt_pids_under(procs: [(str, str)], dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let resolved = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => dir.clone() }
+    let prefix = if resolved.ends_with("/") { resolved.clone() } else { "$resolved/" }
+    for (name, cwd) in procs {
         if cwd == resolved || cwd.starts_with(prefix) {
             let comm = std.text.trim(read_text_or_empty("/proc/$name/comm"))
             // An ssh connection master left by `git push` (ControlPersist) only sits in the folder; it

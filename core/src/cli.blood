@@ -21,6 +21,7 @@ pub struct ParsedArgs {
     pub wt_name: str = ""
     pub wt_base: str = ""
     pub wt_pool_dir: str = ""
+    pub wt_sparse: str = ""
     pub only_steps: str = ""
     pub remote: str = ""
     pub sha: str = ""
@@ -66,6 +67,7 @@ pub struct ParsedArgs {
     pub warn_only: bool = false
     pub adopt: bool = false
     pub wt_sync: bool = false
+    pub wt_no_checkout: bool = false
     pub error_msg: str = ""
 }
 
@@ -175,6 +177,7 @@ priv fn apply_string_flag(flag: str, val: str, mut out: ParsedArgs) -> bool {
     if flag == "--name" { out.wt_name = val.clone(); return true }
     if flag == "--base" { out.wt_base = val.clone(); return true }
     if flag == "--pool-dir" { out.wt_pool_dir = val.clone(); return true }
+    if flag == "--sparse" { out.wt_sparse = val.clone(); return true }
     if flag == "--only" { out.only_steps = val.clone(); return true }
     if flag == "--remote" { out.remote = val.clone(); return true }
     if flag == "--sha" { out.sha = val.clone(); return true }
@@ -188,7 +191,7 @@ priv fn is_value_flag(flag: str) -> bool {
         || flag == "--changed" || flag == "--files" || flag == "--listing" || flag == "--prefixes" || flag == "--require-trailer" || flag == "--format"
         || flag == "--max-lines" || flag == "--max-complexity" || flag == "--max-chars" || flag == "--max-files" || flag == "--max-diff-lines"
         || flag == "--dup-lines" || flag == "--workers"
-        || flag == "--name" || flag == "--base" || flag == "--pool-dir"
+        || flag == "--name" || flag == "--base" || flag == "--pool-dir" || flag == "--sparse"
         || flag == "--size" || flag == "--max-age-min"
         || flag == "--only" || flag == "--remote" || flag == "--sha" || flag == "--check-baseline"
         || flag == "--interval" || flag == "--tries" || flag == "--audit"
@@ -255,11 +258,17 @@ priv fn apply_bool_flag(flag: str, mut out: ParsedArgs) -> bool {
     if flag == "--explain" { out.explain = true; return true }
     if flag == "--stats" { out.stats = true; return true }
     if flag == "--allow-red" { out.allow_red = true; return true }
+    apply_run_bool_flag(flag, mut out)
+}
+
+// Flags of the ci, run and wt commands; split off to keep apply_bool_flag readable.
+priv fn apply_run_bool_flag(flag: str, mut out: ParsedArgs) -> bool {
     if flag == "--once" { out.once = true; return true }
     if flag == "--start" { out.start = true; return true }
     if flag == "--warn-only" { out.warn_only = true; return true }
     if flag == "--adopt" { out.adopt = true; return true }
     if flag == "--sync" { out.wt_sync = true; return true }
+    if flag == "--no-checkout" { out.wt_no_checkout = true; return true }
     false
 }
 

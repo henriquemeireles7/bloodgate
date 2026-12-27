@@ -143,10 +143,12 @@ pub fn load_queue_store(path: str) -> QueueStore needs { std.sys.Fs } fails { st
 pub fn write_pretty_json_atomic(path: str, raw: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
     std.sys.Fs.make_dir_all(parent)?
-    let pretty = try { "${std.json.format_pretty(raw)?}\n" } catch { std.json.Bad { .. } => "${raw}\n" }
-    let tmp = "${path}.tmp"
-    std.sys.write_text(tmp, pretty)?
-    std.sys.Fs.rename(tmp, path)?
+    // write_text already fsyncs a temp file and renames it over path; a second .tmp hop only cost a rename.
+    std.sys.write_text(path, pretty_json(raw))?
+}
+
+pub fn pretty_json(raw: str) -> str {
+    try { "${std.json.format_pretty(raw)?}\n" } catch { std.json.Bad { .. } => "${raw}\n" }
 }
 
 pub fn save_queue_store(path: str, store: QueueStore) needs { std.sys.Fs } fails { std.sys.IoError } {

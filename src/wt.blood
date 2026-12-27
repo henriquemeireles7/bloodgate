@@ -41,7 +41,21 @@ pub struct WtOpenReport {
     pub elapsed_ms: f64
     pub deps: WtDepsResult
     pub dry_run: bool
+    pub branch: str = ""
+    // Set-up steps that ran after checkout: "submodules", "lfs", "hooksPath", or "<step> failed: why".
+    pub post: Vec<str> = []
 }
+
+// How `wt open` shapes the new checkout. The default is a detached, full checkout from the warm pool.
+@derive(std.Json, Eq, Show)
+pub struct WtOpenOpts {
+    pub branch: str = ""
+    pub sparse: Vec<str> = []
+    pub no_checkout: bool = false
+}
+
+// A sparse or empty checkout cannot reuse a full warm slot, so it is always made fresh.
+pub fn wt_opts_need_cold(o: WtOpenOpts) -> bool { o.no_checkout || o.sparse.len() > 0u64 }
 
 @derive(std.Json, Eq, Show)
 pub struct WtFinishReport {
@@ -139,7 +153,8 @@ pub fn git_toplevel(root: str) -> Result<str, str> needs { std.sys.Process, std.
     .Ok(out)
 }
 
-priv fn git_toplevel_and_sha(root: str, base_ref: str) -> Result<(str, str), str> needs { std.sys.Process, std.sys.Env } {
+priv fn git_toplevel_and_sha(root: str, base_ref: str) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if git_toplevel_ref_native(root, base_ref) is .Some(v) { return .Ok(v) }
     let r = if base_ref.is_empty() { "HEAD" } else { base_ref.clone() }
     let (ok, out) = run_git_ok(root, ["rev-parse", "--show-toplevel", r])
     if !ok || out.is_empty() { return .Err("not a git repository or invalid ref '$base_ref': $root") }
@@ -157,7 +172,7 @@ priv fn git_is_dirty(wt_path: str) -> bool needs { std.sys.Process, std.sys.Env 
     !ok || !out.is_empty()
 }
 
-priv fn load_wt_store(path: str, repo_root: str) -> WtPoolStore needs { std.sys.Fs } {
+pub fn load_wt_store(path: str, repo_root: str) -> WtPoolStore needs { std.sys.Fs } {
     let loaded: Option<WtPoolStore> = try {
         let ex = std.sys.Fs.exists(path)?
         if !ex { return WtPoolStore { version: 1, repo_root: repo_root.clone(), slots: [] } }
@@ -169,8 +184,12 @@ priv fn load_wt_store(path: str, repo_root: str) -> WtPoolStore needs { std.sys.
     loaded ?? WtPoolStore { version: 1, repo_root: repo_root.clone(), slots: [] }
 }
 
-priv fn save_wt_store(path: str, store: WtPoolStore) needs { std.sys.Fs } fails { std.sys.IoError } {
-    write_pretty_json_atomic(path, std.json.encode(store))?
+// Atomic but not fsynced (the fsync was about half of a warm open). The store is a cache of slots:
+// lost to a crash it loads as empty, and the old slots stay plain git worktrees.
+pub fn save_wt_store(path: str, store: WtPoolStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(pretty_json(std.json.encode(store))))?
 }
 
 priv struct LockEntry {
@@ -306,18 +325,41 @@ pub fn wt_sync_remote(root: str, base_ref: str) needs { std.sys.Fs, std.sys.Proc
 }
 
 priv fn reset_warm_slot(wt_path: str, sha: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let (ok1, err1) = run_git_retry(wt_path, ["reset", "--hard", sha.clone()])
-    if !ok1 { return .Err("git reset failed in $wt_path: $err1") }
+    // One call that discards changes and detaches, so a slot opened on a branch never moves it.
+    let (ok1, err1) = run_git_retry(wt_path, ["checkout", "-q", "-f", "--detach", sha.clone()])
+    if !ok1 { return .Err("git checkout failed in $wt_path: $err1") }
     let (ok2, err2) = run_git_retry(wt_path, ["clean", "-fd", "-e", "node_modules"])
     if !ok2 { return .Err("git clean failed in $wt_path: $err2") }
     .Ok(())
 }
 
 priv fn create_cold_worktree(repo_root: str, dest: str, sha: str) -> Result<WtOpenMode, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    create_worktree(repo_root, dest, sha, WtOpenOpts {})
+}
+
+pub fn wt_add_args(dest: str, sha: str, o: WtOpenOpts) -> Vec<str> {
+    let args: Vec<str> = ["worktree", "add"]
+    if wt_opts_need_cold(o) { args.push("--no-checkout") }
+    if o.branch.is_empty() { args.push("--detach") } else { args.push("-b"); args.push(o.branch.clone()) }
+    args.push(dest.clone())
+    args.push(sha.clone())
+    args
+}
+
+priv fn create_worktree(repo_root: str, dest: str, sha: str, o: WtOpenOpts) -> Result<WtOpenMode, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let parent = try { std.path.parent(dest)? } catch { std.NotFound { .. } => "." }
     let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
-    let (ok, err) = run_git_retry(repo_root, ["worktree", "add", "--detach", dest.clone(), sha.clone()])
+    let (ok, err) = run_git_retry(repo_root, wt_add_args(dest, sha, o))
     if !ok { return .Err("git worktree add failed: $err") }
+    if o.sparse.len() > 0u64 {
+        // `set` writes the cone; on a --no-checkout tree only read-tree then fills the index and those folders.
+        let args: Vec<str> = ["sparse-checkout", "set", "--cone"]
+        for p in o.sparse { args.push(p.clone()) }
+        let (ok2, err2) = run_git_retry(dest, args)
+        if !ok2 { return .Err("git sparse-checkout failed in $dest: $err2") }
+        let (ok3, err3) = run_git_retry(dest, ["read-tree", "-mu", "HEAD"])
+        if !ok3 { return .Err("git read-tree failed in $dest: $err3") }
+    }
     if std.os.macos() { .Ok(.ColdApfs) } else { .Ok(.ColdExt4) }
 }
 
@@ -344,14 +386,25 @@ priv fn find_live_warm_slot(slots: [WtSlot]) -> Option<u64> needs { std.sys.Fs }
     .None
 }
 
-priv fn claim_slot_under_lock(store_path: str, lock_path: str, repo_root: str, pool_dir: str, clean_slug: str, sha: str, link_deps: bool, now_s: u64) -> Result<(str, WtOpenMode, bool), str> needs { std.sys.Fs } {
+// Two opens of one name in the same second get "-1", "-2", ... instead of git's "already exists".
+priv fn free_slot_id(slots: [WtSlot], pool_dir: str, base: str) -> str needs { std.sys.Fs } {
+    let id = base.clone()
+    let n = 1u64
+    while [s.id.clone() for s in slots].contains(id) || (std.sys.Fs.exists(std.path.join(pool_dir, id)) ?? false) {
+        id = "${base}-${n}"
+        n = n + 1u64
+    }
+    id
+}
+
+priv fn claim_slot_under_lock(store_path: str, lock_path: str, repo_root: str, pool_dir: str, clean_slug: str, sha: str, link_deps: bool, allow_warm: bool, now_s: u64) -> Result<(str, WtOpenMode, bool), str> needs { std.sys.Fs } {
     let claimed_path = ""
     let mode = WtOpenMode.ColdExt4
     let had_deps = false
     let res: Result<(), ()> = try {
         std.sys.Fs.with_lock(lock_path, .Exclusive, { =>
             let store = load_wt_store(store_path, repo_root)
-            match find_live_warm_slot(store.slots) {
+            match if allow_warm { find_live_warm_slot(store.slots) } else { Option<u64>.None } {
                 .Some(i) => {
                     let same_sha = store.slots[i].commit_sha == sha
                     had_deps = store.slots[i].deps_linked
@@ -364,7 +417,7 @@ priv fn claim_slot_under_lock(store_path: str, lock_path: str, repo_root: str, p
                     mode = if same_sha { .WarmInstant } else { .WarmReset }
                 }
                 .None => {
-                    let id = "wt-${clean_slug}-${sha[0..7]}-${now_s}"
+                    let id = free_slot_id(store.slots, pool_dir, "wt-${clean_slug}-${sha[0..7]}-${now_s}")
                     claimed_path = std.path.join(pool_dir, id)
                     store.slots.push(WtSlot {
                         id, path: claimed_path.clone(), state: wt_slot_state_str(.CheckedOut),
@@ -382,8 +435,10 @@ priv fn claim_slot_under_lock(store_path: str, lock_path: str, repo_root: str, p
     .Ok((claimed_path, mode, had_deps))
 }
 
-pub fn wt_open(root: str, slug: str, base_ref: str, pool_override: str, link_deps: bool, dry_run: bool) -> Result<WtOpenReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn wt_open(root: str, slug: str, base_ref: str, pool_override: str, link_deps: bool, dry_run: bool, o: WtOpenOpts) -> Result<WtOpenReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let t0 = std.sys.Clock.now()
+    let bad = wt_opts_problem(o)
+    if !bad.is_empty() { return .Err(bad) }
     let (repo_root, sha) = git_toplevel_and_sha(root, base_ref)?
     let pool_dir = resolve_wt_pool_dir(repo_root, pool_override)
     let clean_slug = sanitize_slug(slug)
@@ -392,25 +447,31 @@ pub fn wt_open(root: str, slug: str, base_ref: str, pool_override: str, link_dep
         return .Ok(WtOpenReport {
             ok: true, action: "open", mode: wt_open_mode_str(.DryRun), platform: wt_platform_tag(),
             path: preview_path, commit_sha: sha, elapsed_ms: 0.0,
-            deps: WtDepsResult { linked: 0, installed: 0, skipped: 0 }, dry_run: true
+            deps: WtDepsResult { linked: 0, installed: 0, skipped: 0 }, dry_run: true, branch: o.branch.clone()
         })
     }
     let _ = try { std.sys.Fs.make_dir_all(pool_dir)?; true } catch { std.sys.IoError { .. } => false }
     let (claimed_path, claimed_mode, had_deps) = claim_slot_under_lock(
         std.path.join(pool_dir, "pool.json"), std.path.join(pool_dir, ".pool.lock"),
-        repo_root, pool_dir, clean_slug, sha, link_deps, now_epoch_s()
+        repo_root, pool_dir, clean_slug, sha, link_deps, !wt_opts_need_cold(o), now_epoch_s()
     )?
     let final_mode = match claimed_mode {
         .WarmInstant => WtOpenMode.WarmInstant
         .WarmReset => { reset_warm_slot(claimed_path, sha)?; WtOpenMode.WarmReset }
-        _ => create_cold_worktree(repo_root, claimed_path, sha)?
+        _ => create_worktree(repo_root, claimed_path, sha, o)?
     }
+    let warm = final_mode == .WarmInstant || final_mode == .WarmReset
+    if warm && !o.branch.is_empty() {
+        let (okb, errb) = run_git_retry(claimed_path, ["checkout", "-q", "-b", o.branch.clone()])
+        if !okb { return .Err("git checkout -b ${o.branch} failed: $errb") }
+    }
+    let post = wt_post_open(claimed_path, repo_root)
     let skip_deps = final_mode == .WarmInstant && had_deps
     let deps = if link_deps && !skip_deps { sync_shared_deps(claimed_path, resolve_wt_deps_dir()) } else { WtDepsResult { linked: 0, installed: 0, skipped: 0 } }
     let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
     .Ok(WtOpenReport {
         ok: true, action: "open", mode: wt_open_mode_str(final_mode), platform: wt_platform_tag(),
-        path: claimed_path, commit_sha: sha, elapsed_ms, deps, dry_run: false
+        path: claimed_path, commit_sha: sha, elapsed_ms, deps, dry_run: false, branch: o.branch.clone(), post
     })
 }
 
@@ -530,7 +591,8 @@ priv fn prune_pool_slots(repo_root: str, move slots: Vec<WtSlot>, do_prune: bool
     for s in move slots {
         let exists = try { std.sys.Fs.exists(s.path)? } catch { std.sys.IoError { .. } => false }
         if !exists { pruned = pruned + 1u64; continue }
-        let stale = do_prune && s.state == wt_slot_state_str(.CheckedOut) && max_age_s > 0u64 && now_s > s.updated_s && (now_s - s.updated_s) >= max_age_s
+        // A locked worktree (`clot wt lock`) is kept whatever its age.
+        let stale = !wt_is_locked(s.path) && do_prune && s.state == wt_slot_state_str(.CheckedOut) && max_age_s > 0u64 && now_s > s.updated_s && (now_s - s.updated_s) >= max_age_s
         // Never remove work: a dirty slot or one holding commits no other ref has stays.
         if stale && !git_is_dirty(s.path) && wt_unpushed(s.path) == 0u64 {
             let _ = run_git_ok(repo_root, ["worktree", "remove", s.path.clone()])
