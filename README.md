@@ -538,7 +538,7 @@ clot itself does not use Actions: see [How clot tests and releases itself](#how-
 
 ## Good to know
 
-`clot` is v0.7 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
+`clot` is v0.8 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
 
 - **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already do deep AST and type checks. `clot lint` runs them on the right files and caches their results; it does not reimplement them.
 - **Token patterns, not a full parser.** `check` custom rules use SIMD literal matching. `rules` matches tokens with bracket balancing, so it handles the common Semgrep patterns. It has no type information and no `pattern-inside`, and it says which rules it skipped. Its regexes run in linear time.
