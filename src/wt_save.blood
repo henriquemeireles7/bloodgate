@@ -30,7 +30,7 @@ pub struct WtSaveReport {
 priv fn wt_cp_root() -> str { "refs/clot/checkpoints/" }
 
 // The ref folder for this worktree's checkpoints: its branch, or detached-<sha8>.
-pub fn wt_cp_slug(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn wt_cp_slug(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let b = current_branch(root)
     if !b.is_empty() && b != "HEAD" { return b }
     let h = git_rev(root, "HEAD")
@@ -75,7 +75,7 @@ pub fn wt_checkpoints(root: str, slug: str) -> Vec<WtCheckpoint> needs { std.sys
 }
 
 // "" or latest: this branch's newest checkpoint; else a ref, a name suffix such as 1767000000-0001, or any commit.
-pub fn wt_cp_resolve(root: str, spec: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn wt_cp_resolve(root: str, spec: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let mine = wt_checkpoints(root, wt_cp_slug(root))
     if spec.is_empty() || spec == "latest" { return if mine.len() > 0u64 { mine[0].ref_name.clone() } else { "" } }
     for c in mine {

@@ -61,7 +61,7 @@ pub struct TrainOptions {
     pub ignore_pause: bool = false
 }
 
-priv fn tr_fetch(root: str, opts: TrainOptions) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+priv fn tr_fetch(root: str, opts: TrainOptions) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let refspec = "+refs/heads/${opts.target}:refs/remotes/${opts.remote}/${opts.target}"
     let (ok, msg) = run_git_ok(root, ["fetch", "--quiet", "--no-tags", opts.remote.clone(), move refspec])
     if !ok { return .Err(msg) }
@@ -197,7 +197,7 @@ priv fn tr_branch_tips(root: str, branches: [str]) -> Map<str, str> needs { std.
     tips
 }
 
-priv fn tr_car_head(root: str, tips: Map<str, str>, b: str) -> str needs { std.sys.Process, std.sys.Env } {
+priv fn tr_car_head(root: str, tips: Map<str, str>, b: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if tips.get_cloned_str("refs/heads/$b") is .Some(h) { return h }
     if tips.get_cloned_str(b) is .Some(h) { return h }
     git_rev(root, b)

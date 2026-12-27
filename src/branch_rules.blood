@@ -134,8 +134,8 @@ pub fn commit_rule_findings(msg: str, r: CommitRulesCfg) -> Vec<Finding> {
     out
 }
 
-pub fn current_branch(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
-    px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+pub fn current_branch(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match git_head_native(root) { .Some((b, _)) => b, .None => px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"]) }
 }
 
 // The `branch-name` hook job.

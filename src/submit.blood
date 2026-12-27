@@ -198,7 +198,7 @@ priv fn finish_locked(state_dir: str, ran: [SubmitItem]) needs { std.sys.Fs, std
 
 // The car to put on the train: the branch itself while it still points at the submitted head, else the pinned
 // head, so a branch deleted by `wt finish` or moved on after the submit still lands what was submitted.
-priv fn car_name(root: str, it: SubmitItem) -> str needs { std.sys.Process, std.sys.Env } {
+priv fn car_name(root: str, it: SubmitItem) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if git_rev(root, "refs/heads/${it.branch}") == it.head { it.branch.clone() } else { pin_ref(it.branch) }
 }
 

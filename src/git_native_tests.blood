@@ -21,6 +21,37 @@ test "the git dir and common dir read from files match git rev-parse" {
     }
 }
 
+priv fn gn_git_rev(root: str, r: str) -> str needs { std.sys.Process, std.sys.Env } {
+    px_git_out(root, ["rev-parse", "--verify", "--quiet", r.clone()])
+}
+
+test "refs read from files match git rev-parse, and anything unusual is left to git" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-gn-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let repo = std.path.join(dir, "repo")
+        let side = std.path.join(dir, "side")
+        assert sh_ok(dir, "mkdir repo") && tr_repo(repo)
+        assert sh_ok(repo, "git branch packed && git tag -a v1 -m v1 && git pack-refs --all && git branch loose && git update-ref refs/remotes/origin/main HEAD && git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main && git worktree add -q --detach ../side && git -C ../side commit -q --allow-empty -m 'chore: side'")
+        let main = gn_git_rev(repo, "HEAD")
+        assert main.len() == 40u64 && git_rev_native(repo, "HEAD") == main
+        for r in ["refs/heads/main", "refs/heads/packed", "refs/heads/loose", "refs/tags/v1", "refs/remotes/origin/main"] {
+            assert git_rev_native(repo, r) == gn_git_rev(repo, r)
+        }
+        // A linked worktree reads its own HEAD and the shared branches.
+        assert git_rev_native(side, "HEAD") == gn_git_rev(side, "HEAD") && git_rev_native(side, "HEAD") != main
+        assert git_rev_native(side, "refs/heads/main") == main
+        assert current_branch(repo) == "main" && git_branch_name(side) == px_git_out(side, ["rev-parse", "--abbrev-ref", "HEAD"])
+        // Left to git: a symbolic ref, a missing ref, an expression, a short name, a per-worktree ref.
+        for r in ["refs/remotes/origin/HEAD", "refs/heads/nope", "HEAD^{commit}", "main", "refs/bisect/x", "refs/heads/../x"] {
+            assert git_rev_native(repo, r) == ""
+        }
+        assert git_rev(repo, "refs/remotes/origin/HEAD") == main && git_rev(repo, "main") == main && git_rev(repo, "refs/heads/nope") == ""
+        assert git_rev_native(dir, "HEAD") == ""
+    }
+}
+
 test "porcelain v2 status gives clean and HEAD in one answer" {
     let oid = "0123456789abcdef0123456789abcdef01234567"
     assert status_v2_facts(true, "# branch.oid $oid\n# branch.head main") == (true, oid.clone())

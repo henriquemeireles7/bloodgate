@@ -63,7 +63,7 @@ priv fn secs_since(t0: u64) -> f64 needs { std.sys.Clock } {
     (std.sys.Clock.now() - t0).to_f64() / 1000000000.0
 }
 
-priv fn fetch_base(root: str, opts: LandOptions) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+priv fn fetch_base(root: str, opts: LandOptions) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let refspec = "+refs/heads/${opts.branch}:refs/remotes/${opts.remote}/${opts.branch}"
     let (ok, msg) = run_git_ok(root, ["fetch", "--quiet", "--no-tags", opts.remote.clone(), move refspec])
     if !ok { return .Err(msg) }
@@ -100,7 +100,7 @@ priv fn gate_or_refuse(root: str, steps: [StepConfig], opts: LandOptions, base: 
     false
 }
 
-priv fn push_fast_forward(root: str, opts: LandOptions, base: str, mut a: Attempt) needs { std.sys.Process, std.sys.Env } {
+priv fn push_fast_forward(root: str, opts: LandOptions, base: str, mut a: Attempt) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     // After a full gate on this exact HEAD the pre-push hook would only repeat it; a partial gate keeps the hook.
     let args: Vec<str> = ["push", "--porcelain", "--quiet"]
     if full_gate(opts.gate) { args.push("--no-verify") }
@@ -171,7 +171,7 @@ priv fn land_hold_reason(root: str, state_dir: str, opts: LandOptions) -> str ne
 }
 
 // The commits this land would push, checked against the target branch's commit rules.
-priv fn land_commit_audit(root: str, opts: LandOptions) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+priv fn land_commit_audit(root: str, opts: LandOptions) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let base = git_rev(root, "refs/remotes/${opts.remote}/${opts.branch}")
     if base.is_empty() { return [] }
     audit_commits(root, base, "$base..HEAD")

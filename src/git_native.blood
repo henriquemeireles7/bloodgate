@@ -216,3 +216,17 @@ pub fn git_origin_head_native(root: str) -> Option<str> needs { std.sys.Fs, std.
     if !t.starts_with("ref: refs/remotes/origin/") || t.contains("\n") { return .None }
     .Some(t[25u64..t.len()].clone())
 }
+
+// What `git rev-parse --verify --quiet R` prints for HEAD or a full branch, remote or tag ref, read
+// from files. "" (ask git) for anything else: a symbolic ref on the way, a ref clot cannot find,
+// a per-worktree ref, or an expression such as R^{commit}.
+pub fn git_rev_native(root: str, r: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if r == "HEAD" {
+        return match git_head_native(root) { .Some((_, sha)) => sha, .None => "" }
+    }
+    let shared = r.starts_with("refs/heads/") || r.starts_with("refs/remotes/") || r.starts_with("refs/tags/")
+    if !shared || !git_plain_ref_word(r) { return "" }
+    let (_gd, common) = git_files_common(root)
+    if common.is_empty() { return "" }
+    git_ref_native(common, r)
+}

@@ -59,7 +59,7 @@ pub fn cmd_land(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     land_exit_code(rep.status)
 }
 
-priv fn ci_target(p: ParsedArgs, opts: LandOptions, fetch: bool) -> str needs { std.sys.Process, std.sys.Env } {
+priv fn ci_target(p: ParsedArgs, opts: LandOptions, fetch: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if !p.sha.is_empty() { return git_rev(p.root, "${p.sha}^{commit}") }
     if fetch {
         let _ = run_git_ok(p.root, ["fetch", "--quiet", "--no-tags", opts.remote.clone(), "+refs/heads/${opts.branch}:refs/remotes/${opts.remote}/${opts.branch}"])
@@ -95,7 +95,8 @@ struct FetchPace {
     last_s: u64 = 0
 }
 
-priv fn fetch_due(pace: FetchPace, now_s: u64) -> bool { pace.last_s == 0u64 || now_s >= pace.last_s + pace.every_s }
+// Due on the first tick, after the backoff, or when the clock went back (else a jump back would hold fetches that long).
+priv fn fetch_due(pace: FetchPace, now_s: u64) -> bool { pace.last_s == 0u64 || now_s < pace.last_s || now_s >= pace.last_s + pace.every_s }
 
 priv fn fetch_paced(mut pace: FetchPace, now_s: u64, moved: bool, interval: u64) {
     pace.last_s = now_s

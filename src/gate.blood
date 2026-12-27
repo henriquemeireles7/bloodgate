@@ -86,7 +86,11 @@ pub fn git_tree_clean(root: str) -> bool needs { std.sys.Process, std.sys.Env } 
     ok && out.is_empty()
 }
 
-pub fn git_rev(root: str, rev: str) -> str needs { std.sys.Process, std.sys.Env } { px_git_out(root, ["rev-parse", "--verify", "--quiet", rev.clone()]) }
+// `git rev-parse --verify --quiet REV`; HEAD and plain refs are read from files, without a spawn.
+pub fn git_rev(root: str, rev: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let sha = git_rev_native(root, rev)
+    if sha.is_empty() { px_git_out(root, ["rev-parse", "--verify", "--quiet", rev.clone()]) } else { sha }
+}
 
 priv fn trim_trailing_slash(p: str) -> str {
     if p.len() > 1u64 && p.ends_with("/") { p[0..(p.len() - 1u64)].clone() } else { p.clone() }

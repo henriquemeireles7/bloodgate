@@ -102,7 +102,7 @@ priv fn land_fixture(base: str) -> bool needs { std.sys.Process, std.sys.Env } {
     sh_ok(base, "git init -q --bare -b main origin.git && git init -q -b main seed && cd seed && git config user.name t && git config user.email t@example.invalid && printf 'v1\\n' > a.txt && git add -A && git commit -qm 'feat: seed' && git push -q ../origin.git main && cd .. && git clone -q origin.git alice && git clone -q origin.git bob && for d in alice bob; do git -C $$d config user.name t; git -C $$d config user.email t@example.invalid; done")
 }
 
-priv fn origin_main(base: str) -> str needs { std.sys.Process, std.sys.Env } {
+priv fn origin_main(base: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     git_rev(std.path.join(base, "origin.git"), "refs/heads/main")
 }
 
@@ -371,6 +371,8 @@ test "an idle watcher backs off its fetches to five minutes and snaps back when 
     assert pace.every_s == 300u64
     fetch_paced(mut pace, 1200u64, true, 30u64)
     assert pace.every_s == 30u64
+    // A clock set back fetches now, not once it catches up again.
+    assert !fetch_due(pace, 1229u64) && fetch_due(pace, 1100u64)
 }
 
 test "the watcher's queue signature changes on every write to the submit queue or the pause file" {
