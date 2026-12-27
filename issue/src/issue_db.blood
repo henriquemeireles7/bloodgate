@@ -5,7 +5,8 @@ namespace clot
 // and commit index. `CLOT_DB=/path/all.db` points several repositories at one file; every row names its repo.
 // No network, no daemon: each command opens the file, does one short transaction and closes it.
 
-pub const ISSUE_SCHEMA_VERSION: i64 = 1
+// 2: issues_parent and commits_task, so closing an issue and showing its commits read only what they need.
+pub const ISSUE_SCHEMA_VERSION: i64 = 2
 
 priv const ISSUE_SCHEMA: str = """
 CREATE TABLE IF NOT EXISTS issues (
@@ -18,6 +19,7 @@ CREATE TABLE IF NOT EXISTS issues (
 );
 CREATE INDEX IF NOT EXISTS issues_queue ON issues(repo, status, priority, created_ms);
 CREATE INDEX IF NOT EXISTS issues_worktree ON issues(worktree);
+CREATE INDEX IF NOT EXISTS issues_parent ON issues(parent);
 CREATE TABLE IF NOT EXISTS deps (
   issue TEXT NOT NULL, on_id TEXT NOT NULL, kind TEXT NOT NULL, created_ms INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (issue, on_id, kind)
@@ -32,6 +34,7 @@ CREATE TABLE IF NOT EXISTS commits (
   at_ms INTEGER NOT NULL DEFAULT 0, task TEXT NOT NULL DEFAULT '', ci TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS commits_repo ON commits(repo, at_ms);
+CREATE INDEX IF NOT EXISTS commits_task ON commits(task);
 CREATE TABLE IF NOT EXISTS links (
   sha TEXT NOT NULL, issue TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (sha, issue, kind)
 );

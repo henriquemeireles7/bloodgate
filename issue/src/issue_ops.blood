@@ -3,6 +3,13 @@ namespace clot
 // Issues, dependencies and claims (issue_db.blood holds the store). Statuses: open, in_progress, closed.
 // "Ready" is derived, not stored: open (or claimed with an expired lease), not an epic, and nothing it or
 // its parent `needs` is still open. A claim is one conditional UPDATE, so two agents can never both win.
+//
+// Transitions (each is one conditional UPDATE; only import also writes `status`, copying it as given):
+//   open        -> in_progress   claim / start (lease set)
+//   in_progress -> in_progress   claim by the holder (renew) or by anyone once the lease has lapsed
+//   in_progress -> open          unclaim / release
+//   open, in_progress -> closed  close / done (lease cleared, reason kept)
+//   closed      -> open          reopen
 
 @derive(std.Json, Eq, Show)
 pub struct Issue {
@@ -58,11 +65,10 @@ pub fn issue_kinds() -> Vec<str> { ["task", "bug", "feature", "epic", "chore"] }
 
 pub fn issue_dep_kinds() -> Vec<str> { ["blocks", "related", "discovered-from"] }
 pub const ISSUE_LEASE_MS: i64 = 7200000
+pub const ISSUE_LEASE_MAX_MS: i64 = 31536000000
 
 priv const ISSUE_COLS: str = "id, repo, title, body, kind, status, priority, assignee, worktree, lease_ms, labels, parent, created_by, created_ms, updated_ms, closed_ms, reason"
 
-// Issues something open still waits on: their ids are not ready, and neither are their children.
-priv const ISSUE_WAITING: str = "SELECT d.issue FROM deps d JOIN issues b ON b.id = d.on_id WHERE d.kind = 'blocks' AND b.status != 'closed'"
 
 pub fn issue_from_row(r: bsqlite.OutRow) -> Issue {
     Issue {
@@ -151,11 +157,55 @@ priv fn issue_must_exist(mut db: bsqlite.Database, id: str) needs { std.sys.Fs }
 
 // --- reading ---
 
+// Walks the open queue in index order a page at a time and checks only those issues' dependencies, so the
+// cost follows `limit`, not the store: one SQL pass over the waiting set read every issue (3 ms vs 0.5 ms on
+// 2,000). bsqlite drops index order for an extra `kind` filter, so epics are skipped here, not in SQL.
 pub fn issue_ready(mut db: bsqlite.Database, ctx: IssueCtx, limit: u64) -> Vec<Issue> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo), iq_i(ctx.now_ms), iq_i(limit.to_i64())]
-    // The waiting set is built once (WITH), not once per NOT IN: about a third off on 2000 issues.
-    let sql = "WITH w AS (${ISSUE_WAITING}) SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND kind != 'epic' AND (status = 'open' OR (status = 'in_progress' AND lease_ms < ?)) AND id NOT IN (SELECT issue FROM w) AND parent NOT IN (SELECT issue FROM w) ORDER BY priority, created_ms LIMIT ?"
-    issue_rows(mut db, sql, p.view_of())?
+    let open: Vec<Issue> = []
+    let seen = 0u64
+    let page = std.num.max(limit * 4u64, 16u64)
+    while limit > 0u64 {
+        let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo), iq_i(page.to_i64())]
+        let rows = issue_rows(mut db, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND status = 'open' ORDER BY priority, created_ms LIMIT ?", p.view_of())?
+        for i in seen..rows.len() {
+            if open.len() < limit && issue_free(mut db, rows[i])? { open.push(rows[i].clone()) }
+        }
+        seen = rows.len()
+        if open.len() >= limit || rows.len() < page { break }
+        page = page * 4u64
+    }
+    // Claims whose lease ran out are few: all of them, merged into queue order.
+    let lp: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo), iq_i(ctx.now_ms)]
+    let lapsed: Vec<Issue> = []
+    for it in issue_rows(mut db, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND status = 'in_progress' AND lease_ms < ? ORDER BY priority, created_ms", lp.view_of())? {
+        if issue_free(mut db, it)? { lapsed.push(it.clone()) }
+    }
+    issue_merge_queue(open, lapsed, limit)
+}
+
+// Not an epic, and neither it nor its parent waits on anything open.
+priv fn issue_free(mut db: bsqlite.Database, it: Issue) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    it.kind != "epic" && !issue_waits(mut db, it.id)? && !issue_waits(mut db, it.parent)?
+}
+
+// One exact lookup on the deps key.
+priv fn issue_waits(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if id.is_empty() { return false }
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(id)]
+    !db.query_params("SELECT 1 FROM deps d JOIN issues b ON b.id = d.on_id WHERE d.issue = ? AND d.kind = 'blocks' AND b.status != 'closed' LIMIT 1", p.view_of())?.rows.is_empty()
+}
+
+priv fn issue_before(a: Issue, b: Issue) -> bool { a.priority < b.priority || (a.priority == b.priority && a.created_ms <= b.created_ms) }
+
+// Two lists already in queue order, as one, cut at `limit`.
+pub fn issue_merge_queue(a: [Issue], b: [Issue], limit: u64) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    let i = 0u64
+    let j = 0u64
+    while out.len() < limit && (i < a.len() || j < b.len()) {
+        if j >= b.len() || (i < a.len() && issue_before(a[i], b[j])) { out.push(a[i].clone()); i = i + 1u64 } else { out.push(b[j].clone()); j = j + 1u64 }
+    }
+    out
 }
 
 @derive(Eq, Show)
@@ -168,8 +218,12 @@ pub struct IssueFilter {
     pub limit: u64 = 200
 }
 
-// Open and in-progress issues by default; `status` "all" or a status name widens or narrows it.
+// Open and in-progress issues by default; `status` "all" or a status name widens or narrows it. The plain
+// default walks the queue index once per status instead of sorting every issue of the repo.
 pub fn issue_list(mut db: bsqlite.Database, ctx: IssueCtx, f: IssueFilter) -> Vec<Issue> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if f.status.is_empty() && !f.all && f.assignee.is_empty() && f.kind.is_empty() && f.label.is_empty() {
+        return issue_merge_queue(issue_in_status(mut db, ctx, "in_progress", f.limit)?, issue_in_status(mut db, ctx, "open", f.limit)?, f.limit)
+    }
     let sql = std.text.Builder.new()
     sql.push_str("SELECT ${ISSUE_COLS} FROM issues WHERE 1 = 1")
     let p: Vec<bsqlite.OwnedVal> = []
@@ -177,10 +231,16 @@ pub fn issue_list(mut db: bsqlite.Database, ctx: IssueCtx, f: IssueFilter) -> Ve
     if f.status.is_empty() { sql.push_str(" AND status != 'closed'") } else if f.status != "all" { sql.push_str(" AND status = ?"); p.push(iq_text(f.status)) }
     if !f.assignee.is_empty() { sql.push_str(" AND assignee = ?"); p.push(iq_text(f.assignee)) }
     if !f.kind.is_empty() { sql.push_str(" AND kind = ?"); p.push(iq_text(f.kind)) }
-    if !f.label.is_empty() { sql.push_str(" AND labels LIKE ?"); p.push(iq_text("%,${f.label},%")) }
+    // instr, not LIKE: a label with `_` or `%` must match only itself.
+    if !f.label.is_empty() { sql.push_str(" AND instr(labels, ?) > 0"); p.push(iq_text(",${f.label},")) }
     sql.push_str(" ORDER BY status = 'closed', priority, created_ms LIMIT ?")
     p.push(iq_i(f.limit.to_i64()))
     issue_rows(mut db, sql.finish(), p.view_of())?
+}
+
+priv fn issue_in_status(mut db: bsqlite.Database, ctx: IssueCtx, status: str, limit: u64) -> Vec<Issue> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo), iq_text(status), iq_i(limit.to_i64())]
+    issue_rows(mut db, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND status = ? ORDER BY priority, created_ms LIMIT ?", p.view_of())?
 }
 
 // Both directions: what `id` waits on or is linked to, and what waits on `id`.
@@ -225,7 +285,7 @@ pub fn issue_claim(mut db: bsqlite.Database, ctx: IssueCtx, id: str, lease: i64)
     if !waits.is_empty() { return ClaimResult { ok: false, id: id.clone(), title: it.title, why: "$id waits on ${std.text.join(waits, ", ")}" } }
     let until = ctx.now_ms + lease
     let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.actor), iq_text(ctx.worktree), iq_i(until), iq_i(ctx.now_ms), iq_text(id), iq_i(ctx.now_ms), iq_text(ctx.actor)]
-    let n = db.exec_params("UPDATE issues SET status = 'in_progress', assignee = ?, worktree = ?, lease_ms = ?, updated_ms = ? WHERE id = ? AND (status = 'open' OR lease_ms < ? OR assignee = ?)", p.view_of())?
+    let n = db.exec_params("UPDATE issues SET status = 'in_progress', assignee = ?, worktree = ?, lease_ms = ?, updated_ms = ? WHERE id = ? AND status != 'closed' AND (status = 'open' OR lease_ms < ? OR assignee = ?)", p.view_of())?
     if n == 0 { return ClaimResult { ok: false, id: id.clone(), title: it.title, why: "$id is claimed by ${it.assignee} until ${issue_clock(it.lease_ms)}" } }
     issue_event(mut db, ctx, id, "claimed", "until ${issue_clock(until)} in ${ctx.worktree}")?
     ClaimResult { ok: true, id: id.clone(), title: it.title, lease_ms: until }
@@ -280,10 +340,22 @@ pub fn issue_close(mut db: bsqlite.Database, ctx: IssueCtx, id: str, reason: str
     .Some(freed)
 }
 
+// What waits on `id`, and the open children of those: exact lookups on deps_on and issues_parent (a UNION
+// with IN made bsqlite read every issue).
 priv fn issue_waiters(mut db: bsqlite.Database, id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [iq_text(id), iq_text(id)]
-    let rs = db.query_params("SELECT d.issue FROM deps d JOIN issues w ON w.id = d.issue WHERE d.on_id = ? AND d.kind = 'blocks' AND w.status != 'closed' UNION SELECT c.id FROM issues c WHERE c.parent IN (SELECT issue FROM deps WHERE on_id = ? AND kind = 'blocks') AND c.status != 'closed'", p.view_of())?
-    [iq_str(r, 0u64) for r in rs.rows]
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(id)]
+    let rs = db.query_params("SELECT d.issue, w.status FROM deps d JOIN issues w ON w.id = d.issue WHERE d.on_id = ? AND d.kind = 'blocks'", p.view_of())?
+    let out: Vec<str> = []
+    for r in rs.rows {
+        let w = iq_str(r, 0u64)
+        if iq_str(r, 1u64) != "closed" && !out.contains(w) { out.push(w.clone()) }
+        let cp: Vec<bsqlite.OwnedVal> = [iq_text(w)]
+        for c in db.query_params("SELECT id FROM issues WHERE parent = ? AND status != 'closed'", cp.view_of())?.rows {
+            let kid = iq_str(c, 0u64)
+            if !out.contains(kid) { out.push(kid) }
+        }
+    }
+    out
 }
 
 pub fn issue_reopen(mut db: bsqlite.Database, ctx: IssueCtx, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {

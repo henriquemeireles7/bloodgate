@@ -234,14 +234,14 @@ Every release's `SHA256SUMS` is signed twice on the maintainer's own machine, wh
 
 ### How clot tests and releases itself
 
-clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 183 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download, a bad signature or a stripped one is refused.
+clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 190 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download, a bad signature or a stripped one is refused.
 
 - **Landing:** `clot land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
 - **GitHub is a mirror:** we push there for discovery and backup only, so there are no Actions, checks or statuses. Verdicts live in the signed ledger `.git/clot/ci.jsonl` (`clot ci status`). `ci_on_result` runs [`scripts/on-red.sh`](scripts/on-red.sh), which only acts on a red-main bisect.
 - **Releases:** [`scripts/release.sh`](scripts/release.sh) builds a tag only when our CI passed it. It builds Linux x86-64 natively and cross-builds macOS arm64 with zig ([`scripts/zig-cc-macos.sh`](scripts/zig-cc-macos.sh)), stops for `SHA256SUMS` to be signed on the maintainer machine, checks both signatures with the tag's own binary, uploads a signed draft, and installs it through `install.sh` with signatures required. After a smoke test on a real Mac, `--publish` makes it the latest release.
 - **Forks:** pull requests from forks get no automatic CI, so the server never runs untrusted code. A maintainer runs `clot ci run --sha <commit>` after reading the change.
 
-On clot itself, a cold `clot gate .` (check, 183 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
+On clot itself, a cold `clot gate .` (check, 190 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 10 ms.
 
 ## Issues: one local tracker for tasks and commits
 
@@ -260,8 +260,9 @@ clot issue prime                            # a short brief for an agent startin
 clot issue export > issues.jsonl            # beads JSONL, sorted; `clot issue import` reads bd/br exports
 ```
 
-- **Ready is computed, not stored.** An issue is ready when it is open (or its claim's lease ran out), it is not an epic, and nothing it or its parent needs is still open. `dep add` refuses a loop.
+- **Ready is computed, not stored.** An issue is ready when it is open (or its claim's lease ran out), it is not an epic, and nothing it or its parent needs is still open. `dep add` refuses a loop. `ready` walks the priority index and stops once it has enough, so a pile of blocked work does not slow it down.
 - **A claim is one conditional `UPDATE`.** Two agents asking at once get one winner; the loser moves on to the next ready issue. A claim names the worktree, so commits there get `Task: <id>` and `clot issue close` with no id closes the one you hold.
+- **A refused command changes nothing.** Each write runs in one transaction, so `update --title X --kind bogus` keeps the old title too. Outside a clone the commands refuse instead of making a `.git` folder; `CLOT_DB` points them at a store anywhere.
 - **Commits index themselves.** Every CI verdict (watcher, `land`, `train`) records the commits it covers with their `Task:` trailer and verdict; a passing verdict closes issues named in `Closes:` or `Fixes:`. The signed `ci.jsonl` ledger stays the authority on "is main green".
 - **No git spawn, few fsyncs.** The repo root and git config are read natively, the store opens without a whole-file walk, and a commit skips its fsync (WAL with `synchronous=NORMAL`: a power cut can drop the last writes, never the file). On 2,000 issues `clot ready` costs about 9 ms of CPU, `show` 4 ms and the commit hook 4 ms.
 - **Private by default.** Nothing leaves the machine: no sync, no push. `CLOT_DB=/path/all.db` points several repos at one file (rows name their repo; `--all` lists across them). `CLOT_ACTOR` names the agent, default `$USER`.

@@ -8,6 +8,12 @@ priv fn issue_usage() -> str {
 }
 
 pub fn cmd_issue(a: ExtArgs, sub: str, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    // Outside a clone the store would land in ./.git/clot and make the directory look like one.
+    if (env_var("DB") ?? "").is_empty() && git_dir_native(root).is_empty() && px_git_out(root, ["rev-parse", "--git-dir"]).is_empty() {
+        let shown = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => root.clone() }
+        emit_cli_error(ext_format(a), "not_a_repo", "$shown is not inside a git repository.", "Run it inside a clone, or set CLOT_DB=/path/issues.db.")
+        return 2u8
+    }
     let ctx = issue_ctx(root, a.get("actor"))
     let db = match move try issue_open(ctx.db_path) {
         .Ok(d) => move d
@@ -17,12 +23,27 @@ pub fn cmd_issue(a: ExtArgs, sub: str, root: str) -> u8 needs { std.sys.Fs, std.
         }
     }
     defer { bsqlite.Database.close(move db) }
-    match try issue_dispatch(mut db, ctx, sub, a) {
+    match try issue_run(mut db, ctx, sub, a) {
         .Ok(code) => code
         .Err(e) => {
             emit_cli_error(ext_format(a), issue_err_text(e), "The issue command `$sub` failed.", "Run it again; `clot issue export` keeps a copy.")
             1u8
         }
+    }
+}
+
+// Commands that change issues run in one write transaction: a claim checks and takes in one step, so a
+// close in between cannot slip under it, and a refused command (exit code not 0) changes nothing.
+// create and import open their own.
+priv fn issue_run(mut db: bsqlite.Database, ctx: IssueCtx, sub: str, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    if !list_has(["claim", "start", "close", "done", "dep", "unclaim", "release", "reopen", "update", "set", "comment"], sub) { return issue_dispatch(mut db, ctx, sub, a)? }
+    issue_tx_begin(mut db)?
+    let res = try issue_dispatch(mut db, ctx, sub, a)
+    let keep = match res { .Ok(code) => code == 0u8, .Err(_) => false }
+    if keep { issue_tx_end(mut db, true)? } else { let _ = try issue_tx_end(mut db, false) }
+    match res {
+        .Ok(code) => code
+        .Err(e) => { fail e }
     }
 }
 
@@ -61,8 +82,9 @@ pub fn issue_resolve(mut db: bsqlite.Database, ctx: IssueCtx, word: str) -> str 
     if issue_get(mut db, word)?.is_some() { return word.clone() }
     let full = if word.starts_with("cl-") { word.clone() } else { "cl-$word" }
     if issue_get(mut db, full)?.is_some() { return full }
-    let p: Vec<bsqlite.OwnedVal> = [iq_text("$full%"), iq_text(ctx.repo)]
-    let rs = db.query_params("SELECT id FROM issues WHERE id LIKE ? AND repo = ? LIMIT 2", p.view_of())?
+    // substr, not LIKE: `_` or `%` in the word must not match every id.
+    let p: Vec<bsqlite.OwnedVal> = [iq_i(full.len().to_i64()), iq_text(full), iq_text(ctx.repo)]
+    let rs = db.query_params("SELECT id FROM issues WHERE substr(id, 1, ?) = ? AND repo = ? LIMIT 2", p.view_of())?
     if rs.rows.len() == 1u64 { iq_str(rs.rows[0u64], 0u64) } else { "" }
 }
 
@@ -86,15 +108,14 @@ pub fn issue_priority_of(s: str, fallback: i64) -> i64 {
     if n > 4 { -1 } else { n }
 }
 
-// "2h", "30m", "90s" or plain milliseconds; the default when empty or unreadable.
+// "2h", "30m", "90s", "7d" or plain milliseconds; the default when empty, unreadable or over a year.
 pub fn issue_duration_ms(s: str, fallback: i64) -> i64 {
     let t = std.text.trim(s)
     if t.is_empty() { return fallback }
-    let unit = t[(t.len() - 1u64)..t.len()]
-    let scale = if unit == "h" { 3600000 } else if unit == "m" { 60000 } else if unit == "s" { 1000 } else if unit == "d" { 86400000 } else { 1 }
+    let scale = if t.ends_with("h") { 3600000 } else if t.ends_with("m") { 60000 } else if t.ends_with("s") { 1000 } else if t.ends_with("d") { 86400000 } else { 1 }
     let digits = if scale == 1 { t.clone() } else { t[0u64..(t.len() - 1u64)].clone() }
-    let n = try { std.num.parse_u64(digits)?.to_i64() } catch { std.Malformed { .. } | std.Overflow { .. } => -1i64 }
-    if n <= 0 { fallback } else { n * scale }
+    let n = try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    if n == 0u64 || n > (ISSUE_LEASE_MAX_MS / scale).to_u64() { fallback } else { n.to_i64() * scale }
 }
 
 priv fn issue_split_list(xs: Vec<str>) -> Vec<str> {

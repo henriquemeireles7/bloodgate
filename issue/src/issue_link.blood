@@ -95,7 +95,7 @@ priv fn issue_index_commit(mut db: bsqlite.Database, ctx: IssueCtx, rec: str) ne
         let lp: Vec<bsqlite.OwnedVal> = [iq_text(f[0u64]), iq_text(id), iq_text(key)]
         let _ = db.exec_params("INSERT OR IGNORE INTO links(sha, issue, kind) VALUES(?, ?, ?)", lp.view_of())?
         if key == "closes" || key == "fixes" {
-            let _ = issue_close(mut db, ctx, id, "landed in ${f[0u64][0u64..12u64]}")?
+            let _ = issue_close(mut db, ctx, id, "landed in ${f[0u64][0u64..std.num.min(12u64, f[0u64].len())]}")?
         }
     }
 }
@@ -124,9 +124,15 @@ pub fn issue_commit_log(mut db: bsqlite.Database, ctx: IssueCtx, task: str, limi
     commit_rows(mut db, "SELECT sha, subject, author, at_ms, task, ci FROM commits WHERE repo = ? ORDER BY at_ms DESC, rowid DESC LIMIT ?", p.view_of())?
 }
 
+// Commits whose Task: is `id`, then those that name it: two index lookups (an OR read every commit), oldest first.
 pub fn issue_commits_of(mut db: bsqlite.Database, id: str) -> Vec<CommitRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [iq_text(id), iq_text(id)]
-    commit_rows(mut db, "SELECT sha, subject, author, at_ms, task, ci FROM commits WHERE sha IN (SELECT sha FROM links WHERE issue = ?) OR task = ? ORDER BY at_ms", p.view_of())?
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(id)]
+    let out = commit_rows(mut db, "SELECT sha, subject, author, at_ms, task, ci FROM commits WHERE task = ?", p.view_of())?
+    for c in commit_rows(mut db, "SELECT c.sha, c.subject, c.author, c.at_ms, c.task, c.ci FROM links l JOIN commits c ON c.sha = l.sha WHERE l.issue = ?", p.view_of())? {
+        if ![x.sha.clone() for x in out].contains(c.sha) { out.push(c.clone()) }
+    }
+    out.sort_by_key({ c => c.at_ms })
+    out
 }
 
 // The issue this worktree holds, for the prepare-commit-msg hook; "" without a store (the hook never makes one).

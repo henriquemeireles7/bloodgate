@@ -18,10 +18,13 @@ pub fn git_dir_native(root: str) -> str needs { std.sys.Fs } {
 }
 
 // What `git rev-parse --show-toplevel` prints, without the spawn: the nearest real directory at or above
-// `start` holding a `.git` dir or gitdir file. Empty when git's own env vars move the repo or none is found.
+// `start` holding a `.git` dir or gitdir file. Empty (ask git) when git env vars move or limit the search, or none is found.
 pub fn git_toplevel_native(start: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    if std.sys.Env.var("GIT_DIR") is .Some(_) || std.sys.Env.var("GIT_WORK_TREE") is .Some(_) { return "" }
+    for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"] { if std.sys.Env.var(v) is .Some(_) { return "" } }
     let dir = try { std.sys.Fs.resolve(start)? } catch { std.sys.IoError { .. } => { return "" } }
+    // resolve() accepts a path that does not exist; git cannot start there, so neither do we.
+    let st = try { std.sys.Fs.stat(dir)? } catch { std.sys.IoError { .. } => { return "" } }
+    if st.kind != .Dir { return "" }
     while true {
         if !git_dir_native(dir).is_empty() { return dir }
         let up = std.path.parent(dir) ?? dir

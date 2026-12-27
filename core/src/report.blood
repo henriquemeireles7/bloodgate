@@ -17,6 +17,12 @@ pub fn write_stdout(s: str) needs { std.sys.Stdio } {
 }
 
 pub fn resolve_config_or_emit(p: ParsedArgs) -> Option<Config> needs { std.sys.Fs, std.sys.Stdio } {
+    // A typo'd or file DIR scanned 0 files and passed; a gate that cannot see its target fails instead.
+    let is_dir = try { std.sys.Fs.stat(p.root)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    if !is_dir {
+        emit_cli_error(p.format, "no_such_dir", "${p.root} is not a directory.", "Pass the repository directory; use --files for single files.")
+        return .None
+    }
     let cfg_path = if p.config_path.is_empty() { config_path_in(p.root) } else { p.config_path.clone() }
     let loaded: Option<Config> = try {
         let c = match load_config_if_exists(cfg_path)? {

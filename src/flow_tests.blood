@@ -301,3 +301,22 @@ test "a watcher started from a linked worktree runs from the main checkout" {
         assert watcher_home(main, std.test.TempDir.join(tmp, "elsewhere")?) == main
     }
 }
+
+test "native git lookups match git, and a gate refuses a missing dir or a file" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-native-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "app")?
+        assert sh_ok(std.test.TempDir.path(tmp), "mkdir -p app/src/deep") && git_init_repo(repo) && commit_file(repo, "a.txt", "a")
+        let real = std.sys.Fs.resolve(repo)?
+        assert git_toplevel_native(std.path.join(repo, "src/deep")) == real && git_toplevel_native(repo) == real
+        assert sh_ok(repo, "git worktree add -q ../wt && mkdir ../wt/sub && git config clot.taskCmd 'echo j_1'")
+        let wt = std.sys.Fs.resolve(std.path.join(std.test.TempDir.path(tmp), "wt"))?
+        assert git_toplevel_native(std.path.join(wt, "sub")) == wt
+        assert git_config_may_name(repo, "task") && git_config_may_name(wt, "task")
+        assert git_toplevel_native(std.path.join(repo, "missing")) == ""
+        // A gate never passes on a path it cannot scan.
+        assert resolve_config_or_emit(ParsedArgs { root: std.path.join(repo, "missing") }).is_none() && resolve_config_or_emit(ParsedArgs { root: std.path.join(repo, "a.txt") }).is_none()
+        assert resolve_config_or_emit(ParsedArgs { root: repo.clone() }).is_some()
+    }
+}
