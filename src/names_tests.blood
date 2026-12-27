@@ -1,6 +1,7 @@
 namespace clot
 
-// The rename keeps old repos working: clot.json wins, clot.json is still read, new repos get clot.json.
+// The rename keeps old repos working: a clot name wins, an existing bloodgate name is still read, new state
+// gets the clot name.
 
 test "the config and baseline paths prefer clot names and fall back to bloodgate ones" {
     provide { std.sys.Host } {
@@ -9,14 +10,35 @@ test "the config and baseline paths prefer clot names and fall back to bloodgate
         let dir = std.test.TempDir.path(tmp)
         assert config_path_in(dir) == std.path.join(dir, "clot.json")
         assert baseline_path_in(dir) == std.path.join(dir, ".clot-baseline.json")
-        std.sys.write_text(config_path_in(dir), "{}")?
-        std.sys.write_text(std.path.join(dir, ".clot-baseline.json"), "{}")?
-        assert config_path_in(dir) == config_path_in(dir)
-        assert baseline_path_in(dir) == std.path.join(dir, ".clot-baseline.json")
+        std.sys.write_text(std.path.join(dir, "bloodgate.json"), "{}")?
+        std.sys.write_text(std.path.join(dir, ".bloodgate-baseline.json"), "{}")?
+        assert config_path_in(dir) == std.path.join(dir, "bloodgate.json")
+        assert baseline_path_in(dir) == std.path.join(dir, ".bloodgate-baseline.json")
         std.sys.write_text(std.path.join(dir, "clot.json"), "{}")?
         std.sys.write_text(std.path.join(dir, ".clot-baseline.json"), "{}")?
         assert config_path_in(dir) == std.path.join(dir, "clot.json")
         assert baseline_path_in(dir) == std.path.join(dir, ".clot-baseline.json")
+    }
+}
+
+test "state dirs, worktree files and hook backups keep a bloodgate name only where one already exists" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-state-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fresh = std.path.join(std.test.TempDir.path(tmp), "fresh")
+        let old = std.path.join(std.test.TempDir.path(tmp), "old")
+        std.sys.Fs.make_dir_all(fresh)?
+        std.sys.Fs.make_dir_all(std.path.join(old, "bloodgate"))?
+        std.sys.write_text(std.path.join(old, ".bloodgate-wt.json"), "{}")?
+        assert state_dir_in(fresh) == std.path.join(fresh, "clot")
+        assert state_dir_in(old) == std.path.join(old, "bloodgate")
+        assert wt_meta_file(fresh) == std.path.join(fresh, ".clot-wt.json")
+        assert wt_meta_file(old) == std.path.join(old, ".bloodgate-wt.json")
+        std.sys.Fs.make_dir_all(std.path.join(old, "clot"))?
+        assert state_dir_in(old) == std.path.join(old, "clot")
+        assert hook_backup_path(fresh, "pre-push") == std.path.join(fresh, "pre-push.pre-clot.bak")
+        std.sys.write_text(std.path.join(old, "pre-push.pre-bloodgate.bak"), "#!/bin/sh\n")?
+        assert hook_backup_path(old, "pre-push") == std.path.join(old, "pre-push.pre-bloodgate.bak")
     }
 }
 
@@ -30,6 +52,6 @@ test "the git hooks call clot first and still recognise bloodgate-managed hooks"
         defer std.test.TempDir.close_quiet(move tmp)
         let old = std.path.join(std.test.TempDir.path(tmp), "pre-commit")
         std.sys.write_text(old, "#!/bin/sh\n# managed-by: bloodgate\nexec bloodgate hooks run pre-commit\n")?
-        assert is_bloodgate_hook(old)
+        assert is_clot_hook(old)
     }
 }

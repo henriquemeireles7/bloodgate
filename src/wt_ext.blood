@@ -2,7 +2,7 @@ namespace clot
 
 // Worktree isolation and safe cleanup for many agents on one clone:
 // - `wt env`: a private port block, TMPDIR and copied .env files per worktree, written to
-//   .bloodgate-wt.env so `set -a; . ./.bloodgate-wt.env` gives each agent its own ports.
+//   .clot-wt.env so `set -a; . ./.clot-wt.env` gives each agent its own ports.
 // - `wt cow`: copy-on-write clone of build outputs (node_modules, dist, ...) from the main
 //   worktree: reflink on Linux, clonefile on macOS, plain copy elsewhere.
 // - `wt list` / `wt gc`: owner, task, age, dirty and unpushed state for every worktree; gc
@@ -65,7 +65,7 @@ pub struct WtCowItem {
     pub detail: str = ""
 }
 
-pub fn wt_meta_file(wt: str) -> str { std.path.join(wt, ".bloodgate-wt.json") }
+pub fn wt_meta_file(wt: str) -> str needs { std.sys.Fs } { pick_name_in(wt, ".clot-wt.json", ".bloodgate-wt.json") }
 
 pub fn wt_read_meta(wt: str) -> WtMeta needs { std.sys.Fs } {
     let raw = read_text_or_empty(wt_meta_file(wt))
@@ -101,7 +101,7 @@ priv fn wt_live_paths(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Cl
 }
 
 priv fn wt_claim_block(root: str, wt: str, ext: ExtConfig) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let dir = std.path.join(wt_common_dir(root), "bloodgate")
+    let dir = state_dir_in(wt_common_dir(root))
     let reg_path = std.path.join(dir, "ports.json")
     let live = wt_live_paths(root)
     let span = if ext.wt_port_span == 0u64 { 100u64 } else { ext.wt_port_span }
@@ -169,7 +169,7 @@ pub fn wt_env(root: str, owner: str, task: str, ext: ExtConfig, isolate: bool) -
         return rep
     }
     rep.port_end = rep.port_base + span - 1u64
-    rep.tmp_dir = std.path.join(wt, ".bloodgate-tmp")
+    rep.tmp_dir = pick_name_in(wt, ".clot-tmp", ".bloodgate-tmp")
     let _ = try { std.sys.Fs.make_dir_all(rep.tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
     rep.copied_env = wt_copy_env_files(wt_main_path(root), wt, ext.wt_copy_env)
     rep.vars = [
@@ -179,7 +179,7 @@ pub fn wt_env(root: str, owner: str, task: str, ext: ExtConfig, isolate: bool) -
     if (isolate || ext.wt_isolate_db) && wt_main_path(root) != wt {
         for v in wt_isolate_services(wt, wt_slot(rep.port_base, ext), ext) { rep.vars.push(v.clone()) }
     }
-    rep.env_file = std.path.join(wt, ".bloodgate-wt.env")
+    rep.env_file = pick_name_in(wt, ".clot-wt.env", ".bloodgate-wt.env")
     let body = std.text.Builder.new()
     for v in rep.vars { body.push_line("${kv_key(v)}=${sh_quote(kv_val(v))}") }
     let prev = wt_read_meta(wt)
@@ -201,7 +201,7 @@ pub fn wt_env(root: str, owner: str, task: str, ext: ExtConfig, isolate: bool) -
         rep.detail = "could not write ${rep.env_file}"
     }
     // Copied .env files are secrets: keep them out of `git add -A` and out of the dirty count.
-    let excl: Vec<str> = [".bloodgate-wt.env", ".bloodgate-wt.json", ".bloodgate-tmp/"]
+    let excl: Vec<str> = [".clot-wt.env", ".clot-wt.json", ".clot-tmp/", ".bloodgate-wt.env", ".bloodgate-wt.json", ".bloodgate-tmp/"]
     for c in rep.copied_env { excl.push("/${c}") }
     wt_exclude(root, excl)
     rep

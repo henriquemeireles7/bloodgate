@@ -59,7 +59,7 @@ priv fn collect_custom_exts(rules: [CustomRule]) -> Vec<str> {
     out
 }
 
-priv fn is_bloodgate_state_file(rel: str) -> bool {
+priv fn is_clot_state_file(rel: str) -> bool {
     rel == ".clot-queue.json"
         || rel == ".clot-queue.json.tmp"
         || rel == ".clot-queue.json.lock"
@@ -69,13 +69,13 @@ priv fn is_bloodgate_state_file(rel: str) -> bool {
         || rel == ".bloodgate-queue.json"
         || rel == ".bloodgate-queue.json.tmp"
         || rel == ".bloodgate-queue.json.lock"
-        || rel == ".clot-baseline.json"
+        || rel == ".bloodgate-baseline.json"
         || rel.ends_with("/.bloodgate-queue.json")
-        || rel.ends_with("/.clot-baseline.json")
+        || rel.ends_with("/.bloodgate-baseline.json")
 }
 
 priv fn should_keep_file(rel: str, custom_exts: [str], use_defaults: bool, hygiene: bool) -> bool {
-    if is_bloodgate_state_file(rel) { return false }
+    if is_clot_state_file(rel) { return false }
     (use_defaults && is_code_ext(rel))
         || (hygiene && is_sensitive_filename(rel))
         || (custom_exts.len() > 0u64 && matches_any_ext(rel, custom_exts))

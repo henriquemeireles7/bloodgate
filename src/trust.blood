@@ -7,7 +7,7 @@ namespace clot
 // poisoning through the repo, not a deliberate attacker running as you. Run the CI watcher as its own
 // OS user for that boundary.
 
-pub fn trust_key_path() -> str needs { std.sys.Env } {
+pub fn trust_key_path() -> str needs { std.sys.Fs, std.sys.Env } {
     if env_var("KEY_FILE") is .Some(v) { return v }
     let base = if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(x) {
         x
@@ -16,7 +16,7 @@ pub fn trust_key_path() -> str needs { std.sys.Env } {
     } else {
         return ""
     }
-    std.path.join(std.path.join(base, "bloodgate"), "trust.key")
+    std.path.join(state_dir_in(base), "trust.key")
 }
 
 // n bytes from the kernel's CSPRNG; empty when it cannot be read.

@@ -260,7 +260,7 @@ priv fn hook_script_for(name: str) -> str {
     "${hook_head()}set -e\nexec \"$$CLOT\" hooks run pre-commit\n"
 }
 
-priv fn is_bloodgate_hook(path: str) -> bool needs { std.sys.Fs } {
+priv fn is_clot_hook(path: str) -> bool needs { std.sys.Fs } {
     try {
         let txt = std.sys.Fs.read_text(path)?
         txt.contains("# managed-by: clot") || txt.contains("# managed-by: bloodgate")
@@ -275,13 +275,16 @@ priv fn chmod_exec(path: str) needs { std.sys.Process } {
     let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
 }
 
+// The saved copy of a hook clot replaced: <hook>.pre-clot.bak, else one an older bloodgate left.
+priv fn hook_backup_path(hooks_dir: str, name: str) -> str needs { std.sys.Fs } { pick_name_in(hooks_dir, "${name}.pre-clot.bak", "${name}.pre-bloodgate.bak") }
+
 priv fn install_one_hook(hooks_dir: str, name: str, dry_run: bool) -> HookStatusItem needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let path = std.path.join(hooks_dir, name)
-    let bak = "${path}.pre-bloodgate.bak"
+    let bak = hook_backup_path(hooks_dir, name)
     let exists = std.sys.Fs.exists(path)?
     let had_bak = std.sys.Fs.exists(bak)?
     if !dry_run {
-        if exists && !is_bloodgate_hook(path) && !had_bak {
+        if exists && !is_clot_hook(path) && !had_bak {
             std.sys.Fs.rename(path, bak)?
             had_bak = true
         }
@@ -293,10 +296,10 @@ priv fn install_one_hook(hooks_dir: str, name: str, dry_run: bool) -> HookStatus
 
 priv fn uninstall_one_hook(hooks_dir: str, name: str, dry_run: bool) -> HookStatusItem needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(hooks_dir, name)
-    let bak = "${path}.pre-bloodgate.bak"
+    let bak = hook_backup_path(hooks_dir, name)
     let exists = std.sys.Fs.exists(path)?
     let had_bak = std.sys.Fs.exists(bak)?
-    if !dry_run && exists && is_bloodgate_hook(path) {
+    if !dry_run && exists && is_clot_hook(path) {
         std.sys.Fs.remove(path)?
         if had_bak {
             std.sys.Fs.rename(bak, path)?
@@ -325,11 +328,11 @@ pub fn run_hooks_action(root: str, action: HooksAction, dry_run: bool) -> Result
                 .Uninstall => uninstall_one_hook(hooks_dir, name, dry_run)?
                 .Status => {
                     let p = std.path.join(hooks_dir, name)
-                    let bak = "${p}.pre-bloodgate.bak"
+                    let bak = hook_backup_path(hooks_dir, name)
                     HookStatusItem {
                         hook: name.clone()
                         path: p.clone()
-                        installed: is_bloodgate_hook(p)
+                        installed: is_clot_hook(p)
                         has_backup: std.sys.Fs.exists(bak)?
                     }
                 }

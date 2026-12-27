@@ -1,23 +1,23 @@
 namespace clot
 
 // One place for the rename from bloodgate to clot. New names win; the old ones keep working so
-// existing repos, hooks and scripts never break.
+// existing repos, hooks, worktrees, keys and scripts never break.
 
-pub fn config_path_in(root: str) -> str needs { std.sys.Fs } {
-    let fresh = std.path.join(root, "clot.json")
-    if std.sys.Fs.exists(fresh) ?? false { return fresh }
-    let legacy = std.path.join(root, "bloodgate.json")
-    if std.sys.Fs.exists(legacy) ?? false { return legacy }
-    fresh
+// dir/fresh if it exists, else dir/legacy if that exists, else dir/fresh (so new state gets the new name).
+pub fn pick_name_in(dir: str, fresh: str, legacy: str) -> str needs { std.sys.Fs } {
+    let f = std.path.join(dir, fresh)
+    if std.sys.Fs.exists(f) ?? false { return f }
+    let l = std.path.join(dir, legacy)
+    if std.sys.Fs.exists(l) ?? false { return l }
+    f
 }
 
-pub fn baseline_path_in(root: str) -> str needs { std.sys.Fs } {
-    let fresh = std.path.join(root, ".clot-baseline.json")
-    if std.sys.Fs.exists(fresh) ?? false { return fresh }
-    let legacy = std.path.join(root, ".bloodgate-baseline.json")
-    if std.sys.Fs.exists(legacy) ?? false { return legacy }
-    fresh
-}
+pub fn config_path_in(root: str) -> str needs { std.sys.Fs } { pick_name_in(root, "clot.json", "bloodgate.json") }
+
+pub fn baseline_path_in(root: str) -> str needs { std.sys.Fs } { pick_name_in(root, ".clot-baseline.json", ".bloodgate-baseline.json") }
+
+// The state dir (lands, ledger, caches, locks) under a git dir: <git>/clot, else an existing <git>/bloodgate.
+pub fn state_dir_in(git_dir: str) -> str needs { std.sys.Fs } { pick_name_in(git_dir, "clot", "bloodgate") }
 
 // CLOT_<suffix>, else BLOODGATE_<suffix>.
 pub fn env_var(suffix: str) -> Option<str> needs { std.sys.Env } {

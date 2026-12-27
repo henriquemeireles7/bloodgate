@@ -43,7 +43,7 @@ priv fn lscache_head(root: str, sig: str) -> str { "$LSCACHE_V1\nroot=$root\nind
 
 pub fn load_listing_cache(tk: [u8], git_dir: str, root: str, sig: str) -> Option<str> needs { std.sys.Fs } {
     if tk.len() != 32u64 || sig.is_empty() { return .None }
-    let text = read_text_or_empty(std.path.join(git_dir, "bloodgate-lscache"))
+    let text = read_text_or_empty(std.path.join(git_dir, "clot-lscache"))
     let head = lscache_head(root, sig)
     if !text.starts_with(head) { return .None }
     let rest = text[head.len()..text.len()].clone()
@@ -58,7 +58,7 @@ pub fn save_listing_cache(tk: [u8], git_dir: str, root: str, sig: str, listing: 
     let head = lscache_head(root, sig)
     let mac = trust_mac(tk, std.bytes.of_str("$head$listing"))
     let _ = try {
-        std.sys.Fs.write_atomic(std.path.join(git_dir, "bloodgate-lscache"), std.bytes.of_str("${head}mac=$mac\n$listing"))?
+        std.sys.Fs.write_atomic(std.path.join(git_dir, "clot-lscache"), std.bytes.of_str("${head}mac=$mac\n$listing"))?
         true
     } catch {
         std.sys.IoError { .. } => false

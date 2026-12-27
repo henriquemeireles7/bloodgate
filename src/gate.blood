@@ -55,12 +55,12 @@ pub struct StepRun {
 pub fn resolve_state_dir(root: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     if env_var("STATE_DIR") is .Some(v) { return v }
     let common = git_common_dir_native(git_dir_native(root))
-    if !common.is_empty() { return std.path.join(common, "bloodgate") }
+    if !common.is_empty() { return state_dir_in(common) }
     let (ok, out) = run_git_ok(root, ["rev-parse", "--git-common-dir"])
     state_dir_from(root, ok, out)
 }
 
-priv fn state_dir_from(root: str, ok: bool, out: str) -> str {
+priv fn state_dir_from(root: str, ok: bool, out: str) -> str needs { std.sys.Fs } {
     let common = if !ok || out.is_empty() {
         std.path.join(root, ".git")
     } else if out.starts_with("/") {
@@ -68,7 +68,7 @@ priv fn state_dir_from(root: str, ok: bool, out: str) -> str {
     } else {
         std.path.join(root, out)
     }
-    std.path.join(common, "bloodgate")
+    state_dir_in(common)
 }
 
 pub fn git_tree_clean(root: str) -> bool needs { std.sys.Process, std.sys.Env } {
@@ -481,9 +481,9 @@ priv fn index_if_cached(root: str, cached: Option<str>, steps: [StepConfig], tk:
 }
 
 // The state dir env var first, then the common dir read from files, then git's answer.
-priv fn facts_state_dir(env_state: Option<str>, common: str, root: str, cok: bool, cout: str) -> str {
+priv fn facts_state_dir(env_state: Option<str>, common: str, root: str, cok: bool, cout: str) -> str needs { std.sys.Fs } {
     if env_state is .Some(v) { return v.clone() }
-    if common.is_empty() { state_dir_from(root, cok, cout) } else { std.path.join(common, "bloodgate") }
+    if common.is_empty() { state_dir_from(root, cok, cout) } else { state_dir_in(common) }
 }
 
 // With a cached listing, the input index is hashed while `git status` runs; it is only used if the tree

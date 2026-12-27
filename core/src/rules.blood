@@ -107,14 +107,14 @@ priv fn matches_debug_arg(line: [u8], start: u64) -> bool {
 priv fn matches_debug_at(line: [u8], i: u64) -> bool {
     let lc = to_lower(line[i])
     if lc == 99u8 {
-        if starts_at_ci(line, i, b"console.debug(") { return true } // bloodgate-ok: rule pattern literal
+        if starts_at_ci(line, i, b"console.debug(") { return true } // clot-ok: rule pattern literal
         return starts_at_ci(line, i, b"console.log(") && matches_debug_arg(line, i + 12u64)
     }
     if lc == 98u8 {
-        return starts_at_ci(line, i, b"breakpoint()") // bloodgate-ok: rule pattern literal
+        return starts_at_ci(line, i, b"breakpoint()") // clot-ok: rule pattern literal
     }
     if lc == 112u8 {
-        if starts_at_ci(line, i, b"pdb.set_trace(") { return true } // bloodgate-ok: rule pattern literal
+        if starts_at_ci(line, i, b"pdb.set_trace(") { return true } // clot-ok: rule pattern literal
         return starts_at_ci(line, i, b"print(") && matches_debug_arg(line, i + 6u64)
     }
     false
@@ -166,22 +166,22 @@ pub fn has_swallowed_error(line: [u8]) -> bool {
 // AI Anti-Cheat Gate: catches test-skipping and lint/type-suppression tampering.
 priv fn has_test_skip_tamper(line: [u8]) -> bool {
     let n = line.len()
-    if std.bytes.find(line, 0, n, b".skip(") < n { return true } // bloodgate-ok: anti-cheat rule literal
-    if std.bytes.find(line, 0, n, b".only(") < n { return true } // bloodgate-ok: anti-cheat rule literal
-    if std.bytes.find(line, 0, n, b"t.Skip(") < n { return true } // bloodgate-ok: anti-cheat rule literal
-    if std.bytes.find(line, 0, n, b"#[ignore]") < n { return true } // bloodgate-ok: anti-cheat rule literal
+    if std.bytes.find(line, 0, n, b".skip(") < n { return true } // clot-ok: anti-cheat rule literal
+    if std.bytes.find(line, 0, n, b".only(") < n { return true } // clot-ok: anti-cheat rule literal
+    if std.bytes.find(line, 0, n, b"t.Skip(") < n { return true } // clot-ok: anti-cheat rule literal
+    if std.bytes.find(line, 0, n, b"#[ignore]") < n { return true } // clot-ok: anti-cheat rule literal
     let p = skip_ws(line, 0u64)
-    starts_at(line, p, b"xit(") || starts_at(line, p, b"xdescribe(") // bloodgate-ok: anti-cheat rule literal
+    starts_at(line, p, b"xit(") || starts_at(line, p, b"xdescribe(") // clot-ok: anti-cheat rule literal
 }
 
 priv fn has_suppress_tamper(line: [u8]) -> bool {
     let n = line.len()
-    std.bytes.find(line, 0, n, b"@ts-ignore") < n // bloodgate-ok: anti-cheat rule literal
-        || std.bytes.find(line, 0, n, b"@ts-expect-error") < n // bloodgate-ok: anti-cheat rule literal
-        || std.bytes.find(line, 0, n, b"eslint-disable") < n // bloodgate-ok: anti-cheat rule literal
-        || std.bytes.find(line, 0, n, b"oxlint-disable") < n // bloodgate-ok: anti-cheat rule literal
-        || std.bytes.find(line, 0, n, b"biome-ignore") < n // bloodgate-ok: anti-cheat rule literal
-        || std.bytes.find(line, 0, n, b"# noqa") < n // bloodgate-ok: anti-cheat rule literal
+    std.bytes.find(line, 0, n, b"@ts-ignore") < n // clot-ok: anti-cheat rule literal
+        || std.bytes.find(line, 0, n, b"@ts-expect-error") < n // clot-ok: anti-cheat rule literal
+        || std.bytes.find(line, 0, n, b"eslint-disable") < n // clot-ok: anti-cheat rule literal
+        || std.bytes.find(line, 0, n, b"oxlint-disable") < n // clot-ok: anti-cheat rule literal
+        || std.bytes.find(line, 0, n, b"biome-ignore") < n // clot-ok: anti-cheat rule literal
+        || std.bytes.find(line, 0, n, b"# noqa") < n // clot-ok: anti-cheat rule literal
 }
 
 pub fn has_anti_cheat_tamper(line: [u8]) -> bool {
@@ -428,7 +428,7 @@ priv fn check_escapable_line(path: str, line_no: u64, line: [u8], sum: DefaultPr
             severity: severity_str(.Warn)
             violation: "TODO/FIXME without a ticket"
             why: "Untracked TODOs accumulate as AI-generated unfinished work."
-            fix: "Fix now, link a ticket (#123 or PROJ-1), or add `bloodgate-ok: <reason>`."
+            fix: "Fix now, link a ticket (#123 or PROJ-1), or add `clot-ok: <reason>`."
         })
     }
     if hit_debug {
@@ -450,7 +450,7 @@ priv fn check_escapable_line(path: str, line_no: u64, line: [u8], sum: DefaultPr
             severity: severity_str(.Error)
             violation: "caught error is ignored"
             why: "Empty catch blocks hide failures silently."
-            fix: "Handle or rethrow the error, or add `bloodgate-ok: <reason>`."
+            fix: "Handle or rethrow the error, or add `clot-ok: <reason>`."
         })
     }
     if hit_cheat {
@@ -461,7 +461,7 @@ priv fn check_escapable_line(path: str, line_no: u64, line: [u8], sum: DefaultPr
             severity: severity_str(.Error)
             violation: "test skip or lint/type suppression detected"
             why: "Skipping tests or disabling linters masks real defects instead of fixing them."
-            fix: "Fix the underlying issue, or justify explicitly with `bloodgate-ok: <reason>`."
+            fix: "Fix the underlying issue, or justify explicitly with `clot-ok: <reason>`."
         })
     }
     if hit_entropy {
@@ -472,7 +472,7 @@ priv fn check_escapable_line(path: str, line_no: u64, line: [u8], sum: DefaultPr
             severity: severity_str(.Error)
             violation: "high-entropy secret-like token in source"
             why: "High-entropy strings assigned to secret/token keys often leak live credentials."
-            fix: "Move to an environment variable, or mark test fixtures with `bloodgate-ok: <reason>`."
+            fix: "Move to an environment variable, or mark test fixtures with `clot-ok: <reason>`."
         })
     }
 }

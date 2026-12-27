@@ -32,12 +32,12 @@ pub fn ci_watch_log_path(state_dir: str) -> str { std.path.join(state_dir, "ci-w
 // wait on it (a GitHub status post takes ~0.4 s). It gets 60 s; a failing or missing hook never changes the verdict.
 // `culprit` ($7) is only for "bisect" and stays out of CiResult: a new ledger field would change the signed
 // bytes and void every line an older binary signed.
-priv const NOTIFY: str = "T=; command -v timeout >/dev/null 2>&1 && T=\"timeout 60\"; ($$T sh -c \"$$1\" bloodgate-ci \"$$2\" \"$$3\" \"$$4\" \"$$5\" \"$$6\" \"$$7\" >/dev/null 2>&1 </dev/null &)"
+priv const NOTIFY: str = "T=; command -v timeout >/dev/null 2>&1 && T=\"timeout 60\"; ($$T sh -c \"$$1\" clot-ci \"$$2\" \"$$3\" \"$$4\" \"$$5\" \"$$6\" \"$$7\" >/dev/null 2>&1 </dev/null &)"
 
 pub fn ci_notify(root: str, hook: str, r: CiResult, culprit: str) needs { std.sys.Process } {
     if hook.is_empty() { return }
     let cmd = std.sys.command("sh")
-    cmd.args = ["-c", NOTIFY, "bloodgate-notify", hook.clone(), r.sha.clone(), r.status.clone(), std.text.fmt_f64_fixed(r.seconds, 1u64), std.text.join(r.failed_steps, ","), r.source.clone(), culprit.clone()]
+    cmd.args = ["-c", NOTIFY, "clot-notify", hook.clone(), r.sha.clone(), r.status.clone(), std.text.fmt_f64_fixed(r.seconds, 1u64), std.text.join(r.failed_steps, ","), r.source.clone(), culprit.clone()]
     cmd.cwd = root.clone()
     cmd.timeout_ns = 10000000000u64
     let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }

@@ -303,7 +303,7 @@ priv fn cmd_hash(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
 priv fn cmd_run(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
     let base_path = if p.baseline_path.is_empty() { baseline_path_in(p.root) } else { p.baseline_path.clone() }
-    let qpath = if p.queue_path.is_empty() { std.path.join(p.root, ".bloodgate-queue.json") } else { p.queue_path.clone() }
+    let qpath = if p.queue_path.is_empty() { pick_name_in(p.root, ".clot-queue.json", ".bloodgate-queue.json") } else { p.queue_path.clone() }
     let base = try { (load_baseline_if_exists(base_path)?) ?? Baseline {} } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Baseline {} }
     let changed: Vec<str> = if p.changed_ref.is_empty() {
         []
@@ -532,7 +532,7 @@ priv fn run_queue_unlocked(p: ParsedArgs, qpath: str, cfg: Config) -> u8 needs {
 }
 
 priv fn cmd_queue(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
-    let qpath = if p.queue_path.is_empty() { std.path.join(p.root, ".bloodgate-queue.json") } else { p.queue_path.clone() }
+    let qpath = if p.queue_path.is_empty() { pick_name_in(p.root, ".clot-queue.json", ".bloodgate-queue.json") } else { p.queue_path.clone() }
     let lock_path = "${qpath}.lock"
     let .Some(cfg) = resolve_config_or_emit(p) else { return 2u8 }
     if p.queue_action == .Status || p.dry_run { return run_queue_unlocked(p, qpath, cfg) }

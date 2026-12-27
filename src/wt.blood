@@ -92,20 +92,20 @@ priv fn home_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var_non_empty("HOME") ?? "/tmp"
 }
 
-pub fn resolve_wt_pool_dir(repo_root: str, override_dir: str) -> str needs { std.sys.Env } {
+pub fn resolve_wt_pool_dir(repo_root: str, override_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if !override_dir.is_empty() { return override_dir.clone() }
     let base = match env_var("WT_HOME") {
         .Some(v) => v
-        .None => std.path.join(home_dir(), ".cache/bloodgate-wt")
+        .None => pick_name_in(std.path.join(home_dir(), ".cache"), "clot-wt", "bloodgate-wt")
     }
     let key = sha256_hex(repo_root)
     std.path.join(base, key[0..12].clone())
 }
 
-pub fn resolve_wt_deps_dir() -> str needs { std.sys.Env } {
+pub fn resolve_wt_deps_dir() -> str needs { std.sys.Fs, std.sys.Env } {
     match env_var("DEPS_HOME") {
         .Some(v) => v
-        .None => std.path.join(home_dir(), ".cache/bloodgate-deps")
+        .None => pick_name_in(std.path.join(home_dir(), ".cache"), "clot-deps", "bloodgate-deps")
     }
 }
 
@@ -215,7 +215,7 @@ priv fn copy_file_if_exists(src: str, dst: str) -> bool needs { std.sys.Fs } {
 priv fn ensure_cached_dep(wt_dir: str, entry: LockEntry, deps_dir: str) -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let cache_slot = std.path.join(deps_dir, entry.blob)
     let cached_nm = std.path.join(cache_slot, "node_modules")
-    let stamp = std.path.join(cache_slot, ".bloodgate-dep-ok")
+    let stamp = pick_name_in(cache_slot, ".clot-dep-ok", ".bloodgate-dep-ok")
     let ready = try { std.sys.Fs.exists(stamp)? && std.sys.Fs.exists(cached_nm)? } catch { std.sys.IoError { .. } => false }
     if ready { return .Some((cached_nm, false)) }
     let src_dir = if entry.rel_dir == "." || entry.rel_dir.is_empty() { wt_dir.clone() } else { std.path.join(wt_dir, entry.rel_dir) }

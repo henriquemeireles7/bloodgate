@@ -1,7 +1,7 @@
 namespace clot
 
 // Hook jobs from three sources, read as they are: clot.json `hook_jobs`, `.pre-commit-config.yaml`
-// (local hooks run; remote repos only through bloodgate's built-in stand-ins, else "needs network"),
+// (local hooks run; remote repos only through clot's built-in stand-ins, else "needs network"),
 // and `lefthook.yml` / `.lefthook.yml` (`commands` with run/glob/exclude/root/stage_fixed/skip).
 
 @derive(std.Json, Eq, Show)
@@ -26,7 +26,7 @@ pub struct HkJob {
 }
 
 pub fn hk_builtin_ids() -> Vec<str> {
-    ["trailing-whitespace", "end-of-file-fixer", "check-merge-conflict", "detect-private-key", "check-added-large-files", "check-json", "bloodgate-check", "branch-name"]
+    ["trailing-whitespace", "end-of-file-fixer", "check-merge-conflict", "detect-private-key", "check-added-large-files", "check-json", "clot-check", "bloodgate-check", "branch-name"]
 }
 
 pub fn hk_builtin_is_fixer(id: str) -> bool {
@@ -152,7 +152,7 @@ pub fn hk_first_existing(root: str, names: [str]) -> str needs { std.sys.Fs } {
 pub fn hk_load_plan(root: str, hook: str, ext: ExtConfig) -> HkPlan needs { std.sys.Fs } {
     let plan = HkPlan { parallel: ext.hooks_parallel }
     if ext.hooks_gate && (hook == "pre-commit" || hook == "pre-push") {
-        plan.jobs.push(HkJob { id: "bloodgate-check", source: "builtin", builtin: "bloodgate-check", always_run: true })
+        plan.jobs.push(HkJob { id: "clot-check", source: "builtin", builtin: "clot-check", always_run: true })
     }
     if branch_rules_on(ext.branch_rules) && (hook == "pre-commit" || hook == "pre-push") {
         plan.jobs.push(HkJob { id: "branch-name", source: "builtin", builtin: "branch-name", always_run: true })

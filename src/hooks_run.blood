@@ -92,7 +92,7 @@ priv fn hk_stash_unstaged(root: str, mut rep: HkReport) needs { std.sys.Fs, std.
     if gdir.is_empty() { return }
     let backup = hk_backup_unstaged(root)
     if backup.len() == 0u64 { return }
-    let dir = std.path.join(gdir, "bloodgate")
+    let dir = state_dir_in(gdir)
     let patch = std.path.join(dir, "unstaged-${std.sys.Clock.now()}.patch")
     let saved = try { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text(patch, diff.out)?; true } catch { std.sys.IoError { .. } => false }
     if !saved { return }
@@ -149,7 +149,7 @@ priv fn hk_result(j: HkJob, r: PxResult, nfiles: u64) -> HkJobResult {
 }
 
 priv fn hk_exec_one(root: str, j: HkJob, files: [str], all_files: bool) -> PxResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
-    if j.builtin == "bloodgate-check" { return hk_run_gate(root, all_files, []) }
+    if j.builtin == "clot-check" || j.builtin == "bloodgate-check" { return hk_run_gate(root, all_files, []) }
     if j.builtin == "branch-name" { return hk_run_branch_name(root) }
     if !j.builtin.is_empty() { return hk_run_builtin(root, j, files) }
     let cwd = if j.root.is_empty() { root.clone() } else { std.path.join(root, j.root) }
