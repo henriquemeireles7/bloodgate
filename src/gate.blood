@@ -55,6 +55,10 @@ pub struct StepRun {
 pub fn resolve_state_dir(root: str) -> str needs { std.sys.Env, std.sys.Process } {
     if std.sys.Env.var_non_empty("BLOODGATE_STATE_DIR") is .Some(v) { return v }
     let (ok, out) = run_git_ok(root, ["rev-parse", "--git-common-dir"])
+    state_dir_from(root, ok, out)
+}
+
+priv fn state_dir_from(root: str, ok: bool, out: str) -> str {
     let common = if !ok || out.is_empty() {
         std.path.join(root, ".git")
     } else if out.starts_with("/") {
@@ -94,6 +98,59 @@ pub fn step_input_fingerprint(root: str, inputs: [str]) -> Option<str> needs { s
     let entries = hash_files_parallel(root, files, 8u64)
     if entries.len() != files.len() { return .None }
     .Some("v2\n${std.text.join(inputs.to_vec(), ",")}\n${digest_hashed_entries("inputs", entries)}")
+}
+
+// One `git ls-files` and one parallel hash pass for the whole gate, shared by every step. A step whose
+// inputs are plain paths takes its slice of the index; the digest is the same one the per-step listing
+// gave, so receipts carry over. Inputs with pathspec magic (globs, `:(...)`) still ask git per step.
+pub struct InputIndex {
+    pub ok: bool
+    pub entries: Vec<HashedEntry>
+}
+
+pub fn empty_input_index() -> InputIndex { InputIndex { ok: false, entries: [] } }
+
+priv fn plain_inputs(inputs: [str]) -> bool {
+    for p in inputs {
+        if p.contains("*") || p.contains("?") || p.contains("[") || p.starts_with(":") || p.starts_with("./") || p.contains("..") { return false }
+    }
+    true
+}
+
+priv fn input_matches(file: str, inputs: [str]) -> bool {
+    if inputs.len() == 0u64 { return true }
+    for p in inputs {
+        let q = trim_trailing_slash(p)
+        if q.is_empty() || q == "." || file == q || file.starts_with("${q}/") { return true }
+    }
+    false
+}
+
+pub fn build_input_index(root: str, steps: [StepConfig]) -> InputIndex needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let (ok, listing) = run_git_ok(root, ["ls-files", "-z"])
+    index_from_listing(root, ok, listing, steps)
+}
+
+priv fn index_from_listing(root: str, ok: bool, listing: str, steps: [StepConfig]) -> InputIndex needs { std.sys.Fs, std.tasks.Tasks } {
+    if !ok { return empty_input_index() }
+    let files: Vec<str> = []
+    for f in move std.text.split(listing, "\0") {
+        if f.is_empty() { continue }
+        for s in steps {
+            if plain_inputs(s.inputs) && input_matches(f, s.inputs) { files.push(f.clone()); break }
+        }
+    }
+    let entries = hash_files_parallel(root, files, 8u64)
+    if entries.len() != files.len() { return empty_input_index() }
+    InputIndex { ok: true, entries }
+}
+
+priv fn indexed_fingerprint(idx: InputIndex, inputs: [str]) -> str {
+    let picked: Vec<HashedEntry> = []
+    for e in idx.entries {
+        if input_matches(e.file, inputs) { picked.push(e.clone()) }
+    }
+    "v2\n${std.text.join(inputs.to_vec(), ",")}\n${digest_hashed_entries("inputs", picked)}"
 }
 
 pub fn step_receipt_key(step: StepConfig, fingerprint: str) -> str {
@@ -235,8 +292,9 @@ priv fn finish_step(root: str, state_dir: str, tk: [u8], step: StepConfig, run: 
     }
 }
 
-priv fn receipt_key_for(root: str, step: StepConfig, use_receipts: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+pub fn receipt_key_for(root: str, step: StepConfig, use_receipts: bool, idx: InputIndex) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     if !use_receipts { return "" }
+    if idx.ok && plain_inputs(step.inputs) { return step_receipt_key(step, indexed_fingerprint(idx, step.inputs)) }
     match step_input_fingerprint(root, step.inputs) {
         .Some(fp) => step_receipt_key(step, fp)
         .None => ""
@@ -266,13 +324,13 @@ priv fn audit_pick(pct: u64) -> bool needs { std.sys.Fs } {
     r.len() == 2u64 && ((r[0].to_u64() * 256u64 + r[1].to_u64()) % 100u64) < pct
 }
 
-priv fn run_ready(root: str, state_dir: str, tk: [u8], ready: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+priv fn run_ready(root: str, state_dir: str, tk: [u8], idx: InputIndex, ready: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
     let out: Vec<StepResult> = []
     let to_run: Vec<StepConfig> = []
     let keys: Vec<str> = []
     let audits: Vec<bool> = []
     for s in ready {
-        let key = receipt_key_for(root, s, use_receipts)
+        let key = receipt_key_for(root, s, use_receipts, idx)
         let audited = if key.is_empty() { false } else if load_receipt(tk, state_dir, key, now_s, opts.ttl_s) is .Some(r) {
             if audit_pick(opts.audit_pct) {
                 true
@@ -362,33 +420,44 @@ priv fn order_results(steps: [StepConfig], results: [StepResult]) -> Vec<StepRes
     out
 }
 
-priv fn schedule_waves(root: str, state_dir: str, tk: [u8], selected: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+// Fills `ready` with steps whose dependencies passed; marks dependents of failures blocked (returns true if any).
+priv fn next_wave(selected: [StepConfig], ids: Set<str>, mut done: Map<str, str>, mut results: Vec<StepResult>, mut ready: Vec<StepConfig>) -> bool {
+    let blocked_any = false
+    for s in selected {
+        if done.contains(s.id) { continue }
+        let st = deps_state(s, done, ids)
+        if st == .Blocked {
+            done.insert(s.id.clone(), "blocked")
+            results.push(step_result(s.id, "blocked", "a step it runs after failed"))
+            blocked_any = true
+        } else if st == .Ready {
+            ready.push(s.clone())
+        }
+    }
+    blocked_any
+}
+
+priv fn schedule_waves(root: str, state_dir: str, tk: [u8], move first: InputIndex, selected: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
     let ids: Set<str> = Set.new()
     for s in selected { let _ = ids.insert(s.id.clone()) }
     let done: Map<str, str> = Map.new()
     let results: Vec<StepResult> = []
+    // A wave that ran something may have touched tracked files, so the next wave hashes afresh.
+    let idx = move first
     loop {
         let ready: Vec<StepConfig> = []
-        let blocked_any = false
-        for s in selected {
-            if done.contains(s.id) { continue }
-            let st = deps_state(s, done, ids)
-            if st == .Blocked {
-                done.insert(s.id.clone(), "blocked")
-                results.push(step_result(s.id, "blocked", "a step it runs after failed"))
-                blocked_any = true
-            } else if st == .Ready {
-                ready.push(s.clone())
-            }
-        }
+        let blocked_any = next_wave(selected, ids, mut done, mut results, mut ready)
         if ready.len() == 0u64 {
             if blocked_any { continue }
             break
         }
-        for r in move run_ready(root, state_dir, tk, ready, use_receipts, opts, now_s) {
+        let any_ran = false
+        for r in move run_ready(root, state_dir, tk, idx, ready, use_receipts, opts, now_s) {
             done.insert(r.id.clone(), r.status.clone())
+            if r.status != "cached" { any_ran = true }
             results.push(move r)
         }
+        if any_ran && use_receipts { idx = build_input_index(root, selected) }
     }
     for s in selected {
         if !done.contains(s.id) { results.push(step_result(s.id, "blocked", "dependency cycle or unknown step in `after`")) }
@@ -396,19 +465,53 @@ priv fn schedule_waves(root: str, state_dir: str, tk: [u8], selected: [StepConfi
     results
 }
 
+
+// The gate's git questions are independent, so they run at once: is the tree clean, where does state
+// live, what is HEAD, and (only when receipts may be used) the tracked file list for the input index.
+priv struct GitFacts {
+    clean: bool
+    state_dir: str
+    head: str
+    listing_ok: bool
+    listing: str
+}
+
+priv fn gate_git_facts(root: str, want_listing: bool) -> GitFacts needs { std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let env_state = std.sys.Env.var_non_empty("BLOODGATE_STATE_DIR")
+    let genv = px_git_env()
+    let facts = GitFacts { clean: false, state_dir: "", head: "", listing_ok: false, listing: "" }
+    scope {
+        let ts = fork { run_git_env(root, ["status", "--porcelain", "--untracked-files=normal"], genv) }
+        let tc = fork { if env_state is .Some(_) { (true, "") } else { run_git_env(root, ["rev-parse", "--git-common-dir"], genv) } }
+        let th = fork { run_git_env(root, ["rev-parse", "--verify", "--quiet", "HEAD"], genv) }
+        let tl = fork { if want_listing { run_git_env(root, ["ls-files", "-z"], genv) } else { (false, "") } }
+        let (sok, sout) = std.tasks.Task.join_ok(move ts)
+        facts.clean = sok && sout.is_empty()
+        let (cok, cout) = std.tasks.Task.join_ok(move tc)
+        facts.state_dir = match env_state { .Some(v) => v, .None => state_dir_from(root, cok, cout) }
+        let (hok, hout) = std.tasks.Task.join_ok(move th)
+        facts.head = if hok { hout } else { "" }
+        let (lok, lout) = std.tasks.Task.join_ok(move tl)
+        facts.listing_ok = lok
+        facts.listing = lout
+    }
+    facts
+}
 pub fn run_gate(root: str, steps: [StepConfig], opts: GateOptions) -> GateReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
-    let clean = git_tree_clean(root)
+    let facts = gate_git_facts(root, opts.use_receipts)
+    let clean = facts.clean
     let tk: Vec<u8> = if opts.use_receipts && clean { trust_key() } else { [] }
     let use_receipts = opts.use_receipts && clean && tk.len() == 32u64
-    let state_dir = resolve_state_dir(root)
+    let state_dir = facts.state_dir.clone()
     let selected: Vec<StepConfig> = []
     let results: Vec<StepResult> = []
     for s in steps {
         if !step_selected(s, opts) { continue }
         if step_affected(s, opts) { selected.push(s.clone()) } else { results.push(step_result(s.id, "skipped", "no changed file under its inputs")) }
     }
-    for r in move schedule_waves(root, state_dir, tk, selected, use_receipts, opts, now_epoch_s()) { results.push(move r) }
+    let idx = if use_receipts { index_from_listing(root, facts.listing_ok, facts.listing, selected) } else { empty_input_index() }
+    for r in move schedule_waves(root, state_dir, tk, move idx, selected, use_receipts, opts, now_epoch_s()) { results.push(move r) }
     let ordered = order_results(steps, results)
     let ran: u64 = 0
     let cached: u64 = 0
@@ -419,7 +522,7 @@ pub fn run_gate(root: str, steps: [StepConfig], opts: GateOptions) -> GateReport
         if r.status == "fail" || r.status == "blocked" { failed = failed + 1u64 }
     }
     let rep = GateReport {
-        ok: failed == 0u64, version: VERSION, root: root.clone(), head: git_rev(root, "HEAD"), clean,
+        ok: failed == 0u64, version: VERSION, root: root.clone(), head: facts.head.clone(), clean,
         receipts: use_receipts, elapsed_ms: (std.sys.Clock.now() - t0).to_f64() / 1000000.0,
         ran, cached, failed, steps: ordered
     }

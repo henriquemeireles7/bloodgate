@@ -114,7 +114,14 @@ priv fn canonical_or_self(path: str) -> str needs { std.sys.Fs } {
 }
 
 pub fn run_git_ok(cwd: str, move args: Vec<str>) -> (bool, str) needs { std.sys.Process, std.sys.Env } {
-    let cmd = px_command("git", cwd)
+    run_git_env(cwd, move args, px_git_env())
+}
+
+// The environment git children get; computed outside a fork, since worker threads cannot read it.
+pub fn px_git_env() -> Option<Vec<str>> needs { std.sys.Env } { px_env_for(false) }
+
+pub fn run_git_env(cwd: str, move args: Vec<str>, env: Option<Vec<str>>) -> (bool, str) needs { std.sys.Process } {
+    let cmd = px_command_env("git", cwd, env)
     cmd.args = move args
     try {
         let res = std.sys.Process.run_status(cmd)?

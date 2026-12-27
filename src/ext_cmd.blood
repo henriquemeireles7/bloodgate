@@ -208,7 +208,7 @@ priv fn cmd_cache(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
     }
     for st in cfg.steps {
         if st.id != id { continue }
-        let key = receipt_key_for(root, st, true)
+        let key = receipt_key_for(root, st, true, empty_input_index())
         let log = if key.is_empty() { "" } else { sc_log(resolve_state_dir(root), key) }
         if log.is_empty() {
             emit_cli_error(ext_format(a), "no cached log for step '$id' at this commit", "The step has not passed on these inputs yet.", "Run `bloodgate gate` first.")
@@ -300,6 +300,11 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     if first == "train" || (first == "queue" && sub == "train") { return cmd_train(a, root) }
     if first == "queue" && sub == "approve" { return cmd_queue_approve(a, root) }
     if is_workflow_cmd(first) { return cmd_workflow(first, a, root) }
+    cmd_ext_tools(first, sub, a, root, ext)
+}
+
+// The second half of the dispatch: commands that need a resolved root and parity config but no queue.
+priv fn cmd_ext_tools(first: str, sub: str, a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     if first == "graph" { return cmd_graph(a, root) }
     if first == "wt" { return cmd_wt_ext(a, sub, root, ext) }
     if first == "cache" { return cmd_cache(a, root) }

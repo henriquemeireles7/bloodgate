@@ -154,3 +154,27 @@ test "a CI ledger line signed by an older binary still verifies" {
         assert ci_status_of(state, "bbb") == "pass"
     }
 }
+
+test "the shared input index gives the same receipt keys as a per-step listing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-index-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.path(tmp)
+        assert tr_repo(repo)
+        assert tr_sh(repo, "mkdir -p src/deep srcx && printf 'b\\n' > src/deep/b.txt && printf 'c\\n' > srcx/c.txt && printf 'd\\n' > top.txt && git add -A && git commit -qm 'chore: more'")
+        let steps: Vec<StepConfig> = [
+            tr_step("dir", "true"),
+            StepConfig { id: "file", cmd: "true", inputs: ["top.txt", "src/deep"] },
+            StepConfig { id: "all", cmd: "true" },
+            StepConfig { id: "glob", cmd: "true", inputs: ["*.txt"] },
+        ]
+        let idx = build_input_index(repo, steps)
+        assert idx.ok && idx.entries.len() == 5u64
+        for s in steps {
+            let shared = receipt_key_for(repo, s, true, idx)
+            let alone = receipt_key_for(repo, s, true, empty_input_index())
+            assert !shared.is_empty() && shared == alone
+        }
+        assert receipt_key_for(repo, steps[0], true, idx) != receipt_key_for(repo, steps[2], true, idx)
+    }
+}
