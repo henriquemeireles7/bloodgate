@@ -129,6 +129,8 @@ verify_signatures() {
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/clot.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf "$TMP"; exit 130' INT
+trap 'rm -rf "$TMP"; exit 143' TERM
 
 sum_of() { awk -v f="$1" '$2 == f || $2 == "./" f { print tolower($1); exit }' "$TMP/SHA256SUMS"; }
 

@@ -332,7 +332,7 @@ test "post_land_cmd parses from clot.json and flows into LandOptions" {
     }
 }
 
-test "post_land_cmd runs only on landed status and warns without failing land on command error" {
+test "post_land_cmd runs only on full-gate landed status and warns without failing land on command error" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("clot-postland-")?
         defer std.test.TempDir.close_quiet(move tmp)
@@ -350,6 +350,9 @@ test "post_land_cmd runs only on landed status and warns without failing land on
         assert commit_file(alice, "c.txt", "alice")
         let fail_gate = run_land(alice, [step("test", "exit 1", [])], LandOptions { post_land_cmd: hook.clone() })
         assert fail_gate.status == "gate_fail" && count_lines(postlog) == 0u64
+        let partial = run_land(alice, [step("test", "true", [])], LandOptions { post_land_cmd: hook.clone(), gate: GateOptions { only: ["test"] } })
+        assert partial.ok && partial.status == "landed" && count_lines(postlog) == 0u64
+        assert commit_file(alice, "c2.txt", "alice-full")
         let ok = run_land(alice, [step("test", "true", [])], LandOptions { post_land_cmd: hook.clone() })
         assert ok.ok && ok.status == "landed" && count_lines(postlog) == 1u64
         assert commit_file(alice, "d.txt", "alice2")

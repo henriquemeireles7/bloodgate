@@ -163,4 +163,59 @@ fi
 cmp -s "$scan" "$local_bin/clot-scan" || fail "install-local.sh corrupted existing working clot-scan on failure"
 "$local_bin/clot-scan" --version >/dev/null || fail "install-local.sh broke existing clot-scan on failure"
 
+# Hostile inputs on install-local.sh: spaces in CLOT_INSTALL_DIR, pre-existing symlinks (file & dir),
+# real directory blocking target, empty/truncated/unreadable/missing/read-only source binaries.
+space_bin="$tmp/clot dir with spaces"
+out_sp=$(CLOT_INSTALL_DIR="$space_bin" sh "$root/scripts/install-local.sh" "$bin" "$scan" "$issue" 2>&1) || {
+  echo "$out_sp"; fail "install-local.sh failed with spaces in CLOT_INSTALL_DIR"
+}
+printf '%s\n' "$out_sp" | grep -q 'installed=3 unchanged=0' || { echo "$out_sp"; fail "install-local.sh space-dir counts wrong"; }
+"$space_bin/clot" version | grep -q "^clot " || fail "install-local.sh space-dir binary does not run"
+[ -z "$(find "$space_bin" -maxdepth 1 -name '.*')" ] || fail "install-local.sh left temp files in space dir"
+
+sym_bin="$tmp/sym-bin"
+mkdir -p "$sym_bin" "$tmp/victim-dir"
+printf 'untouched\n' > "$tmp/victim-file"
+ln -s "$tmp/victim-file" "$sym_bin/clot"
+ln -s "$tmp/victim-dir" "$sym_bin/clot-scan"
+CLOT_INSTALL_DIR="$sym_bin" sh "$root/scripts/install-local.sh" "$bin" "$scan" "$issue" >"$tmp/sym.log" 2>&1 || {
+  cat "$tmp/sym.log"; fail "install-local.sh failed replacing pre-existing symlinks"
+}
+[ ! -L "$sym_bin/clot" ] && [ -f "$sym_bin/clot" ] || fail "install-local.sh did not replace file symlink at dest/clot"
+[ "$(cat "$tmp/victim-file")" = "untouched" ] || fail "install-local.sh modified symlink target file"
+[ ! -L "$sym_bin/clot-scan" ] && [ -f "$sym_bin/clot-scan" ] || fail "install-local.sh did not replace dir symlink at dest/clot-scan"
+[ -z "$(ls -A "$tmp/victim-dir")" ] || fail "install-local.sh followed dir symlink into victim-dir"
+
+dir_bin="$tmp/dir-block"
+mkdir -p "$dir_bin/clot"
+if CLOT_INSTALL_DIR="$dir_bin" sh "$root/scripts/install-local.sh" "$bin" "$scan" "$issue" >"$tmp/dir-block.log" 2>&1; then
+  fail "install-local.sh accepted a real directory at dest/clot"
+fi
+[ -z "$(ls -A "$dir_bin/clot")" ] || fail "install-local.sh wrote inside real directory dest/clot"
+
+: > "$tmp/empty-bin"
+if CLOT_INSTALL_DIR="$tmp/err-empty" sh "$root/scripts/install-local.sh" "$tmp/empty-bin" "$scan" "$issue" >"$tmp/empty.log" 2>&1; then
+  fail "install-local.sh accepted an empty binary"
+fi
+head -c 64 "$bin" > "$tmp/trunc-bin"
+if CLOT_INSTALL_DIR="$tmp/err-trunc" sh "$root/scripts/install-local.sh" "$tmp/trunc-bin" "$scan" "$issue" >"$tmp/trunc.log" 2>&1; then
+  fail "install-local.sh accepted a truncated binary"
+fi
+[ -z "$(find "$tmp/err-trunc" -maxdepth 1 -name '.*')" ] || fail "install-local.sh left temp files after truncated binary"
+if CLOT_INSTALL_DIR="$tmp/err-miss" sh "$root/scripts/install-local.sh" "$tmp/does-not-exist" "$scan" "$issue" >"$tmp/miss.log" 2>&1; then
+  fail "install-local.sh accepted a missing binary"
+fi
+
+cp "$bin" "$tmp/ro-bin"
+chmod 444 "$tmp/ro-bin"
+CLOT_INSTALL_DIR="$tmp/ro-dest" sh "$root/scripts/install-local.sh" "$tmp/ro-bin" "$scan" "$issue" >"$tmp/ro.log" 2>&1 || {
+  cat "$tmp/ro.log"; fail "install-local.sh failed on read-only source binary"
+}
+[ -x "$tmp/ro-dest/clot" ] && "$tmp/ro-dest/clot" version | grep -q "^clot " || fail "install-local.sh read-only source not installed executable"
+chmod 000 "$tmp/ro-bin"
+if CLOT_INSTALL_DIR="$tmp/err-unreadable" sh "$root/scripts/install-local.sh" "$tmp/ro-bin" "$scan" "$issue" >"$tmp/unread.log" 2>&1; then
+  chmod 644 "$tmp/ro-bin"; fail "install-local.sh accepted an unreadable source binary"
+fi
+chmod 644 "$tmp/ro-bin"
+
 echo "test-install: install, run, tamper, deleted-signature, old-name, linux-arm64, install-local and pinned-hash checks ok ($asset); $signed"
