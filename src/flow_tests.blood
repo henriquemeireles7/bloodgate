@@ -361,3 +361,30 @@ test "post_land_cmd runs only on full-gate landed status and warns without faili
         assert warned.detail.contains("post_land_cmd warning") && warned.detail.contains("install-boom")
     }
 }
+
+test "an idle watcher backs off its fetches to five minutes and snaps back when main moves" {
+    let pace = FetchPace { every_s: 30u64 }
+    assert fetch_due(pace, 1000u64)
+    fetch_paced(mut pace, 1000u64, false, 30u64)
+    assert pace.every_s == 60u64 && !fetch_due(pace, 1059u64) && fetch_due(pace, 1060u64)
+    for _ in 0u64..6u64 { fetch_paced(mut pace, 1100u64, false, 30u64) }
+    assert pace.every_s == 300u64
+    fetch_paced(mut pace, 1200u64, true, 30u64)
+    assert pace.every_s == 30u64
+}
+
+test "the watcher's queue signature changes on every write to the submit queue or the pause file" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-sig-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = std.test.TempDir.join(tmp, "state")?
+        std.sys.Fs.make_dir_all(state)?
+        let empty = queue_files_sig(state)
+        assert empty == "-/-"
+        std.sys.write_text(submit_queue_path(state), "{\"items\":[]}")?
+        let one = queue_files_sig(state)
+        assert one != empty
+        std.sys.write_text(queue_pause_path(state), "{}")?
+        assert queue_files_sig(state) != one
+    }
+}

@@ -22,7 +22,7 @@ pub fn gate_options_from(p: ParsedArgs, cfg: Config) -> GateOptions needs { std.
     let opts = GateOptions {
         use_receipts: !p.no_receipts, jobs: p.workers_override ?? 4u64, only: split_csv(p.only_steps),
         dry_run: p.dry_run, ttl_s: cfg.receipt_ttl_h * 3600u64, audit_pct: p.audit_override ?? cfg.audit_pct,
-        explain: p.explain, max_load: cfg.gate_max_load, offload_cmd: cfg.gate_offload_cmd.clone()
+        explain: p.explain, max_load: cfg.gate_max_load, offload_cmd: cfg.gate_offload_cmd.clone(), min_free_mb: cfg.gate_min_free_mb
     }
     if !p.changed_ref.is_empty() {
         opts.changed = try { discover_all_changed_paths(p.root, p.changed_ref)? } catch { std.sys.IoError { .. } => [] }
@@ -88,16 +88,36 @@ priv fn ci_run_and_print(p: ParsedArgs, sha: str, hook: str) -> u8 needs { std.s
     }
 }
 
+// How often an idle watcher fetches the remote: every `interval` while main moves, doubling after each
+// fetch that found nothing new, up to 5 minutes. A submit, a land or a moved tip snaps it back.
+struct FetchPace {
+    every_s: u64
+    last_s: u64 = 0
+}
+
+priv fn fetch_due(pace: FetchPace, now_s: u64) -> bool { pace.last_s == 0u64 || now_s >= pace.last_s + pace.every_s }
+
+priv fn fetch_paced(mut pace: FetchPace, now_s: u64, moved: bool, interval: u64) {
+    pace.last_s = now_s
+    let cap = if interval > 300u64 { interval } else { 300u64 }
+    pace.every_s = if moved { interval } else if pace.every_s * 2u64 > cap { cap } else { pace.every_s * 2u64 }
+}
+
 priv fn ci_watch_loop(p: ParsedArgs, opts: LandOptions, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     let interval = p.interval_override ?? 30u64
     let stamp = self_binary_stamp()
     let code = 0u8
     let topts = TrainOptions { remote: opts.remote.clone(), target: opts.branch.clone(), gate: opts.gate.clone(), ci_hook: opts.ci_hook.clone(), post_land_cmd: opts.post_land_cmd.clone() }
     let healed_s = 0u64
+    let pace = FetchPace { every_s: interval }
     loop {
         let landed = drain_submits(p.root, state_dir, topts)
         if landed > 0u64 { write_stdout("clot ci: merge queue landed $landed branch(es)\n") }
-        let tip = ci_target(p, opts, true)
+        let now = now_epoch_s()
+        let fetch = p.once || landed > 0u64 || fetch_due(pace, now)
+        let before = if fetch { git_rev(p.root, "refs/remotes/${opts.remote}/${opts.branch}") } else { "" }
+        let tip = ci_target(p, opts, fetch)
+        if fetch { fetch_paced(mut pace, now, tip != before || landed > 0u64, interval) }
         if !tip.is_empty() && ci_status_of(state_dir, tip).is_empty() {
             code = ci_run_and_print(p, tip, opts.ci_hook)
             if ci_status_of(state_dir, tip) == "fail" { write_stdout(format_bisect(handle_red_tip(p.root, state_dir, tip, opts))) }
@@ -111,12 +131,27 @@ priv fn ci_watch_loop(p: ParsedArgs, opts: LandOptions, state_dir: str) -> u8 ne
     code
 }
 
-// Sleep `interval` seconds, waking within 0.1 s of a submit the queue would take now (a 0.1 s tick reads two
-// small files): not while a pause holds it or a batch is still gathering, so a waiting queue does not spin.
+// One stat per file: size, mtime and inode change on every write (atomic saves rename a new inode in).
+priv fn queue_files_sig(state_dir: str) -> str needs { std.sys.Fs } {
+    let a = try { let s = std.sys.Fs.stat(submit_queue_path(state_dir))?; "${s.len}:${s.modified.ns}:${s.inode}" } catch { std.sys.IoError { .. } => "-" }
+    let b = try { let s = std.sys.Fs.stat(queue_pause_path(state_dir))?; "${s.len}:${s.modified.ns}:${s.inode}" } catch { std.sys.IoError { .. } => "-" }
+    "$a/$b"
+}
+
+// Sleep `interval` seconds, waking within 0.1 s of a submit the queue would take now: not while a pause holds
+// it or a batch is still gathering, so a waiting queue does not spin. A 0.1 s tick only stats the two queue
+// files; it parses them when one changed, and once a second anyway (a batch window or a pause can expire).
 priv fn idle_until_work(state_dir: str, interval: u64, cfg: MergeQueueCfg) needs { std.sys.Fs, std.sys.Clock } {
     let ticks = 0u64
+    let seen = ""
+    let due = false
     while ticks < interval * 10u64 {
-        if submit_due(state_dir, cfg) { return }
+        let sig = queue_files_sig(state_dir)
+        if sig != seen || ticks % 10u64 == 0u64 {
+            due = submit_due(state_dir, cfg)
+            seen = sig
+        }
+        if due { return }
         std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
         ticks = ticks + 1u64
     }

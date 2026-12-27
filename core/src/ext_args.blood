@@ -1,0 +1,115 @@
+namespace clot
+
+// Flag parser for the parity commands (hooks run/import, graph, affected, task, secrets, lint, act,
+// train, wt env/list/gc, queue approve). Accepts `--key value`, `--key=value`, declared boolean
+// flags, `-j N` / `-W FILE` shorthands, and positionals; `--` ends flag parsing.
+
+@derive(Eq, Show)
+pub struct ExtFlag {
+    pub key: str
+    pub val: str
+}
+
+@derive(Eq, Show)
+pub struct ExtArgs {
+    pub words: Vec<str> = []
+    pub flags: Vec<ExtFlag> = []
+    pub error: str = ""
+    // The words after `--` (also at the end of `words`).
+    pub rest: Vec<str> = []
+}
+
+priv fn short_flag_name(a: str) -> str {
+    if a == "-j" { return "job" }
+    if a == "-W" { return "workflow" }
+    if a == "-e" { return "event" }
+    ""
+}
+
+priv fn push_rest_words(args: [str], from: u64, mut out: ExtArgs) {
+    for j in from..args.len() { out.words.push(args[j].clone()); out.rest.push(args[j].clone()) }
+}
+
+priv fn split_long_flag(a: str) -> (str, Option<str>) {
+    let b: [u8] = a
+    let eq = std.bytes.find_byte(b, 2u64, b.len(), 61u8)
+    if eq >= b.len() { return (std.text.from_utf8_lossy(b[2..b.len()]), .None) }
+    (std.text.from_utf8_lossy(b[2..eq]), .Some(std.text.from_utf8_lossy(b[(eq + 1u64)..b.len()])))
+}
+
+pub fn parse_ext_args(args: [str], start: u64, bool_flags: [str]) -> ExtArgs {
+    let out = ExtArgs {}
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" { push_rest_words(args, i + 1u64, mut out); break }
+        let short = short_flag_name(a)
+        let is_long = a.starts_with("--") && a.len() > 2u64
+        if !is_long && short.is_empty() {
+            if a.starts_with("-") && a.len() > 1u64 { out.error = "unknown flag '$a'"; return out }
+            out.words.push(a.clone())
+            i = i + 1u64
+            continue
+        }
+        let (key, inline_val) = if is_long { split_long_flag(a) } else { (short.clone(), Option<str>.None) }
+        if inline_val is .Some(v) {
+            out.flags.push(ExtFlag { key, val: v })
+            i = i + 1u64
+            continue
+        }
+        if list_has(bool_flags, key) {
+            out.flags.push(ExtFlag { key, val: "true" })
+            i = i + 1u64
+            continue
+        }
+        if i + 1u64 >= args.len() { out.error = "missing value for '$a'"; return out }
+        out.flags.push(ExtFlag { key, val: args[i + 1u64].clone() })
+        i = i + 2u64
+    }
+    out
+}
+
+pub fn ExtArgs.get(a: ExtArgs, key: str) -> str {
+    let found = ""
+    for f in a.flags {
+        if f.key == key { found = f.val.clone() }
+    }
+    found
+}
+
+pub fn ExtArgs.has(a: ExtArgs, key: str) -> bool {
+    for f in a.flags {
+        if f.key == key { return true }
+    }
+    false
+}
+
+pub fn ExtArgs.all(a: ExtArgs, key: str) -> Vec<str> {
+    [f.val.clone() for f in a.flags if f.key == key]
+}
+
+pub fn ExtArgs.word(a: ExtArgs, i: u64, fallback: str) -> str {
+    if i < a.words.len() { a.words[i].clone() } else { fallback.clone() }
+}
+
+pub fn ExtArgs.num(a: ExtArgs, key: str, fallback: u64) -> u64 {
+    let raw = a.get(key)
+    if raw.is_empty() { return fallback }
+    try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
+}
+
+pub fn ExtArgs.is_json(a: ExtArgs) -> bool {
+    a.has("json") || a.get("format") == "json"
+}
+
+pub fn ext_format(a: ExtArgs) -> OutputFormat {
+    if a.get("format") == "sarif" || a.has("sarif") { return .Sarif }
+    if a.is_json() { .Json } else { .Text }
+}
+
+pub fn list_has(xs: [str], s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}

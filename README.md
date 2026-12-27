@@ -83,7 +83,7 @@ blood test
 blood build clot.main -o build/clot
 blood build clot.scan.main -o build/clot-scan
 blood build clot.issue.main -o build/clot-issue --opt z # the issue tracker and release check; `clot issue` and `clot verify-release` run it
-# or all three at once: sh scripts/build-all.sh
+# or all three at once, rebuilt incrementally after the first run: sh scripts/build-all.sh
 ./build/clot gate .   # what CI runs: check, test, bandage, build, self-check
 ```
 
@@ -146,9 +146,10 @@ clot wt pool . --size 4
 # Claim a warm worktree in ~3 ms (instant if SHA matches; resets cleanly if SHA moved)
 clot wt open . --name feat-payments --json
 
-# Recycle back to the warm pool when finished (refuses if dirty, if it holds commits no branch,
-# remote or tag has, or if pointed at the main repo root; --force overrides)
-clot wt finish /path/to/worktree --recycle
+# Finish: recycles into the warm pool while it has room (keeps the folder, so build caches stay
+# warm), else removes; --recycle / --remove force either. Refuses if dirty, if it holds commits no
+# branch, remote or tag has, or if pointed at the main repo root; --force overrides
+clot wt finish /path/to/worktree
 
 # Reap stale clean worktrees automatically
 clot wt pool . --prune --max-age-min 60
@@ -170,7 +171,7 @@ Declare the steps that must pass before code reaches main once, in `clot.json`. 
 ```
 
 - **`inputs`** are git paths. A step that passed on the same content of its inputs (SHA-256 of every tracked file under them, or the whole tree when empty) is not run again. The receipt lives in the git common dir, so every worktree of a clone shares it. A dirty tree never reads or writes receipts.
-- **`after`** orders steps; independent steps run in parallel (`--workers N`, default 4). A failed step blocks the steps after it. Chain steps that share one tool's cache or lock (Blood syncs edited sources into its build cache, and two commands syncing at once fail with "source was superseded". clot gives each parallel `blood build` its own throwaway store (`BLOOD_DB`, see `scripts/build-all.sh`), so the builds run beside `blood test`.)
+- **`after`** orders steps; independent steps run in parallel (`--workers N`, default 4). A failed step blocks the steps after it. Chain steps that share one tool's cache or lock (Blood syncs edited sources into its build cache, and two commands syncing at once fail with "source was superseded". clot gives each `blood build` its own store per checkout (`BLOOD_DB`, see `scripts/build-all.sh`), so the builds run beside `blood test` and a rebuild after an edit takes seconds.) A step starts as soon as its own `after` steps finish; it does not wait for unrelated slow steps.
 - **`min_tests`** refuses a pass when the suite shrank below the floor; **`outputs`** must exist after a pass.
 
 ```sh

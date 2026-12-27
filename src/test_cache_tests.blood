@@ -152,3 +152,21 @@ test "a file without tests is a skip, and runs without JUnit still count their t
         assert rep.skipped == 1u64 && rep.failed == 1u64 && rep.tests == 3u64
     }
 }
+
+test "a split call joins back, an fstat of a socket touches nothing, and a deleted fd still names its path" {
+    let acc: Map<str, TtTouch> = Map.new()
+    let text = std.text.join([
+        "openat(AT_FDCWD, \"/r/a.json\", O_RDONLY <unfinished ...>",
+        "--- SIGCHLD {si_signo=SIGCHLD} ---",
+        "<... openat resumed>) = 3</r/a.json>",
+        "statx(1<socket:[265449165]>, \"\", AT_STATX_SYNC_AS_STAT|AT_EMPTY_PATH, STATX_ALL, {stx_mask=0}) = 0",
+        "openat(5</r/gone>(deleted), \"x\", O_RDONLY) = -1 ENOENT (No such file or directory)",
+    ], "\n")
+    assert tt_fold(text, ["/r"], mut acc) == ""
+    assert tt_t_get(acc, "/r/a.json").path == "/r/a.json" && tt_t_get(acc, "/r/gone/x").path == "/r/gone/x"
+    assert tt_fd_path("5</r/gone>(deleted)") == "/r/gone"
+    // A resume that names another call, or two open halves, stay opaque.
+    assert !tt_fold("openat(AT_FDCWD, \"/a\", O_RDONLY <unfinished ...>\n<... stat resumed>) = 0", ["/r"], mut acc).is_empty()
+    assert !tt_fold("<... openat resumed>) = 3", ["/r"], mut acc).is_empty()
+    assert tt_fold("newfstatat(5<pipe:[1]>, \"\", {st_mode=S_IFIFO}, AT_EMPTY_PATH) = 0", ["/r"], mut acc) == ""
+}

@@ -63,16 +63,29 @@
     },
     {
       "id": "build",
-      "after": ["blood-check"],
-      "cmd": "sh scripts/build-all.sh build",
-      "inputs": ["scripts/build-all.sh", "src/", "core/", "scan/", "issue/", "package.blood", "package.lock", "workspace.blood"],
-      "outputs": ["build/clot-next", "build/clot-scan-next", "build/clot-issue-next"],
+      "cmd": "sh scripts/build-all.sh build clot",
+      "inputs": ["scripts/build-all.sh", "src/", "core/", "package.blood", "package.lock", "workspace.blood"],
+      "outputs": ["build/clot-next"],
+      "timeout_s": 900
+    },
+    {
+      "id": "build-scan",
+      "cmd": "sh scripts/build-all.sh build scan",
+      "inputs": ["scripts/build-all.sh", "scan/", "core/", "package.blood", "package.lock", "workspace.blood"],
+      "outputs": ["build/clot-scan-next"],
+      "timeout_s": 900
+    },
+    {
+      "id": "build-issue",
+      "cmd": "sh scripts/build-all.sh build issue",
+      "inputs": ["scripts/build-all.sh", "issue/", "src/", "core/", "package.blood", "package.lock", "workspace.blood"],
+      "outputs": ["build/clot-issue-next"],
       "timeout_s": 900
     },
     {
       "id": "self-check",
       "cmd": "./build/clot-next check . --strict && ./build/clot-scan-next . --strict && ./build/clot-next secrets . && ./build/clot-next doctor . && ./build/clot-next setup-agent --json >/dev/null",
-      "after": ["build"],
+      "after": ["build", "build-scan"],
       "timeout_s": 120
     },
     {
@@ -84,7 +97,7 @@
     {
       "id": "install",
       "cmd": "sh scripts/test-install.sh ./build/clot-next ./build/clot-scan-next ./build/clot-issue-next",
-      "after": ["build"],
+      "after": ["build", "build-scan", "build-issue"],
       "inputs": ["install.sh", "scripts/install-local.sh", "scripts/test-install.sh", "src/", "core/", "scan/", "issue/", "package.blood", "package.lock", "workspace.blood"],
       "timeout_s": 60
     }
@@ -92,7 +105,7 @@
   "queue_policies": [
     {
       "branch": "main",
-      "required": ["caps", "blood-check", "blood-test", "bandage", "build", "self-check", "perf", "install"],
+      "required": ["caps", "blood-check", "blood-test", "bandage", "build", "build-scan", "build-issue", "self-check", "perf", "install"],
       "min_tests": 341
     }
   ],

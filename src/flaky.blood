@@ -29,13 +29,13 @@ pub struct FlakyStat {
 
 pub fn flaky_ledger(state_dir: str) -> str { std.path.join(state_dir, "flaky.jsonl") }
 
-// Re-runs a failed step; returns the run to report and how many retries it took (0 = none).
-pub fn flaky_retry(root: str, step: StepConfig, first: StepRun) -> (StepRun, u64) needs { std.sys.Process, std.sys.Env } {
+// Re-runs a failed step; returns the run to report and how many retries it took (0 = none). Takes the
+// child env already built, so gate workers never reach the host env.
+pub fn flaky_retry(root: str, step: StepConfig, first: StepRun, env: Option<Vec<str>>, offload_cmd: str) -> (StepRun, u64) needs { std.sys.Process } {
     if first.ok || step.retries == 0u64 { return (first.clone(), 0u64) }
-    let env = px_child_env()
     let last = first.clone()
     for k in 1u64..(step.retries + 1u64) {
-        let r = exec_step(root, step, env)
+        let r = exec_step_with(root, step, env, offload_cmd)
         r.ms = r.ms + last.ms
         if r.ok { return (r, k) }
         last = r

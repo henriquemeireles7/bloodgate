@@ -1,0 +1,52 @@
+namespace clot
+
+// The DAG scheduler: no wave barrier, a hard job cap, and the memory reading the guard uses.
+
+test "gate starts a dependent the moment its dependency passes, while an unrelated slow step still runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-dag-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        let mark = std.test.TempDir.join(tmp, "slow.done")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "src/x.txt", "one")
+        // Under dependency waves `after-fast` waited for `slow` too, so it saw slow.done and failed.
+        let dep = step("after-fast", "test ! -e '$mark'", [])
+        dep.after = ["fast"]
+        let steps: Vec<StepConfig> = [step("slow", "sleep 2 && touch '$mark'", []), step("fast", "true", []), dep]
+        let r = run_gate(repo, steps, GateOptions { use_receipts: false })
+        assert r.ok && status_of(r, "after-fast") == "pass" && status_of(r, "slow") == "pass"
+        assert r.steps[0].id == "slow" && r.steps[2].id == "after-fast"
+    }
+}
+
+test "gate never runs more than `jobs` steps at once, and a dry run lists dependents" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-dag-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        let lock = std.test.TempDir.join(tmp, "held")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "src/x.txt", "one")
+        // Each step holds a mkdir lock: two at once and one of them fails.
+        let held = "mkdir '$lock' || exit 9; sleep 0.3; rmdir '$lock'"
+        let last = step("c", held, [])
+        last.after = ["a"]
+        let steps: Vec<StepConfig> = [step("a", held, []), step("b", held, []), last]
+        let one = run_gate(repo, steps, GateOptions { use_receipts: false, jobs: 1u64 })
+        assert one.ok && one.ran == 3u64
+        let wide = run_gate(repo, [step("a", held, []), step("b", held, [])], GateOptions { use_receipts: false, jobs: 2u64 })
+        assert !wide.ok && wide.failed == 1u64
+        let dry = run_gate(repo, steps, GateOptions { use_receipts: false, dry_run: true })
+        assert status_of(dry, "a") == "would-run" && status_of(dry, "c") == "would-run" && dry.ran == 0u64
+    }
+}
+
+test "the memory guard reads MemAvailable on Linux and reports 0 elsewhere" {
+    provide { std.sys.Host } {
+        let mb = mem_available_mb()
+        assert if std.os.linux() { mb > 0u64 } else { mb == 0u64 }
+    }
+}

@@ -1,6 +1,6 @@
 namespace clot
 
-// `clot gate`: the steps declared in clot.json, run in dependency waves with a parallel cap.
+// `clot gate`: the steps declared in clot.json, each started as soon as its `after` steps finish (gate_dag.blood), under a parallel cap.
 // A step that passed on the same content of its inputs (SHA-256 of every tracked input file) is not run
 // again: its receipt, HMAC-signed under the machine key (trust.blood), lives in the git common dir and is
 // shared by every worktree of the clone. A cached step also needs outputs that hash to what the receipt
@@ -52,6 +52,8 @@ pub struct GateOptions {
     // Load-aware backoff (1m load average) and optional remote offload runner prefix.
     pub max_load: f64 = 0.0
     pub offload_cmd: str = ""
+    // While a step runs, hold new launches when MemAvailable drops below this (MiB, Linux; 0 = off).
+    pub min_free_mb: u64 = 1024
 }
 
 pub struct StepRun {
@@ -239,28 +241,6 @@ priv fn exec_step_with(root: str, step: StepConfig, env: Option<Vec<str>>, offlo
     }
 }
 
-pub fn exec_step(root: str, step: StepConfig, env: Option<Vec<str>>) -> StepRun needs { std.sys.Process } {
-    exec_step_with(root, step, env, "")
-}
-
-priv fn exec_parallel(root: str, steps: [StepConfig], jobs: u64, max_load: f64, offload_cmd: str) -> Vec<StepRun> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.sys.Env } {
-    let out: Vec<StepRun> = []
-    let width = if jobs == 0u64 { 1u64 } else { jobs }
-    let i: u64 = 0
-    let env = px_child_env()
-    while i < steps.len() {
-        wait_for_load_below(max_load)
-        let end = if i + width > steps.len() { steps.len() } else { i + width }
-        scope {
-            let tasks: Vec<std.tasks.Task<StepRun, std.tasks.NoError>> = []
-            for j in i..end { tasks.push(fork { exec_step_with(root, steps[j], env, offload_cmd) }) }
-            for t in move tasks { out.push(std.tasks.Task.join_ok(move t)) }
-        }
-        i = end
-    }
-    out
-}
-
 priv fn step_result(id: str, status: str, detail: str) -> StepResult {
     StepResult { id: id.clone(), status: status.clone(), elapsed_ms: 0.0, tests: 0, detail: detail.clone(), tail: "" }
 }
@@ -357,41 +337,6 @@ priv fn dry_run_why(why: str, miss: str) -> str {
     if miss == "audit" { "audit sample" } else { "inputs changed or no valid receipt" }
 }
 
-priv fn run_ready(root: str, state_dir: str, tk: [u8], idx: InputIndex, ready: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
-    let out: Vec<StepResult> = []
-    let to_run: Vec<StepConfig> = []
-    let keys: Vec<str> = []
-    let audits: Vec<bool> = []
-    let whys: Vec<str> = []
-    let entries: Vec<Vec<HashedEntry>> = []
-    for s in ready {
-        let key = receipt_key_for(root, s, use_receipts, idx)
-        let (miss, hit) = receipt_probe(root, state_dir, tk, s, key, opts, now_s)
-        if hit is .Some(c) { out.push(c); continue }
-        let why = if opts.explain { gate_why(root, state_dir, s, idx, miss, opts.off_why) } else { "" }
-        if opts.dry_run { out.push(step_result(s.id, "would-run", dry_run_why(why, miss))); continue }
-        // The manifest a pass leaves is what `--explain` diffs against next time.
-        entries.push(if key.is_empty() { [] } else { gate_step_entries(root, s, idx) })
-        to_run.push(s.clone())
-        audits.push(miss == "audit")
-        keys.push(move key)
-        whys.push(move why)
-    }
-    let runs = exec_parallel(root, to_run, opts.jobs, opts.max_load, opts.offload_cmd)
-    if to_run.len() == 0u64 { return out }
-    let head = git_rev(root, "HEAD")
-    let pack = secrets_pack()
-    for i in 0..to_run.len() {
-        let (run, tries) = flaky_retry(root, to_run[i], runs[i])
-        let r = finish_step(root, state_dir, tk, pack, to_run[i], run, keys[i], now_s, audits[i])
-        flaky_settle(state_dir, to_run[i], mut r, tries, head, now_s)
-        if r.status == "pass" && !keys[i].is_empty() { save_manifest(state_dir, to_run[i], entries[i]) }
-        r.why = whys[i].clone()
-        out.push(move r)
-    }
-    out
-}
-
 priv fn step_selected(step: StepConfig, opts: GateOptions) -> bool {
     if opts.only.len() > 0u64 && !opts.only.contains(step.id) { return false }
     true
@@ -449,52 +394,6 @@ priv fn order_results(steps: [StepConfig], results: [StepResult]) -> Vec<StepRes
     }
     out
 }
-
-// Fills `ready` with steps whose dependencies passed; marks dependents of failures blocked (returns true if any).
-priv fn next_wave(selected: [StepConfig], ids: Set<str>, mut done: Map<str, str>, mut results: Vec<StepResult>, mut ready: Vec<StepConfig>) -> bool {
-    let blocked_any = false
-    for s in selected {
-        if done.contains(s.id) { continue }
-        let st = deps_state(s, done, ids)
-        if st == .Blocked {
-            done.insert(s.id.clone(), "blocked")
-            results.push(step_result(s.id, "blocked", "a step it runs after failed"))
-            blocked_any = true
-        } else if st == .Ready {
-            ready.push(s.clone())
-        }
-    }
-    blocked_any
-}
-
-priv fn schedule_waves(root: str, state_dir: str, tk: [u8], move first: InputIndex, selected: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
-    let ids: Set<str> = Set.new()
-    for s in selected { let _ = ids.insert(s.id.clone()) }
-    let done: Map<str, str> = Map.new()
-    let results: Vec<StepResult> = []
-    // A wave that ran something may have touched tracked files, so the next wave hashes afresh.
-    let idx = move first
-    loop {
-        let ready: Vec<StepConfig> = []
-        let blocked_any = next_wave(selected, ids, mut done, mut results, mut ready)
-        if ready.len() == 0u64 {
-            if blocked_any { continue }
-            break
-        }
-        let any_ran = false
-        for r in move run_ready(root, state_dir, tk, idx, ready, use_receipts, opts, now_s) {
-            done.insert(r.id.clone(), r.status.clone())
-            if r.status != "cached" { any_ran = true }
-            results.push(move r)
-        }
-        if any_ran && use_receipts { idx = build_input_index(root, selected, tk) }
-    }
-    for s in selected {
-        if !done.contains(s.id) { results.push(step_result(s.id, "blocked", "dependency cycle or unknown step in `after`")) }
-    }
-    results
-}
-
 
 // The gate's git questions: is the tree clean, what is HEAD, where does state live, and (only when
 // receipts may be used) the tracked file list for the input index. One `git status --porcelain=v2
@@ -577,7 +476,7 @@ pub fn run_gate(root: str, steps: [StepConfig], opts: GateOptions) -> GateReport
     if !use_receipts {
         o.off_why = if !opts.use_receipts { "receipts are off (--no-receipts)" } else if !clean { "the tree is dirty, so receipts are off: commit to reuse them" } else { "no machine trust key, so receipts are off" }
     }
-    for r in move schedule_waves(root, state_dir, tk, move idx, selected, use_receipts, o, now_epoch_s()) { results.push(move r) }
+    for r in move schedule_dag(root, state_dir, tk, move idx, selected, use_receipts, o, now_epoch_s()) { results.push(move r) }
     let ordered = order_results(steps, results)
     let ran: u64 = 0
     let cached: u64 = 0

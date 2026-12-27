@@ -1,0 +1,196 @@
+namespace clot
+
+// Event-driven gate scheduler: a step starts the moment its `after` dependencies finish, never waiting
+// for an unrelated slow step in the same "wave". At most `jobs` steps run at once; a busy machine (load
+// or free memory) holds new launches while something already runs, but never stalls an idle gate.
+
+// A step whose receipt missed, waiting for (or holding) a worker.
+struct DagJob {
+    step: StepConfig
+    key: str
+    audit: bool
+    why: str
+    entries: Vec<HashedEntry>
+}
+
+// What a worker hands back: the job's slot, its (possibly retried) run and how many retries it took.
+struct DagDone {
+    i: u64
+    run: StepRun
+    tries: u64
+}
+
+struct DagState {
+    ids: Set<str>
+    done: Map<str, str>
+    busy: Set<str>
+    results: Vec<StepResult>
+    jobs: Vec<DagJob>
+    queue: Vec<u64>
+    running: u64
+    // A step ran since the input index was built: hash afresh before keying the next ready step.
+    stale: bool
+    head: str
+    // Built on the first finished run only (empty until then): an all-cached gate never compiles it.
+    pack: Vec<SecretPack>
+}
+
+priv fn dag_state(selected: [StepConfig]) -> DagState {
+    let ids: Set<str> = Set.new()
+    for s in selected { let _ = ids.insert(s.id.clone()) }
+    DagState { ids, done: Map.new(), busy: Set.new(), results: [], jobs: [], queue: [], running: 0, stale: false, head: "", pack: [] }
+}
+
+// Steps whose dependencies all finished and that are neither done nor in flight; dependents of a
+// failure are marked blocked until no new block appears.
+priv fn dag_ready(selected: [StepConfig], mut st: DagState) -> Vec<StepConfig> {
+    loop {
+        let ready: Vec<StepConfig> = []
+        let blocked_any = false
+        for s in selected {
+            if st.done.contains(s.id) || st.busy.contains(s.id) { continue }
+            let ds = deps_state(s, st.done, st.ids)
+            if ds == .Blocked {
+                st.done.insert(s.id.clone(), "blocked")
+                st.results.push(step_result(s.id, "blocked", "a step it runs after failed"))
+                blocked_any = true
+            } else if ds == .Ready {
+                ready.push(s.clone())
+            }
+        }
+        if !blocked_any { return ready }
+    }
+}
+
+priv fn dag_settle(mut st: DagState, move r: StepResult) {
+    st.done.insert(r.id.clone(), r.status.clone())
+    st.results.push(move r)
+}
+
+// Receipt hit or dry run: settled now. Otherwise the step joins the launch queue.
+priv fn dag_probe(root: str, state_dir: str, tk: [u8], idx: InputIndex, s: StepConfig, use_receipts: bool, opts: GateOptions, now_s: u64, mut st: DagState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let key = receipt_key_for(root, s, use_receipts, idx)
+    let (miss, hit) = receipt_probe(root, state_dir, tk, s, key, opts, now_s)
+    if hit is .Some(c) { dag_settle(mut st, c.clone()); return }
+    let why = if opts.explain { gate_why(root, state_dir, s, idx, miss, opts.off_why) } else { "" }
+    if opts.dry_run { dag_settle(mut st, step_result(s.id, "would-run", dry_run_why(why, miss))); return }
+    // The manifest a pass leaves is what `--explain` diffs against next time.
+    let entries: Vec<HashedEntry> = if key.is_empty() { [] } else { gate_step_entries(root, s, idx) }
+    let _ = st.busy.insert(s.id.clone())
+    st.queue.push(st.jobs.len())
+    st.jobs.push(DagJob { step: s.clone(), key, audit: miss == "audit", why, entries })
+}
+
+// Probes every newly ready step; a cached step can unlock more, so this repeats until nothing new is ready.
+priv fn dag_fill(root: str, state_dir: str, tk: [u8], mut idx: InputIndex, selected: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64, mut st: DagState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    loop {
+        let ready = dag_ready(selected, mut st)
+        if ready.len() == 0u64 { return }
+        if st.stale && use_receipts {
+            idx = build_input_index(root, selected, tk)
+            st.stale = false
+        }
+        for s in ready { dag_probe(root, state_dir, tk, idx, s, use_receipts, opts, now_s, mut st) }
+    }
+}
+
+// MemAvailable from /proc/meminfo in MiB; 0 when unknown (non-Linux or unreadable), which never holds a launch.
+pub fn mem_available_mb() -> u64 needs { std.sys.Fs } {
+    if !std.os.linux() { return 0u64 }
+    for line in read_text_or_empty("/proc/meminfo").lines() {
+        if !line.starts_with("MemAvailable:") { continue }
+        let rest = try { std.text.strip_prefix(line, "MemAvailable:")? } catch { std.NotFound { .. } => "" }
+        let kb = std.text.trim(try { std.text.strip_suffix(std.text.trim(rest), "kB")? } catch { std.NotFound { .. } => rest.clone() })
+        return (try { std.num.parse_u64(kb)? } catch { _ => 0u64 }) / 1024u64
+    }
+    0u64
+}
+
+// May one more step start now? Nothing running: always (after the old load backoff), so a gate never stalls.
+// Something running: only under the job cap, under `max_load`, and with at least `min_free_mb` free.
+priv fn dag_admit(st: DagState, width: u64, opts: GateOptions) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if st.queue.len() == 0u64 || st.running >= width { return false }
+    if st.running == 0u64 {
+        wait_for_load_below(opts.max_load)
+        return true
+    }
+    if opts.max_load > 0.0 && read_loadavg_1m() > opts.max_load { return false }
+    let free = if opts.min_free_mb == 0u64 { 0u64 } else { mem_available_mb() }
+    free == 0u64 || free >= opts.min_free_mb
+}
+
+priv fn dag_launch(work: std.sync.Channel<(u64, StepConfig)>, mut st: DagState) {
+    let i = try { st.queue.remove(0u64)? } catch { std.NotFound { .. } => return }
+    let _ = work.send((i, st.jobs[i].step.clone()))
+    st.running = st.running + 1u64
+}
+
+// One worker: takes jobs until the queue closes; a failed run is retried here, off the scheduler.
+priv fn dag_worker(root: str, env: Option<Vec<str>>, offload_cmd: str, work: std.sync.Channel<(u64, StepConfig)>, out: std.sync.Channel<DagDone>) needs { std.sys.Process } {
+    loop {
+        let (i, s) = try { work.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let first = exec_step_with(root, s, env, offload_cmd)
+        let (run, tries) = flaky_retry(root, s, first, env, offload_cmd)
+        let _ = out.send(DagDone { i, run, tries })
+    }
+}
+
+// Waits for the next finished step. With launches held back (load, memory), wakes every second to re-admit.
+priv fn dag_wait(out: std.sync.Channel<DagDone>, st: DagState) -> Option<DagDone> {
+    if st.queue.len() == 0u64 {
+        return try { .Some(out.recv()?) } catch { std.sync.ChannelClosed { .. } => Option<DagDone>.None }
+    }
+    match out.recv_timeout(1000000000u64) {
+        .Ok(d) => .Some(d)
+        .Err(_) => .None
+    }
+}
+
+priv fn dag_finish(root: str, state_dir: str, tk: [u8], d: DagDone, now_s: u64, mut st: DagState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    if st.pack.len() == 0u64 {
+        st.pack.push(secrets_pack())
+        st.head = git_rev(root, "HEAD")
+    }
+    let j = st.jobs[d.i].clone()
+    let r = finish_step(root, state_dir, tk, st.pack[0], j.step, d.run, j.key, now_s, j.audit)
+    flaky_settle(state_dir, j.step, mut r, d.tries, st.head, now_s)
+    if r.status == "pass" && !j.key.is_empty() { save_manifest(state_dir, j.step, j.entries) }
+    r.why = j.why.clone()
+    st.running = st.running - 1u64
+    st.stale = true
+    dag_settle(mut st, move r)
+}
+
+priv fn dag_leftovers(selected: [StepConfig], mut st: DagState) {
+    for s in selected {
+        if !st.done.contains(s.id) { st.results.push(step_result(s.id, "blocked", "dependency cycle or unknown step in `after`")) }
+    }
+}
+
+pub fn schedule_dag(root: str, state_dir: str, tk: [u8], move first: InputIndex, selected: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let st = dag_state(selected)
+    let idx = move first
+    let width = if opts.jobs == 0u64 { 1u64 } else { opts.jobs }
+    let workers = if selected.len() < width { selected.len() } else { width }
+    let env = px_child_env()
+    let work: std.sync.Channel<(u64, StepConfig)> = std.sync.Channel.new(0u64)
+    let out: std.sync.Channel<DagDone> = std.sync.Channel.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = std.Vec.new_linear()
+        if !opts.dry_run {
+            for _ in 0u64..workers { tasks.push_linear(fork { dag_worker(root, env, opts.offload_cmd, work, out) }) }
+        }
+        loop {
+            dag_fill(root, state_dir, tk, mut idx, selected, use_receipts, opts, now_s, mut st)
+            while dag_admit(st, width, opts) { dag_launch(work, mut st) }
+            if st.running == 0u64 { break }
+            if dag_wait(out, st) is .Some(d) { dag_finish(root, state_dir, tk, d, now_s, mut st) }
+        }
+        std.sync.Channel.close(work)
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move work)
+    std.sync.Channel.release(move out)
+    dag_leftovers(selected, mut st)
+    st.results
+}

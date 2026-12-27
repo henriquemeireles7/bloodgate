@@ -561,6 +561,8 @@ pub fn wt_finish(wt_path: str, pool_override: str, recycle: bool, force: bool, d
     if recycle {
         let (_, sha) = git_toplevel_and_sha(repo_root, "HEAD")?
         reset_warm_slot(wt_real, sha)?
+        // A worktree made outside the pool still joins it: without the dir the store lock fails and the slot is lost.
+        let _ = try { std.sys.Fs.make_dir_all(pool_dir)?; true } catch { std.sys.IoError { .. } => false }
         mark_slot_recycled(store_path, lock_path, repo_root, wt_real, sha, now_epoch_s())
     } else {
         let rm_args: Vec<str> = if force { ["worktree", "remove", "--force", wt_real.clone()] } else { ["worktree", "remove", wt_real.clone()] }
@@ -672,4 +674,23 @@ pub fn wt_status(root: str, pool_override: str) -> Result<WtPoolReport, str> nee
         ok: true, action: "status", pool_dir, deps_dir, platform: wt_platform_tag(),
         warmed: 0, pruned: 0, warm_slots, checked_out_slots, elapsed_ms, slots: store.slots
     })
+}
+
+// Recycle while the warm pool has room, else remove. A recycled slot keeps its folder, so Blood's
+// per-folder workspace cache (about 1 GB, about 60 CPU-seconds to rebuild) stays warm for the next
+// `wt open`. Removing is kept for a full pool, `--force`, and work a recycle would drop.
+pub fn wt_finish_auto(wt_path: str, pool_override: str, pool_size: u64, force: bool, dry_run: bool) -> Result<WtFinishReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    wt_finish(wt_path, pool_override, finish_should_recycle(wt_path, pool_override, pool_size, force), force, dry_run)
+}
+
+priv fn finish_should_recycle(wt_path: str, pool_override: str, pool_size: u64, force: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if force || pool_size == 0u64 { return false }
+    let wt_real = canonical_or_self(wt_path)
+    let (ok_common, common_dir) = run_git_ok(wt_real, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if !ok_common || common_dir.is_empty() { return false }
+    let repo_root = canonical_or_self(try { std.path.parent(common_dir)? } catch { std.NotFound { .. } => wt_real.clone() })
+    if wt_real == repo_root || commits_finish_would_lose(wt_real, true) > 0u64 { return false }
+    let store = load_wt_store(std.path.join(resolve_wt_pool_dir(repo_root, pool_override), "pool.json"), repo_root)
+    let (warm, _) = count_pool_states(store.slots)
+    warm < pool_size
 }

@@ -359,8 +359,10 @@ priv fn emit_wt_open(p: ParsedArgs, link_deps: bool) -> u8 needs { std.sys.Fs, s
     }
 }
 
-priv fn emit_wt_finish(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
-    match wt_finish(p.root, p.wt_pool_dir, p.recycle, p.force, p.dry_run) {
+priv fn emit_wt_finish(p: ParsedArgs, pool_size: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let size = p.wt_size_override ?? pool_size
+    let res = if p.recycle || p.remove { wt_finish(p.root, p.wt_pool_dir, p.recycle, p.force, p.dry_run) } else { wt_finish_auto(p.root, p.wt_pool_dir, size, p.force, p.dry_run) }
+    match res {
         .Err(msg) => { emit_cli_error(p.format, msg, "Worktree finish blocked.", "Commit or clean changes, or pass --force."); 1u8 }
         .Ok(rep) => {
             if p.format == .Json { write_stdout("${std.json.encode(rep)}\n") }
@@ -402,7 +404,7 @@ priv fn cmd_wt(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys
     let link_deps = cfg.wt_deps_cache && !p.no_deps
     match p.wt_action {
         .Open => emit_wt_open(p, link_deps)
-        .Finish => emit_wt_finish(p)
+        .Finish => emit_wt_finish(p, cfg.wt_pool_size)
         .Pool => emit_wt_pool(p, cfg, link_deps)
         .Status => emit_wt_status(p)
     }

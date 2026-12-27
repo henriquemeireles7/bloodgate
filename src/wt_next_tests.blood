@@ -100,6 +100,22 @@ test "wt finish keeps commits that no branch, remote or tag holds" {
     }
 }
 
+test "wt finish recycles a clean worktree while the warm pool has room, and removes it once the pool is full" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-wtr-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        let pool = std.test.TempDir.join(tmp, "pool")?
+        assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && echo a > a && git add a && git commit -qm init && git worktree add -q --detach ../r1 && git worktree add -q --detach ../r2 && git worktree add -q --detach ../r3")
+        let up = std.path.parent(dir) ?? "."
+        assert wt_finish_auto(std.path.join(up, "r1"), pool, 1u64, false, false) is .Ok(r1) && r1.recycled && std.sys.Fs.exists(std.path.join(up, "r1"))?
+        assert wt_finish_auto(std.path.join(up, "r2"), pool, 1u64, false, false) is .Ok(r2) && r2.removed && !std.sys.Fs.exists(std.path.join(up, "r2"))?
+        // --force never recycles: whatever it overrode is not handed to the next agent.
+        assert wt_finish_auto(std.path.join(up, "r3"), pool, 4u64, true, false) is .Ok(r3) && r3.removed
+    }
+}
+
 test "wt conflicts: the same final bytes in both worktrees is a same-file note, not a likely conflict" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("bg-wt-same-")?

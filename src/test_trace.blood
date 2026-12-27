@@ -167,15 +167,23 @@ pub fn tt_unquote(tok: str) -> Option<str> {
 pub fn tt_fd_path(tok: str) -> str {
     if tok == "AT_FDCWD" { return "." }
     let lt = try { std.text.find(tok, "<")? } catch { NotFound { .. } => return "" }
-    if !tok.ends_with(">") || lt + 2u64 > tok.len() { return "" }
-    let p = tt_unescape(tok, lt + 1u64, tok.len() - 1u64) ?? ""
+    // `-y` marks an fd whose file was unlinked as `N</path>(deleted)`: it still names that path.
+    let end = if tok.ends_with(">(deleted)") { tok.len() - 9u64 } else { tok.len() }
+    if end == 0u64 || std.text.byte(tok, end - 1u64) != 62u8 || lt + 2u64 > end { return "" }
+    let p = tt_unescape(tok, lt + 1u64, end - 1u64) ?? ""
     if p.starts_with("/") { p } else { "" }
+}
+
+priv fn tt_fd_not_file(tok: str) -> bool {
+    tok.contains("<socket:[") || tok.contains("<pipe:[") || tok.contains("<anon_inode:")
 }
 
 // Absolute paths a (dirfd, path) pair can mean. Relative to the cwd: every candidate cwd. Empty with an fd:
 // the fd's own path. An unknown dirfd yields nothing and sets `bad`.
 priv fn tt_resolve(fd_tok: str, p: str, cwds: [str], mut bad: bool) -> Vec<str> {
     if p.starts_with("/") { return [std.path.normalize(p)] }
+    // fstat of a socket, pipe or anon inode (an empty path on that fd) touches no file.
+    if p.is_empty() && tt_fd_not_file(fd_tok) { return [] }
     let base = if fd_tok.is_empty() { "." } else { tt_fd_path(fd_tok) }
     if base.is_empty() { bad = true; return [] }
     if base != "." { return [std.path.normalize(if p.is_empty() { base } else { std.path.join(base, p) })] }
@@ -258,13 +266,42 @@ pub fn tt_chdir_targets(text: str) -> Vec<str> {
 pub fn tt_fold(text: str, cwds: [str], mut acc: Map<str, TtTouch>) -> str {
     let bad = false
     let cur: Vec<str> = tt_vec(cwds)
+    let held = ""
     for line in std.text.lines_views(text) {
-        if line.contains("<unfinished ...>") || line.contains(" resumed>") { return "a call was split across lines" }
-        let .Some(call) = tt_split_call(line) else { continue }
-        cur = tt_call(call.0, call.1, call.2, cur, mut acc, mut bad)
+        if line.contains(" <unfinished ...>") || line.starts_with("<... ") {
+            let (joined, why) = tt_join_split(line.clone(), mut held)
+            if !why.is_empty() { return why }
+            if joined.is_empty() { continue }
+            cur = tt_fold_line(joined, cur, mut acc, mut bad)
+            if bad { return "cannot resolve a path in: $joined" }
+            continue
+        }
+        cur = tt_fold_line(line, cur, mut acc, mut bad)
         if bad { return "cannot resolve a path in: ${line}" }
     }
-    ""
+    if held.is_empty() { "" } else { "a call was split across lines" }
+}
+
+priv fn tt_fold_line(line: str, cur: [str], mut acc: Map<str, TtTouch>, mut bad: bool) -> Vec<str> {
+    let .Some(call) = tt_split_call(line) else { return tt_vec(cur) }
+    tt_call(call.0, call.1, call.2, cur, mut acc, mut bad)
+}
+
+// strace splits a call another event interrupts: `name(args <unfinished ...>` now, `<... name resumed>rest`
+// later. The halves are joined back into one line; a half without its partner leaves the trace opaque.
+priv fn tt_join_split(raw: str, mut held: str) -> (str, str) {
+    let unfinished: Option<u64> = try { .Some(std.text.find(raw, " <unfinished ...>")?) } catch { NotFound { .. } => Option<u64>.None }
+    if unfinished is .Some(cut) {
+        if !held.is_empty() { return ("", "a call was split across lines") }
+        held = raw[0u64..cut].clone()
+        return ("", "")
+    }
+    let resumed: Option<u64> = try { .Some(std.text.find(raw, " resumed>")?) } catch { NotFound { .. } => Option<u64>.None }
+    let .Some(r) = resumed else { return ("", "a call was split across lines") }
+    if r < 5u64 || held.is_empty() || !held.starts_with("${raw[5u64..r]}(") { return ("", "a call was split across lines") }
+    let line = "$held${raw[(r + 9u64)..raw.len()]}"
+    held = ""
+    (line, "")
 }
 
 // Reads every `t.<pid>` file in `dir`. A process starts in `root` or any directory some process chdir'ed to.
