@@ -114,3 +114,13 @@ test "a traced pass is cached until a file it read or a directory it listed chan
 }
 
 priv fn tt_t_get(acc: Map<str, TtTouch>, p: str) -> TtTouch { acc.lookup_str(p) ?? TtTouch { path: "" } }
+
+test "fchdir moves the cwd only when it worked, and an fd that is not a path makes the trace opaque" {
+    let acc: Map<str, TtTouch> = Map.new()
+    assert tt_fold("fchdir(7</r/lib>) = 0\naccess(\"x\", R_OK) = 0", ["/r"], mut acc) == ""
+    assert acc.contains_str("/r/lib/x") && !acc.contains_str("/r/x")
+    assert tt_fold("fchdir(7</r/lib>) = -1 EBADF (Bad file descriptor)\naccess(\"y\", R_OK) = 0", ["/r"], mut acc) == ""
+    assert acc.contains_str("/r/y") && !acc.contains_str("/r/lib/y")
+    assert !tt_fold("fchdir(5<pipe:[1]>) = 0", ["/r"], mut acc).is_empty()
+    assert !tt_fold("getdents64(5<pipe:[1]>, 0x1234 /* 0 entries */, 32768) = 0", ["/r"], mut acc).is_empty()
+}
