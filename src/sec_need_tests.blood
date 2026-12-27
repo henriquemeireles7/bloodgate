@@ -26,6 +26,11 @@ test "secrets need: optional, alternative and unread syntax keeps the regex alwa
     assert sec_need_of("(abcd") == []
     assert sec_need_of("[abcd]{4}\\d+") == []
     assert sec_need_of("abcd{0,3}") == ["abc"]
+    // Broken user patterns never crash the reader; it gives up or keeps what it can prove.
+    for p in ["(", ")", "\\", "[", "[[:", "(?P<", "(?", "a{", "abc{99999999999}", "\\x{", "\\p{", "((((abcd))))", "[]abc", "abc\\"] {
+        let _n = sec_need_of(p)
+    }
+    assert sec_need_of("((((abcd))))") == ["abcd"]
 }
 
 test "secrets need: a line passes when it holds a need in any case, or is not ASCII" {
