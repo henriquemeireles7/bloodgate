@@ -82,7 +82,7 @@ blood check
 blood test
 blood build clot.main -o build/clot
 blood build clot.scan.main -o build/clot-scan
-blood build clot.issue.main -o build/clot-issue   # the issue tracker; `clot issue` runs it
+blood build clot.issue.main -o build/clot-issue --opt z # the issue tracker; `clot issue` runs it
 ./build/clot gate .   # what CI runs: check, test, bandage, build, self-check
 ```
 
@@ -168,7 +168,7 @@ Declare the steps that must pass before code reaches main once, in `clot.json`. 
 ```
 
 - **`inputs`** are git paths. A step that passed on the same content of its inputs (SHA-256 of every tracked file under them, or the whole tree when empty) is not run again. The receipt lives in the git common dir, so every worktree of a clone shares it. A dirty tree never reads or writes receipts.
-- **`after`** orders steps; independent steps run in parallel (`--workers N`, default 4). A failed step blocks the steps after it. Chain steps that share one tool's cache or lock (clot chains `blood check`, `blood test` and `blood build`, which share Blood's build cache).
+- **`after`** orders steps; independent steps run in parallel (`--workers N`, default 4). A failed step blocks the steps after it. Chain steps that share one tool's cache or lock (Blood syncs edited sources into its build cache, and two commands syncing at once fail with "source was superseded". clot runs `blood check` first; after it has synced, `blood test` and the three `blood build`s have nothing to write and run side by side.)
 - **`min_tests`** refuses a pass when the suite shrank below the floor; **`outputs`** must exist after a pass.
 
 ```sh
@@ -244,7 +244,7 @@ On clot itself, a cold `clot gate .` (check, 183 tests, bandage, both builds, se
 
 ## Issues: one local tracker for tasks and commits
 
-Agents need a queue of work they can read and claim in milliseconds, without a hosted tracker or a network call. `clot issue` keeps issues, dependencies, claims, comments and an index of landed commits in one SQLite file under the clone's git dir (`.git/clot/issues.db`, written by [bsqlite](https://github.com/anomalyco/blood), SQLite in Blood), shared by every worktree. The idea comes from [beads](https://github.com/steveyegge/beads) and [beads_rust](https://github.com/Dicklesworthstone/beads_rust), and the export is their JSONL format. The tracker ships as its own binary, `clot-issue`, installed next to `clot`, so the SQLite engine (about half the code) stays out of every other command: `clot` is 3.7 MB instead of 9 MB.
+Agents need a queue of work they can read and claim in milliseconds, without a hosted tracker or a network call. `clot issue` keeps issues, dependencies, claims, comments and an index of landed commits in one SQLite file under the clone's git dir (`.git/clot/issues.db`, written by [bsqlite](https://github.com/anomalyco/blood), SQLite in Blood), shared by every worktree. The idea comes from [beads](https://github.com/steveyegge/beads) and [beads_rust](https://github.com/Dicklesworthstone/beads_rust), and the export is their JSONL format. The tracker ships as its own binary, `clot-issue`, installed next to `clot`, so the SQLite engine (about half the code) stays out of every other command: `clot` is 3.7 MB instead of 9 MB. It is built with `--opt z` (size first): its commands wait on the disk, not the CPU, so that costs nothing measurable and saves another 1.5 MB.
 
 ```sh
 clot issue create "Rate-limit the login route" --priority 1 --kind bug --label auth

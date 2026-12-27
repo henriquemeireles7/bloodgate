@@ -53,7 +53,7 @@ if [ ! -f "$assets/SHA256SUMS" ] || [ "$(cat "$out/sha" 2>/dev/null)" != "$sha" 
     mkdir -p "$d"
     blood build clot.main -o "$d/clot" "$@"
     blood build clot.scan.main -o "$d/clot-scan" "$@"
-    blood build clot.issue.main -o "$d/clot-issue" "$@"
+    blood build clot.issue.main -o "$d/clot-issue" --opt z "$@"   # SQLite-bound: -25% size, no measurable cost
   }
   BLOOD_CC=${BLOOD_CC_LINUX:-${BLOOD_CC:-clang}} build linux
   "$out/dist/linux/clot" version | grep -qx "clot $want" || { echo "release: linux binary is not $want"; exit 1; }
