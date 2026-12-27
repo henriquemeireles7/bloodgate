@@ -83,6 +83,7 @@ blood test
 blood build clot.main -o build/clot
 blood build clot.scan.main -o build/clot-scan
 blood build clot.issue.main -o build/clot-issue --opt z # the issue tracker; `clot issue` runs it
+# or all three at once: sh scripts/build-all.sh
 ./build/clot gate .   # what CI runs: check, test, bandage, build, self-check
 ```
 
@@ -168,7 +169,7 @@ Declare the steps that must pass before code reaches main once, in `clot.json`. 
 ```
 
 - **`inputs`** are git paths. A step that passed on the same content of its inputs (SHA-256 of every tracked file under them, or the whole tree when empty) is not run again. The receipt lives in the git common dir, so every worktree of a clone shares it. A dirty tree never reads or writes receipts.
-- **`after`** orders steps; independent steps run in parallel (`--workers N`, default 4). A failed step blocks the steps after it. Chain steps that share one tool's cache or lock (Blood syncs edited sources into its build cache, and two commands syncing at once fail with "source was superseded". clot runs `blood check` first; after it has synced, `blood test` and the three `blood build`s have nothing to write and run side by side.)
+- **`after`** orders steps; independent steps run in parallel (`--workers N`, default 4). A failed step blocks the steps after it. Chain steps that share one tool's cache or lock (Blood syncs edited sources into its build cache, and two commands syncing at once fail with "source was superseded". clot gives each parallel `blood build` its own throwaway store (`BLOOD_DB`, see `scripts/build-all.sh`), so the builds run beside `blood test`.)
 - **`min_tests`** refuses a pass when the suite shrank below the floor; **`outputs`** must exist after a pass.
 
 ```sh
