@@ -1,0 +1,220 @@
+namespace bloodgate
+
+// Commits as the target branch and the work board see them:
+// * `commit_message_findings`: the one rule set behind the commit-msg hook, `land`, `train` and `submit`.
+// * `audit_commits`: every commit a land or a train would push, checked against the target branch's own
+//   bloodgate.json (commit_rules.land_check), so `git commit --no-verify` cannot slip a message past it.
+// * `prepare_commit_msg`: the prepare-commit-msg hook adds the `Task:` trailer of the job in hand.
+// * `changelog`: release notes from Conventional Commit subjects, so a release needs no hosted PR list.
+
+priv const COMMIT_SEP: str = "--bloodgate-commit--"
+
+pub fn commit_message_findings(msg: str, conventional: bool, trailers: [str], rules: CommitRulesCfg, max_chars: u64) -> Vec<Finding> {
+    let out = validate_commit_message_opts(msg, conventional, trailers, max_chars)
+    for f in commit_rule_findings(msg, rules) { out.push(f.clone()) }
+    out
+}
+
+priv struct CommitPolicy {
+    on: bool = false
+    cfg: Config
+    rules: CommitRulesCfg = CommitRulesCfg {}
+}
+
+// The commit rules written on `rev` itself; off when `rev` has no bloodgate.json or does not ask for land checks.
+priv fn commit_policy_at(root: str, rev: str) -> CommitPolicy needs { std.sys.Process, std.sys.Env } {
+    let (ok, raw) = run_git_ok(root, ["show", "$rev:bloodgate.json"])
+    if !ok { return CommitPolicy { cfg: default_config() } }
+    let cfg = try { std.json.decode<Config>(raw)? } catch { std.json.Bad { .. } => default_config() }
+    let ext = try { std.json.decode<ExtConfig>(raw)? } catch { std.json.Bad { .. } => ExtConfig {} }
+    CommitPolicy { on: ext.commit_rules.land_check, cfg, rules: ext.commit_rules }
+}
+
+priv fn short_subject(msg: str) -> str {
+    for l in std.text.lines(msg) {
+        let t = std.text.trim(l)
+        if t.is_empty() { continue }
+        if t.len() <= 60u64 { return t }
+        let b: [u8] = t
+        return "${std.text.from_utf8_lossy(b[0u64..57u64])}..."
+    }
+    ""
+}
+
+// The log of `range` as (short sha, full message) records, oldest first, merges left out.
+priv fn commit_records(root: str, range: str) -> Vec<std.text.Pair> needs { std.sys.Process, std.sys.Env } {
+    let out: Vec<std.text.Pair> = []
+    let (ok, raw) = run_git_ok(root, ["log", "--reverse", "--no-merges", "--format=%h%n%B%n--bloodgate-commit--", range.clone()])
+    if !ok { return out }
+    for rec in std.text.split(raw, COMMIT_SEP) {
+        let t = std.text.trim(rec)
+        if t.is_empty() { continue }
+        let p = try { std.text.split_once(t, "\n")? } catch { std.NotFound { .. } => std.text.Pair { before: t.clone(), after: "" } }
+        out.push(p)
+    }
+    out
+}
+
+// Why commits in `range` break the commit rules written on `rev`: one line per bad commit, at most five.
+pub fn audit_commits(root: str, rev: str, range: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+    let pol = commit_policy_at(root, rev)
+    let out: Vec<str> = []
+    if !pol.on { return out }
+    for rec in commit_records(root, range) {
+        let fs = commit_message_findings(rec.after, pol.cfg.commit_conventional, pol.cfg.required_trailers, pol.rules, pol.rules.max_chars)
+        if fs.len() == 0u64 { continue }
+        let why: Vec<str> = [f.violation.clone() for f in fs]
+        out.push("${rec.before} '${short_subject(rec.after)}': ${std.text.join(why, "; ")}")
+        if out.len() >= 5u64 { break }
+    }
+    out
+}
+
+pub fn format_audit_refusal(bad: Vec<str>) -> str {
+    "commit messages break the commit rules: ${std.text.join(bad, " | ")}; reword them (`git commit --amend` for the last one) and try again"
+}
+
+// --- prepare-commit-msg ---
+
+pub fn has_trailer(msg: str, key: str) -> bool {
+    let want = "$key:"
+    for l in std.text.lines(msg) {
+        if std.text.trim(l).starts_with(want) { return true }
+    }
+    false
+}
+
+// `msg` with `line` as its last trailer: before Co-authored-by lines and git's `#` comments, after a blank
+// line unless the message already ends in a trailer block. A message with no text yet stays as it is, so an
+// editor left empty still aborts the commit.
+pub fn add_trailer(msg: str, line: str) -> str {
+    let lines = std.text.lines(msg)
+    let n = lines.len()
+    let cut = n
+    for i in 0u64..n {
+        if std.text.trim(lines[i]).starts_with("Co-authored-by:") || lines[i].starts_with("#") { cut = i; break }
+    }
+    let end = cut
+    while end > 0u64 && std.text.trim(lines[end - 1u64]).is_empty() { end = end - 1u64 }
+    if end == 0u64 { return msg.clone() }
+    let b = std.text.Builder.new()
+    for i in 0u64..end { b.push_line(lines[i]) }
+    if end == 1u64 || !is_trailer_line(std.text.trim(lines[end - 1u64])) { b.push_line("") }
+    b.push_line(line)
+    if cut < n && lines[cut].starts_with("#") { b.push_line("") }
+    for i in cut..n { b.push_line(lines[i]) }
+    b.finish()
+}
+
+// The task for a new commit: $BLOODGATE_TASK, else the first line `git config bloodgate.taskCmd` prints
+// within 5 s. The trailer key is `git config bloodgate.taskTrailer` (default Task).
+priv fn task_source(root: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let key = "Task"
+    let cmd = ""
+    for l in px_nonempty_lines(px_git_out(root, ["config", "--get-regexp", "^bloodgate\\.task"])) {
+        let p = try { std.text.split_once(l, " ")? } catch { std.NotFound { .. } => { continue } }
+        if p.before == "bloodgate.tasktrailer" { key = std.text.trim(p.after) }
+        if p.before == "bloodgate.taskcmd" { cmd = std.text.trim(p.after) }
+    }
+    let env = std.sys.Env.var_non_empty("BLOODGATE_TASK") ?? ""
+    if !env.is_empty() || cmd.is_empty() { return (key, std.text.trim(env)) }
+    let r = px_run(PxJob { id: "task-cmd", cwd: root.clone(), script: cmd, timeout_ms: 5000u64 })
+    let lines = if r.ok { px_nonempty_lines(r.out) } else { [] }
+    (key, if lines.len() > 0u64 { std.text.trim(lines[0]) } else { "" })
+}
+
+// Returns what it did, for tests and `--json`; a failure never blocks the commit.
+pub fn prepare_commit_msg(root: str, file: str, source: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if source == "merge" || source == "squash" { return "skipped: $source commit" }
+    if (std.sys.Env.var_non_empty("BLOODGATE_SKIP_PREPARE") ?? "") == "1" { return "skipped: BLOODGATE_SKIP_PREPARE=1" }
+    let msg = read_text_or_empty(file)
+    let (key, task) = task_source(root)
+    if has_trailer(msg, key) { return "kept: the message has a $key: trailer" }
+    if task.is_empty() { return "no task: set BLOODGATE_TASK or git config bloodgate.taskCmd" }
+    let next = add_trailer(msg, "$key: $task")
+    if next == msg { return "kept: the message is empty" }
+    let ok = try { std.sys.write_text(file, next)?; true } catch { std.sys.IoError { .. } => false }
+    if ok { "added $key: $task" } else { "could not write $file" }
+}
+
+pub fn cmd_prepare_commit_msg(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let file = a.word(0u64, "")
+    if file.is_empty() {
+        emit_cli_error(ext_format(a), "prepare-commit-msg needs the message file", "Git passes it as $$1.", "Run `bloodgate hooks install` to wire the hook.")
+        return 2u8
+    }
+    let did = prepare_commit_msg(root, file, a.word(1u64, ""))
+    if a.is_json() { write_stdout("{\"result\":${std.json.encode(did)}}\n") }
+    0u8
+}
+
+// --- changelog ---
+
+@derive(std.Json, Eq, Show)
+pub struct ChangeEntry {
+    pub sha: str
+    pub kind: str = ""
+    pub scope: str = ""
+    pub subject: str
+    pub breaking: bool = false
+}
+
+pub fn change_entry(sha: str, msg: str) -> ChangeEntry {
+    let header = short_subject_full(msg)
+    let h = parse_commit_header(header)
+    if !h.ok || !is_valid_conventional_subject(header) { return ChangeEntry { sha: sha.clone(), subject: header } }
+    let head = try { std.text.split_once(header, ": ")?.before } catch { std.NotFound { .. } => "" }
+    ChangeEntry { sha: sha.clone(), kind: h.kind, scope: h.scope, subject: h.subject, breaking: head.ends_with("!") || msg.contains("BREAKING CHANGE:") }
+}
+
+priv fn short_subject_full(msg: str) -> str {
+    for l in std.text.lines(msg) {
+        let t = std.text.trim(l)
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+// The range `changelog` covers when none is given: since the tag before HEAD, else all of history.
+pub fn default_changelog_range(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let prev = px_git_out(root, ["describe", "--tags", "--abbrev=0", "HEAD^"])
+    if prev.is_empty() { "HEAD" } else { "$prev..HEAD" }
+}
+
+pub fn changelog_entries(root: str, range: str) -> Vec<ChangeEntry> needs { std.sys.Process, std.sys.Env } {
+    let out: Vec<ChangeEntry> = []
+    for rec in commit_records(root, range) { out.push(change_entry(rec.before, rec.after)) }
+    out
+}
+
+priv fn change_section(e: ChangeEntry) -> str {
+    if e.breaking { return "Breaking changes" }
+    if e.kind == "feat" { return "Features" }
+    if e.kind == "fix" { return "Fixes" }
+    if e.kind == "perf" { return "Performance" }
+    "Other"
+}
+
+pub fn format_changelog(entries: [ChangeEntry]) -> str {
+    let b = std.text.Builder.new()
+    for sec in ["Breaking changes", "Features", "Fixes", "Performance", "Other"] {
+        let first = true
+        for i in 0u64..entries.len() {
+            let e = entries[entries.len() - 1u64 - i].clone()
+            if change_section(e) != sec { continue }
+            if first { b.push_line("## $sec"); b.push_line(""); first = false }
+            let scope = if e.scope.is_empty() { "" } else { "**${e.scope}:** " }
+            b.push_line("- $scope${e.subject} (${e.sha})")
+        }
+        if !first { b.push_line("") }
+    }
+    let text = b.finish()
+    if text.is_empty() { "No changes.\n" } else { text }
+}
+
+pub fn cmd_changelog(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let range = a.word(0u64, "")
+    let entries = changelog_entries(root, if range.is_empty() { default_changelog_range(root) } else { range })
+    ext_emit(a, std.json.encode(entries), format_changelog(entries))
+    0u8
+}

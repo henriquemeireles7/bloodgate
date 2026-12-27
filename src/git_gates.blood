@@ -258,6 +258,9 @@ priv fn resolve_git_hooks_dir(root: str) -> Option<str> needs { std.sys.Process,
 }
 
 priv fn hook_script_for(name: str) -> str {
+    if name == "prepare-commit-msg" {
+        return "#!/bin/sh\n# managed-by: bloodgate\nexec bloodgate prepare-commit-msg \"$1\" \"$2\"\n"
+    }
     if name == "commit-msg" {
         return "#!/bin/sh\n# managed-by: bloodgate\nset -e\nexec bloodgate commit-msg \"$1\"\n"
     }
@@ -317,7 +320,7 @@ pub fn run_hooks_action(root: str, action: HooksAction, dry_run: bool) -> Result
     let .Some(hooks_dir) = resolve_git_hooks_dir(root) else {
         return .Err("not a git repository (could not resolve git hooks dir)")
     }
-    let names: Vec<str> = ["pre-commit", "commit-msg", "pre-push"]
+    let names: Vec<str> = ["pre-commit", "prepare-commit-msg", "commit-msg", "pre-push"]
     let items: Vec<HookStatusItem> = []
     let act_str = match action {
         .Status => "status"

@@ -4,7 +4,8 @@ namespace bloodgate
 //   "branch_rules": { "patterns": ["feat/*", "fix/*"], "protected": ["main"], "max_length": 60 }
 //   "commit_rules": { "types": ["feat", "fix"], "scopes": ["act"], "require_scope": false,
 //                     "subject_max": 72, "subject_lowercase": true, "no_period": true,
-//                     "require_body": false, "ticket": "[A-Z]+-[0-9]+" }
+//                     "require_body": false, "ticket": "[A-Z]+-[0-9]+", "max_chars": 1500,
+//                     "land_check": true }
 // Branch rules run as the built-in `branch-name` hook job (added to pre-commit and pre-push when
 // configured) and as `bloodgate branch-check [NAME]`; commit rules run inside `bloodgate commit-msg`.
 
@@ -25,6 +26,10 @@ pub struct CommitRulesCfg {
     pub no_period: bool = false
     pub require_body: bool = false
     pub ticket: str = ""
+    // Total message length cap; 0 is none.
+    pub max_chars: u64 = 0
+    // land, train and submit check every commit they would push against these rules on the target branch.
+    pub land_check: bool = false
 }
 
 pub fn branch_rules_on(r: BranchRulesCfg) -> bool { r.patterns.len() > 0u64 || r.protected.len() > 0u64 || r.max_length > 0u64 }
@@ -73,7 +78,7 @@ priv fn commit_lines(msg: str) -> Vec<str> {
     out
 }
 
-priv fn is_trailer_line(l: str) -> bool {
+pub fn is_trailer_line(l: str) -> bool {
     let Some(c) = text_find(l, ": ") else { return false }
     let b: [u8] = l
     for i in 0u64..c {

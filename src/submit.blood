@@ -1,0 +1,223 @@
+namespace bloodgate
+
+// `bloodgate submit [BRANCH]`: hand a branch to the merge queue and walk away. A submit checks the
+// commit messages, pins the head under refs/bloodgate/submit/, records it in `<state>/submit.json` and
+// makes sure the repo's CI watcher runs. The watcher takes every queued branch on its next tick and lands
+// them together through `train` (one gate, a red batch halved), so no agent sits through the gate.
+// `--wait` follows the branch to its verdict; `--status` lists the queue.
+
+@derive(std.Json, Eq, Show)
+pub struct SubmitItem {
+    pub branch: str
+    pub head: str
+    pub at_s: u64
+    // queued | running | landed | failed | conflict | held | refused | missing | raced
+    pub status: str = "queued"
+    pub detail: str = ""
+    pub landed_sha: str = ""
+    pub done_at_s: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SubmitQueue {
+    pub items: Vec<SubmitItem> = []
+}
+
+pub fn submit_queue_path(state_dir: str) -> str { std.path.join(state_dir, "submit.json") }
+
+priv fn submit_lock_path(state_dir: str) -> str { std.path.join(state_dir, "submit.lock") }
+
+priv fn pin_ref(branch: str) -> str { "refs/bloodgate/submit/$branch" }
+
+pub fn load_submits(state_dir: str) -> SubmitQueue needs { std.sys.Fs } {
+    let raw = read_text_or_empty(submit_queue_path(state_dir))
+    if raw.is_empty() { return SubmitQueue {} }
+    try { std.json.decode<SubmitQueue>(raw)? } catch { std.json.Bad { .. } => SubmitQueue {} }
+}
+
+priv fn save_submits(state_dir: str, q: SubmitQueue) needs { std.sys.Fs } {
+    try { write_pretty_json_atomic(submit_queue_path(state_dir), std.json.encode(q))? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn submit_pending(state_dir: str) -> bool needs { std.sys.Fs } {
+    for it in load_submits(state_dir).items {
+        if it.status == "queued" { return true }
+    }
+    false
+}
+
+priv fn enqueue_locked(state_dir: str, branch: str, head: str) needs { std.sys.Fs, std.sys.Clock } {
+    let q = load_submits(state_dir)
+    let found = false
+    for i in 0u64..q.items.len() {
+        if q.items[i].branch == branch && q.items[i].status == "queued" {
+            q.items[i].head = head.clone()
+            found = true
+        }
+    }
+    if !found { q.items.push(SubmitItem { branch: branch.clone(), head: head.clone(), at_s: now_epoch_s() }) }
+    save_submits(state_dir, q)
+}
+
+// Queue `branch` at `head`; a branch already queued only moves to the new head.
+pub fn enqueue_submit(state_dir: str, branch: str, head: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => enqueue_locked(state_dir, branch, head) })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// Only one watcher drains, so an item still "running" when a drain starts was cut off by a crash: it runs again.
+priv fn take_queued_locked(state_dir: str) -> Vec<SubmitItem> needs { std.sys.Fs } {
+    let q = load_submits(state_dir)
+    let out: Vec<SubmitItem> = []
+    for i in 0u64..q.items.len() {
+        if q.items[i].status == "queued" || q.items[i].status == "running" {
+            q.items[i].status = "running"
+            out.push(q.items[i].clone())
+        }
+    }
+    if out.len() > 0u64 { save_submits(state_dir, q) }
+    out
+}
+
+priv fn finish_locked(state_dir: str, ran: [SubmitItem]) needs { std.sys.Fs, std.sys.Clock } {
+    let q = load_submits(state_dir)
+    let now = now_epoch_s()
+    let keep: Vec<SubmitItem> = []
+    for it in q.items {
+        let item = it.clone()
+        if item.status == "running" {
+            for r in ran {
+                if r.branch == item.branch && r.at_s == item.at_s { item = r.clone() }
+            }
+        }
+        // Finished entries stay a week for `--status` and `--wait`.
+        if item.done_at_s == 0u64 || item.done_at_s + 604800u64 > now { keep.push(item) }
+    }
+    save_submits(state_dir, SubmitQueue { items: keep })
+}
+
+// The car to put on the train: the branch itself while it still points at the submitted head, else the pinned
+// head, so a branch deleted by `wt finish` or moved on after the submit still lands what was submitted.
+priv fn car_name(root: str, it: SubmitItem) -> str needs { std.sys.Process, std.sys.Env } {
+    if git_rev(root, "refs/heads/${it.branch}") == it.head { it.branch.clone() } else { pin_ref(it.branch) }
+}
+
+// One watcher tick of the merge queue: every queued branch rides one train. Returns how many landed.
+pub fn drain_submits(root: str, state_dir: str, opts: TrainOptions) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let items: Vec<SubmitItem> = try {
+        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => take_queued_locked(state_dir) })?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    if items.len() == 0u64 { return 0u64 }
+    let names: Vec<str> = [car_name(root, it) for it in items]
+    let rep = run_train(root, names, opts)
+    let landed = 0u64
+    let now = now_epoch_s()
+    for i in 0u64..items.len() {
+        let car = if i < rep.cars.len() { rep.cars[i].clone() } else { TrainCar { branch: items[i].branch.clone(), status: "failed", detail: rep.detail.clone() } }
+        items[i].status = if car.status == "queued" { "failed" } else { car.status.clone() }
+        items[i].detail = if car.detail.is_empty() { rep.detail.clone() } else { car.detail.clone() }
+        items[i].landed_sha = car.landed_sha.clone()
+        items[i].done_at_s = now
+        if car.status == "landed" { landed = landed + 1u64 }
+        let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(items[i].branch), items[i].head.clone()])
+    }
+    let _ = try {
+        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => finish_locked(state_dir, items) })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    landed
+}
+
+priv fn short_sha(s: str) -> str {
+    let b: [u8] = s
+    if b.len() <= 10u64 { s.clone() } else { std.text.from_utf8_lossy(b[0u64..10u64]) }
+}
+
+pub fn format_submit_item(it: SubmitItem) -> str {
+    let landed = if it.landed_sha.is_empty() { "" } else { " -> ${short_sha(it.landed_sha)}" }
+    let detail = if it.detail.is_empty() { "" } else { "  ${it.detail}" }
+    "${it.status} ${it.branch} ${short_sha(it.head)}$landed$detail"
+}
+
+pub fn format_submit_queue(q: SubmitQueue) -> str {
+    if q.items.len() == 0u64 { return "bloodgate submit: the queue is empty\n" }
+    let b = std.text.Builder.new()
+    b.push_line("bloodgate submit queue (${q.items.len()}):")
+    for it in q.items { b.push_line("  ${format_submit_item(it)}") }
+    b.finish()
+}
+
+// The newest entry for `branch`: the one this process just queued.
+priv fn last_for(state_dir: str, branch: str) -> Option<SubmitItem> needs { std.sys.Fs } {
+    let found: Option<SubmitItem> = .None
+    for it in load_submits(state_dir).items {
+        if it.branch == branch { found = .Some(it.clone()) }
+    }
+    found
+}
+
+priv fn wait_submit(a: ExtArgs, state_dir: str, branch: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let ticks = a.num("timeout", 3600u64) * 10u64
+    let i = 0u64
+    while i < ticks {
+        if last_for(state_dir, branch) is .Some(it) {
+            if it.status != "queued" && it.status != "running" {
+                ext_emit(a, std.json.encode(it), "bloodgate submit: ${format_submit_item(it)}\n")
+                return if it.status == "landed" { 0u8 } else { 1u8 }
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
+        i = i + 1u64
+    }
+    write_stdout("bloodgate submit: still queued after ${a.num("timeout", 3600u64)}s (bloodgate submit --status)\n")
+    4u8
+}
+
+priv fn submit_refusal(root: str, target: str, branch: str, head: str, base: str) -> str needs { std.sys.Process, std.sys.Env } {
+    if branch.is_empty() || branch == "HEAD" { return "submit needs a branch: commit on one, or name it" }
+    if branch == target { return "submit a work branch, not $target itself" }
+    if head.is_empty() { return "no branch '$branch'" }
+    if !base.is_empty() && head == base { return "nothing to land: $branch is $target" }
+    let bad = if base.is_empty() { [] } else { audit_commits(root, base, "$base..$head") }
+    if bad.len() > 0u64 { format_audit_refusal(bad) } else { "" }
+}
+
+pub fn cmd_submit(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let state_dir = resolve_state_dir(root)
+    let _ = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if a.has("status") {
+        let q = load_submits(state_dir)
+        ext_emit(a, std.json.encode(q), format_submit_queue(q))
+        return 0u8
+    }
+    let .Some(cfg) = resolve_config_or_emit(ParsedArgs { root: root.clone(), format: ext_format(a) }) else { return 2u8 }
+    let branch = a.word(0u64, git_branch_name(root))
+    let head = git_rev(root, "refs/heads/$branch")
+    let base = git_rev(root, "refs/remotes/${cfg.land_remote}/${cfg.land_branch}")
+    let why = submit_refusal(root, cfg.land_branch, branch, head, base)
+    if !why.is_empty() {
+        emit_cli_error(ext_format(a), why, "The merge queue would refuse this branch.", "Fix it and submit again.")
+        return 1u8
+    }
+    let (pinned, _) = run_git_ok(root, ["update-ref", pin_ref(branch), head.clone()])
+    if !pinned || !enqueue_submit(state_dir, branch, head) {
+        emit_cli_error(ext_format(a), "could not queue $branch", "The submit queue in $state_dir is not writable.", "Check the git common dir.")
+        return 2u8
+    }
+    if !a.has("no-start") && !ci_watcher_running(state_dir) {
+        if ci_start_watcher(root, state_dir) is .Err(m) { write_stdout("bloodgate submit: watcher not started: $m\n") }
+    }
+    if a.has("wait") { return wait_submit(a, state_dir, branch) }
+    let it = last_for(state_dir, branch) ?? SubmitItem { branch: branch.clone(), head: head.clone(), at_s: 0u64 }
+    ext_emit(a, std.json.encode(it), "bloodgate submit: queued $branch at ${short_sha(head)}; the CI watcher lands it (bloodgate submit --status, --wait)\n")
+    0u8
+}

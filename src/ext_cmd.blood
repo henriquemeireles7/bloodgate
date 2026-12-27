@@ -10,11 +10,11 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" }
     if a == "queue" { return b == "approve" || b == "train" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" }
-    a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack"
+    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack"
 }
 
 priv fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start"]
 }
 
 priv fn ext_sub_start(first: str) -> u64 {
@@ -259,6 +259,15 @@ priv fn cmd_act(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process
     if rep.ok { 0u8 } else { 1u8 }
 }
 
+// The agent workflow commands (commit_audit.blood, submit.blood): their words are branches, ranges and files.
+priv fn is_workflow_cmd(first: str) -> bool { first == "submit" || first == "changelog" || first == "prepare-commit-msg" }
+
+priv fn cmd_workflow(first: str, a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    if first == "submit" { return cmd_submit(a, root) }
+    if first == "changelog" { return cmd_changelog(a, root) }
+    cmd_prepare_commit_msg(a, root)
+}
+
 pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let first = args[0]
     let sub = if args.len() > 1u64 { args[1].clone() } else { "" }
@@ -268,7 +277,7 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
         return 2u8
     }
     // Task and branch names are not paths, even when a directory has the same name.
-    let root = if first == "task" || first == "branch-check" || first == "stack" { ext_root_plain(a) } else { ext_root(mut a) }
+    let root = if first == "task" || first == "branch-check" || first == "stack" || is_workflow_cmd(first) { ext_root_plain(a) } else { ext_root(mut a) }
     let ext = match load_ext_config(root) {
         .Ok(c) => c
         .Err(msg) => {
@@ -281,6 +290,7 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     if first == "task" { return cmd_task(a, root, ext) }
     if first == "train" || (first == "queue" && sub == "train") { return cmd_train(a, root) }
     if first == "queue" && sub == "approve" { return cmd_queue_approve(a, root) }
+    if is_workflow_cmd(first) { return cmd_workflow(first, a, root) }
     if first == "graph" { return cmd_graph(a, root) }
     if first == "wt" { return cmd_wt_ext(a, sub, root, ext) }
     if first == "cache" { return cmd_cache(a, root) }

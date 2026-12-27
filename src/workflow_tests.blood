@@ -1,0 +1,139 @@
+namespace bloodgate
+
+// The agent workflow end to end on throwaway repos: Task auto-fill, commit audits at land and train time,
+// the submit queue drained by the watcher, red-main bisect with auto-revert, and the changelog.
+
+priv fn wf_sh(cwd: str, script: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("sh", cwd)
+    cmd.args = ["-c", script.clone()]
+    let st = try { std.sys.Process.run_status(cmd)?.status } catch { std.sys.IoError { .. } => .Code(1) }
+    st is .Code(0)
+}
+
+// origin.git with main holding `rules` as bloodgate.json, pushed from alice. The remote is a relative path, which
+// only resolves from alice itself: the train must push from the repo root, not from its private worktree.
+priv fn wf_fixture(base: str, rules: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let ok = wf_sh(base, "git init -q --bare -b main origin.git && git init -q -b main alice && cd alice && git remote add origin ../origin.git && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && printf '%s\\n' '$rules' > bloodgate.json && git add -A && git commit -qm 'feat: seed' -m 'Task: j_000001' && git push -q origin HEAD:main")
+    if ok { std.path.join(base, "alice") } else { "" }
+}
+
+priv fn wf_commit(dir: str, rel: str, msg: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    wf_sh(dir, "printf 'x\\n' >> '$rel' && git add -A && git commit -q --no-verify -m '$msg'")
+}
+
+priv const WF_RULES: str = "{\"commit_conventional\":true,\"required_trailers\":[\"Task:\"],\"commit_rules\":{\"land_check\":true,\"ticket\":\"Task: j_[0-9a-f]{6,}\"},\"steps\":[{\"id\":\"t\",\"cmd\":\"test ! -f bad.txt\"}]}"
+
+test "add_trailer puts the task before Co-authored-by and git comments, once" {
+    assert add_trailer("feat: x\n", "Task: j_1") == "feat: x\n\nTask: j_1\n"
+    assert add_trailer("feat: x\n\nWhy: y\n", "Task: j_1") == "feat: x\n\nWhy: y\nTask: j_1\n"
+    assert add_trailer("feat: x\n\nbody\n\nCo-authored-by: A <a@b>\n", "Task: j_1") == "feat: x\n\nbody\n\nTask: j_1\nCo-authored-by: A <a@b>\n"
+    assert add_trailer("feat: x\n# Please enter\n", "Task: j_1") == "feat: x\n\nTask: j_1\n\n# Please enter\n"
+    assert add_trailer("\n# Please enter\n", "Task: j_1") == "\n# Please enter\n"
+    assert has_trailer("feat: x\n\nTask: j_9\n", "Task") && !has_trailer("feat: Task", "Task")
+}
+
+test "prepare-commit-msg fills Task from git config bloodgate.taskCmd and keeps one already written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-prep-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert wf_sh(repo, "git init -q -b main . && git config bloodgate.taskCmd 'echo j_abc123; echo ignored'")
+        let file = std.path.join(repo, "MSG")
+        std.sys.write_text(file, "feat: x\n")?
+        assert prepare_commit_msg(repo, file, "message") == "added Task: j_abc123"
+        assert std.sys.Fs.read_text(file)? == "feat: x\n\nTask: j_abc123\n"
+        assert prepare_commit_msg(repo, file, "message").starts_with("kept")
+        assert prepare_commit_msg(repo, file, "merge").starts_with("skipped")
+        assert wf_sh(repo, "git config bloodgate.taskTrailer Ticket")
+        assert prepare_commit_msg(repo, file, "") == "added Ticket: j_abc123"
+        assert hook_script_for("prepare-commit-msg").contains("bloodgate prepare-commit-msg")
+    }
+}
+
+test "commit rules cap the message length and check the task format" {
+    let rules = CommitRulesCfg { ticket: "Task: j_[0-9a-f]{6,}" }
+    let good = "feat: x\n\nTask: j_abc123\n"
+    assert commit_message_findings(good, true, ["Task:"], rules, 1500u64).len() == 0u64
+    assert commit_message_findings(good, true, ["Task:"], rules, 10u64).len() == 1u64
+    assert commit_message_findings("feat: x\n\nTask: soon\n", true, ["Task:"], rules, 0u64).len() == 1u64
+}
+
+test "land and train refuse commits that skipped the commit-msg hook" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-audit-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let alice = wf_fixture(std.test.TempDir.path(tmp), WF_RULES)
+        assert !alice.is_empty()
+        let before = git_rev(std.path.join(std.test.TempDir.path(tmp), "origin.git"), "refs/heads/main")
+        assert wf_commit(alice, "a.txt", "feat: no task")
+        let rep = run_land(alice, load_steps_at(alice), LandOptions {})
+        assert rep.status == "bad_commit" && rep.detail.contains("missing required commit trailer")
+        assert git_rev(std.path.join(std.test.TempDir.path(tmp), "origin.git"), "refs/heads/main") == before
+        assert wf_sh(alice, "git branch side && git reset -q --hard HEAD~1")
+        let tr = run_train(alice, ["side"], TrainOptions {})
+        assert !tr.ok && tr.cars[0].status == "refused"
+    }
+}
+
+test "submit queues a branch and the watcher's drain lands it and records CI" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-submit-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let alice = wf_fixture(std.test.TempDir.path(tmp), WF_RULES)
+        assert !alice.is_empty()
+        assert wf_sh(alice, "git checkout -q -b good && printf 'g\\n' > g.txt && git add -A && git commit -qm 'feat: good' -m 'Task: j_abcdef' && git checkout -q -b red main && printf 'b\\n' > bad.txt && git add -A && git commit -qm 'feat: red' -m 'Task: j_abcdef' && git checkout -q main")
+        let state = resolve_state_dir(alice)
+        assert enqueue_submit(state, "good", git_rev(alice, "refs/heads/good"))
+        assert enqueue_submit(state, "red", git_rev(alice, "refs/heads/red"))
+        assert submit_pending(state)
+        assert drain_submits(alice, state, TrainOptions {}) == 1u64
+        assert !submit_pending(state)
+        let q = load_submits(state)
+        assert q.items.len() == 2u64 && q.items[0].status == "landed" && q.items[1].status == "failed"
+        let origin = git_rev(std.path.join(std.test.TempDir.path(tmp), "origin.git"), "refs/heads/main")
+        assert q.items[0].landed_sha == origin && ci_status_of(state, origin) == "pass"
+        let all = load_ci_results(state)
+        assert all[all.len() - 1u64].source == "train"
+        assert drain_submits(alice, state, TrainOptions {}) == 0u64
+    }
+}
+
+test "a red tip is bisected to its first red commit and reverted through the train" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-bisect-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let alice = wf_fixture(std.test.TempDir.path(tmp), WF_RULES)
+        assert !alice.is_empty()
+        let state = resolve_state_dir(alice)
+        assert run_ci_once(alice, git_rev(alice, "HEAD"), true, 2u64, "") is .Ok(g) && g.status == "pass"
+        assert wf_commit(alice, "a.txt", "feat: one\n\nTask: j_abcdef")
+        assert wf_commit(alice, "bad.txt", "feat: two\n\nTask: j_abcdef")
+        let culprit = git_rev(alice, "HEAD")
+        assert wf_commit(alice, "c.txt", "feat: three\n\nTask: j_abcdef")
+        assert wf_commit(alice, "d.txt", "feat: four\n\nTask: j_abcdef")
+        assert wf_sh(alice, "git push -q origin HEAD:main")
+        let tip = git_rev(alice, "HEAD")
+        assert run_ci_once(alice, tip, true, 2u64, "") is .Ok(r) && r.status == "fail"
+        let res = handle_red_tip(alice, state, tip, LandOptions { revert_red: true })
+        assert res.culprit == culprit && res.confirmed && res.probes == 3u64
+        assert res.outcome.starts_with("reverted in ")
+        let origin = std.path.join(std.test.TempDir.path(tmp), "origin.git")
+        assert wf_sh(origin, "! git cat-file -e refs/heads/main:bad.txt && git log -1 --format=%s main | grep -q '^Revert \"feat: two\"'")
+        assert format_bisect(res).contains(culprit)
+    }
+}
+
+test "changelog groups Conventional Commit subjects, newest first" {
+    let es: Vec<ChangeEntry> = [
+        change_entry("a1", "feat(ci): watcher\n\nTask: j_1"),
+        change_entry("b2", "fix: off by one\n"),
+        change_entry("c3", "feat!: new config\n"),
+        change_entry("d4", "tidy things\n"),
+        change_entry("e5", "feat: second\n"),
+    ]
+    assert es[0].scope == "ci" && es[2].breaking && !es[0].breaking && es[3].kind.is_empty()
+    let text = format_changelog(es)
+    assert text == "## Breaking changes\n\n- new config (c3)\n\n## Features\n\n- second (e5)\n- **ci:** watcher (a1)\n\n## Fixes\n\n- off by one (b2)\n\n## Other\n\n- tidy things (d4)\n\n"
+    assert format_changelog([]) == "No changes.\n"
+}

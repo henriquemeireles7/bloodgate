@@ -43,7 +43,7 @@ pub fn land_options_from(p: ParsedArgs, cfg: Config) -> LandOptions needs { std.
         remote: if p.remote.is_empty() { cfg.land_remote.clone() } else { p.remote.clone() },
         branch: if p.branch_name.is_empty() { cfg.land_branch.clone() } else { p.branch_name.clone() },
         tries: p.tries_override ?? 5u64, allow_red: p.allow_red, gate: gate_options_from(p, cfg),
-        ci_hook: cfg.ci_on_result.clone()
+        ci_hook: cfg.ci_on_result.clone(), revert_red: cfg.ci_revert_red
     }
 }
 
@@ -89,14 +89,30 @@ priv fn ci_watch_loop(p: ParsedArgs, opts: LandOptions, state_dir: str) -> u8 ne
     let interval = p.interval_override ?? 30u64
     let stamp = self_binary_stamp()
     let code = 0u8
+    let topts = TrainOptions { remote: opts.remote.clone(), target: opts.branch.clone(), gate: opts.gate.clone(), ci_hook: opts.ci_hook.clone() }
     loop {
+        let landed = drain_submits(p.root, state_dir, topts)
+        if landed > 0u64 { write_stdout("bloodgate ci: merge queue landed $landed branch(es)\n") }
         let tip = ci_target(p, opts, true)
-        if !tip.is_empty() && ci_status_of(state_dir, tip).is_empty() { code = ci_run_and_print(p, tip, opts.ci_hook) }
+        if !tip.is_empty() && ci_status_of(state_dir, tip).is_empty() {
+            code = ci_run_and_print(p, tip, opts.ci_hook)
+            if ci_status_of(state_dir, tip) == "fail" { write_stdout(format_bisect(handle_red_tip(p.root, state_dir, tip, opts))) }
+        }
         if p.once { break }
-        std.sys.Clock.sleep(std.time.Duration { ns: (interval * 1000000000u64).to_i64() })
+        idle_until_work(state_dir, interval)
         if self_binary_stamp() != stamp { write_stdout("bloodgate ci: binary changed, handing over to the new one\n"); break }
     }
     code
+}
+
+// Sleep `interval` seconds, waking within 0.1 s of a submit (a 0.1 s tick reads one small file).
+priv fn idle_until_work(state_dir: str, interval: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let ticks = 0u64
+    while ticks < interval * 10u64 {
+        if submit_pending(state_dir) { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
+        ticks = ticks + 1u64
+    }
 }
 
 // One watcher per repo: a second one exits 3 so a restart loop around it stops instead of doubling up.

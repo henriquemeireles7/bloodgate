@@ -186,7 +186,24 @@ bloodgate ci latest-green .          # newest green first-parent commit: what to
 - **One watcher per clone.** `ci watch` holds `ci-watch.lock`; a second one exits 3. `ci alive --start` runs it under a restart loop, detached, logging to `ci-watch.log`.
 - **Upgrades hand over.** When the bloodgate binary changes on disk, the watcher exits and the loop starts the new one.
 - **`ci_autostart: true`** in `bloodgate.json` makes every `land` start the watcher when none runs, so it self-heals without cron.
-- **`ci_on_result`** is a shell hook run after each verdict with `$1` sha, `$2` pass|fail, `$3` seconds, `$4` failed steps, `$5` ci|land. A failing hook never changes the verdict.
+- **`ci_on_result`** is a shell hook run after each verdict with `$1` sha, `$2` pass|fail, `$3` seconds, `$4` failed steps, `$5` ci|land|train|bisect, `$6` the culprit of a bisect. To pass them on to a script, write `"sh my-hook.sh \"$@\""`. A failing hook never changes the verdict.
+- **Red main is traced.** When the watcher sees a red tip it bisects the first-parent commits since the newest green one, then runs the first red commit again so a flaky step is not blamed. The verdict goes to `bisect.jsonl` and to the hook (`$5` = bisect). With **`ci_revert_red: true`** it also lands `git revert <culprit>` through the merge train, so the gate proves main is green again.
+
+### The agent loop: task, commit, queue
+
+```sh
+git config bloodgate.taskCmd 'my-board current-task'   # per clone: prints the job in hand
+bloodgate hooks install .           # prepare-commit-msg adds `Task: <job>`, commit-msg checks the rules
+git commit -m 'feat: x' -m 'Why: ...'
+bloodgate submit                    # queue this branch; the CI watcher lands it, so the agent moves on
+bloodgate submit --wait             # or follow it to landed / failed (exit 0 / 1)
+bloodgate submit --status           # the queue and recent verdicts
+bloodgate changelog v0.5.0..HEAD    # release notes from Conventional Commit subjects
+```
+
+- **Task trailers fill themselves.** `prepare-commit-msg` adds `Task: <id>` from `$BLOODGATE_TASK` or the first line `git config bloodgate.taskCmd` prints (5 s cap), before any `Co-authored-by:` line. It never blocks a commit; `BLOODGATE_SKIP_PREPARE=1` turns it off. `git config bloodgate.taskTrailer Ticket` renames the key.
+- **`--no-verify` does not get past the rules.** With `commit_rules.land_check: true`, `land`, `train` and `submit` check every commit they would push against the target branch's own rules (`required_trailers`, `commit_rules.ticket`, `commit_rules.max_chars`, ...) and refuse with the commit and the reason.
+- **`submit` is the merge queue.** It checks the commits, pins the head under `refs/bloodgate/submit/`, and makes sure the watcher runs. On its next tick (it wakes within 0.1 s of a submit) the watcher puts every queued branch on one train: one gate for all of them, a red batch halved until the bad branch is found, a green tip recorded in `ci.jsonl` as source `train`.
 
 ### What makes a cached pass trustworthy
 
@@ -202,19 +219,19 @@ A cache that skips work is only as good as its proof that the work was done. blo
 
 ### How bloodgate tests and releases itself
 
-bloodgate runs no GitHub Actions. Its own `bloodgate.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 111 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download is refused.
+bloodgate runs no GitHub Actions. Its own `bloodgate.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 118 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download is refused.
 
 - **Landing:** `bloodgate land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
 - **The green check on GitHub:** `ci_on_result` runs [`scripts/ci-status.sh`](scripts/ci-status.sh), which posts each verdict as a `bloodgate/ci` commit status. It uses `gh`'s login, or a token file named by `git config bloodgate.statusTokenFile` (fine-grained, "Commit statuses: write" on this repo only).
 - **Releases:** [`scripts/release.sh`](scripts/release.sh) builds a tag only when our CI passed it. It builds Linux x86-64 natively and cross-builds macOS arm64 with zig ([`scripts/zig-cc-macos.sh`](scripts/zig-cc-macos.sh)), uploads a draft with `SHA256SUMS`, and installs the draft through `install.sh`. After a smoke test on a real Mac, `--publish` makes it the latest release.
 - **Forks:** pull requests from forks get no automatic CI, so the server never runs untrusted code. A maintainer runs `bloodgate ci run --sha <commit>` after reading the change.
 
-On bloodgate itself, a cold `bloodgate gate .` (check, 111 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 30 ms.
+On bloodgate itself, a cold `bloodgate gate .` (check, 118 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 30 ms.
 
 ## Merge Queue & Affected Suites
 
 ```sh
-# Install pre-commit, commit-msg, and pre-push git hooks (backs up existing hooks)
+# Install pre-commit, prepare-commit-msg, commit-msg, and pre-push git hooks (backs up existing hooks)
 bloodgate hooks install .
 
 # Validate a commit message and required trailers

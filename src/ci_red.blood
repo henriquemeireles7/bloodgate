@@ -1,0 +1,109 @@
+namespace bloodgate
+
+// Red main, traced and undone. When the tip goes red, `ci_bisect` halves the first-parent commits since
+// the newest green one (each probe is an ordinary CI run: a ledger line and a hook call), then runs the
+// first red commit once more so a flaky step is not blamed. The verdict goes to `<state>/bisect.jsonl` and
+// to the `ci_on_result` hook with $5 = "bisect" and $7 = the culprit. With `ci_revert_red` the watcher then
+// lands `git revert <culprit>` through the train, so the gate proves main is green with the revert.
+
+@derive(std.Json, Eq, Show)
+pub struct BisectResult {
+    pub tip: str
+    pub good: str = ""
+    pub culprit: str = ""
+    pub probes: u64 = 0
+    // The culprit failed again on a second run, so it is not a flaky step.
+    pub confirmed: bool = false
+    pub outcome: str = ""
+    pub at_s: u64 = 0
+}
+
+pub fn bisect_ledger_path(state_dir: str) -> str { std.path.join(state_dir, "bisect.jsonl") }
+
+priv fn probe(root: str, state_dir: str, sha: str, jobs: u64, hook: str, mut res: BisectResult) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let known = ci_status_of(state_dir, sha)
+    if !known.is_empty() { return known }
+    res.probes = res.probes + 1u64
+    match run_ci_once(root, sha, true, jobs, hook) {
+        .Ok(r) => r.status.clone()
+        .Err(_) => ""
+    }
+}
+
+priv fn first_parent_since(root: str, good: str, tip: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+    let (ok, out) = run_git_ok(root, ["rev-list", "--first-parent", "--reverse", "$good..$tip"])
+    if ok { px_nonempty_lines(out) } else { [] }
+}
+
+// Name the commit that turned `tip` red. `tip` must already be recorded red.
+pub fn ci_bisect(root: str, state_dir: str, tip: str, jobs: u64, hook: str) -> BisectResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let res = BisectResult { tip: tip.clone(), at_s: now_epoch_s() }
+    res.good = ci_latest_green(root, state_dir, tip, 200u64)
+    if res.good.is_empty() { res.outcome = "no green commit in the last 200 to bisect from"; return res }
+    let shas = first_parent_since(root, res.good, tip)
+    if shas.len() == 0u64 { res.outcome = "nothing between ${res.good} and $tip"; return res }
+    let lo = 0u64
+    let hi = shas.len() - 1u64
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let st = probe(root, state_dir, shas[mid], jobs, hook, mut res)
+        if st == "pass" { lo = mid + 1u64 } else if st == "fail" { hi = mid } else { res.outcome = "could not test ${shas[mid]}"; return res }
+    }
+    res.culprit = shas[hi].clone()
+    res.probes = res.probes + 1u64
+    let again = match run_ci_once(root, res.culprit, true, jobs, hook) {
+        .Ok(r) => r.status.clone()
+        .Err(_) => ""
+    }
+    res.confirmed = again == "fail"
+    res.outcome = if res.confirmed { "first red commit, failed twice" } else { "passed when run again: a flaky step, nothing to undo" }
+    res
+}
+
+priv fn prepare_revert_wt(root: str, wt: str, tip: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let exists = std.sys.Fs.exists(std.path.join(wt, ".git")) ?? false
+    if !exists {
+        let _ = run_git_ok(root, ["worktree", "prune"])
+        let (ok, _) = run_git_ok(root, ["worktree", "add", "--detach", "--force", wt.clone(), tip.clone()])
+        return ok
+    }
+    let _ = run_git_ok(wt, ["revert", "--abort"])
+    let (ok, _) = run_git_ok(wt, ["checkout", "--detach", "--force", "--quiet", tip.clone()])
+    ok
+}
+
+// Land `git revert <culprit>` on the red tip through one train car. Returns what happened, for the ledger.
+pub fn revert_red(root: str, state_dir: str, res: BisectResult, opts: TrainOptions) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let wt = std.path.join(state_dir, "revert-wt")
+    if !prepare_revert_wt(root, wt, res.tip) { return "revert not landed: could not prepare $wt" }
+    let (ok, msg) = run_git_ok(wt, ["-c", "core.hooksPath=/dev/null", "revert", "--no-edit", res.culprit.clone()])
+    if !ok {
+        let _ = run_git_ok(wt, ["revert", "--abort"])
+        return "revert not landed: ${tail_lines(msg, 2u64)}"
+    }
+    let b: [u8] = res.culprit
+    let branch = "bloodgate/revert-${std.text.from_utf8_lossy(b[0u64..(if b.len() < 10u64 { b.len() } else { 10u64 })])}"
+    let _ = run_git_ok(wt, ["branch", "-f", branch.clone(), "HEAD"])
+    let rep = run_train(root, [branch.clone()], opts)
+    let _ = run_git_ok(root, ["branch", "-D", branch.clone()])
+    if rep.cars.len() > 0u64 && rep.cars[0].status == "landed" { return "reverted in ${rep.cars[0].landed_sha}" }
+    let why = if rep.cars.len() > 0u64 { "${rep.cars[0].status}: ${rep.cars[0].detail}" } else { rep.detail.clone() }
+    "revert not landed: $why"
+}
+
+// The watcher's answer to a red tip: bisect, maybe revert, then one ledger line and one hook call.
+pub fn handle_red_tip(root: str, state_dir: str, tip: str, opts: LandOptions) -> BisectResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let res = ci_bisect(root, state_dir, tip, opts.gate.jobs, opts.ci_hook)
+    if res.confirmed && opts.revert_red {
+        let topts = TrainOptions { remote: opts.remote.clone(), target: opts.branch.clone(), gate: opts.gate.clone(), ci_hook: opts.ci_hook.clone() }
+        res.outcome = revert_red(root, state_dir, res, topts)
+    }
+    append_line(bisect_ledger_path(state_dir), std.json.encode(res))
+    ci_notify(root, opts.ci_hook, CiResult { sha: tip.clone(), status: ci_status_of(state_dir, tip), seconds: 0.0, at_s: now_epoch_s(), ran: res.probes, cached: 0, source: "bisect", culprit: res.culprit.clone() })
+    res
+}
+
+pub fn format_bisect(res: BisectResult) -> str {
+    let who = if res.culprit.is_empty() { "no culprit" } else { "first red commit ${res.culprit}" }
+    "bloodgate ci: red at ${res.tip}: $who after ${res.probes} run(s); ${res.outcome}\n"
+}

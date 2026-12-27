@@ -10,7 +10,7 @@ namespace bloodgate
 pub struct TrainCar {
     pub branch: str
     pub head: str = ""
-    // queued | landed | would-land | failed | conflict | held | missing | raced
+    // queued | landed | would-land | failed | conflict | held | refused | missing | raced
     pub status: str = "queued"
     pub detail: str = ""
     pub landed_sha: str = ""
@@ -42,6 +42,8 @@ pub struct TrainOptions {
     pub reorder: bool = true
     pub predict: bool = false
     pub gate: GateOptions = GateOptions {}
+    // The repo's `ci_on_result` hook, run when a full-gate train records the tip it pushed as CI.
+    pub ci_hook: str = ""
 }
 
 priv struct TrainCtx {
@@ -216,7 +218,8 @@ priv fn tr_gate(mut ctx: TrainCtx) -> (bool, str) needs { std.sys.Fs, std.sys.Pr
 
 priv fn tr_push(mut ctx: TrainCtx) -> str needs { std.sys.Process, std.sys.Env } {
     if ctx.opts.dry_run { return "" }
-    let (ok, msg) = run_git_ok(ctx.wt, ["push", "--porcelain", "--quiet", ctx.opts.remote.clone(), "HEAD:refs/heads/${ctx.opts.target}"])
+    // Pushed from the repo root, where a relative remote URL resolves; the worktree shares its objects.
+    let (ok, msg) = run_git_ok(ctx.root, ["push", "--porcelain", "--quiet", ctx.opts.remote.clone(), "${git_rev(ctx.wt, "HEAD")}:refs/heads/${ctx.opts.target}"])
     if ok { return "" }
     ctx.stop = true
     tail_lines(msg, 3u64)
@@ -292,9 +295,13 @@ priv fn tr_load_cars(root: str, state_dir: str, pol: BranchPolicyCfg, base: str,
             car.detail = "no such branch or commit"
         } else {
             let hold = tr_hold_reason(root, state_dir, pol, base, car)
+            let bad = if hold.is_empty() { audit_commits(root, base, "$base..${car.head}") } else { [] }
             if !hold.is_empty() {
                 car.status = "held"
                 car.detail = hold
+            } else if bad.len() > 0u64 {
+                car.status = "refused"
+                car.detail = format_audit_refusal(bad)
             }
         }
         cars.push(move car)
@@ -352,11 +359,19 @@ pub fn run_train(root: str, branches: [str], opts: TrainOptions) -> TrainReport 
         rep.ok = false
         rep.detail = "could not take the land slot lock"
     }
+    let landed = false
     for c in rep.cars {
         if c.status != "landed" && c.status != "would-land" && c.status != "predicted" { rep.ok = false }
+        if c.status == "landed" { landed = true }
         append_line(std.path.join(state_dir, "train.jsonl"), "{\"at_s\":${now_epoch_s()},\"car\":${std.json.encode(c)},\"base\":\"${rep.base}\"}")
     }
     rep.elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    // The pushed tip passed every step on its exact tree, like a full-gate land: the watcher need not run it again.
+    if landed && full_gate(opts.gate) {
+        record_ci_result(root, state_dir, opts.ci_hook, CiResult {
+            sha: rep.tip.clone(), status: "pass", seconds: rep.elapsed_ms / 1000.0, at_s: now_epoch_s(), ran: 0, cached: 0, source: "train"
+        })
+    }
     rep
 }
 

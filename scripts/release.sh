@@ -53,7 +53,10 @@ tar -czf "$work/assets/bloodgate-linux-x86_64.tar.gz" -C "$work/dist/linux" bloo
 tar -czf "$work/assets/bloodgate-macos-arm64.tar.gz" -C "$work/dist/macos" bloodgate bloodgate-scan
 (cd "$work/assets" && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS)
 
-gh release create "$tag" --repo "$repo" --draft --verify-tag --title "$tag" --generate-notes "$work/assets"/*
+# Release notes from our own commit subjects since the previous tag: no hosted PR list needed.
+prev=$(git -C "$root" describe --tags --abbrev=0 "$sha^" 2>/dev/null || true)
+"$work/dist/linux/bloodgate" changelog "${prev:+$prev..}$sha" > "$work/notes.md"
+gh release create "$tag" --repo "$repo" --draft --verify-tag --title "$tag" --notes-file "$work/notes.md" "$work/assets"/*
 mkdir -p "$work/check"
 gh release download "$tag" --repo "$repo" -D "$work/check"
 BLOODGATE_INSTALL_BASE_URL="file://$work/check" sh install.sh --prefix "$work/prefix"

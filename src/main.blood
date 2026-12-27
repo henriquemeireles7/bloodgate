@@ -205,14 +205,12 @@ priv fn cmd_commit_msg(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
         }
     }
     let conventional = cfg.commit_conventional && !p.no_conventional
-    let trailers = build_required_trailers(cfg, p)
-    let max_chars = p.max_chars_override ?? 0u64
-    let findings = validate_commit_message_opts(msg, conventional, trailers, max_chars)
     let ext = match load_ext_config(std.path.parent(cfg_path) ?? ".") {
         .Ok(c) => c
         .Err(_) => ExtConfig {}
     }
-    for f in commit_rule_findings(msg, ext.commit_rules) { findings.push(f.clone()) }
+    let max_chars = p.max_chars_override ?? ext.commit_rules.max_chars
+    let findings = commit_message_findings(msg, conventional, build_required_trailers(cfg, p), ext.commit_rules, max_chars)
     let rep = Report {
         ok: findings.len() == 0u64, version: VERSION, root: p.root.clone(), elapsed_ms: 0.1,
         files_scanned: 1, bytes_scanned: msg.len(), skipped_binary: 0, skipped_large: 0,
