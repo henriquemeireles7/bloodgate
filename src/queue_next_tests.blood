@@ -128,3 +128,19 @@ test "stack land: the train lands each parent's commits once, then the child res
         assert tt_sh(repo, "test \"$$(git rev-list --count origin/main..p3)\" = 1 && git merge-base --is-ancestor origin/main p3")
     }
 }
+
+test "flaky: the ledger is compacted to its newest runs once it passes the size cap" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-flaky-cap-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.test.TempDir.join(tmp, "flaky.jsonl")?
+        for k in 0u64..40u64 { append_line(path, std.json.encode(FlakyRun { at_s: k, step: "unit", result: "pass" })) }
+        flaky_compact(path, 1000000u64, 10u64)
+        assert std.text.lines(read_text_or_empty(path)).len() == 40u64
+        flaky_compact(path, 100u64, 10u64)
+        let lines = std.text.lines(read_text_or_empty(path))
+        assert lines.len() == 10u64
+        assert lines[0].starts_with("{\"at_s\":30,")
+        assert flaky_stats(lines, 50u64)[0].runs == 10u64
+    }
+}

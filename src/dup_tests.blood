@@ -2,17 +2,17 @@ namespace bloodgate
 
 // Token copy-paste detection: windows, growth, self-overlap, renamed mode and a real repo scan.
 
-priv fn dt_seq(xs: [u64]) -> Vec<u64> { [x for x in xs] }
+priv fn dt_seq(xs: [u64]) -> Vec<u32> { [x.to_u32() for x in xs] }
 
 test "dup_find grows a copy and ignores short or self-overlapping runs" {
     let a = dt_seq([1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64])
     let b = dt_seq([9u64, 2u64, 3u64, 4u64, 5u64, 6u64, 8u64])
-    let all: Vec<Vec<u64>> = [a, b]
+    let all: Vec<Vec<u32>> = [a, b]
     let hits = dup_find(all, 3u64)
     assert hits.len() == 1u64
     assert hits[0].fa == 0u64 && hits[0].pa == 1u64 && hits[0].fb == 1u64 && hits[0].pb == 1u64 && hits[0].len == 5u64
     assert dup_find(all, 6u64).len() == 0u64
-    let runs: Vec<Vec<u64>> = [dt_seq([5u64, 5u64, 5u64, 5u64, 5u64, 5u64])]
+    let runs: Vec<Vec<u32>> = [dt_seq([5u64, 5u64, 5u64, 5u64, 5u64, 5u64])]
     for h in dup_find(runs, 3u64) { assert h.pa + h.len <= h.pb }
 }
 
@@ -43,4 +43,14 @@ test "dup scan finds an exact copy, and a renamed one only with --renamed" {
         let lenient = run_dup(dir, [], DupOpts { min_tokens: 40u64, threshold: 50.0 })
         assert lenient.ok && lenient.percent > 0.0
     }
+}
+
+test "dup line runs map every token to its line across blank lines" {
+    let text = "a b\n\n\nc\nd e f\n"
+    let toks = sg_lex(text, false, false)
+    let runs = dup_lines(text, toks)
+    assert runs.len() == 3u64
+    let got = [dup_line_at(runs, k) for k in 0u64..toks.len()]
+    let want: Vec<u64> = [1u64, 1u64, 4u64, 5u64, 5u64, 5u64]
+    assert got == want
 }

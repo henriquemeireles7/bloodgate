@@ -79,12 +79,12 @@ priv fn dup_pow(base: u64, n: u64, p: u64) -> u64 {
 }
 
 // Window hash of toks[at..at+w] under both moduli, packed into one key.
-priv fn dup_window(toks: [u64], at: u64, w: u64) -> (u64, u64) {
+priv fn dup_window(toks: [u32], at: u64, w: u64) -> (u64, u64) {
     let a = 0u64
     let b = 0u64
     for k in at..(at + w) {
-        a = (a * 131u64 + toks[k]) % dup_p1()
-        b = (b * 137u64 + toks[k] % dup_p2()) % dup_p2()
+        a = (a * 131u64 + toks[k].to_u64()) % dup_p1()
+        b = (b * 137u64 + toks[k].to_u64() % dup_p2()) % dup_p2()
     }
     (a, b)
 }
@@ -98,7 +98,7 @@ priv fn dup_roll(h: (u64, u64), out_tok: u64, in_tok: u64, pw: (u64, u64)) -> (u
 }
 
 // Length of the common run from (fa, pa) and (fb, pb); a copy inside one file may not overlap itself.
-priv fn dup_extend(all: [Vec<u64>], fa: u64, pa: u64, fb: u64, pb: u64) -> u64 {
+priv fn dup_extend(all: [Vec<u32>], fa: u64, pa: u64, fb: u64, pb: u64) -> u64 {
     let a = all[fa]
     let b = all[fb]
     let n = 0u64
@@ -145,18 +145,33 @@ priv fn dup_slot(t: DupTable, tag: u64) -> u64 {
 }
 
 // Tag of every window toks[j..j+w]; a window's hash does not depend on how the scan reached it.
-priv fn dup_tags(toks: [u64], w: u64, pw: (u64, u64)) -> Vec<u64> {
+priv fn dup_tags(toks: [u32], w: u64, pw: (u64, u64)) -> Vec<u64> {
     let n = toks.len() - w + 1u64
     let out: Vec<u64> = Vec.with_capacity(n)
     let h = dup_window(toks, 0u64, w)
     for j in 0u64..n {
         out.push((h.0 << 31u64) | h.1 | 9223372036854775808u64)
-        if j + w < toks.len() { h = dup_roll(h, toks[j], toks[j + w], pw) }
+        if j + w < toks.len() { h = dup_roll(h, toks[j].to_u64(), toks[j + w].to_u64(), pw) }
     }
     out
 }
 
-priv fn dup_scan_file(all: [Vec<u64>], fi: u64, w: u64, pw: (u64, u64), mut seen: DupTable, mut hits: Vec<DupHit>) {
+// The copy starting at window j of file fi, if its tag was seen before and the run reaches w tokens.
+// A first sighting is recorded; a tag seen before whose run falls short records nothing.
+priv fn dup_hit_at(all: [Vec<u32>], fi: u64, j: u64, tag: u64, w: u64, mut seen: DupTable) -> Option<DupHit> {
+    let s = dup_slot(seen, tag)
+    if seen.cells[s] == 0u64 {
+        seen.cells[s] = tag
+        seen.cells[s + 1u64] = (fi << 32u64) | j
+        return .None
+    }
+    let v = seen.cells[s + 1u64]
+    let len = dup_extend(all, v >> 32u64, v & 4294967295u64, fi, j)
+    if len < w { return .None }
+    .Some(DupHit { fa: v >> 32u64, pa: v & 4294967295u64, fb: fi, pb: j, len })
+}
+
+priv fn dup_scan_file(all: [Vec<u32>], fi: u64, w: u64, pw: (u64, u64), mut seen: DupTable, mut hits: Vec<DupHit>) {
     if all[fi].len() < w { return }
     let tags = dup_tags(all[fi], w, pw)
     let n = tags.len()
@@ -165,19 +180,10 @@ priv fn dup_scan_file(all: [Vec<u64>], fi: u64, w: u64, pw: (u64, u64), mut seen
     while j < n {
         // Read the home slot 16 windows ahead so table misses overlap instead of queueing.
         if j + 16u64 < n { touch = touch ^ seen.cells[dup_home(seen, tags[j + 16u64]) * 2u64] }
-        let tag = tags[j]
-        let s = dup_slot(seen, tag)
-        let found: Option<u64> = if seen.cells[s] == 0u64 { .None } else { .Some(seen.cells[s + 1u64]) }
-        let len = if found is .Some(v) { dup_extend(all, v >> 32u64, v & 4294967295u64, fi, j) } else { 0u64 }
-        if len >= w {
-            let v = found ?? 0u64
-            hits.push(DupHit { fa: v >> 32u64, pa: v & 4294967295u64, fb: fi, pb: j, len })
-            j = j + len
+        if dup_hit_at(all, fi, j, tags[j], w, mut seen) is .Some(h) {
+            j = j + h.len
+            hits.push(h)
             continue
-        }
-        if found is .None {
-            seen.cells[s] = tag
-            seen.cells[s + 1u64] = (fi << 32u64) | j
         }
         j = j + 1u64
     }
@@ -185,7 +191,7 @@ priv fn dup_scan_file(all: [Vec<u64>], fi: u64, w: u64, pw: (u64, u64), mut seen
 }
 
 // All copies of at least `w` tokens across `all` (token hashes per file).
-pub fn dup_find(all: [Vec<u64>], w: u64) -> Vec<DupHit> {
+pub fn dup_find(all: [Vec<u32>], w: u64) -> Vec<DupHit> {
     let hits: Vec<DupHit> = []
     if w == 0u64 { return hits }
     let total = 0u64
@@ -197,22 +203,35 @@ pub fn dup_find(all: [Vec<u64>], w: u64) -> Vec<DupHit> {
     hits
 }
 
+// Line runs: one (first token << 32) | line entry per line that holds tokens, not one per token.
 priv fn dup_lines(text: str, toks: [SgTok]) -> Vec<u64> {
     let b: [u8] = text
     let out: Vec<u64> = []
     let line = 1u64
     let at = 0u64
-    for t in toks {
-        line = line + std.bytes.count_byte(b[at..t.off], 10u8)
-        at = t.off
-        out.push(line)
+    for k in 0u64..toks.len() {
+        let next = line + std.bytes.count_byte(b[at..toks[k].off], 10u8)
+        at = toks[k].off
+        if k == 0u64 || next != line { out.push((k << 32u64) | next) }
+        line = next
     }
     out
 }
 
+// The line of token p: the last run starting at or before p.
+priv fn dup_line_at(runs: [u64], p: u64) -> u64 {
+    let lo = 0u64
+    let hi = runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if runs[mid] >> 32u64 <= p { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { 0u64 } else { runs[lo - 1u64] & 4294967295u64 }
+}
+
 priv struct DupFile {
     idx: u64
-    toks: Vec<u64> = []
+    toks: Vec<u32> = []
     lines: Vec<u64> = []
 }
 
@@ -226,9 +245,22 @@ priv fn dup_load_worker(root: str, files: [str], renamed: bool, next_idx: std.sy
         let text = read_text_or_empty(std.path.join(root, files[i]))
         if text.is_empty() || dup_minified(text) { out.push(DupFile { idx: i }); continue }
         let toks = sg_lex(text, sg_hash_comments(sg_file_ext(files[i])), false)
-        out.push(DupFile { idx: i, toks: [dup_tok_hash(t, renamed) for t in toks], lines: dup_lines(text, toks) })
+        out.push(DupFile { idx: i, toks: [dup_tok_hash(t, renamed).to_u32() for t in toks], lines: dup_lines(text, toks) })
     }
     out
+}
+
+// w workers share the counter; results come back in no particular order.
+priv fn dup_load_par(root: str, files: [str], renamed: bool, next_idx: std.sync.Atomic<u64>, w: u64) -> Vec<DupFile> needs { std.sys.Fs, std.tasks.Tasks } {
+    let got: Vec<DupFile> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<DupFile>, std.tasks.NoError>> = []
+        for _wi in 0u64..w { tasks.push(fork { dup_load_worker(root, files, renamed, next_idx) }) }
+        for t in move tasks {
+            for d in move std.tasks.Task.join_ok(move t) { got.push(move d) }
+        }
+    }
+    got
 }
 
 // Every file loaded, in `files` order, using all cores.
@@ -236,16 +268,7 @@ priv fn dup_load(root: str, files: [str], renamed: bool) -> Vec<DupFile> needs {
     let next_idx = std.sync.Atomic.new(0u64)
     let w = std.tasks.Tasks.width()
     let w2 = if w > files.len() / 32u64 + 1u64 { files.len() / 32u64 + 1u64 } else { w }
-    let got: Vec<DupFile> = []
-    if w2 <= 1u64 { got = dup_load_worker(root, files, renamed, next_idx) } else {
-        scope {
-            let tasks: Vec<std.tasks.Task<Vec<DupFile>, std.tasks.NoError>> = []
-            for _wi in 0u64..w2 { tasks.push(fork { dup_load_worker(root, files, renamed, next_idx) }) }
-            for t in move tasks {
-                for d in move std.tasks.Task.join_ok(move t) { got.push(move d) }
-            }
-        }
-    }
+    let got = if w2 <= 1u64 { dup_load_worker(root, files, renamed, next_idx) } else { dup_load_par(root, files, renamed, next_idx, w2) }
     // Moved into place by index: no second copy of every token array.
     let out: Vec<DupFile> = [DupFile { idx: i } for i in 0u64..files.len()]
     for d in move got {
@@ -255,14 +278,20 @@ priv fn dup_load(root: str, files: [str], renamed: bool) -> Vec<DupFile> needs {
     out
 }
 
-pub fn run_dup(root: str, filters: [str], opts: DupOpts) -> DupReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
-    let t0 = std.sys.Clock.now()
+// Tracked and untracked (not ignored) code files under the filters, sorted.
+priv fn dup_files(root: str, filters: [str]) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let files: Vec<str> = []
     for f in px_nonempty_lines(px_git_out(root, ["ls-files", "--cached", "--others", "--exclude-standard"])) {
         if dup_code_file(f) && dup_in_filters(f, filters) { files.push(f.clone()) }
     }
     files.sort()
-    let all: Vec<Vec<u64>> = []
+    files
+}
+
+pub fn run_dup(root: str, filters: [str], opts: DupOpts) -> DupReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let files = dup_files(root, filters)
+    let all: Vec<Vec<u32>> = []
     let lines: Vec<Vec<u64>> = []
     let kept: Vec<str> = []
     for d in move dup_load(root, files, opts.renamed) {
@@ -289,13 +318,13 @@ priv fn dup_in_filters(f: str, filters: [str]) -> bool {
 }
 
 priv fn dup_add_clone(mut rep: DupReport, files: [str], lines: [Vec<u64>], h: DupHit, min_lines: u64) {
-    let b1 = lines[h.fb][h.pb]
-    let b2 = lines[h.fb][h.pb + h.len - 1u64]
+    let b1 = dup_line_at(lines[h.fb], h.pb)
+    let b2 = dup_line_at(lines[h.fb], h.pb + h.len - 1u64)
     if b2 - b1 + 1u64 < min_lines { return }
     rep.dup_tokens = rep.dup_tokens + h.len
     rep.clones.push(DupClone {
         file: files[h.fb].clone(), start: b1, end: b2, other: files[h.fa].clone(),
-        other_start: lines[h.fa][h.pa], other_end: lines[h.fa][h.pa + h.len - 1u64], tokens: h.len
+        other_start: dup_line_at(lines[h.fa], h.pa), other_end: dup_line_at(lines[h.fa], h.pa + h.len - 1u64), tokens: h.len
     })
 }
 

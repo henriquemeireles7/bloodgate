@@ -54,6 +54,28 @@ pub fn flaky_settle(state_dir: str, step: StepConfig, mut r: StepResult, tries: 
     if r.status == "fail" && tries > 0u64 { r.detail = "${r.detail} (failed ${tries + 1u64} times)" }
     let rec = FlakyRun { at_s: now_s, step: step.id.clone(), head: head.clone(), result: r.status.clone(), tries }
     append_line(flaky_ledger(state_dir), std.json.encode(rec))
+    flaky_compact(flaky_ledger(state_dir), 1048576u64, 4096u64)
+}
+
+// Keeps the ledger bounded: past `max_bytes` it is rewritten with its newest `keep` runs, far more
+// than the default 50-run window. The rewrite goes through a uniquely named temp file and a rename,
+// so a reader never sees half a file; a run appended during the rewrite can be dropped (stats only).
+pub fn flaky_compact(path: str, max_bytes: u64, keep: u64) needs { std.sys.Fs } {
+    let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    if size <= max_bytes { return }
+    let lines = std.text.lines(read_text_or_empty(path))
+    let from = if lines.len() > keep { lines.len() - keep } else { 0u64 }
+    let kept = std.text.join([lines[i].clone() for i in from..lines.len()], "\n")
+    let salt = os_random(8u64)
+    if salt.len() != 8u64 { return }
+    let tmp = "${path}.${std.enc.hex_str(salt)}.tmp"
+    let _ = try {
+        std.sys.write_text(tmp, "${kept}\n")?
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
 }
 
 priv fn flaky_advice(s: FlakyStat) -> str {
@@ -77,20 +99,21 @@ pub fn flaky_stats(lines: [str], window: u64) -> Vec<FlakyStat> {
     [flaky_stat_of(runs, id, window) for id in ids]
 }
 
+priv fn flaky_count(mut st: FlakyStat, r: FlakyRun) {
+    st.runs = st.runs + 1u64
+    if r.result == "fail" || r.result == "quarantined" { st.fails = st.fails + 1u64 }
+    if r.result != "flaky" { return }
+    st.flakes = st.flakes + 1u64
+    if r.at_s > st.last_flake_s { st.last_flake_s = r.at_s }
+}
+
 // One step's stats over its newest `window` runs.
 priv fn flaky_stat_of(runs: [FlakyRun], id: str, window: u64) -> FlakyStat {
     let st = FlakyStat { step: id.clone() }
     let k = runs.len()
     while k > 0u64 && st.runs < window {
         k = k - 1u64
-        let r = runs[k]
-        if r.step != id { continue }
-        st.runs = st.runs + 1u64
-        if r.result == "fail" || r.result == "quarantined" { st.fails = st.fails + 1u64 }
-        if r.result == "flaky" {
-            st.flakes = st.flakes + 1u64
-            if r.at_s > st.last_flake_s { st.last_flake_s = r.at_s }
-        }
+        if runs[k].step == id { flaky_count(mut st, runs[k]) }
     }
     st.rate = st.flakes.to_f64() * 100.0 / st.runs.to_f64()
     st.advice = flaky_advice(st)
