@@ -1,0 +1,270 @@
+namespace clot
+
+// Pinned tool versions, read from the files version managers and package managers already use:
+//   .tool-versions (asdf, mise), mise.toml / .mise.toml [tools], .nvmrc, .node-version,
+//   .python-version, .ruby-version, .terraform-version, .bun-version, .java-version,
+//   rust-toolchain(.toml) channel, go.mod `go` / `toolchain`, package.json engines + packageManager.
+// A pin is one of: `exact` (a version or its prefix, `20` matches 20.11.1; several alternatives
+// separated by spaces), `range` (npm semver: ^ ~ >= <= > < = x * - ||), `min` (go.mod), or
+// `alias` (lts/*, stable, nightly, system, ...), which is only checked for being installed.
+
+@derive(std.Json, Eq, Show)
+pub struct ToolPin {
+    pub tool: str = ""
+    pub want: str = ""
+    pub kind: str = "exact"
+    pub file: str = ""
+}
+
+// Numeric parts of a version (`v20.11.0`, `go1.22`, `3.12.1rc1` -> [3, 12, 1]); stops at x, * or a non-digit.
+pub fn ver_parts(s: str) -> Vec<u64> {
+    let b: [u8] = s
+    let i = 0u64
+    while i < b.len() && (b[i] == 118u8 || b[i] == 86u8 || b[i] == 61u8 || b[i] == 32u8) { i = i + 1u64 }
+    if i + 1u64 < b.len() && b[i] == 103u8 && b[i + 1u64] == 111u8 { i = i + 2u64 }
+    let out: Vec<u64> = []
+    while i < b.len() && std.text.is_ascii_digit(b[i]) {
+        let n = 0u64
+        while i < b.len() && std.text.is_ascii_digit(b[i]) {
+            n = n * 10u64 + (b[i] - 48u8).to_u64()
+            i = i + 1u64
+        }
+        out.push(n)
+        if i + 1u64 >= b.len() || b[i] != 46u8 { break }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ver_at(v: [u64], k: u64) -> u64 { if k < v.len() { v[k] } else { 0u64 } }
+
+// -1, 0 or 1 as a is below, equal to or above b over major.minor.patch.
+pub fn ver_cmp(a: [u64], b: [u64]) -> i64 {
+    for k in 0u64..3u64 {
+        if ver_at(a, k) < ver_at(b, k) { return -1i64 }
+        if ver_at(a, k) > ver_at(b, k) { return 1i64 }
+    }
+    0i64
+}
+
+// The first version above every version that starts with v's first `n` parts (1.2 with n=2 -> 1.3.0).
+priv fn ver_bump(v: [u64], n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0u64..3u64 {
+        if k + 1u64 < n { out.push(ver_at(v, k)) } else if k + 1u64 == n { out.push(ver_at(v, k) + 1u64) } else { out.push(0u64) }
+    }
+    out
+}
+
+// Whether `a` is in [lo, hi).
+priv fn ver_in(a: [u64], lo: [u64], hi: [u64]) -> bool { ver_cmp(a, lo) >= 0i64 && ver_cmp(a, hi) < 0i64 }
+
+priv fn caret_hi(v: [u64]) -> Vec<u64> {
+    for k in 0u64..v.len() {
+        if v[k] != 0u64 { return ver_bump(v, k + 1u64) }
+    }
+    ver_bump(v, v.len())
+}
+
+// One comparator (`>=1.2`, `^0.3.1`, `~2`, `1.x`, `=3.0.0`) against an installed version.
+pub fn semver_cmp_ok(a: [u64], op: str, v: [u64]) -> bool {
+    let n = v.len()
+    if n == 0u64 { return op != "<" && op != ">" }
+    if op == ">=" { return ver_cmp(a, v) >= 0i64 }
+    if op == "<" { return ver_cmp(a, v) < 0i64 }
+    if op == ">" { return if n >= 3u64 { ver_cmp(a, v) > 0i64 } else { ver_cmp(a, ver_bump(v, n)) >= 0i64 } }
+    if op == "<=" { return if n >= 3u64 { ver_cmp(a, v) <= 0i64 } else { ver_cmp(a, ver_bump(v, n)) < 0i64 } }
+    if op == "~" { return ver_in(a, v, ver_bump(v, if n >= 2u64 { 2u64 } else { 1u64 })) }
+    if op == "^" { return ver_in(a, v, caret_hi(v)) }
+    if n >= 3u64 { ver_cmp(a, v) == 0i64 } else { ver_in(a, v, ver_bump(v, n)) }
+}
+
+priv fn semver_op(t: str) -> str {
+    for op in [">=", "<=", ">", "<", "=", "^", "~"] {
+        if t.starts_with(op) { return op.clone() }
+    }
+    ""
+}
+
+// The comparators of one `||` alternative, an operator written apart from its version joined back.
+priv fn semver_terms(alt: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pending = ""
+    for w in std.text.split_whitespace(alt) {
+        let t = "$pending$w"
+        if semver_op(t) == t { pending = t; continue }
+        pending = ""
+        out.push(t)
+    }
+    out
+}
+
+priv fn semver_alt_ok(a: [u64], alt: str) -> bool {
+    let terms = semver_terms(alt)
+    // `1.2 - 1.4`: inclusive range, the upper end widened to its precision.
+    if terms.len() == 3u64 && terms[1] == "-" {
+        return semver_cmp_ok(a, ">=", ver_parts(terms[0])) && semver_cmp_ok(a, "<=", ver_parts(terms[2]))
+    }
+    for t in terms {
+        let op = semver_op(t)
+        if !semver_cmp_ok(a, op, ver_parts(glob.drop_bytes(t, op.len()))) { return false }
+    }
+    true
+}
+
+// npm semver range match on major.minor.patch (pre-release tags are ignored).
+pub fn semver_ok(installed: str, range: str) -> bool {
+    let a = ver_parts(installed)
+    if a.len() == 0u64 { return false }
+    for alt in std.text.split(range, "||") {
+        if semver_alt_ok(a, alt) { return true }
+    }
+    false
+}
+
+priv fn pin_is_alias(want: str) -> bool {
+    let b: [u8] = want
+    b.len() == 0u64 || !std.text.is_ascii_digit(b[if b[0] == 118u8 && b.len() > 1u64 { 1u64 } else { 0u64 }])
+}
+
+priv fn pin_exact(tool: str, want: str, file: str) -> ToolPin {
+    ToolPin { tool: tool.clone(), want: want.clone(), kind: if pin_is_alias(want) { "alias" } else { "exact" }, file: file.clone() }
+}
+
+// Whether `installed` satisfies the pin; an alias is satisfied by any installed version.
+pub fn pin_ok(p: ToolPin, installed: str) -> bool {
+    let a = ver_parts(installed)
+    if p.kind == "alias" { return true }
+    if a.len() == 0u64 { return false }
+    if p.kind == "range" { return semver_ok(installed, p.want) }
+    if p.kind == "min" { return ver_cmp(a, ver_parts(p.want)) >= 0i64 }
+    for alt in std.text.split_whitespace(p.want) {
+        let w = ver_parts(alt)
+        if w.len() == 0u64 { continue }
+        let same = true
+        for k in 0u64..w.len() {
+            if ver_at(a, k) != w[k] { same = false }
+        }
+        if same { return true }
+    }
+    false
+}
+
+priv fn pin_tool_name(t: str) -> str {
+    if t == "nodejs" { return "node" }
+    if t == "golang" { return "go" }
+    t.clone()
+}
+
+priv fn strip_hash_comment(l: str) -> str {
+    let at = text_find(l, "#") ?? l.len()
+    let b: [u8] = l
+    std.text.trim(std.text.from_utf8_lossy(b[0..at]))
+}
+
+// `.tool-versions`: `tool version [fallback ...]` per line.
+pub fn pins_tool_versions(text: str, file: str) -> Vec<ToolPin> {
+    let out: Vec<ToolPin> = []
+    for l in std.text.lines(text) {
+        let ws = std.text.split_whitespace(strip_hash_comment(l))
+        if ws.len() < 2u64 { continue }
+        let want = std.text.join([w.clone() for w in ws[1u64..ws.len()]], " ")
+        let p = pin_exact(pin_tool_name(ws[0]), want, file)
+        // Any numeric alternative makes it checkable.
+        for w in ws[1u64..ws.len()] {
+            if !pin_is_alias(w) { p.kind = "exact" }
+        }
+        out.push(p)
+    }
+    out
+}
+
+// The first double- or single-quoted string in `s`.
+priv fn first_quoted(s: str) -> str {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        if b[i] != 34u8 && b[i] != 39u8 { continue }
+        let end = std.bytes.find_byte(b, i + 1u64, b.len(), b[i])
+        if end < b.len() { return std.text.from_utf8_lossy(b[(i + 1u64)..end]) }
+        return ""
+    }
+    ""
+}
+
+// The `key = "value"` entries of one TOML table (`[tools]`), as (key, first quoted value).
+pub fn toml_table_strings(text: str, table: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let inside = false
+    for l in std.text.lines(text) {
+        let t = strip_hash_comment(l)
+        if t.starts_with("[") { inside = t == "[$table]"; continue }
+        if !inside { continue }
+        let kv = try { std.text.split_once(t, "=")? } catch { std.NotFound { .. } => continue }
+        let key = std.text.trim(first_quoted(kv.before))
+        let name = if key.is_empty() { std.text.trim(kv.before) } else { key }
+        let val = first_quoted(kv.after)
+        if !name.is_empty() && !val.is_empty() { out.push((name, val)) }
+    }
+    out
+}
+
+// rust-toolchain: a bare channel line, or TOML with `channel = "..."` under [toolchain].
+pub fn pin_rust(text: str, file: str) -> Vec<ToolPin> {
+    for (k, v) in toml_table_strings(text, "toolchain") {
+        if k == "channel" { return [pin_exact("rust", v, file)] }
+    }
+    for l in std.text.lines(text) {
+        let t = strip_hash_comment(l)
+        if !t.is_empty() && !t.starts_with("[") && !std.text.contains(t, "=") { return [pin_exact("rust", t, file)] }
+    }
+    []
+}
+
+// go.mod: `go 1.22` and `toolchain go1.22.3` are both minimums.
+pub fn pin_go(text: str) -> Vec<ToolPin> {
+    let out: Vec<ToolPin> = []
+    for l in std.text.lines(text) {
+        let ws = std.text.split_whitespace(strip_hash_comment(l))
+        if ws.len() != 2u64 || (ws[0] != "go" && ws[0] != "toolchain") || ver_parts(ws[1]).len() == 0u64 { continue }
+        out.push(ToolPin { tool: "go", want: glob.drop_bytes(ws[1], if ws[1].starts_with("go") { 2u64 } else { 0u64 }), kind: "min", file: "go.mod" })
+    }
+    out
+}
+
+// package.json: engines (ranges) and packageManager (`pnpm@9.1.0+sha512...`, exact).
+pub fn pin_package_json(doc: yml.Node) -> Vec<ToolPin> {
+    let out: Vec<ToolPin> = []
+    for e in doc.get("engines").entries() {
+        let want = std.text.trim(e.val.str_val())
+        if !want.is_empty() && want != "*" { out.push(ToolPin { tool: e.key.clone(), want, kind: "range", file: "package.json" }) }
+    }
+    let pm = doc.get("packageManager").str_val()
+    let at = try { std.text.split_once(pm, "@")? } catch { std.NotFound { .. } => return out }
+    let ver = try { std.text.split_once(at.after, "+")?.before } catch { std.NotFound { .. } => at.after.clone() }
+    if !at.before.is_empty() && !ver.is_empty() { out.push(pin_exact(at.before, ver, "package.json packageManager")) }
+    out
+}
+
+priv fn pin_one_line_files() -> Vec<(str, str)> {
+    [(".nvmrc", "node"), (".node-version", "node"), (".python-version", "python"), (".ruby-version", "ruby"), (".terraform-version", "terraform"), (".bun-version", "bun"), (".java-version", "java")]
+}
+
+// Every pin in the repository root, in file order.
+pub fn tool_pins(root: str) -> Vec<ToolPin> needs { std.sys.Fs } {
+    let out: Vec<ToolPin> = []
+    for p in pins_tool_versions(read_text_or_empty(std.path.join(root, ".tool-versions")), ".tool-versions") { out.push(p.clone()) }
+    for f in ["mise.toml", ".mise.toml"] {
+        for (k, v) in toml_table_strings(read_text_or_empty(std.path.join(root, f)), "tools") { out.push(pin_exact(pin_tool_name(k), v, f)) }
+    }
+    for (f, tool) in pin_one_line_files() {
+        let lines = [strip_hash_comment(l) for l in std.text.lines(read_text_or_empty(std.path.join(root, f)))]
+        let vals = [l.clone() for l in lines if !l.is_empty()]
+        if vals.len() > 0u64 { out.push(pin_exact(tool, std.text.join(vals, " "), f)) }
+    }
+    for f in ["rust-toolchain.toml", "rust-toolchain"] {
+        for p in pin_rust(read_text_or_empty(std.path.join(root, f)), f) { out.push(p.clone()) }
+    }
+    for p in pin_go(read_text_or_empty(std.path.join(root, "go.mod"))) { out.push(p.clone()) }
+    for p in pin_package_json(ws_read_doc(root, "package.json")) { out.push(p.clone()) }
+    out
+}

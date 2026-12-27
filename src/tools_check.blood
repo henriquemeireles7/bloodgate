@@ -1,0 +1,145 @@
+namespace clot
+
+// `clot tools check`: does each pinned tool's installed version match its pin? Offline: each tool
+// runs once with its version flag in the repository root (so asdf/mise shims, nvm and rustup pick
+// the version they would use there), with the switches that stop Go, corepack, rustup and mise
+// from downloading a toolchain set.
+
+@derive(std.Json, Eq, Show)
+pub struct ToolCheck {
+    pub tool: str = ""
+    pub want: str = ""
+    pub kind: str = ""
+    pub file: str = ""
+    pub found: str = ""
+    // ok | mismatch | missing | unchecked (an alias such as lts/* that only needs the tool present)
+    pub status: str = ""
+    pub hint: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToolsReport {
+    pub ok: bool = true
+    pub checks: Vec<ToolCheck> = []
+    pub ms: u64 = 0
+}
+
+priv fn tools_offline_env() -> str {
+    "GOTOOLCHAIN=local COREPACK_ENABLE_NETWORK=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_ENABLE_AUTO_PIN=0 RUSTUP_AUTO_INSTALL=0 MISE_OFFLINE=1 MISE_NOT_FOUND_AUTO_INSTALL=false"
+}
+
+// The command that prints a tool's version.
+pub fn tool_version_cmd(tool: str) -> str {
+    if tool == "python" { return "python3 --version 2>&1 || python --version 2>&1" }
+    if tool == "rust" { return "rustc --version" }
+    if tool == "go" { return "go version" }
+    if tool == "java" { return "java -version 2>&1" }
+    if tool == "terraform" { return "terraform version" }
+    "${sh_quote(tool)} --version"
+}
+
+priv fn tool_punct(c: u8) -> bool { c == 34u8 || c == 39u8 || c == 40u8 || c == 41u8 || c == 44u8 || c == 58u8 || c == 59u8 || c == 91u8 || c == 93u8 }
+
+// A word without the quotes, brackets and punctuation around it.
+priv fn tool_word_core(w: str) -> str {
+    let b: [u8] = w
+    let i = 0u64
+    let j = b.len()
+    while i < j && tool_punct(b[i]) { i = i + 1u64 }
+    while j > i && tool_punct(b[j - 1u64]) { j = j - 1u64 }
+    std.text.from_utf8_lossy(b[i..j])
+}
+
+// The first version-looking word in a tool's output (`go version go1.22.3 linux/amd64` -> 1.22.3).
+pub fn tool_version_in(out: str) -> str {
+    for l in std.text.lines(out) {
+        for w in std.text.split_whitespace(l) {
+            let t = tool_word_core(w)
+            let p = ver_parts(t)
+            if p.len() >= 2u64 || (p.len() == 1u64 && std.text.contains(t, ".")) { return std.text.join(["${n}" for n in p], ".") }
+        }
+    }
+    ""
+}
+
+priv fn tool_hint(c: ToolCheck) -> str {
+    if c.file == ".tool-versions" || c.file.ends_with("mise.toml") { return "mise install ${c.tool} (or asdf install ${c.tool} ${c.want})" }
+    if c.file == ".nvmrc" || c.file == ".node-version" { return "nvm install (or fnm install) to get node ${c.want}" }
+    if c.file == ".python-version" { return "pyenv install ${c.want} (or uv python install ${c.want})" }
+    if c.file.starts_with("rust-toolchain") { return "rustup toolchain install ${c.want}" }
+    if c.file == "go.mod" { return "install go ${c.want} or newer (go.dev/dl, or GOTOOLCHAIN=auto when online)" }
+    if c.file == "package.json packageManager" { return "corepack enable && corepack install (gets ${c.tool} ${c.want})" }
+    "install a ${c.tool} that satisfies ${c.want} (${c.file})"
+}
+
+// One verdict from a pin and its tool's probe.
+pub fn tool_verdict(p: ToolPin, r: PxResult) -> ToolCheck {
+    let c = ToolCheck { tool: p.tool.clone(), want: p.want.clone(), kind: p.kind.clone(), file: p.file.clone() }
+    c.found = tool_version_in("${r.out}\n${r.err}")
+    if (!r.ok && r.code == 127u64) || !r.spawned || (c.found.is_empty() && !r.ok) {
+        c.status = "missing"
+        c.hint = tool_hint(c)
+        return c
+    }
+    c.status = if p.kind == "alias" { "unchecked" } else if pin_ok(p, c.found) { "ok" } else { "mismatch" }
+    if c.status == "mismatch" { c.hint = tool_hint(c) }
+    c
+}
+
+pub fn tools_check(root: str, pins: [ToolPin], width: u64) -> ToolsReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let tools: Vec<str> = []
+    for p in pins {
+        if !tools.contains(p.tool) { tools.push(p.tool.clone()) }
+    }
+    let jobs = [PxJob { id: t.clone(), cwd: root.clone(), script: "export ${tools_offline_env()}; ${tool_version_cmd(t)}", timeout_ms: 20000u64 } for t in tools]
+    let results = px_run_all(jobs, width)
+    let rep = ToolsReport {}
+    for p in pins {
+        let at = 0u64
+        while at < tools.len() && tools[at] != p.tool { at = at + 1u64 }
+        let c = tool_verdict(p, results[at])
+        if c.status == "mismatch" || c.status == "missing" { rep.ok = false }
+        rep.checks.push(c)
+    }
+    rep.ms = ms_since(t0)
+    rep
+}
+
+pub fn format_tools_text(rep: ToolsReport) -> str {
+    let out = std.text.Builder.new()
+    for c in rep.checks {
+        let found = if c.found.is_empty() { "not found" } else { c.found.clone() }
+        out.push_line("  ${c.status}  ${c.tool}  want ${c.want} (${c.file})  have $found")
+        if !c.hint.is_empty() { out.push_line("      fix: ${c.hint}") }
+    }
+    let bad: Vec<str> = []
+    let off = 0u64
+    for c in rep.checks {
+        if c.status != "mismatch" && c.status != "missing" { continue }
+        off = off + 1u64
+        if !bad.contains(c.tool) { bad.push(c.tool.clone()) }
+    }
+    if rep.checks.len() == 0u64 {
+        out.push_line("tools: no pinned versions (.tool-versions, .nvmrc, .python-version, rust-toolchain, go.mod, package.json engines)")
+    } else {
+        out.push_line("tools: ${rep.checks.len()} pin(s), $off off${if bad.len() > 0u64 { ": ${std.text.join(bad, ", ")}" } else { "" }}, ${rep.ms} ms")
+    }
+    out.finish()
+}
+
+pub fn cmd_tools(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let sub = a.word(0u64, "check")
+    let pins = tool_pins(root)
+    if sub == "list" {
+        ext_emit(a, std.json.encode(pins), std.text.join(["${p.tool}  ${p.kind} ${p.want}  (${p.file})\n" for p in pins], ""))
+        return 0u8
+    }
+    if sub != "check" {
+        emit_cli_error(ext_format(a), "unknown command 'tools $sub'", "tools takes check or list.", "Run `clot tools check`.")
+        return 2u8
+    }
+    let rep = tools_check(root, pins, a.num("jobs", std.tasks.Tasks.width()))
+    ext_emit(a, std.json.encode(rep), format_tools_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}

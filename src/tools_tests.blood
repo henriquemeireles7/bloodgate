@@ -1,0 +1,61 @@
+namespace clot
+
+test "tools: semver ranges, prefixes and minimums match the way npm and version managers do" {
+    assert ver_parts("v20.11.0") == [20u64, 11u64, 0u64] && ver_parts("go1.22") == [1u64, 22u64] && ver_parts("3.12.1rc1") == [3u64, 12u64, 1u64] && ver_parts("1.x") == [1u64]
+    assert semver_ok("20.11.1", ">=18") && !semver_ok("16.20.0", ">=18") && semver_ok("18.0.0", ">=18 <21") && !semver_ok("21.0.0", ">=18 <21")
+    assert semver_ok("1.4.9", "^1.2.3") && !semver_ok("2.0.0", "^1.2.3") && !semver_ok("1.2.2", "^1.2.3")
+    assert semver_ok("0.2.9", "^0.2.3") && !semver_ok("0.3.0", "^0.2.3") && !semver_ok("0.0.4", "^0.0.3") && semver_ok("0.9.0", "^0.x")
+    assert semver_ok("1.2.9", "~1.2.3") && !semver_ok("1.3.0", "~1.2.3") && semver_ok("1.9.0", "~1")
+    assert semver_ok("18.19.0", "18.x") && semver_ok("18.19.0", "18") && !semver_ok("19.0.0", "18.x") && semver_ok("9.9.9", "*")
+    assert semver_ok("16.1.0", "^14 || ^16 || >=18") && !semver_ok("15.0.0", "^14 || ^16 || >=18")
+    assert semver_ok("1.4.7", "1.2 - 1.4") && !semver_ok("1.5.0", "1.2 - 1.4") && semver_ok("2.0.0", ">= 2.0.0") && !semver_ok("1.2.3", "> 1.2") && semver_ok("1.3.0", ">1.2")
+    assert semver_ok("1.2.9", "<=1.2") && !semver_ok("1.3.0", "<=1.2") && semver_ok("1.2.3", "=1.2.3") && !semver_ok("1.2.4", "1.2.3") && !semver_ok("abc", ">=1")
+    assert pin_ok(ToolPin { tool: "node", want: "20" }, "20.11.1") && !pin_ok(ToolPin { tool: "node", want: "20.11" }, "20.1.0")
+    assert pin_ok(ToolPin { tool: "python", want: "3.11 3.12" }, "3.12.1") && pin_ok(ToolPin { want: "1.22", kind: "min" }, "1.23.0") && !pin_ok(ToolPin { want: "1.22.3", kind: "min" }, "1.22.1")
+    assert pin_ok(ToolPin { want: "lts/*", kind: "alias" }, "")
+}
+
+test "tools: pins come from tool-versions, mise, one-line files, rust-toolchain, go.mod and package.json" {
+    let tv = pins_tool_versions("# managed\nnodejs 20.11.0\npython 3.12.1 system  # fallback\nruby system\n", ".tool-versions")
+    assert tv.len() == 3u64 && tv[0].tool == "node" && tv[0].want == "20.11.0" && tv[1].want == "3.12.1 system" && tv[1].kind == "exact" && tv[2].kind == "alias"
+    let mise = toml_table_strings("[env]\nX = \"1\"\n[tools]\nnode = \"22\"\n\"npm:prettier\" = \"3\"\npython = [\"3.12\", \"3.11\"]\ngo = { version = \"1.22\" }\n[settings]\nnode = \"9\"\n", "tools")
+    assert mise.len() == 4u64 && mise[0] == ("node", "22") && mise[1] == ("npm:prettier", "3") && mise[2] == ("python", "3.12") && mise[3] == ("go", "1.22")
+    assert pin_rust("[toolchain]\nchannel = \"1.78.0\"\ncomponents = [\"clippy\"]\n", "rust-toolchain.toml")[0].want == "1.78.0"
+    assert pin_rust("nightly-2024-05-01\n", "rust-toolchain")[0].kind == "alias"
+    let go = pin_go("module x\n\ngo 1.22\n\ntoolchain go1.22.3\nrequire y v1.0.0\n")
+    assert go.len() == 2u64 && go[0].want == "1.22" && go[1].want == "1.22.3" && go[1].kind == "min"
+    let pkg = pin_package_json(yml.parse("{\"engines\":{\"node\":\">=18 <21\",\"vscode\":\"*\"},\"packageManager\":\"pnpm@9.1.0+sha512.abc\"}"))
+    assert pkg.len() == 2u64 && pkg[0].kind == "range" && pkg[0].want == ">=18 <21" && pkg[1].tool == "pnpm" && pkg[1].want == "9.1.0"
+    assert tool_version_in("go version go1.22.3 linux/amd64") == "1.22.3" && tool_version_in("rustc 1.78.0 (9b00956e5 2024-04-29)") == "1.78.0"
+    assert tool_version_in("openjdk version \"21.0.1\" 2023-10-17") == "21.0.1" && tool_version_in("Python 3.12.1") == "3.12.1" && tool_version_in("Terraform v1.7.0\non linux_amd64") == "1.7.0"
+    assert tool_version_in("command not found") == ""
+}
+
+test "tools check runs each pinned tool once, offline, and names the fix for a mismatch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-tools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        let bin = std.test.TempDir.join(tmp, "bin")?
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(bin)?
+        let log = std.test.TempDir.join(tmp, "calls")?
+        // Fake tools on PATH: each logs its call and the offline switch it saw.
+        std.sys.write_text(std.path.join(bin, "fakenode"), "#!/bin/sh\necho \"node $$GOTOOLCHAIN\" >> '$log'\necho v20.11.1\n")?
+        std.sys.write_text(std.path.join(bin, "fakepy"), "#!/bin/sh\necho py >> '$log'\necho 'Python 3.10.4'\n")?
+        assert sh_ok(bin, "chmod +x fakenode fakepy")
+        // A tool named by its path runs that file, so the test needs no PATH change.
+        std.sys.write_text(std.path.join(repo, ".tool-versions"), "$bin/fakenode 20\n$bin/fakepy 3.12\nnosuchtool-zz 1.0\n")?
+        std.sys.write_text(std.path.join(repo, "package.json"), "{\"engines\":{\"$bin/fakenode\":\">=18\"}}")?
+        let pins = tool_pins(repo)
+        assert pins.len() == 4u64
+        let rep = tools_check(repo, pins, 4u64)
+        assert !rep.ok && rep.checks.len() == 4u64
+        assert rep.checks[0].status == "ok" && rep.checks[0].found == "20.11.1"
+        assert rep.checks[1].status == "mismatch" && rep.checks[1].found == "3.10.4" && std.text.contains(rep.checks[1].hint, "mise install $bin/fakepy")
+        assert rep.checks[2].status == "missing" && rep.checks[3].status == "ok" && rep.checks[3].file == "package.json"
+        let calls = read_text_or_empty(log)
+        assert std.text.count(calls, "node") == 1u64 && std.text.contains(calls, "node local")
+        assert std.text.contains(format_tools_text(rep), "4 pin(s), 2 off: $bin/fakepy, nosuchtool-zz")
+    }
+}
