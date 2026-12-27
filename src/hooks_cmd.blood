@@ -1,0 +1,50 @@
+namespace bloodgate
+
+// `bloodgate hooks migrate [--dry-run]`, `bloodgate hooks stats` and `bloodgate branch-check [NAME]`.
+
+pub fn cmd_hooks_migrate(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let m = hk_migrate_read(root)
+    if m.sources.len() == 0u64 {
+        emit_cli_error(ext_format(a), "nothing to migrate", "No .pre-commit-config.yaml, lefthook.yml or .husky/ hooks here.", "Add hook_jobs to bloodgate.json by hand (see README).")
+        return 2u8
+    }
+    let path = ext_config_path(root)
+    let next = match hk_migrate_apply(read_text_or_empty(path), m.jobs) {
+        .Ok(t) => t
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), "cannot migrate", msg, "Remove hook_jobs from bloodgate.json or edit it by hand.")
+            return 2u8
+        }
+    }
+    let wrote = if a.has("dry-run") { false } else { try { std.sys.write_text(path, next)?; true } catch { std.sys.IoError { .. } => false } }
+    if !a.has("dry-run") && !wrote {
+        emit_cli_error(ext_format(a), "cannot write $path", "The file could not be written.", "Check permissions.")
+        return 2u8
+    }
+    ext_emit(a, std.json.encode(m), hk_format_migration(m, if wrote { path } else { "" }, next))
+    0u8
+}
+
+priv fn hk_format_migration(m: HkMigration, wrote: str, next: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("hooks migrate: ${m.jobs.len()} job(s) from ${std.text.join(m.sources, ", ")}")
+    for j in m.jobs { out.push_line("  ${j.hook}: ${j.id} -> ${j.run}") }
+    for s in m.skipped { out.push_line("  skipped $s") }
+    if wrote.is_empty() { out.push_line("dry run; bloodgate.json would become:"); out.push_line(next) } else { out.push_line("wrote $wrote (hooks_import: false, so the old files no longer run twice)") }
+    out.finish()
+}
+
+pub fn cmd_hooks_stats(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let t = hk_timings_load(hk_timings_path(resolve_state_dir(root)))
+    ext_emit(a, std.json.encode(t), if t.jobs.len() == 0u64 { "hooks stats: no runs recorded yet (run `bloodgate hooks run`)\n" } else { hk_format_stats(t) })
+    0u8
+}
+
+pub fn cmd_branch_check(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let given = a.word(0u64, "")
+    let name = if given.is_empty() { current_branch(root) } else { given }
+    let msgs = branch_violations(name, ext.branch_rules)
+    let text = if msgs.len() == 0u64 { "branch-check: '$name' ok\n" } else { "branch-check: '$name'\n${std.text.join(["  $m" for m in msgs], "\n")}\n" }
+    ext_emit(a, std.json.encode(msgs), text)
+    if msgs.len() == 0u64 { 0u8 } else { 1u8 }
+}

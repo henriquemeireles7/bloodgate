@@ -1,0 +1,75 @@
+namespace bloodgate
+
+test "hooks migrate: pre-commit, lefthook and husky jobs land in bloodgate.json" {
+    let pc = "repos:\n  - repo: https://github.com/pre-commit/pre-commit-hooks\n    rev: v4\n    hooks:\n      - id: trailing-whitespace\n      - id: check-yaml\n  - repo: local\n    hooks:\n      - id: lint\n        entry: eslint\n        language: system\n        stages: [pre-push]\n"
+    let lh = "pre-commit:\n  commands:\n    fmt:\n      glob: \"*.ts\"\n      run: prettier --write {staged_files}\n"
+    let m = hk_migrate_texts(pc, lh, ["pre-commit=#!/bin/sh\n. \"$$(dirname \"$$0\")/_/husky.sh\"\nbun test\n", "commit-msg=npx commitlint --edit\n"])
+    let ids: Vec<str> = ["${j.hook}:${j.id}" for j in m.jobs]
+    assert list_has(ids, "pre-commit:trailing-whitespace")
+    assert list_has(ids, "pre-push:lint")
+    assert list_has(ids, "pre-commit:fmt")
+    assert list_has(ids, "pre-commit:husky-pre-commit")
+    assert m.skipped.len() == 2u64
+    let text = match hk_migrate_apply("{ \"hooks_gate\": true }", m.jobs) {
+        .Ok(t) => t
+        .Err(_) => ""
+    }
+    let cfg = try { std.json.decode<ExtConfig>(text)? } catch { std.json.Bad { .. } => ExtConfig { hooks_gate: false } }
+    assert cfg.hooks_gate
+    assert !cfg.hooks_import
+    assert cfg.hook_jobs.len() == m.jobs.len()
+    for j in cfg.hook_jobs {
+        if j.id == "husky-pre-commit" { assert j.run == "bun test" }
+        if j.id == "fmt" { assert !j.pass_files }
+    }
+    let again = hk_migrate_apply(text, m.jobs)
+    assert again is .Err(_)
+    assert hk_migrate_apply("", []) is .Ok(_)
+    assert hk_migrate_apply("{}", []) == .Ok("{\n  \"hook_jobs\": [\n\n  ],\n  \"hooks_import\": false}")
+}
+
+test "hooks timings: last 20 runs, slowest first, auto width" {
+    let t = HkTimings {}
+    for i in 0u64..25u64 {
+        hk_timings_add(mut t, "pre-commit", [HkJobResult { id: "slow", source: "x", status: "passed", ms: 100u64 + i }, HkJobResult { id: "fast", source: "x", status: if i == 0u64 { "failed" } else { "passed" }, ms: 5u64 }, HkJobResult { id: "off", source: "x", status: "skipped" }])
+    }
+    assert t.jobs.len() == 2u64
+    assert t.jobs[0].ms.len() == 20u64
+    assert t.jobs[0].runs == 25u64
+    assert t.jobs[1].fails == 1u64
+    assert hk_p50(t, "pre-commit", "slow") == 114u64
+    assert hk_lpt_order(t, "pre-commit", ["fast", "new", "slow"]) == [2u64, 0u64, 1u64]
+    assert pct_u64([], 50u64) == 0u64
+    assert pct_u64([3u64, 1u64, 2u64], 90u64) == 3u64
+    assert hk_auto_width(0u64, 8u64) == 1u64
+    assert hk_auto_width(3u64, 8u64) == 3u64
+    assert hk_auto_width(30u64, 8u64) == 8u64
+    assert std.text.contains(hk_format_stats(t), "slow")
+}
+
+test "branch rules: patterns, protected and length" {
+    let r = BranchRulesCfg { patterns: ["feat/*", "fix/*"], protected: ["main", "release/*"], max_length: 20u64 }
+    assert branch_violations("feat/login", r).len() == 0u64
+    assert branch_violations("main", r).len() == 1u64
+    assert std.text.contains(branch_violations("release/1.0", r)[0], "protected")
+    assert std.text.contains(branch_violations("wip", r)[0], "does not match")
+    assert branch_violations("feat/a-very-long-branch-name", r).len() == 1u64
+    assert branch_violations("HEAD", r).len() == 0u64
+    assert !branch_rules_on(BranchRulesCfg {})
+}
+
+test "commit rules: type, scope, subject, body and ticket" {
+    let r = CommitRulesCfg { types: ["feat", "fix"], scopes: ["act", "hooks"], subject_max: 50u64, subject_lowercase: true, no_period: true, require_body: true, ticket: "[A-Z]+-[0-9]+" }
+    assert commit_violations("feat(act): add lint\n\nUsers asked for it. ABC-12\n", r).len() == 0u64
+    assert commit_violations("chore(act): Add lint.\n", r).len() == 5u64
+    assert commit_violations("feat(db): add\n\nbody ABC-1", r).len() == 1u64
+    assert commit_violations("no header here\n\nbody ABC-1", r).len() == 1u64
+    assert commit_violations("feat: x\n\nCo-authored-by: a <b>\nABC-1", r).len() == 0u64
+    assert commit_violations("feat: x\n\nCo-authored-by: a <b>\n", r).len() == 2u64
+    assert commit_violations("Merge branch 'x'", r).len() == 0u64
+    assert commit_violations("fixup! feat: x", r).len() == 0u64
+    let h = parse_commit_header("feat(core)!: drop v1")
+    assert h.kind == "feat" && h.scope == "core" && h.subject == "drop v1"
+    assert commit_rule_findings("wip", CommitRulesCfg { types: ["feat"] })[0].rule == "commit/rules"
+    assert commit_rule_findings("wip", CommitRulesCfg {}).len() == 0u64
+}

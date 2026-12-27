@@ -7,10 +7,10 @@ pub fn is_ext_command(args: [str]) -> bool {
     if args.len() == 0u64 { return false }
     let a = args[0]
     let b = if args.len() > 1u64 { args[1].clone() } else { "" }
-    if a == "hooks" { return b == "run" || b == "list" }
+    if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" }
     if a == "queue" { return b == "approve" || b == "train" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" }
-    a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train"
+    a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check"
 }
 
 priv fn ext_bool_flags() -> Vec<str> {
@@ -52,7 +52,8 @@ priv fn cmd_hooks_run(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.s
     }
     let opts = HkOpts {
         hook: a.word(0u64, "pre-commit"), all_files: a.has("all-files"), files,
-        no_fix: a.has("no-fix"), no_stash: a.has("no-stash"), width: a.num("jobs", std.tasks.Tasks.width())
+        no_fix: a.has("no-fix"), no_stash: a.has("no-stash"), width: a.num("jobs", std.tasks.Tasks.width()),
+        auto: a.get("jobs") == "auto"
     }
     let rep = hk_run(root, opts, ext)
     ext_emit(a, std.json.encode(rep), hk_format_text(rep))
@@ -250,7 +251,10 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
         }
     }
     if first == "hooks" && sub == "run" { return cmd_hooks_run(a, root, ext) }
+    if first == "hooks" && sub == "migrate" { return cmd_hooks_migrate(a, root) }
+    if first == "hooks" && sub == "stats" { return cmd_hooks_stats(a, root) }
     if first == "hooks" { return cmd_hooks_list(a, root, ext) }
+    if first == "branch-check" { return cmd_branch_check(a, root, ext) }
     if first == "train" || (first == "queue" && sub == "train") { return cmd_train(a, root) }
     if first == "queue" && sub == "approve" { return cmd_queue_approve(a, root) }
     if first == "graph" { return cmd_graph(a, root) }

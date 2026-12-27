@@ -1,0 +1,144 @@
+namespace bloodgate
+
+// Branch-name and commit-message rules from bloodgate.json:
+//   "branch_rules": { "patterns": ["feat/*", "fix/*"], "protected": ["main"], "max_length": 60 }
+//   "commit_rules": { "types": ["feat", "fix"], "scopes": ["act"], "require_scope": false,
+//                     "subject_max": 72, "subject_lowercase": true, "no_period": true,
+//                     "require_body": false, "ticket": "[A-Z]+-[0-9]+" }
+// Branch rules run as the built-in `branch-name` hook job (added to pre-commit and pre-push when
+// configured) and as `bloodgate branch-check [NAME]`; commit rules run inside `bloodgate commit-msg`.
+
+@derive(std.Json, Eq, Show)
+pub struct BranchRulesCfg {
+    pub patterns: Vec<str> = []
+    pub protected: Vec<str> = []
+    pub max_length: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CommitRulesCfg {
+    pub types: Vec<str> = []
+    pub scopes: Vec<str> = []
+    pub require_scope: bool = false
+    pub subject_max: u64 = 0
+    pub subject_lowercase: bool = false
+    pub no_period: bool = false
+    pub require_body: bool = false
+    pub ticket: str = ""
+}
+
+pub fn branch_rules_on(r: BranchRulesCfg) -> bool { r.patterns.len() > 0u64 || r.protected.len() > 0u64 || r.max_length > 0u64 }
+
+// Why `name` breaks the branch rules; empty when it is fine (detached HEAD always is).
+pub fn branch_violations(name: str, r: BranchRulesCfg) -> Vec<str> {
+    let out: Vec<str> = []
+    if name.is_empty() || name == "HEAD" { return out }
+    if r.protected.len() > 0u64 && glob.matches_list(r.protected, name) { out.push("'$name' is protected: commit on a branch and land it instead") }
+    else if r.patterns.len() > 0u64 && !glob.matches_list(r.patterns, name) { out.push("branch '$name' does not match ${std.text.join(r.patterns.clone(), ", ")}") }
+    if r.max_length > 0u64 && name.len() > r.max_length { out.push("branch '$name' is ${name.len()} chars; the limit is ${r.max_length}") }
+    out
+}
+
+pub struct CommitHeader {
+    pub kind: str = ""
+    pub scope: str = ""
+    pub subject: str = ""
+    pub ok: bool = false
+}
+
+// `type(scope)!: subject` -> parts; ok is false when the header has no `: `.
+pub fn parse_commit_header(h: str) -> CommitHeader {
+    let Some(colon) = text_find(h, ": ") else { return CommitHeader { subject: h.clone() } }
+    let b: [u8] = h
+    let head = std.text.from_utf8_lossy(b[0u64..colon])
+    let subject = std.text.from_utf8_lossy(b[(colon + 2u64)..b.len()])
+    let hb: [u8] = head
+    let open = std.bytes.find_byte(hb, 0u64, hb.len(), 40u8)
+    let bang = std.bytes.find_byte(hb, 0u64, hb.len(), 33u8)
+    let end = if open < bang { open } else { bang }
+    let kind = std.text.from_utf8_lossy(hb[0u64..end])
+    let scope = ""
+    if open < hb.len() {
+        let close = std.bytes.find_byte(hb, open + 1u64, hb.len(), 41u8)
+        if close < hb.len() { scope = std.text.from_utf8_lossy(hb[(open + 1u64)..close]) }
+    }
+    CommitHeader { kind, scope, subject, ok: true }
+}
+
+priv fn commit_lines(msg: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.lines(msg) {
+        if !l.starts_with("#") { out.push(l.clone()) }
+    }
+    out
+}
+
+priv fn is_trailer_line(l: str) -> bool {
+    let Some(c) = text_find(l, ": ") else { return false }
+    let b: [u8] = l
+    for i in 0u64..c {
+        if !(std.text.is_ascii_alnum(b[i]) || b[i] == 45u8) { return false }
+    }
+    c > 0u64
+}
+
+// True when the message has a body line that is not a trailer.
+pub fn commit_has_body(msg: str) -> bool {
+    let ls = commit_lines(msg)
+    let seen_header = false
+    for l in ls {
+        let t = std.text.trim(l)
+        if !seen_header { if !t.is_empty() { seen_header = true }; continue }
+        if !t.is_empty() && !is_trailer_line(t) { return true }
+    }
+    false
+}
+
+priv fn header_violations(h: CommitHeader, r: CommitRulesCfg) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.types.len() > 0u64 && !list_has(r.types, h.kind) { out.push("type '${h.kind}' is not one of ${std.text.join(r.types.clone(), ", ")}") }
+    if r.require_scope && h.scope.is_empty() { out.push("the header needs a scope: type(scope): subject") }
+    if r.scopes.len() > 0u64 && !h.scope.is_empty() && !list_has(r.scopes, h.scope) { out.push("scope '${h.scope}' is not one of ${std.text.join(r.scopes.clone(), ", ")}") }
+    let sb: [u8] = h.subject
+    if r.subject_lowercase && sb.len() > 0u64 && sb[0] >= 65u8 && sb[0] <= 90u8 { out.push("the subject should start lowercase") }
+    if r.no_period && std.text.ends_with(h.subject, ".") { out.push("the subject should not end with a period") }
+    out
+}
+
+// Why `msg` breaks the commit rules; merge, revert, fixup! and squash! commits are exempt.
+pub fn commit_violations(msg: str, r: CommitRulesCfg) -> Vec<str> {
+    let out: Vec<str> = []
+    let header = ""
+    for l in commit_lines(msg) {
+        if !std.text.trim(l).is_empty() { header = std.text.trim(l); break }
+    }
+    if header.is_empty() || header.starts_with("Merge ") || header.starts_with("Revert ") || header.starts_with("fixup!") || header.starts_with("squash!") { return out }
+    if r.subject_max > 0u64 && header.len() > r.subject_max { out.push("the header is ${header.len()} chars; the limit is ${r.subject_max}") }
+    let h = parse_commit_header(header)
+    if h.ok { for v in header_violations(h, r) { out.push(v.clone()) } } else if r.types.len() > 0u64 { out.push("the header needs a type: type(scope): subject") }
+    if r.require_body && !commit_has_body(msg) { out.push("the message needs a body that says why") }
+    if !r.ticket.is_empty() && !rx.compile(r.ticket).search(msg) { out.push("the message needs a ticket reference matching /${r.ticket}/") }
+    out
+}
+
+pub fn commit_rule_findings(msg: str, r: CommitRulesCfg) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for v in commit_violations(msg, r) {
+        out.push(Finding { rule: "commit/rules", file: "COMMIT_EDITMSG", line: 1, severity: severity_str(.Error), violation: v.clone(), why: "bloodgate.json commit_rules sets the shape of commit messages here.", fix: "Rewrite the message to follow commit_rules." })
+    }
+    out
+}
+
+pub fn current_branch(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    px_git_out(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+}
+
+// The `branch-name` hook job.
+pub fn hk_run_branch_name(root: str) -> PxResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let ext = match load_ext_config(root) {
+        .Ok(c) => c
+        .Err(_) => ExtConfig {}
+    }
+    let msgs = branch_violations(current_branch(root), ext.branch_rules)
+    PxResult { id: "branch-name", ok: msgs.len() == 0u64, code: if msgs.len() == 0u64 { 0u64 } else { 1u64 }, out: std.text.join(msgs, "\n") }
+}

@@ -39,6 +39,8 @@ pub struct HkOpts {
     pub no_fix: bool = false
     pub no_stash: bool = false
     pub width: u64 = 4
+    // `--jobs auto`: one worker per job, up to `width`.
+    pub auto: bool = false
 }
 
 priv fn hk_fixer_guess(j: HkJob) -> bool {
@@ -148,6 +150,7 @@ priv fn hk_result(j: HkJob, r: PxResult, nfiles: u64) -> HkJobResult {
 
 priv fn hk_exec_one(root: str, j: HkJob, files: [str], all_files: bool) -> PxResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     if j.builtin == "bloodgate-check" { return hk_run_gate(root, all_files, []) }
+    if j.builtin == "branch-name" { return hk_run_branch_name(root) }
     if !j.builtin.is_empty() { return hk_run_builtin(root, j, files) }
     let cwd = if j.root.is_empty() { root.clone() } else { std.path.join(root, j.root) }
     px_run(PxJob { id: j.id.clone(), cwd, script: hk_job_script(j, files), timeout_ms: j.timeout_ms })
@@ -198,24 +201,37 @@ pub fn hk_run(root: str, opts: HkOpts, ext: ExtConfig) -> HkReport needs { std.s
     }
     let before = hk_worktree_changes(root)
     for pair in inproc { rep.jobs.push(hk_result(pair.0, hk_exec_one(root, pair.0, pair.1, opts.all_files), pair.1.len())) }
-    let width = if plan.parallel { opts.width } else { 1u64 }
-    let results = px_run_all(parallel_jobs, width)
+    let tpath = hk_timings_path(resolve_state_dir(root))
+    let timings = hk_timings_load(tpath)
+    let width = if !plan.parallel { 1u64 } else if opts.auto { hk_auto_width(parallel_jobs.len(), opts.width) } else { opts.width }
+    for r in hk_run_checkers(root, timings, opts.hook, parallel_jobs, parallel_meta, width, before) { rep.jobs.push(r.clone()) }
+    for r in rep.jobs {
+        if r.status == "failed" { rep.ok = false }
+    }
+    hk_restore_unstaged(root, mut rep)
+    hk_timings_add(mut timings, opts.hook, rep.jobs)
+    let _t = try { std.sys.Fs.make_dir_all(std.path.parent(tpath) ?? ".")?; std.sys.write_text(tpath, std.json.encode(timings))?; true } catch { std.sys.IoError { .. } => false }
+    rep.elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+    rep
+}
+
+// Runs the checker jobs slowest-first (from recorded timings) and reports them in config order.
+priv fn hk_run_checkers(root: str, timings: HkTimings, hook: str, jobs: [PxJob], meta: [(HkJob, u64)], width: u64, before: [str]) -> Vec<HkJobResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let order = hk_lpt_order(timings, hook, [j.id.clone() for j in jobs])
+    let results = px_run_all([jobs[i].clone() for i in order], width)
     let touched = hk_new_changes(before, hk_worktree_changes(root))
-    for i in 0u64..results.len() {
-        let res = hk_result(parallel_meta[i].0, results[i], parallel_meta[i].1)
+    let by_slot: Vec<HkJobResult> = [HkJobResult { id: "", source: "", status: "" } for _ in jobs]
+    for k in 0u64..results.len() {
+        let i = order[k]
+        let res = hk_result(meta[i].0, results[k], meta[i].1)
         if touched.len() > 0u64 && res.status == "passed" {
             res.status = "failed"
             res.modified = touched.clone()
             res.output = "a check job modified files: ${std.text.join(touched, ", ")}"
         }
-        rep.jobs.push(res)
+        by_slot[i] = res
     }
-    for r in rep.jobs {
-        if r.status == "failed" { rep.ok = false }
-    }
-    hk_restore_unstaged(root, mut rep)
-    rep.elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
-    rep
+    by_slot
 }
 
 priv fn hk_status_tag(s: str) -> str {

@@ -26,7 +26,7 @@ pub struct HkJob {
 }
 
 pub fn hk_builtin_ids() -> Vec<str> {
-    ["trailing-whitespace", "end-of-file-fixer", "check-merge-conflict", "detect-private-key", "check-added-large-files", "check-json", "bloodgate-check"]
+    ["trailing-whitespace", "end-of-file-fixer", "check-merge-conflict", "detect-private-key", "check-added-large-files", "check-json", "bloodgate-check", "branch-name"]
 }
 
 pub fn hk_builtin_is_fixer(id: str) -> bool {
@@ -129,7 +129,9 @@ priv fn hk_cfg_job(j: HookJobCfg) -> HkJob {
         run: if builtin.is_empty() { j.run.clone() } else { "" }, builtin: builtin.clone(),
         globs: j.glob.clone(), excludes: j.exclude.clone(), pass_files: j.pass_files,
         subst: j.run.contains("{staged_files}") || j.run.contains("{files}"),
-        fix: j.fix || hk_builtin_is_fixer(builtin), timeout_ms: j.timeout_ms
+        fix: j.fix || hk_builtin_is_fixer(builtin), timeout_ms: j.timeout_ms, args: j.args.clone(),
+        files_re: j.files.clone(), exclude_re: j.exclude_regex.clone(), exts: j.exts.clone(), root: j.root.clone(),
+        always_run: j.always_run || builtin == "branch-name"
     }
 }
 
@@ -139,7 +141,7 @@ pub struct HkPlan {
     pub sources: Vec<str> = []
 }
 
-priv fn hk_first_existing(root: str, names: [str]) -> str needs { std.sys.Fs } {
+pub fn hk_first_existing(root: str, names: [str]) -> str needs { std.sys.Fs } {
     for n in names {
         let p = std.path.join(root, n)
         if std.sys.Fs.exists(p) ?? false { return p }
@@ -152,9 +154,13 @@ pub fn hk_load_plan(root: str, hook: str, ext: ExtConfig) -> HkPlan needs { std.
     if ext.hooks_gate && (hook == "pre-commit" || hook == "pre-push") {
         plan.jobs.push(HkJob { id: "bloodgate-check", source: "builtin", builtin: "bloodgate-check", always_run: true })
     }
+    if branch_rules_on(ext.branch_rules) && (hook == "pre-commit" || hook == "pre-push") {
+        plan.jobs.push(HkJob { id: "branch-name", source: "builtin", builtin: "branch-name", always_run: true })
+    }
     for j in ext.hook_jobs {
         if j.hook == hook { plan.jobs.push(hk_cfg_job(j)) }
     }
+    if !ext.hooks_import { return plan }
     let pc = hk_first_existing(root, [".pre-commit-config.yaml", ".pre-commit-config.yml"])
     if !pc.is_empty() {
         plan.sources.push(pc.clone())

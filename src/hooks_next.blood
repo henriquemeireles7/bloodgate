@@ -1,0 +1,187 @@
+namespace bloodgate
+
+// `bloodgate hooks migrate` writes the jobs of .pre-commit-config.yaml, lefthook.yml and .husky/
+// into bloodgate.json `hook_jobs` (and sets `hooks_import: false`, so nothing runs twice).
+// `bloodgate hooks stats` reads the per-job timings every `hooks run` keeps (last 20 runs per job),
+// which `hooks run` also uses to start the slowest jobs first.
+
+priv fn hk_migrate_hooks() -> Vec<str> { ["pre-commit", "pre-push", "commit-msg"] }
+
+pub fn hk_job_to_cfg(j: HkJob, hook: str) -> HookJobCfg {
+    HookJobCfg {
+        id: j.id.clone(), hook: hook.clone(), run: if j.builtin.is_empty() { j.run.clone() } else { j.builtin.clone() },
+        glob: j.globs.clone(), exclude: j.excludes.clone(), pass_files: j.pass_files, fix: j.fix,
+        timeout_ms: j.timeout_ms, args: j.args.clone(), files: j.files_re.clone(), exclude_regex: j.exclude_re.clone(),
+        exts: j.exts.clone(), root: j.root.clone(), always_run: j.always_run
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HkMigration {
+    pub jobs: Vec<HookJobCfg> = []
+    pub skipped: Vec<str> = []
+    pub sources: Vec<str> = []
+}
+
+priv fn hk_take(mut m: HkMigration, jobs: [HkJob], hook: str) {
+    for j in jobs {
+        if j.skip.starts_with("not a ") { continue }
+        let why = "${j.source} ${j.id}: ${j.skip}"
+        if !j.skip.is_empty() { if !list_has(m.skipped, why) { m.skipped.push(why) }; continue }
+        m.jobs.push(hk_job_to_cfg(j, hook))
+    }
+}
+
+// Script lines of a husky hook without the shebang, comments and the husky.sh loader.
+pub fn hk_husky_body(src: str) -> str {
+    let keep: Vec<str> = []
+    for l in std.text.lines(src) {
+        let t = std.text.trim(l)
+        if t.is_empty() || t.starts_with("#") || std.text.contains(t, "husky.sh") { continue }
+        keep.push(l.clone())
+    }
+    std.text.join(keep, "\n")
+}
+
+pub fn hk_migrate_texts(precommit: str, lefthook: str, husky: [str]) -> HkMigration {
+    let m = HkMigration {}
+    for hook in hk_migrate_hooks() {
+        if !precommit.is_empty() { hk_take(mut m, hk_parse_precommit(precommit, hook), hook) }
+        if !lefthook.is_empty() {
+            let (jobs, _p) = hk_parse_lefthook(lefthook, hook)
+            hk_take(mut m, jobs, hook)
+        }
+    }
+    for h in husky {
+        let hook = kv_key(h)
+        let body = hk_husky_body(kv_val(h))
+        if body.is_empty() { continue }
+        if hook == "commit-msg" { m.skipped.push("husky commit-msg: use `bloodgate hooks install` (it wires bloodgate commit-msg)"); continue }
+        m.jobs.push(HookJobCfg { id: "husky-$hook", hook: hook.clone(), run: body, always_run: true })
+    }
+    m
+}
+
+pub fn hk_migrate_read(root: str) -> HkMigration needs { std.sys.Fs } {
+    let pc = hk_first_existing(root, [".pre-commit-config.yaml", ".pre-commit-config.yml"])
+    let lh = hk_first_existing(root, ["lefthook.yml", ".lefthook.yml", "lefthook.yaml"])
+    let husky: Vec<str> = []
+    for hook in hk_migrate_hooks() {
+        let p = std.path.join(std.path.join(root, ".husky"), hook)
+        if std.sys.Fs.exists(p) ?? false { husky.push("$hook=${read_text_or_empty(p)}") }
+    }
+    let m = hk_migrate_texts(if pc.is_empty() { "" } else { read_text_or_empty(pc) }, if lh.is_empty() { "" } else { read_text_or_empty(lh) }, husky)
+    for s in [pc, lh] {
+        if !s.is_empty() { m.sources.push(s.clone()) }
+    }
+    if husky.len() > 0u64 { m.sources.push(std.path.join(root, ".husky")) }
+    m
+}
+
+// bloodgate.json text with `hook_jobs` and `hooks_import: false` added after the opening brace.
+pub fn hk_migrate_apply(config: str, jobs: [HookJobCfg]) -> Result<str, str> {
+    let lines: Vec<str> = ["    ${std.json.encode(j)}" for j in jobs]
+    let block = "  \"hook_jobs\": [\n${std.text.join(lines, ",\n")}\n  ],\n  \"hooks_import\": false"
+    let t = std.text.trim(config)
+    if t.is_empty() { return .Ok("{\n$block\n}\n") }
+    if std.text.contains(config, "\"hook_jobs\"") { return .Err("bloodgate.json already has hook_jobs; merge by hand or remove it first") }
+    let Some(open) = text_find(config, "{") else { return .Err("bloodgate.json is not a JSON object") }
+    let b: [u8] = config
+    let rest = std.text.from_utf8_lossy(b[(open + 1u64)..b.len()])
+    let empty = std.text.trim(rest).starts_with("}")
+    .Ok("${std.text.from_utf8_lossy(b[0u64..(open + 1u64)])}\n$block${if empty { "" } else { "," }}$rest")
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HkTiming {
+    pub hook: str = ""
+    pub id: str = ""
+    pub ms: Vec<u64> = []
+    pub runs: u64 = 0
+    pub fails: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HkTimings {
+    pub jobs: Vec<HkTiming> = []
+}
+
+pub fn hk_timings_path(state_dir: str) -> str { std.path.join(std.path.join(state_dir, "hooks"), "timings.json") }
+
+pub fn hk_timings_load(path: str) -> HkTimings needs { std.sys.Fs } {
+    let raw = read_text_or_empty(path)
+    if raw.is_empty() { return HkTimings {} }
+    try { std.json.decode<HkTimings>(raw)? } catch { std.json.Bad { .. } => HkTimings {} }
+}
+
+// Adds this run's passed/failed jobs, keeping the last 20 durations per job.
+pub fn hk_timings_add(mut t: HkTimings, hook: str, results: [HkJobResult]) {
+    for r in results {
+        if r.status == "skipped" { continue }
+        let at = t.jobs.len()
+        for i in 0u64..t.jobs.len() {
+            if t.jobs[i].hook == hook && t.jobs[i].id == r.id { at = i }
+        }
+        if at == t.jobs.len() { t.jobs.push(HkTiming { hook: hook.clone(), id: r.id.clone() }) }
+        t.jobs[at].ms.push(r.ms)
+        if t.jobs[at].ms.len() > 20u64 { t.jobs[at].ms = t.jobs[at].ms[(t.jobs[at].ms.len() - 20u64)..t.jobs[at].ms.len()].to_vec() }
+        t.jobs[at].runs = t.jobs[at].runs + 1u64
+        if r.status == "failed" { t.jobs[at].fails = t.jobs[at].fails + 1u64 }
+    }
+}
+
+// The q-th percentile (0..100) by nearest rank; 0 for no samples.
+pub fn pct_u64(xs: [u64], q: u64) -> u64 {
+    if xs.len() == 0u64 { return 0u64 }
+    let s = xs.to_vec()
+    s.sort()
+    let rank = (q * s.len() + 99u64) / 100u64
+    s[if rank == 0u64 { 0u64 } else { rank - 1u64 }]
+}
+
+pub fn hk_p50(t: HkTimings, hook: str, id: str) -> u64 {
+    for j in t.jobs {
+        if j.hook == hook && j.id == id { return pct_u64(j.ms, 50u64) }
+    }
+    0u64
+}
+
+// Indexes of `ids`, slowest typical run first (longest-processing-time order); stable on ties.
+pub fn hk_lpt_order(t: HkTimings, hook: str, ids: [str]) -> Vec<u64> {
+    let keyed: Vec<(u64, u64)> = []
+    for i in 0u64..ids.len() { keyed.push((18446744073709551615u64 - hk_p50(t, hook, ids[i]), i)) }
+    keyed.sort()
+    [k.1 for k in keyed]
+}
+
+// Worker count for `--jobs auto`: one per job up to the machine's width.
+pub fn hk_auto_width(njobs: u64, cores: u64) -> u64 {
+    if njobs == 0u64 { return 1u64 }
+    if njobs < cores { njobs } else { cores }
+}
+
+pub fn hk_format_stats(t: HkTimings) -> str {
+    let out = std.text.Builder.new()
+    if t.jobs.len() == 0u64 { out.push_line("no hook timings yet; they are recorded by `bloodgate hooks run`"); return out.finish() }
+    out.push_line("hook        job                         runs   p50 ms   p90 ms   fails")
+    for j in t.jobs {
+        out.push_line("${pad_right(j.hook, 11u64)} ${pad_right(j.id, 27u64)} ${pad_left("${j.runs}", 4u64)} ${pad_left("${pct_u64(j.ms, 50u64)}", 8u64)} ${pad_left("${pct_u64(j.ms, 90u64)}", 8u64)} ${pad_left("${j.fails}", 7u64)}")
+    }
+    out.finish()
+}
+
+pub fn pad_right(s: str, n: u64) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(s)
+    let i = s.len()
+    while i < n { out.push_str(" "); i = i + 1u64 }
+    out.finish()
+}
+
+pub fn pad_left(s: str, n: u64) -> str {
+    let out = std.text.Builder.new()
+    let i = s.len()
+    while i < n { out.push_str(" "); i = i + 1u64 }
+    out.push_str(s)
+    out.finish()
+}
