@@ -1,0 +1,76 @@
+namespace bloodgate
+
+// Interop vectors made with OpenSSL 3.5 (`openssl pkeyutl -sign -rawin`) from a throwaway key whose
+// private half was never kept: test/vectors/release-sums.txt and its .slh.sig / .ed25519.sig.
+
+priv fn vec_file(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    try { std.sys.Fs.read(std.path.join("test/vectors", name))? } catch { std.sys.IoError { .. } => [] }
+}
+
+test "SLH-DSA-SHAKE-128s verifies an OpenSSL signature and refuses any change" {
+    provide { std.sys.Host } {
+        let pk = vec_file("slh-shake128s.pk")
+        let msg = vec_file("release-sums.txt")
+        let sig = vec_file("release-sums.txt.slh.sig")
+        assert pk.len() == 32u64 && sig.len() == 7856u64
+        assert slh_dsa_shake128s_verify(pk.view_of(), msg.view_of(), sig.view_of())
+        let bad_msg = msg.clone()
+        bad_msg[0u64] = bad_msg[0u64] ^ 1u8
+        assert !slh_dsa_shake128s_verify(pk.view_of(), bad_msg.view_of(), sig.view_of())
+        for at in [0u64, 20u64, 3000u64, 7855u64] {
+            let bad = sig.clone()
+            bad[at] = bad[at] ^ 128u8
+            assert !slh_dsa_shake128s_verify(pk.view_of(), msg.view_of(), bad.view_of())
+        }
+        let bad_pk = pk.clone()
+        bad_pk[31u64] = bad_pk[31u64] ^ 1u8
+        assert !slh_dsa_shake128s_verify(bad_pk.view_of(), msg.view_of(), sig.view_of())
+        assert !slh_dsa_shake128s_verify(pk.view_of(), msg.view_of(), sig.view_of()[0u64..7000u64])
+    }
+}
+
+test "SLH-DSA-SHAKE-128s verifies a second key over a multi-block message, and refuses a key swap" {
+    provide { std.sys.Host } {
+        let pk = vec_file("slh-shake128s-2.pk")
+        let msg = vec_file("sums-2.txt")
+        let sig = vec_file("sums-2.txt.slh.sig")
+        assert msg.len() > 300u64 && slh_dsa_shake128s_verify(pk.view_of(), msg.view_of(), sig.view_of())
+        assert !slh_dsa_shake128s_verify(vec_file("slh-shake128s.pk").view_of(), msg.view_of(), sig.view_of())
+    }
+}
+
+test "Ed25519 verifies the OpenSSL signature of the same release file" {
+    provide { std.sys.Host } {
+        let pk = vec_file("ed25519.pk")
+        let msg = vec_file("release-sums.txt")
+        let sig = vec_file("release-sums.txt.ed25519.sig")
+        assert ed25519_ok(pk.view_of(), msg.view_of(), sig.view_of())
+        let bad = sig.clone()
+        bad[5u64] = bad[5u64] ^ 1u8
+        assert !ed25519_ok(pk.view_of(), msg.view_of(), bad.view_of())
+    }
+}
+
+priv const TEST_SLH_PK: str = "39c4c1bf5e575c1e13f2e5abe8a71ffd5781f9c04f5d3cbd37f75e30cc5ad425"
+priv const TEST_ED_PK: str = "446aae24745ac5dc110cfa4010ce92dd2b82abdc105f61b4cda3c149b6708f5a"
+
+test "verify-release needs both signatures and every listed file to match" {
+    provide { std.sys.Host } {
+        let good = verify_release_dir("test/vectors/release", TEST_SLH_PK, TEST_ED_PK)
+        assert good.ok && good.slh_dsa && good.ed25519 && good.files_checked == 1u64
+        let other = verify_release_dir("test/vectors/release", RELEASE_SLH_PK, RELEASE_ED25519_PK)
+        assert !other.ok && !other.slh_dsa && !other.ed25519
+        let tmp = std.test.TempDir.with_prefix("bg-rel-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        for f in ["SHA256SUMS", "SHA256SUMS.slh.sig", "SHA256SUMS.ed25519.sig"] {
+            std.sys.Fs.write(std.path.join(dir, f), vec_file("release/$f"))?
+        }
+        std.sys.write_text(std.path.join(dir, "hello.txt"), "hello evil\n")?
+        let swapped = verify_release_dir(dir, TEST_SLH_PK, TEST_ED_PK)
+        assert !swapped.ok && swapped.slh_dsa && swapped.ed25519 && swapped.problems.len() == 1u64
+        std.sys.Fs.remove(std.path.join(dir, "SHA256SUMS.ed25519.sig"))?
+        let half = verify_release_dir(dir, TEST_SLH_PK, TEST_ED_PK)
+        assert !half.ok && half.slh_dsa && !half.ed25519
+    }
+}

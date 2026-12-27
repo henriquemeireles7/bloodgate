@@ -1,0 +1,198 @@
+namespace bloodgate
+
+// SLH-DSA-SHAKE-128s signature verification (NIST FIPS 205, "pure" mode with an empty context), written
+// against the standard's algorithms 2, 4, 6, 8, 11, 17, 20 and 24. It is hash-only: its security rests on
+// SHAKE256 alone, so no known quantum algorithm breaks it. bloodgate only ever verifies (release
+// signatures); signing happens with OpenSSL 3.5+ on the maintainer's machine.
+
+priv const SLH_N: u64 = 16
+priv const SLH_HP: u64 = 9
+priv const SLH_D: u64 = 7
+priv const SLH_A: u64 = 12
+priv const SLH_K: u64 = 14
+priv const SLH_LEN1: u64 = 32
+priv const SLH_LEN: u64 = 35
+pub const SLH_PK_LEN: u64 = 32
+pub const SLH_SIG_LEN: u64 = 7856
+
+priv const ADRS_WOTS_HASH: u64 = 0
+priv const ADRS_WOTS_PK: u64 = 1
+priv const ADRS_TREE: u64 = 2
+priv const ADRS_FORS_TREE: u64 = 3
+priv const ADRS_FORS_ROOTS: u64 = 4
+
+// The 32-byte hash address, kept as fields and serialized per hash. `kp` is the key pair address,
+// `ch` the chain address or tree height, `hi` the hash address or tree index.
+@derive(Copy, Eq, Show)
+priv struct Adrs {
+    layer: u64
+    tree: u64
+    typ: u64
+    kp: u64
+    ch: u64
+    hi: u64
+}
+
+priv fn adrs_zero() -> Adrs { Adrs { layer: 0u64, tree: 0u64, typ: 0u64, kp: 0u64, ch: 0u64, hi: 0u64 } }
+
+// setTypeAndClear: a new type zeroes the last three words.
+priv fn adrs_typed(a: Adrs, typ: u64) -> Adrs { Adrs { layer: a.layer, tree: a.tree, typ, kp: 0u64, ch: 0u64, hi: 0u64 } }
+
+priv fn push_be(mut b: std.bytes.Bytes, x: u64, width: u64) {
+    let i = width
+    while i > 0u64 {
+        i = i - 1u64
+        b.push_byte(if i >= 8u64 { 0u8 } else { ((x >> (i * 8u64)) & 255u64).to_u8() })
+    }
+}
+
+// F, H and T_l: SHAKE256(PK.seed || ADRS || M) cut to n bytes.
+priv fn slh_th(seed: [u8], a: Adrs, m: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(48u64 + m.len())
+    b.push_bytes(seed)
+    push_be(mut b, a.layer, 4u64)
+    push_be(mut b, a.tree, 12u64)
+    push_be(mut b, a.typ, 4u64)
+    push_be(mut b, a.kp, 4u64)
+    push_be(mut b, a.ch, 4u64)
+    push_be(mut b, a.hi, 4u64)
+    b.push_bytes(m)
+    std.crypto.shake256(b.view_of(), SLH_N)
+}
+
+priv fn slh_th2(seed: [u8], a: Adrs, left: [u8], right: [u8]) -> Vec<u8> {
+    let m = std.bytes.Bytes.with_capacity(2u64 * SLH_N)
+    m.push_bytes(left)
+    m.push_bytes(right)
+    slh_th(seed, a, m.view_of())
+}
+
+// base_2b: the first out_len b-bit digits of x, most significant first.
+priv fn base_2b(x: [u8], b: u64, out_len: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    let bits: u64 = 0
+    let total: u64 = 0
+    let mask = (1u64 << b) - 1u64
+    for _i in 0u64..out_len {
+        while bits < b {
+            total = ((total << 8u64) | x[at].to_u64()) & 4294967295u64
+            at = at + 1u64
+            bits = bits + 8u64
+        }
+        bits = bits - b
+        out.push((total >> bits) & mask)
+    }
+    out
+}
+
+priv fn to_int(x: [u8], from: u64, count: u64) -> u64 {
+    let v: u64 = 0
+    for i in from..(from + count) { v = (v << 8u64) | x[i].to_u64() }
+    v
+}
+
+// Climb an authentication path of `height` nodes from leaf `idx`; `a` arrives with its type set.
+priv fn climb(seed: [u8], move start: Vec<u8>, auth: [u8], idx: u64, height: u64, a0: Adrs, base_index: u64) -> Vec<u8> {
+    let a = a0
+    let node = move start
+    a.hi = base_index + idx
+    for j in 0u64..height {
+        a.ch = j + 1u64
+        let sib = auth[(j * SLH_N)..((j + 1u64) * SLH_N)]
+        if ((idx >> j) & 1u64) == 0u64 {
+            a.hi = a.hi / 2u64
+            node = slh_th2(seed, a, node.view_of(), sib)
+        } else {
+            a.hi = (a.hi - 1u64) / 2u64
+            node = slh_th2(seed, a, sib, node.view_of())
+        }
+    }
+    node
+}
+
+// Algorithm 8: the WOTS+ public key a signature of the n-byte message m implies.
+priv fn wots_pk_from_sig(sig: [u8], m: [u8], seed: [u8], a0: Adrs) -> Vec<u8> {
+    let digits = base_2b(m, 4u64, SLH_LEN1)
+    let csum: u64 = 0
+    for d in digits { csum = csum + 15u64 - d }
+    csum = csum << 4u64
+    let cs: Vec<u8> = [((csum >> 8u64) & 255u64).to_u8(), (csum & 255u64).to_u8()]
+    for d in base_2b(cs.view_of(), 4u64, 3u64) { digits.push(d) }
+    let a = a0
+    let tops = std.bytes.Bytes.with_capacity(SLH_LEN * SLH_N)
+    for i in 0u64..SLH_LEN {
+        a.ch = i
+        let tmp: Vec<u8> = []
+        for b in sig[(i * SLH_N)..((i + 1u64) * SLH_N)] { tmp.push(b) }
+        for j in digits[i]..15u64 {
+            a.hi = j
+            tmp = slh_th(seed, a, tmp.view_of())
+        }
+        tops.push_bytes(tmp.view_of())
+    }
+    let pk = adrs_typed(a, ADRS_WOTS_PK)
+    pk.kp = a0.kp
+    slh_th(seed, pk, tops.view_of())
+}
+
+// Algorithm 11: the XMSS root implied by one layer's signature over m.
+priv fn xmss_pk_from_sig(idx: u64, sig: [u8], m: [u8], seed: [u8], a0: Adrs) -> Vec<u8> {
+    let a = adrs_typed(a0, ADRS_WOTS_HASH)
+    a.kp = idx
+    let wl = SLH_LEN * SLH_N
+    let leaf = wots_pk_from_sig(sig[0u64..wl], m, seed, a)
+    climb(seed, move leaf, sig[wl..sig.len()], idx, SLH_HP, adrs_typed(a0, ADRS_TREE), 0u64)
+}
+
+// Algorithm 17: FORS public key from its signature over the message digest md.
+priv fn fors_pk_from_sig(sig: [u8], md: [u8], seed: [u8], a0: Adrs) -> Vec<u8> {
+    let idx = base_2b(md, SLH_A, SLH_K)
+    let roots = std.bytes.Bytes.with_capacity(SLH_K * SLH_N)
+    let one = (SLH_A + 1u64) * SLH_N
+    for i in 0u64..SLH_K {
+        let a = a0
+        a.ch = 0u64
+        a.hi = (i << SLH_A) + idx[i]
+        let leaf = slh_th(seed, a, sig[(i * one)..(i * one + SLH_N)])
+        roots.push_bytes(climb(seed, move leaf, sig[(i * one + SLH_N)..((i + 1u64) * one)], idx[i], SLH_A, a0, i << SLH_A).view_of())
+    }
+    let pk = adrs_typed(a0, ADRS_FORS_ROOTS)
+    pk.kp = a0.kp
+    slh_th(seed, pk, roots.view_of())
+}
+
+// Algorithms 20 and 24 for a pure-mode signature with an empty context: M' = 0x00 || 0x00 || M.
+pub fn slh_dsa_shake128s_verify(pk: [u8], msg: [u8], sig: [u8]) -> bool {
+    if pk.len() != SLH_PK_LEN || sig.len() != SLH_SIG_LEN { return false }
+    let seed = pk[0u64..SLH_N]
+    let root = pk[SLH_N..SLH_PK_LEN]
+    let hb = std.bytes.Bytes.with_capacity(48u64 + msg.len())
+    hb.push_bytes(sig[0u64..SLH_N])
+    hb.push_bytes(pk)
+    hb.push_byte(0u8)
+    hb.push_byte(0u8)
+    hb.push_bytes(msg)
+    let digest = std.crypto.shake256(hb.view_of(), 30u64)
+    let idx_tree = to_int(digest.view_of(), 21u64, 7u64) & ((1u64 << 54u64) - 1u64)
+    let idx_leaf = to_int(digest.view_of(), 28u64, 2u64) & 511u64
+    let fa = adrs_typed(Adrs { layer: 0u64, tree: idx_tree, typ: 0u64, kp: 0u64, ch: 0u64, hi: 0u64 }, ADRS_FORS_TREE)
+    fa.kp = idx_leaf
+    let fors_len = SLH_K * (SLH_A + 1u64) * SLH_N
+    let node = fors_pk_from_sig(sig[SLH_N..(SLH_N + fors_len)], digest.view_of()[0u64..21u64], seed, fa)
+    let xl = (SLH_LEN + SLH_HP) * SLH_N
+    let ht = sig[(SLH_N + fors_len)..SLH_SIG_LEN]
+    let tree = idx_tree
+    let leaf = idx_leaf
+    for j in 0u64..SLH_D {
+        if j > 0u64 {
+            leaf = tree & 511u64
+            tree = tree >> SLH_HP
+        }
+        let la = adrs_zero()
+        la.layer = j
+        la.tree = tree
+        node = xmss_pk_from_sig(leaf, ht[(j * xl)..((j + 1u64) * xl)], node.view_of(), seed, la)
+    }
+    std.crypto.ct_eq(node.view_of(), root)
+}

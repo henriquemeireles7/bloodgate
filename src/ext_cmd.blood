@@ -10,7 +10,7 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" }
     if a == "queue" { return b == "approve" || b == "train" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" }
-    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack"
+    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release"
 }
 
 priv fn ext_bool_flags() -> Vec<str> {
@@ -275,6 +275,11 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     if !a.error.is_empty() {
         emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `bloodgate --help` to see valid commands and flags.")
         return 2u8
+    }
+    if first == "verify-release" {
+        let rep = verify_release_dir(a.word(0u64, "."), RELEASE_SLH_PK, RELEASE_ED25519_PK)
+        ext_emit(a, std.json.encode(rep), format_release_check(rep))
+        return if rep.ok { 0u8 } else { 1u8 }
     }
     // Task and branch names are not paths, even when a directory has the same name.
     let root = if first == "task" || first == "branch-check" || first == "stack" || is_workflow_cmd(first) { ext_root_plain(a) } else { ext_root(mut a) }

@@ -1,6 +1,8 @@
 #!/bin/sh
 # Installer test with no network: pack the fresh build like a release, install it from a file:// mirror,
-# run it, then prove a tampered archive is refused.
+# run it, then prove a tampered archive is refused. When OpenSSL 3.5+ is here it also signs the mirror with
+# throwaway SLH-DSA + Ed25519 keys made inside the temp dir, and proves the installer accepts good
+# signatures, refuses a bad one, warns on an unsigned release and refuses it with BLOODGATE_REQUIRE_SIG=1.
 set -eu
 bin=${1:-./build/bloodgate-next}
 scan=${2:-./build/bloodgate-scan-next}
@@ -12,17 +14,55 @@ esac
 root=$(pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+fail() { echo "test-install: $1"; exit 1; }
+inst() { BLOODGATE_INSTALL_BASE_URL="file://$tmp/mirror" sh "$root/install.sh" --prefix "$tmp/$1" >"$tmp/$1.log" 2>&1; }
 mkdir -p "$tmp/pack" "$tmp/mirror"
 cp "$bin" "$tmp/pack/bloodgate"
 cp "$scan" "$tmp/pack/bloodgate-scan"
 tar -czf "$tmp/mirror/$asset" -C "$tmp/pack" bloodgate bloodgate-scan
 (cd "$tmp/mirror" && { sha256sum "$asset" 2>/dev/null || shasum -a 256 "$asset"; } > SHA256SUMS)
-BLOODGATE_INSTALL_BASE_URL="file://$tmp/mirror" sh "$root/install.sh" --prefix "$tmp/prefix" >/dev/null
+
+signed=skipped
+O=
+for o in openssl /opt/homebrew/bin/openssl /opt/homebrew/opt/openssl@3/bin/openssl; do
+  if command -v "$o" >/dev/null 2>&1 && "$o" list -signature-algorithms 2>/dev/null | grep -qi 'slh-dsa-shake-128s'; then O=$o; break; fi
+done
+if [ -n "$O" ]; then
+  k="$tmp/keys"; mkdir -p "$k"; chmod 700 "$k"
+  "$O" genpkey -algorithm SLH-DSA-SHAKE-128s -out "$k/slh.pem" 2>/dev/null
+  "$O" genpkey -algorithm ED25519 -out "$k/ed.pem" 2>/dev/null
+  "$O" pkey -in "$k/slh.pem" -pubout -out "$k/release-slh-dsa-shake-128s.pub.pem"
+  "$O" pkey -in "$k/ed.pem" -pubout -out "$k/release-ed25519.pub.pem"
+  sign() { "$O" pkeyutl -sign -inkey "$k/$1.pem" -rawin -in "$tmp/mirror/SHA256SUMS" -out "$tmp/mirror/SHA256SUMS.$2.sig"; }
+  sign slh slh; sign ed ed25519
+  export BLOODGATE_INSTALL_KEYS_DIR="$k"
+  inst good || { cat "$tmp/good.log"; fail "a correctly signed release was refused"; }
+  grep -q 'Signatures verified: SLH-DSA-SHAKE-128s + Ed25519' "$tmp/good.log" || fail "signatures were not checked"
+  "$tmp/good/bin/bloodgate" version | grep -q '^bloodgate ' || fail "signed install does not run"
+  for s in slh ed25519; do
+    cp "$tmp/mirror/SHA256SUMS.$s.sig" "$tmp/keep.sig"
+    printf '\001' | dd of="$tmp/mirror/SHA256SUMS.$s.sig" bs=1 seek=100 conv=notrunc 2>/dev/null
+    if inst "bad-$s"; then fail "a bad $s signature was accepted"; fi
+    [ ! -e "$tmp/bad-$s/bin/bloodgate" ] || fail "a bad $s signature left a binary behind"
+    mv "$tmp/keep.sig" "$tmp/mirror/SHA256SUMS.$s.sig"
+  done
+  printf 'x' >> "$tmp/mirror/SHA256SUMS"
+  if inst bad-sums; then fail "an edited SHA256SUMS passed its signatures"; fi
+  (cd "$tmp/mirror" && { sha256sum "$asset" 2>/dev/null || shasum -a 256 "$asset"; } > SHA256SUMS)
+  inst good2 || fail "re-signed mirror broke"
+  mv "$tmp/mirror/SHA256SUMS.slh.sig" "$tmp/mirror/SHA256SUMS.ed25519.sig" "$tmp/"
+  inst unsigned || fail "an unsigned release was refused without BLOODGATE_REQUIRE_SIG"
+  grep -q 'warning: this release is not signed' "$tmp/unsigned.log" || fail "an unsigned release gave no warning"
+  if BLOODGATE_REQUIRE_SIG=1 inst required; then fail "BLOODGATE_REQUIRE_SIG=1 installed an unsigned release"; fi
+  [ ! -e "$tmp/required/bin/bloodgate" ] || fail "BLOODGATE_REQUIRE_SIG=1 left a binary behind"
+  unset BLOODGATE_INSTALL_KEYS_DIR
+  signed="signatures good/bad/unsigned/required ok ($O)"
+fi
+
+inst prefix || { cat "$tmp/prefix.log"; fail "install failed"; }
 "$tmp/prefix/bin/bloodgate" version | grep -q '^bloodgate '
 "$tmp/prefix/bin/bloodgate-scan" --version >/dev/null
 printf 'x' >> "$tmp/mirror/$asset"
-if BLOODGATE_INSTALL_BASE_URL="file://$tmp/mirror" sh "$root/install.sh" --prefix "$tmp/bad" >/dev/null 2>&1; then
-  echo "test-install: a tampered archive was installed"; exit 1
-fi
-[ ! -e "$tmp/bad/bin/bloodgate" ] || { echo "test-install: tampered binary left behind"; exit 1; }
-echo "test-install: install, run and tamper refusal ok ($asset)"
+if inst bad; then fail "a tampered archive was installed"; fi
+[ ! -e "$tmp/bad/bin/bloodgate" ] || fail "tampered binary left behind"
+echo "test-install: install, run and tamper refusal ok ($asset); $signed"
