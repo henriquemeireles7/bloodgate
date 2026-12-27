@@ -54,3 +54,50 @@ test "dup line runs map every token to its line across blank lines" {
     let want: Vec<u64> = [1u64, 1u64, 4u64, 5u64, 5u64, 5u64]
     assert got == want
 }
+
+// The plain scan dup_find must match: every window looked up in file order, the first sighting of a
+// tag kept, a copy skipping the windows it covers. Linear search, so only for small inputs.
+priv fn dt_ref_find(all: [Vec<u32>], w: u64) -> Vec<DupHit> {
+    let pw = (dup_pow(131u64, w - 1u64, dup_p1()), dup_pow(137u64, w - 1u64, dup_p2()))
+    let keys: Vec<u64> = []
+    let at: Vec<u64> = []
+    let hits: Vec<DupHit> = []
+    for fi in 0u64..all.len() {
+        if all[fi].len() < w { continue }
+        let tags = dup_tags(all[fi], w, pw)
+        let j = 0u64
+        while j < tags.len() {
+            let k = 0u64
+            while k < keys.len() && keys[k] != tags[j] { k = k + 1u64 }
+            if k == keys.len() { keys.push(tags[j]); at.push((fi << 32u64) | j); j = j + 1u64; continue }
+            let len = dup_extend(all, at[k] >> 32u64, at[k] & 4294967295u64, fi, j)
+            if len >= w { hits.push(DupHit { fa: at[k] >> 32u64, pa: at[k] & 4294967295u64, fb: fi, pb: j, len }); j = j + len } else { j = j + 1u64 }
+        }
+    }
+    hits
+}
+
+test "dup_find reports exactly the copies a scan of every window finds" {
+    // A 3-letter alphabet makes short repeats everywhere; planted runs make long copies.
+    let seed = 12345u64
+    let all: Vec<Vec<u32>> = []
+    for f in 0u64..14u64 {
+        let t: Vec<u32> = []
+        for _ in 0u64..(120u64 + f * 13u64) {
+            seed = std.u64.wrapping_add(std.u64.wrapping_mul(seed, 6364136223846793005u64), 1442695040888963407u64)
+            t.push(((seed >> 33u64) % 3u64).to_u32())
+        }
+        if f > 0u64 && f % 3u64 == 0u64 {
+            for k in 0u64..40u64 { t[10u64 + k] = all[f - 1u64][k + 5u64] }
+        }
+        all.push(move t)
+    }
+    for w in [4u64, 8u64, 20u64, 35u64] {
+        let got = dup_find(all, w)
+        let want = dt_ref_find(all, w)
+        assert got.len() == want.len()
+        for i in 0u64..got.len() {
+            assert got[i].fa == want[i].fa && got[i].pa == want[i].pa && got[i].fb == want[i].fb && got[i].pb == want[i].pb && got[i].len == want[i].len
+        }
+    }
+}

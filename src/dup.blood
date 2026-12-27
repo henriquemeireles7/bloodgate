@@ -4,7 +4,9 @@ namespace clot
 // copy-paste detection on tokens, so reformatting and comments do not hide a copy. Every window of
 // N tokens gets a rolling hash (two 31-bit moduli, so nothing overflows); the first place each
 // window appears is kept, and a later hit is checked token by token and grown as far as the copy
-// goes. `--renamed` also treats renamed identifiers and changed literals as the same code.
+// goes. A first pass marks which window hashes occur twice in a 2-bit table, so only those windows
+// reach the exact table. `--renamed` also treats renamed
+// identifiers and changed literals as the same code.
 
 @derive(std.Json, Eq, Show)
 pub struct DupClone {
@@ -124,8 +126,6 @@ priv struct DupTable {
     cells: Vec<u64>
     mask: u64
     shift: u64
-    // XOR of look-ahead reads; kept so the compiler cannot drop them.
-    touch: u64 = 0u64
 }
 
 priv fn dup_table(n: u64) -> DupTable {
@@ -171,15 +171,65 @@ priv fn dup_hit_at(all: [Vec<u32>], fi: u64, j: u64, tag: u64, w: u64, mut seen:
     .Some(DupHit { fa: v >> 32u64, pa: v & 4294967295u64, fb: fi, pb: j, len })
 }
 
-priv fn dup_scan_file(all: [Vec<u32>], fi: u64, w: u64, pw: (u64, u64), mut seen: DupTable, mut hits: Vec<DupHit>) {
+// Pass one: two bits per slot, "some window landed here" and "a second one did". A window whose slot
+// never got the second bit has a tag no other window shares, so it can never start a copy and pass
+// two skips it: only the few repeating windows reach the exact table. Unequal tags may share a slot;
+// that only lets a unique window through to the exact check, it never hides a repeat.
+priv struct DupSeen2 {
+    words: Vec<u64>
+    shift: u64
+    // Windows that found their slot already taken; pass two lets through at most twice this many.
+    repeats: u64 = 0u64
+    // XOR of look-ahead reads; kept so the compiler cannot drop them.
+    touch: u64 = 0u64
+}
+
+priv fn dup_seen2(n: u64) -> DupSeen2 {
+    // About 8 slots per window: a unique window lands on a taken slot about 1 time in 8.
+    let bits = 12u64
+    while (1u64 << bits) < n * 8u64 { bits = bits + 1u64 }
+    DupSeen2 { words: Vec.filled((1u64 << bits) >> 5u64, 0u64), shift: 64u64 - bits }
+}
+
+priv fn dup_seen2_slot(s: DupSeen2, tag: u64) -> u64 { std.u64.wrapping_mul(tag, 11400714819323198485u64) >> s.shift }
+
+priv fn dup_seen2_add(mut s: DupSeen2, tag: u64) {
+    let slot = dup_seen2_slot(s, tag)
+    let wi = slot >> 5u64
+    let once = 1u64 << ((slot & 31u64) * 2u64)
+    let word = s.words[wi]
+    if word & once == 0u64 {
+        s.words[wi] = word | once
+    } else {
+        if word & (once << 1u64) == 0u64 { s.words[wi] = word | (once << 1u64) }
+        s.repeats = s.repeats + 1u64
+    }
+}
+
+// Read the word 16 windows ahead so the misses of one file overlap instead of queueing.
+priv fn dup_seen2_file(mut s: DupSeen2, tags: [u64]) {
+    let touch = 0u64
+    for j in 0u64..tags.len() {
+        if j + 16u64 < tags.len() { touch = touch ^ s.words[dup_seen2_slot(s, tags[j + 16u64]) >> 5u64] }
+        dup_seen2_add(mut s, tags[j])
+    }
+    s.touch = s.touch ^ touch
+}
+
+priv fn dup_seen2_may_repeat(s: DupSeen2, tag: u64) -> bool {
+    let slot = dup_seen2_slot(s, tag)
+    s.words[slot >> 5u64] & (2u64 << ((slot & 31u64) * 2u64)) != 0u64
+}
+
+priv fn dup_scan_file(all: [Vec<u32>], fi: u64, w: u64, pw: (u64, u64), mut s2: DupSeen2, mut seen: DupTable, mut hits: Vec<DupHit>) {
     if all[fi].len() < w { return }
     let tags = dup_tags(all[fi], w, pw)
     let n = tags.len()
-    let touch = 0u64
     let j = 0u64
+    let touch = 0u64
     while j < n {
-        // Read the home slot 16 windows ahead so table misses overlap instead of queueing.
-        if j + 16u64 < n { touch = touch ^ seen.cells[dup_home(seen, tags[j + 16u64]) * 2u64] }
+        if j + 16u64 < n { touch = touch ^ s2.words[dup_seen2_slot(s2, tags[j + 16u64]) >> 5u64] }
+        if !dup_seen2_may_repeat(s2, tags[j]) { j = j + 1u64; continue }
         if dup_hit_at(all, fi, j, tags[j], w, mut seen) is .Some(h) {
             j = j + h.len
             hits.push(h)
@@ -187,7 +237,7 @@ priv fn dup_scan_file(all: [Vec<u32>], fi: u64, w: u64, pw: (u64, u64), mut seen
         }
         j = j + 1u64
     }
-    seen.touch = seen.touch ^ touch
+    s2.touch = s2.touch ^ touch
 }
 
 // All copies of at least `w` tokens across `all` (token hashes per file).
@@ -196,10 +246,14 @@ pub fn dup_find(all: [Vec<u32>], w: u64) -> Vec<DupHit> {
     if w == 0u64 { return hits }
     let total = 0u64
     for t in all { total = total + t.len() }
-    // One window per token at most: sized once, the table never fills.
-    let seen = dup_table(total)
     let pw = (dup_pow(131u64, w - 1u64, dup_p1()), dup_pow(137u64, w - 1u64, dup_p2()))
-    for fi in 0u64..all.len() { dup_scan_file(all, fi, w, pw, mut seen, mut hits) }
+    let s2 = dup_seen2(total)
+    for t in all {
+        if t.len() >= w { dup_seen2_file(mut s2, dup_tags(t, w, pw)) }
+    }
+    // Each repeat lets through itself and at most one first sighting: sized once, the table never fills.
+    let seen = dup_table(s2.repeats * 2u64)
+    for fi in 0u64..all.len() { dup_scan_file(all, fi, w, pw, mut s2, mut seen, mut hits) }
     hits
 }
 
