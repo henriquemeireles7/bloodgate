@@ -32,7 +32,8 @@ priv fn sec_scan_nested(pack: SecretPack, file: str, bytes: [u8], commit: str, a
 }
 
 // A text file over SEC_TEXT_MAX, scanned in pieces cut after a newline so memory stays bounded
-// and line numbers stay the file's own. A single line longer than a piece is cut where it must be.
+// and line numbers stay the file's own. A line is never cut: one longer than a piece is its own
+// piece, so a secret that crosses the 4 MB mark is still seen whole.
 priv fn sec_scan_large(pack: SecretPack, file: str, b: [u8], commit: str, mut out: Vec<SecHit>) {
     sec_path_hits(pack, file, commit, mut out)
     let at = 0u64
@@ -49,7 +50,8 @@ priv fn sec_piece_end(b: [u8], at: u64) -> u64 {
     if b.len() - at <= SEC_TEXT_MAX { return b.len() }
     let cap = at + SEC_TEXT_MAX
     if std.bytes.rfind_byte(b[at..cap], 10u8) is .Some(nl) { return at + nl + 1u64 }
-    cap
+    let nl = std.bytes.find_byte(b, cap, b.len(), 10u8)
+    if nl < b.len() { nl + 1u64 } else { b.len() }
 }
 
 // A file sec_scan_bytes would scan as plain text, already valid UTF-8 (so it needs no copy).

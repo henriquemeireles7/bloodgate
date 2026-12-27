@@ -43,7 +43,8 @@ pub fn ext_root(mut a: ExtArgs) -> str needs { std.sys.Fs, std.sys.Process, std.
         return top
     }
     let out = px_nonempty_lines(px_git_out(start, ["rev-parse", "--show-toplevel", "--show-prefix"]))
-    if out.len() == 0u64 { return start }
+    // Not a repository: the folder is the root, and its word means all of it.
+    if out.len() == 0u64 { if at < a.words.len() { a.words[at] = "." }; return start }
     if at < a.words.len() { a.words[at] = if out.len() > 1u64 { out[1].clone() } else { "." } }
     out[0].clone()
 }
