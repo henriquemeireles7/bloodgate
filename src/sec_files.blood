@@ -13,11 +13,17 @@ const SEC_TEXT_MAX: u64 = 4000000u64
 // One blob: an archive is opened (members named `outer!inner`, down to `adepth` levels), a
 // binary is checked by path only, anything else is scanned as text.
 pub fn sec_scan_bytes(pack: SecretPack, file: str, bytes: [u8], commit: str, adepth: u64, mut out: Vec<SecHit>) {
+    let budget = SEC_ARCHIVE_MAX
+    sec_scan_nested(pack, file, bytes, commit, adepth, mut budget, mut out)
+}
+
+// sec_scan_bytes with the unpack budget shared by every archive level below one scanned file.
+priv fn sec_scan_nested(pack: SecretPack, file: str, bytes: [u8], commit: str, adepth: u64, mut budget: u64, mut out: Vec<SecHit>) {
     if bytes.len() == 0u64 || sec_file_skipped(pack, file) { return }
     let kind = if adepth > 0u64 && bytes.len() <= SEC_ARCHIVE_MAX { sec_archive_kind(bytes) } else { 0u8 }
     if kind != 0u8 {
         sec_path_hits(pack, file, commit, mut out)
-        for m in sec_archive_members(kind, file, bytes) { sec_scan_bytes(pack, "$file!${m.name}", m.data.view_of(), commit, adepth - 1u64, mut out) }
+        for m in sec_archive_members(kind, file, bytes, mut budget) { sec_scan_nested(pack, "$file!${m.name}", m.data.view_of(), commit, adepth - 1u64, mut budget, mut out) }
         return
     }
     if bytes.len() > SEC_TEXT_MAX || sec_is_binary(bytes) { sec_path_hits(pack, file, commit, mut out); return }

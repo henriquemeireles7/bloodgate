@@ -2,7 +2,8 @@ namespace clot
 
 // Archive members for `clot secrets`: zip (stored and deflate entries, read through the central
 // directory), ustar/GNU tar, and gzip (a tar inside, or one file). Bounded: archives up to 64 MB,
-// members up to 4 MB, at most 64 MB unpacked per archive. Encrypted and zip64 entries are skipped.
+// members up to 4 MB, and at most 64 MB unpacked per scanned file across all nesting levels, so
+// archives of archives cannot multiply the work. Encrypted and zip64 entries are skipped.
 
 pub const SEC_ARCHIVE_MAX: u64 = 64000000u64
 const SEC_MEMBER_MAX: u64 = 4000000u64
@@ -50,8 +51,8 @@ pub fn sec_archive_kind(b: [u8]) -> u8 {
     0u8
 }
 
-pub fn sec_archive_members(kind: u8, file: str, b: [u8]) -> Vec<SecMember> {
-    let budget = SEC_ARCHIVE_MAX
+// Members of one archive; `budget` (bytes still allowed to be unpacked) shrinks by what they take.
+pub fn sec_archive_members(kind: u8, file: str, b: [u8], mut budget: u64) -> Vec<SecMember> {
     if kind == 1u8 { return sec_zip_members(b, mut budget) }
     if kind == 2u8 { return sec_tar_members(b, mut budget) }
     sec_gz_members(file, b, mut budget)
@@ -93,21 +94,23 @@ priv fn sec_zip_members(b: [u8], mut budget: u64) -> Vec<SecMember> {
             csize: sec_le32(b, p + 20u64), usize: sec_le32(b, p + 24u64), loff: sec_le32(b, p + 42u64)
         }
         p = p + 46u64 + nlen + sec_le16(b, p + 30u64) + sec_le16(b, p + 32u64)
+        // The declared size may lie: the data is capped by the budget, never trusted.
         if ent.usize > budget { break }
-        if sec_zip_data(b, ent) is .Some(d) { budget = budget - d.len(); out.push(SecMember { name: ent.name.clone(), data: d }) }
+        if sec_zip_data(b, ent, budget) is .Some(d) { budget = budget - d.len(); out.push(SecMember { name: ent.name.clone(), data: d }) }
     }
     out
 }
 
-priv fn sec_zip_data(b: [u8], e: SecZipEnt) -> Option<Vec<u8>> {
+priv fn sec_zip_data(b: [u8], e: SecZipEnt, budget: u64) -> Option<Vec<u8>> {
     if (e.flags & 1u64) != 0u64 || e.name.ends_with("/") || e.usize > SEC_MEMBER_MAX || sec_le32(b, e.loff) != 67324752u64 { return .None }
     let start = e.loff + 30u64 + sec_le16(b, e.loff + 26u64) + sec_le16(b, e.loff + 28u64)
     if start + e.csize > b.len() { return .None }
     let raw = b[start..(start + e.csize)]
-    if e.method == 0u64 { return .Some(sec_copy(raw)) }
+    let cap = if budget < SEC_MEMBER_MAX { budget } else { SEC_MEMBER_MAX }
+    if e.method == 0u64 { return if raw.len() <= cap { .Some(sec_copy(raw)) } else { .None } }
     if e.method != 8u64 { return .None }
     let empty: Vec<u8> = []
-    let d = std.compress.deflate.inflate_raw(raw, SEC_MEMBER_MAX) ?? empty
+    let d = std.compress.deflate.inflate_raw(raw, cap) ?? empty
     if d.len() == 0u64 { .None } else { .Some(d) }
 }
 
@@ -168,8 +171,11 @@ priv fn sec_gz_members(file: str, b: [u8], mut budget: u64) -> Vec<SecMember> {
     let empty: Vec<u8> = []
     let data = std.compress.gzip.decompress(b, budget) ?? empty
     if data.len() == 0u64 { return [] }
+    budget = budget - data.len()
     let view = data.view_of()
-    if sec_is_tar(view) { return sec_tar_members(view, mut budget) }
+    // The tar's members are copies of bytes already counted.
+    let inner = data.len()
+    if sec_is_tar(view) { return sec_tar_members(view, mut inner) }
     if data.len() > SEC_MEMBER_MAX { return [] }
     [SecMember { name: sec_gz_inner_name(file), data }]
 }
