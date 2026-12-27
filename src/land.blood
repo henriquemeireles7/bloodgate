@@ -92,14 +92,17 @@ priv fn gate_or_refuse(root: str, steps: [StepConfig], opts: LandOptions, base: 
     a.status = "gate_fail"
     a.base = base.clone()
     a.detail = "gate failed on the rebased commit"
-    for s in rep.steps {
-        if s.status == "fail" || s.status == "blocked" { a.failed_steps.push(s.id.clone()) }
-    }
+    a.failed_steps = failed_ids(rep)
     false
 }
 
 priv fn push_fast_forward(root: str, opts: LandOptions, base: str, mut a: Attempt) needs { std.sys.Process, std.sys.Env } {
-    let (ok, msg) = run_git_ok(root, ["push", "--porcelain", "--quiet", opts.remote.clone(), "HEAD:refs/heads/${opts.branch}"])
+    // After a full gate on this exact HEAD the pre-push hook would only repeat it; a partial gate keeps the hook.
+    let args: Vec<str> = ["push", "--porcelain", "--quiet"]
+    if full_gate(opts.gate) { args.push("--no-verify") }
+    args.push(opts.remote.clone())
+    args.push("HEAD:refs/heads/${opts.branch}")
+    let (ok, msg) = run_git_ok(root, move args)
     a.base = base.clone()
     a.sha = git_rev(root, "HEAD")
     if ok {

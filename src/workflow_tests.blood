@@ -69,6 +69,26 @@ test "land and train refuse commits that skipped the commit-msg hook" {
     }
 }
 
+test "train and a full-gate land push without running the pre-push hook on some other tree" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-prepush-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let alice = wf_fixture(std.test.TempDir.path(tmp), WF_RULES)
+        assert !alice.is_empty()
+        let mark = std.path.join(std.test.TempDir.path(tmp), "hook-ran")
+        assert sh_ok(alice, "printf '#!/bin/sh\\npwd >> $mark\\nexit 1\\n' > .git/hooks/pre-push && chmod +x .git/hooks/pre-push")
+        assert sh_ok(alice, "git checkout -q -b good && printf 'g\\n' > g.txt && git add -A && git commit -qm 'feat: good' -m 'Task: j_abcdef' && git checkout -q main")
+        let tr = run_train(alice, ["good"], TrainOptions {})
+        assert tr.ok && tr.cars[0].status == "landed"
+        assert sh_ok(alice, "git pull -q --ff-only origin main && printf 'h\\n' > h.txt && git add -A && git commit -qm 'feat: land' -m 'Task: j_abcdef'")
+        assert run_land(alice, load_steps_at(alice), LandOptions {}).status == "landed"
+        assert !std.sys.Fs.exists(mark)?
+        assert sh_ok(alice, "printf 'i\\n' > i.txt && git add -A && git commit -qm 'feat: only' -m 'Task: j_abcdef'")
+        let partial = run_land(alice, load_steps_at(alice), LandOptions { gate: GateOptions { only: ["t"] } })
+        assert partial.status == "push_fail" && !read_text_or_empty(mark).is_empty()
+    }
+}
+
 test "submit queues a branch and the watcher's drain lands it and records CI" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("bg-submit-")?
