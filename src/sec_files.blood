@@ -24,6 +24,19 @@ pub fn sec_scan_bytes(pack: SecretPack, file: str, bytes: [u8], commit: str, ade
     for h in sec_scan_hits(pack, file, std.text.from_utf8_lossy(bytes), commit) { out.push(h.clone()) }
 }
 
+// A file sec_scan_bytes would scan as plain text, already valid UTF-8 (so it needs no copy).
+priv fn sec_plain_utf8(pack: SecretPack, file: str, b: [u8], adepth: u64) -> bool {
+    if b.len() == 0u64 || b.len() > SEC_TEXT_MAX || sec_is_binary(b) || !std.bytes.is_valid_utf8(b) { return false }
+    !(adepth > 0u64 && sec_archive_kind(b) != 0u8) && !sec_file_skipped(pack, file)
+}
+
+// sec_scan_bytes for a file read whole: valid UTF-8 text becomes the scanned str in place.
+priv fn sec_scan_vec(pack: SecretPack, file: str, move bytes: Vec<u8>, mut out: Vec<SecHit>) {
+    if !sec_plain_utf8(pack, file, bytes.view_of(), pack.archive_depth) { sec_scan_bytes(pack, file, bytes.view_of(), "", pack.archive_depth, mut out); return }
+    let text = try { std.Vec.into_str(move bytes)? } catch { std.Malformed { .. } => "" }
+    for h in sec_scan_hits(pack, file, text, "") { out.push(h.clone()) }
+}
+
 priv fn sec_scan_file(pack: SecretPack, root: str, rel: str) -> Vec<SecHit> needs { std.sys.Fs } {
     let out: Vec<SecHit> = []
     let path = std.path.join(root, rel)
@@ -33,8 +46,7 @@ priv fn sec_scan_file(pack: SecretPack, root: str, rel: str) -> Vec<SecHit> need
         let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
         if size > SEC_ARCHIVE_MAX { return out }
     }
-    let bytes = std.sys.Fs.read(path) ?? []
-    sec_scan_bytes(pack, rel, bytes, "", pack.archive_depth, mut out)
+    sec_scan_vec(pack, rel, std.sys.Fs.read(path) ?? [], mut out)
     out
 }
 
