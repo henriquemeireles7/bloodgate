@@ -106,12 +106,12 @@ priv fn kc_keep_unseen(cache: Map<str, str>, files: [str], mut keep: Vec<str>) {
 
 // Same result as run_scan. `full`: `files` is the whole repo, so entries of files not in it are dropped.
 pub fn run_scan_cached(root: str, files: [str], cfg: Config, workers: u64, full: bool) -> ScanStats needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
-    if kc_off(cfg) { return run_scan(root, files, cfg, workers) }
+    if kc_off(cfg) { return fc_scan(root, files, cfg, workers) }
     // One file per scanned root, so `check .` and `check src` do not evict each other.
     let path = hash_cache_path(root, "scan-${sha256_hex(std.bytes.of_str(root))[0u64..12u64]}")
     let tag = if path.is_empty() { "" } else { kc_tag(cfg) }
     let tk = if tag.is_empty() { [] } else { trust_key() }
-    if tk.len() != 32u64 { return run_scan(root, files, cfg, workers) }
+    if tk.len() != 32u64 { return fc_scan(root, files, cfg, workers) }
     run_scan_cached_before(root, files, cfg, workers, full, tk, path, tag, std.sys.Clock.wall().ns - HC_RACY_NS)
 }
 
@@ -165,7 +165,7 @@ pub fn run_scan_cached_before(root: str, files: [str], cfg: Config, workers: u64
     let keep: Vec<str> = []
     let added: u64 = 0
     if !plan.misses.is_empty() {
-        let fresh = run_scan(root, plan.misses, cfg, workers)
+        let fresh = fc_scan(root, plan.misses, cfg, workers)
         added = kc_fresh_lines(plan.misses, plan.sigs, plan.sizes, fresh, mut keep)
         kc_merge_fresh(mut out, fresh)
     }

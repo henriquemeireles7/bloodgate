@@ -1,0 +1,171 @@
+namespace clot
+
+// size/function-complexity for Python: McCabe complexity per function, counted as Ruff's C901 counts it,
+// from the hooks_python line scanner (strings blanked, comments dropped) instead of a parser. A function
+// starts at 1 and gains 1 per if, elif, for, while, except, try-else and match case (an irrefutable last
+// case does not count). A nested def adds 1 plus its whole body to every function around it, and is also
+// reported on its own. Boolean operators, ternaries and comprehensions do not count, as in Ruff.
+
+priv struct FpFn {
+    name: str
+    line: u64
+    indent: u64
+    cx: u64 = 1
+}
+
+priv struct FpMatch {
+    indent: u64
+    // Indent of its `case` lines, once the first is seen (0 = none yet).
+    cases: u64 = 0
+    // The last case so far matches anything (`case _:` or a bare name, no guard).
+    free: bool = false
+}
+
+priv struct FpKw {
+    indent: u64
+    word: str
+}
+
+priv struct FpPy {
+    max: u64
+    fns: Vec<FpFn> = []
+    matches: Vec<FpMatch> = []
+    // The first word of the last statement at each open indent, to tell a try's `else` from an if's.
+    kws: Vec<FpKw> = []
+    hits: Vec<FcHit> = []
+}
+
+priv fn fp_indent(line: str) -> u64 {
+    let n = 0u64
+    for ch in std.bytes.of_str(line) {
+        if ch == 32u8 { n = n + 1u64 } else if ch == 9u8 { n = n - n % 8u64 + 8u64 } else { return n }
+    }
+    n
+}
+
+// Up to three leading words split only by blanks: `async def name`, `else`, `case x`.
+priv fn fp_lead(t: str) -> Vec<str> {
+    let b = std.bytes.of_str(t)
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < b.len() && out.len() < 3u64 {
+        let from = i
+        while i < b.len() && hkpy_ident(b[i]) { i = i + 1u64 }
+        if i == from { return out }
+        out.push(std.text.from_utf8_lossy(b[from..i]))
+        while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+    }
+    out
+}
+
+priv fn fp_depth(depth: u64, t: str) -> u64 {
+    let d = depth
+    for ch in std.bytes.of_str(t) {
+        if ch == 40u8 || ch == 91u8 || ch == 123u8 { d = d + 1u64 }
+        else if (ch == 41u8 || ch == 93u8 || ch == 125u8) && d > 0u64 { d = d - 1u64 }
+    }
+    d
+}
+
+priv fn fp_add(mut p: FpPy, n: u64) {
+    for k in 0u64..p.fns.len() { p.fns[k].cx = p.fns[k].cx + n }
+}
+
+priv fn fp_report(mut p: FpPy) {
+    let f = p.fns.pop() ?? FpFn { name: "", line: 0u64, indent: 0u64, cx: 0u64 }
+    if f.cx > p.max { p.hits.push(FcHit { name: "`${f.name}`", off: f.line, cx: f.cx }) }
+}
+
+// Ends every match, function and remembered keyword nested at or past `ind`.
+priv fn fp_close(mut p: FpPy, ind: u64) {
+    while p.matches.len() > 0u64 && p.matches[p.matches.len() - 1u64].indent >= ind {
+        let m = p.matches.pop() ?? FpMatch { indent: 0u64 }
+        if !m.free { continue }
+        for k in 0u64..p.fns.len() {
+            if p.fns[k].indent < m.indent && p.fns[k].cx > 1u64 { p.fns[k].cx = p.fns[k].cx - 1u64 }
+        }
+    }
+    while p.fns.len() > 0u64 && p.fns[p.fns.len() - 1u64].indent >= ind { fp_report(mut p) }
+    while p.kws.len() > 0u64 && p.kws[p.kws.len() - 1u64].indent > ind { let _ = p.kws.pop() ?? FpKw { indent: 0u64, word: "" } }
+}
+
+priv fn fp_kw_at(p: FpPy, ind: u64) -> str {
+    let k = p.kws.len()
+    if k > 0u64 && p.kws[k - 1u64].indent == ind { p.kws[k - 1u64].word.clone() } else { "" }
+}
+
+priv fn fp_set_kw(mut p: FpPy, ind: u64, w: str) {
+    let k = p.kws.len()
+    if k > 0u64 && p.kws[k - 1u64].indent == ind { p.kws[k - 1u64].word = w.clone(); return }
+    p.kws.push(FpKw { indent: ind, word: w.clone() })
+}
+
+// `case _:` or `case name:` with no guard matches every subject, so Ruff does not count it when last.
+priv fn fp_irrefutable(t: str) -> bool {
+    let colon = std.bytes.rfind_byte(std.bytes.of_str(t), 58u8) ?? t.len()
+    let pat = std.text.trim(t[4u64..colon])
+    let b = std.bytes.of_str(pat)
+    if b.is_empty() || std.text.is_ascii_digit(b[0]) { return false }
+    for ch in b { if !hkpy_ident(ch) { return false } }
+    true
+}
+
+// A `case` line sits directly inside the innermost match, at the indent of that match's first case.
+priv fn fp_case(mut p: FpPy, t: str, ind: u64) -> bool {
+    let k = p.matches.len()
+    if k == 0u64 { return false }
+    let m = p.matches[k - 1u64]
+    if m.cases != 0u64 && m.cases != ind { return false }
+    p.matches[k - 1u64].cases = ind
+    p.matches[k - 1u64].free = fp_irrefutable(t)
+    true
+}
+
+priv fn fp_is_match(t: str, words: u64) -> bool {
+    if !t.ends_with(":") || t.len() < 7u64 { return false }
+    let c = std.bytes.of_str(t)[5u64]
+    (words > 1u64 && c == 32u8) || c == 40u8 || c == 91u8 || c == 123u8 || c == 45u8 || c == 34u8
+}
+
+priv fn fp_stmt(mut p: FpPy, t: str, ind: u64, line: u64) {
+    let w = fp_lead(t)
+    if w.is_empty() { return }
+    let k = if w[0] == "async" && w.len() > 1u64 { 1u64 } else { 0u64 }
+    let kw = w[k].clone()
+    if kw == "def" {
+        fp_add(mut p, 1u64)
+        p.fns.push(FpFn { name: if w.len() > k + 1u64 { w[k + 1u64].clone() } else { "function" }, line, indent: ind })
+    } else if list_has(["if", "elif", "for", "while", "except"], kw) {
+        fp_add(mut p, 1u64)
+    } else if kw == "else" && fp_kw_at(p, ind) == "except" {
+        fp_add(mut p, 1u64)
+    } else if kw == "case" && fp_case(mut p, t, ind) {
+        fp_add(mut p, 1u64)
+    } else if kw == "match" && fp_is_match(t, w.len()) {
+        p.matches.push(FpMatch { indent: ind })
+    }
+    fp_set_kw(mut p, ind, kw)
+}
+
+// Hits carry the function's line in `off`.
+pub fn fc_py_hits(text: str, max: u64) -> Vec<FcHit> {
+    let scan = hkpy_scan(text)
+    let p = FpPy { max }
+    let depth = 0u64
+    let joined = false
+    let j = 0u64
+    for li in 0u64..scan.code.len() {
+        let line = scan.code[li].clone()
+        let t = std.text.trim(line)
+        let cont = depth > 0u64 || joined
+        while j < scan.joined.len() && scan.joined[j] < li + 1u64 { j = j + 1u64 }
+        joined = j < scan.joined.len() && scan.joined[j] == li + 1u64
+        depth = fp_depth(depth, t)
+        if cont || t.is_empty() { continue }
+        let ind = fp_indent(line)
+        fp_close(mut p, ind)
+        fp_stmt(mut p, t, ind, li + 1u64)
+    }
+    fp_close(mut p, 0u64)
+    p.hits
+}

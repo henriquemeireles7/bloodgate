@@ -18,6 +18,8 @@ priv struct JsLex {
     hits: Vec<ArchHit> = []
     parse_err: u64 = 0 // 1-based byte offset+1 of earliest parse error (0 = none)
     lines: Vec<u64> = []
+    // Offset of `b` in the whole file: a template expression is lexed on its own slice.
+    base: u64 = 0
 }
 
 pub struct JsLexOut {
@@ -61,7 +63,7 @@ priv fn js_check_suppress(mut lx: JsLex, start: u64, end: u64) {
             let tb: [u8] = text
             let ok_end = after >= tb.len() || !(std.text.is_ascii_alnum(tb[after]) || tb[after] == 95u8)
             if ok_end {
-                lx.hits.push(ArchHit { line: arch_line_of_starts(lx.lines, start), rule: "SUPPRESS" })
+                lx.hits.push(ArchHit { line: arch_line_of_starts(lx.lines, lx.base + start), rule: "SUPPRESS" })
                 return
             }
         }
@@ -118,13 +120,13 @@ priv fn js_scan_str(mut lx: JsLex, nl: bool) {
         if c == 92u8 { lx.i = lx.i + 2u64; continue }
         if c == q {
             lx.i = lx.i + 1u64
-            lx.toks.push(JsTok { kind: 3u8, text: std.text.from_utf8_lossy(lx.b[start..lx.i]), off: start, nl })
+            lx.toks.push(JsTok { kind: 3u8, text: std.text.from_utf8_lossy(lx.b[start..lx.i]), off: lx.base + start, nl })
             return
         }
-        if c == 10u8 || c == 13u8 { js_set_err(mut lx, start); return }
+        if c == 10u8 || c == 13u8 { js_set_err(mut lx, lx.base + start); return }
         lx.i = lx.i + 1u64
     }
-    js_set_err(mut lx, start)
+    js_set_err(mut lx, lx.base + start)
 }
 
 priv fn js_skip_tpl_regex(b: [u8], pos: u64) -> Option<u64> {
@@ -207,10 +209,13 @@ priv fn js_scan_template(mut lx: JsLex, nl: bool) {
                 last_non_ws = ch
                 lx.i = lx.i + 1u64
             }
-            if d > 0u64 { js_set_err(mut lx, start); return }
+            if d > 0u64 { js_set_err(mut lx, lx.base + start); return }
             let sub_src = std.text.from_utf8_lossy(lx.b[inner_start..lx.i])
-            let sub = js_lex_slice(sub_src, inner_start, lx.lines, lx.jsx)
+            let sub = js_lex_slice(sub_src, lx.base + inner_start, lx.lines, lx.jsx)
+            let first = lx.toks.len()
             for t in sub.toks { lx.toks.push(t.clone()) }
+            // The sub-lexer starts as if on a new line; the first token really follows `${`.
+            if lx.toks.len() > first { lx.toks[first].nl = false }
             for h in sub.hits { lx.hits.push(h.clone()) }
             if sub.parse_err > 0u64 { js_set_err(mut lx, sub.parse_err - 1u64) }
             lx.i = lx.i + 1u64
@@ -219,13 +224,13 @@ priv fn js_scan_template(mut lx: JsLex, nl: bool) {
         if c == 96u8 {
             lx.i = lx.i + 1u64
             if !has_expr {
-                lx.toks.push(JsTok { kind: 6u8, text: std.text.from_utf8_lossy(lx.b[start..lx.i]), off: start, nl })
+                lx.toks.push(JsTok { kind: 6u8, text: std.text.from_utf8_lossy(lx.b[start..lx.i]), off: lx.base + start, nl })
             }
             return
         }
         lx.i = lx.i + 1u64
     }
-    js_set_err(mut lx, start)
+    js_set_err(mut lx, lx.base + start)
 }
 
 priv fn js_scan_comment(mut lx: JsLex) -> bool {
@@ -242,7 +247,7 @@ priv fn js_scan_comment(mut lx: JsLex) -> bool {
     }
     if c0 == 47u8 && c1 == 42u8 {
         let e = std.bytes.find(lx.b, i + 2u64, blen, b"*/")
-        if e >= blen { js_set_err(mut lx, i); lx.i = blen; return true }
+        if e >= blen { js_set_err(mut lx, lx.base + i); lx.i = blen; return true }
         js_check_suppress(mut lx, i, e + 2u64)
         lx.i = e + 2u64
         return true
@@ -254,7 +259,7 @@ priv fn js_scan_regex(mut lx: JsLex, nl: bool) -> bool {
     let b = lx.b
     let start = lx.i
     if js_skip_tpl_regex(b, start) is .Some(j) {
-        lx.toks.push(JsTok { kind: 5u8, text: std.text.from_utf8_lossy(b[start..j]), off: start, nl })
+        lx.toks.push(JsTok { kind: 5u8, text: std.text.from_utf8_lossy(b[start..j]), off: lx.base + start, nl })
         lx.i = j
         return true
     }
@@ -266,6 +271,15 @@ priv fn jsx_can_open(toks: [JsTok]) -> bool {
     let t = toks[toks.len() - 1u64]
     if t.kind == 1u8 { return list_has(["return", "else", "case", "yield", "await", "default"], t.text) }
     t.kind == 4u8 && list_has(["(", "[", "{", ",", ":", "?", "=", "=>", "&", "|", "!", ">", ";"], t.text)
+}
+
+// `<T,` or `<T extends X>`: a generic type parameter list (a .tsx generic arrow), not a JSX tag.
+priv fn jsx_generic_at(b: [u8], lt: u64) -> bool {
+    let i = lt + 1u64
+    while i < b.len() && js_is_id_part(b[i]) { i = i + 1u64 }
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8) { i = i + 1u64 }
+    if i < b.len() && b[i] == 44u8 { return true }
+    i + 8u64 < b.len() && bytes_match_at(b, i, "extends") && (b[i + 7u64] == 32u8 || b[i + 7u64] == 10u8)
 }
 
 priv fn jsx_skip_children(mut lx: JsLex, base_off: u64, mut jsx_depth: u64) {
@@ -303,7 +317,7 @@ priv fn js_lex_loop(mut lx: JsLex, base_off: u64) {
             if c0 == 60u8 && lx.i + 1u64 < blen && lx.b[lx.i + 1u64] == 47u8 { jsx_skip_children(mut lx, base_off, mut jsx_depth); continue }
         }
         let c = lx.b[lx.i]
-        if c == 10u8 || c == 13u8 { nl = true; lx.i = lx.i + 1u64; continue }
+        if c == 10u8 || c == 13u8 { nl = !in_jsx_tag; lx.i = lx.i + 1u64; continue }
         if c == 32u8 || c == 9u8 || c == 11u8 || c == 12u8 { lx.i = lx.i + 1u64; continue }
         if c == 194u8 && lx.i + 1u64 < blen && lx.b[lx.i + 1u64] == 133u8 { js_set_err(mut lx, base_off + lx.i); lx.i = lx.i + 2u64; continue }
         if c == 226u8 && lx.i + 2u64 < blen && lx.b[lx.i + 1u64] == 128u8 && lx.b[lx.i + 2u64] == 139u8 { js_set_err(mut lx, base_off + lx.i); lx.i = lx.i + 3u64; continue }
@@ -330,8 +344,11 @@ priv fn js_lex_loop(mut lx: JsLex, base_off: u64) {
         let two = lx.i + 1u64 < blen
         let ch2 = if two { lx.b[lx.i + 1u64] } else { 0u8 }
         if lx.jsx && c == 60u8 && !in_jsx_tag {
-            if two && ch2 == 62u8 && (jsx_depth > 0u64 || jsx_can_open(lx.toks)) { lx.i = lx.i + 2u64; jsx_depth = jsx_depth + 1u64; nl = false; continue }
-            if two && std.text.is_ascii_alpha(ch2) && (jsx_depth > 0u64 || jsx_can_open(lx.toks)) { in_jsx_tag = true; lx.i = lx.i + 1u64; nl = false; continue }
+            if two && ch2 == 62u8 && (jsx_depth > 0u64 || jsx_can_open(lx.toks)) {
+                // A fragment emits a token, so `=> <>{x}</>` never reads as a block body.
+                lx.toks.push(JsTok { kind: 4u8, text: "<>", off: base_off + s, nl }); lx.i = lx.i + 2u64; jsx_depth = jsx_depth + 1u64; nl = false; continue
+            }
+            if two && std.text.is_ascii_alpha(ch2) && (jsx_depth > 0u64 || (jsx_can_open(lx.toks) && !jsx_generic_at(lx.b, lx.i))) { in_jsx_tag = true; lx.i = lx.i + 1u64; nl = false; continue }
         }
         if lx.jsx && in_jsx_tag {
             if c == 47u8 && two && ch2 == 62u8 { in_jsx_tag = false; lx.i = lx.i + 2u64; nl = false; continue }
@@ -371,7 +388,7 @@ priv fn js_lex_loop(mut lx: JsLex, base_off: u64) {
 }
 
 pub fn js_lex_slice(src: str, base_off: u64, lines: [u64], jsx: bool) -> JsLexOut {
-    let lx = JsLex { src: src.clone(), b: std.bytes.of_str(src), jsx, lines: lines.to_vec() }
+    let lx = JsLex { src: src.clone(), b: std.bytes.of_str(src), jsx, lines: lines.to_vec(), base: base_off }
     js_lex_loop(mut lx, base_off)
     JsLexOut { toks: lx.toks, hits: lx.hits, parse_err: lx.parse_err }
 }

@@ -15,6 +15,8 @@ pub struct HkPyScan {
     pub toks: Vec<HkPyTok> = []
     // Each line with comments dropped and every string shown as `""`.
     pub code: Vec<str> = []
+    // Lines (from 1) whose statement goes on to the next line: a backslash or a string left open.
+    pub joined: Vec<u64> = []
 }
 
 priv struct HkPyCur {
@@ -58,13 +60,14 @@ priv fn hkpy_skip_string(mut c: HkPyCur, mut s: HkPyScan) {
         let ch = c.b[c.i]
         if ch == 92u8 && c.i + 1u64 < n {
             c.i = c.i + 1u64
-            if c.b[c.i] == 10u8 { c.i = c.i + 1u64; hkpy_newline(mut c, mut s); continue }
+            if c.b[c.i] == 10u8 { c.i = c.i + 1u64; s.joined.push(c.line); hkpy_newline(mut c, mut s); continue }
         } else if ch == q && (!triple || (c.i + 2u64 < n && c.b[c.i + 1u64] == q && c.b[c.i + 2u64] == q)) {
             c.i = c.i + if triple { 3u64 } else { 1u64 }
             return
         } else if ch == 10u8 {
             if !triple { return }
             c.i = c.i + 1u64
+            s.joined.push(c.line)
             hkpy_newline(mut c, mut s)
             continue
         }
@@ -104,7 +107,7 @@ priv fn hkpy_step(mut c: HkPyCur, mut s: HkPyScan) {
     let cont = ch == 92u8 && c.i < c.b.len() && c.b[c.i] == 10u8
     let blank = ch == 32u8 || ch == 9u8 || ch == 12u8 || ch == 13u8
     if !blank && !cont { hkpy_code(mut c, mut s, c.i - 1u64 - c.start) }
-    if !cont { c.cur.push(ch) }
+    if cont { s.joined.push(c.line) } else { c.cur.push(ch) }
 }
 
 pub fn hkpy_scan(text: str) -> HkPyScan {

@@ -1,0 +1,128 @@
+namespace clot
+
+// Per-function cyclomatic complexity, checked against what ESLint's `complexity` rule reports.
+
+priv fn fct_dump(src: str, jsx: bool) -> str {
+    let hits = fc_js_hits(src, jsx, 0u64)
+    hits.sort_by { (a: FcHit, b: FcHit) -> std.Ordering => if a.off < b.off { .Less } else if a.off > b.off { .Greater } else { .Equal } }
+    let parts: Vec<str> = []
+    for h in hits { parts.push("${h.name}=${h.cx}") }
+    std.text.join(parts, " ")
+}
+
+test "js complexity: branches, loops, ternaries and logical operators each add one" {
+    assert fct_dump("function a() { return 1 }", false) == "`a`=1"
+    assert fct_dump("function a(x) { if (x) { f() } else if (y) { g() } else { h() } }", false) == "`a`=3"
+    assert fct_dump("function a(x) { for (;;) {} for (const k in x) {} for (const v of x) {} while (x) {} do { x-- } while (x) }", false) == "`a`=6"
+    assert fct_dump("function a(x) { return x ? 1 : 2 }", false) == "`a`=2"
+    assert fct_dump("function a(x, y) { return x && y || x ?? y }", false) == "`a`=4"
+    assert fct_dump("function a(x) { x ||= 1; x &&= 2; x ??= 3 }", false) == "`a`=4"
+    assert fct_dump("function a(x) { return x?.b?.c() }", false) == "`a`=3"
+    assert fct_dump("function a(x) { switch (x) { case 1: return 1; case 2: { return 2 } default: return 3 } }", false) == "`a`=3"
+    assert fct_dump("function a() { try { f() } catch (e) { g() } finally { h() } }", false) == "`a`=2"
+    assert fct_dump("function a() { try { f() } catch { g() } }", false) == "`a`=2"
+}
+
+test "js complexity: defaults count, plain equality and comparison do not" {
+    assert fct_dump("function a(x = 1, { y = 2 } = {}) { const [p = 3] = q; return x === y && p !== 0 }", false) == "`a`=6"
+    assert fct_dump("function a(x) { return x == 1 || x <= 2 || x >= 3 }", false) == "`a`=3"
+    assert fct_dump("function a(x) { let y = x; y = 2; y += 1; return y }", false) == "`a`=1"
+}
+
+test "js complexity: nested functions, arrows and methods are their own units" {
+    assert fct_dump("function a(x) { if (x) {} function b(y) { if (y) {} if (y) {} } }", false) == "`a`=2 `b`=3"
+    assert fct_dump("const f = (x) => x ? 1 : 2\nconst g = async y => { if (y) {} }", false) == "`f`=2 `g`=2"
+    assert fct_dump("items.map((x) => x && x.y).filter(Boolean)", false) == "arrow function=2"
+    assert fct_dump("class K { m(x) { if (x) {} } get n() { return 1 } static s() { return a ?? b } }", false) == "`m`=2 `n`=1 `s`=2"
+    assert fct_dump("const o = { m(x) { return x || 1 }, k: function (y) { if (y) {} }, a: 1 }", false) == "`m`=2 `k`=2"
+}
+
+test "js complexity: class field initializers and static blocks count on their own" {
+    assert fct_dump("class K { x = a || b; y = 1; static { if (z) {} } }", false) == "class field initializer=2 class field initializer=1 class static block=2"
+}
+
+test "js complexity: TypeScript types and optional marks are not branches" {
+    let src = "function a(x?: string, y: number = 1): string | undefined { const z: { p?: number } = {}; return x ?? z.p ? 'a' : 'b' }"
+    assert fct_dump(src, false) == "`a`=4"
+    assert fct_dump("function a<T extends object>(x: T): T { return x }", false) == "`a`=1"
+    assert fct_dump("const f = (x: number): boolean => x > 1 && x < 3", false) == "`f`=2"
+    assert fct_dump("interface I { a?: string; m?(): void }\ntype T = { b?: number }", false) == ""
+}
+
+test "js complexity: JSX and template literals" {
+    let src = "function C({ ok }) { return <div>{ok && <b>{ok ? 'y' : 'n'}</b>}</div> }"
+    assert fct_dump(src, true) == "`C`=3"
+    assert fct_dump("function t(x) { return `a $${x ? 1 : 2} b` }", false) == "`t`=2"
+}
+
+test "js complexity: type positions hold no functions and no branches" {
+    assert fct_dump("function s() { const t: R<string, () => P<X>> = m[k] ?? {} }", false) == "`s`=2"
+    assert fct_dump("function d(t: () => string, y = 1): { s: S; stop(): void } { return 1 }", false) == "`d`=2"
+    assert fct_dump("function f(x) { const y = x as { [K in keyof T]: T[K] extends S<infer U> ? U : never }; return y ? 1 : 2 }", false) == "`f`=2"
+    assert fct_dump("function a(c: C): readonly { u: string }[] | null { if (x) return null }", false) == "`a`=2"
+    assert fct_dump("type Same<A, B> = (<X>() => X extends M<A> ? 1 : 2) extends <X>() => X extends M<B> ? 1 : 2 ? true : false;\ntype U =\n  | (() => void)\nfunction f() { if (a) {} }", false) == "`f`=2"
+    assert fct_dump("class Z { h: () => void = () => { if (b) {} } }\nconst u: () => R<a, b> = () => { if (a) {} }", false) == "class field initializer=1 `h`=2 `u`=2"
+}
+
+test "js complexity: generic arrows, type arguments, string keys and nested templates" {
+    assert fct_dump("const m = <T>(w: W, t = 1): P<T[]> => P.all(t)", false) == "arrow function=2"
+    assert fct_dump("function s() { const n = (q: string): string | null => a.q<{ f: string }, string[]>(q).g()?.f ?? null }", false) == "`s`=1 `n`=3"
+    assert fct_dump("const o = { \"a-b\"(x) { return x ? 1 : 2 }, 3(y) { if (y) {} } }", false) == "`\"a-b\"`=2 `3`=2"
+    assert fct_dump("const h = `a$${x.map((f) => `b\n$${f.map((g) => { if (g) {} })}`)}`", false) == "arrow function=1 arrow function=2"
+    assert fct_dump("function M() { return [1].map(p => <b x={p}\n y={1}>{p === 1 ? \"a\" : \"b\"}</b>) }", true) == "`M`=1 arrow function=2"
+    assert fct_dump("function A() { return <R>{(v) => <>\n{v.a ? 1 : 2}{v.b ? 1 : 2}</>}</R> }", true) == "`A`=1 arrow function=3"
+}
+
+priv fn fct_py(src: str) -> str {
+    let parts: Vec<str> = []
+    let hits = fc_py_hits(src, 0u64)
+    hits.sort_by { (a: FcHit, b: FcHit) -> std.Ordering => if a.off < b.off { .Less } else if a.off > b.off { .Greater } else { .Equal } }
+    for h in hits { parts.push("${h.name}@${h.off}=${h.cx}") }
+    std.text.join(parts, " ")
+}
+
+test "py complexity: Ruff C901 counts for branches, loops, try and nested ifs" {
+    assert fct_py("def trivial():\n    pass\n") == "`trivial`@1=1"
+    assert fct_py("def f(n):\n    if n > 3:\n        return 1\n    elif n > 4:\n        return 2\n    else:\n        return 3\n") == "`f`@1=3"
+    assert fct_py("def f(n):\n    if n > 3:\n        if n > 4:\n            return 1\n        else:\n            return 2\n    else:\n        return 3\n") == "`f`@1=3"
+    assert fct_py("def f():\n    for i in range(3):\n        print(i)\n    else:\n        print(0)\n    while x:\n        pass\n") == "`f`@1=3"
+    assert fct_py("def f():\n    try:\n        a()\n    except A:\n        b()\n    except B:\n        c()\n    else:\n        d()\n    finally:\n        e()\n") == "`f`@1=4"
+    assert fct_py("async def f(a, b):\n    async with a:\n        async for x in b:\n            pass\n    return a and b or not a\n") == "`f`@1=2"
+}
+
+test "py complexity: nested defs count into their parents, match drops an irrefutable last case" {
+    assert fct_py("def outer():\n    def a():\n        def b():\n            pass\n        b()\n    a()\n") == "`outer`@1=3 `a`@2=2 `b`@3=1"
+    assert fct_py("class K:\n    def m(self, x):\n        if x:\n            pass\n\n    def n(self):\n        return 1\n") == "`m`@2=2 `n`@6=1"
+    let m = "def f(x):\n    match x:\n        case 1:\n            pass\n        case [a, b] if a:\n            pass\n        case _:\n            pass\n"
+    assert fct_py(m) == "`f`@1=3"
+    assert fct_py("def f(x):\n    match x:\n        case 1:\n            pass\n        case {\"k\": v}:\n            pass\n") == "`f`@1=3"
+    assert fct_py("def f(x):\n    match = x\n    case = 1\n    return match\n") == "`f`@1=1"
+}
+
+test "py complexity: strings, comments, continuations and comprehensions are not statements" {
+    let s = "def f(x):\n    \"\"\"Doc.\n\nif this were code\n    \"\"\"\n    y = \"\"\"\nfor a\n\"\"\".strip()\n    # if commented\n    z = [a for a in x if a]\n    w = (1 if x\n         else 2)\n    v = 1 + \\\n        2 if x else 3\n    if x:\n        return y\n"
+    assert fct_py(s) == "`f`@1=2"
+    assert fct_py("def f():\n\tif x:\n\t\tpass\ndef g():\n    pass\n") == "`f`@1=2 `g`@4=1"
+}
+
+test "max_function_complexity adds warnings for JS, TSX and Python files the scan read as text" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/fcrepo/src")?
+        std.sys.write_text("/fcrepo/src/a.ts", "// top\nexport function busy(x) {\n  if (x) { return x && 1 }\n  return 0\n}\nexport const calm = () => 1\n")?
+        std.sys.write_text("/fcrepo/src/b.tsx", "export function View({ a }) { return a ? <i/> : <b/> }\n")?
+        std.sys.write_text("/fcrepo/src/c.py", "import os\n\ndef busy(x):\n    if x:\n        return 1\n    elif x is None:\n        return 2\n    return 3\n")?
+        std.sys.write_text("/fcrepo/src/d.md", "if (x) { a && b }\n")?
+        let files = ["src/a.ts", "src/b.tsx", "src/c.py", "src/d.md"]
+        let cfg = default_config()
+        assert fc_scan("/fcrepo", files, cfg, 1u64).findings.len() == 0u64
+        cfg.max_function_complexity = 2u64
+        let fs = fc_scan("/fcrepo", files, cfg, 1u64).findings
+        assert fs.len() == 2u64
+        assert fs[0].rule == "size/function-complexity" && fs[0].file == "src/a.ts" && fs[0].line == 2u64 && fs[0].severity == "warn"
+        assert fs[0].violation == "`busy` has a complexity of 3 (limit 2)"
+        assert fs[1].file == "src/c.py" && fs[1].line == 3u64 && fs[1].violation == "`busy` has a complexity of 3 (limit 2)"
+        cfg.max_function_complexity = 1u64
+        let all = fc_scan("/fcrepo", files, cfg, 1u64).findings
+        assert all.len() == 3u64 && all[1].file == "src/b.tsx" && all[1].violation == "`View` has a complexity of 2 (limit 1)"
+    }
+}

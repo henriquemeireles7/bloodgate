@@ -127,6 +127,7 @@ CLOT_BIN=./build/clot bun benchmarks/bench.ts /path/to/your/repo
 | `deslop/debug-output` | warn | `console.debug(`, `breakpoint()`, `pdb.set_trace(`, `console.log("debug"\|"here"\|"xxx")` | `clot-ok:` |
 | `deslop/junk-drawer-file` | warn | `util(s)`, `helper(s)`, `misc`, `common`, `stuff` filenames | Config |
 | `size/file-lines` | warn | Files over 800 lines (exact LF, CRLF, and Unicode line breaks) | Config (`--max-lines`) |
+| `size/function-complexity` | warn | JS/TS/Python functions above `max_function_complexity` (off by default): ESLint `complexity` counts for JS/TS, Ruff `C901` counts for Python | Config (`--max-complexity`) |
 | `deslop/duplication` | warn | Copy-pasted 12+ line blocks across files (`--duplication` or `--deep`) | Config (`--dup-lines`) |
 | `deslop/unused-export` | warn | Exported functions/types/consts never referenced in another file (`--unused-exports` or `--deep`) | `clot-ok:` |
 | `drift/missing-path` | warn | Quoted repo paths naming no tracked file (`clot paths`; test files are skipped unless named in `--files`) | `clot-ok:` |

@@ -1,0 +1,46 @@
+namespace clot
+
+// Adds size/function-complexity findings to a scan when `max_function_complexity` is set. Only files the
+// scan read as text (kind 3) are looked at, so size and binary limits stay those of the main scan.
+
+priv fn fc_lang(rel: str) -> u8 {
+    if has_js_ext(rel) { return if rel.ends_with(".jsx") || rel.ends_with(".tsx") { 2u8 } else { 1u8 } }
+    if rel.ends_with(".py") { 3u8 } else { 0u8 }
+}
+
+priv fn fc_file_findings(root_slash: str, rel: str, lang: u8, max: u64, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read("${root_slash}${rel}")? } catch { std.sys.IoError { .. } => { return } }
+    let text = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => { return } }
+    let py = lang == 3u8
+    let hits = if py { fc_py_hits(text, max) } else { fc_js_hits(text, lang == 2u8, max) }
+    for h in hits {
+        out.push(Finding {
+            rule: "size/function-complexity"
+            file: rel.clone()
+            line: if py { h.off } else { arch_nl_line(bytes, h.off) }
+            severity: severity_str(.Warn)
+            violation: "${h.name} has a complexity of ${h.cx} (limit $max)"
+            why: "Every branch is a path to test and to hold in mind; past the limit, reviews and agents miss cases."
+            fix: "Split the function: return early, or move each group of branches into a named helper."
+        })
+    }
+}
+
+// Same as run_scan, plus the complexity findings, sorted with the rest.
+pub fn fc_scan(root: str, files: [str], cfg: Config, workers: u64) -> ScanStats needs { std.sys.Fs, std.tasks.Tasks } {
+    let stats = run_scan(root, files, cfg, workers)
+    let max = cfg.max_function_complexity
+    if max == 0u64 { return stats }
+    let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    let before = stats.findings.len()
+    for k in stats.kinds {
+        if k % 4u64 != 3u64 { continue }
+        let rel = files[k / 4u64]
+        let lang = fc_lang(rel)
+        if lang != 0u8 { fc_file_findings(root_slash, rel, lang, max, mut stats.findings) }
+    }
+    if stats.findings.len() > before {
+        stats.findings.sort_by { (a: Finding, b: Finding) -> std.Ordering => cmp_finding(a, b) }
+    }
+    stats
+}
