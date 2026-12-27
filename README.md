@@ -385,7 +385,7 @@ bloodgate itself does not use Actions: see [How bloodgate tests and releases its
 
 ## Good to know
 
-`bloodgate` is v0.5 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
+`bloodgate` is v0.6 built on Blood `0.0.23` (early pre-alpha). A few honest boundaries:
 
 - **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already do deep AST and type checks. `bloodgate lint` runs them on the right files and caches their results; it does not reimplement them.
 - **Token patterns, not a full parser.** `check` custom rules use SIMD literal matching. `rules` matches tokens with bracket balancing, so it handles the common Semgrep patterns. It has no type information and no `pattern-inside`, and it says which rules it skipped. Its regexes run in linear time.
