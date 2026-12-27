@@ -24,14 +24,29 @@ priv fn hk_with_files(head: [str], files: [str]) -> Vec<str> {
     out
 }
 
+// Git matches every path against every pathspec, so past a few dozen files listing all and
+// filtering here is faster (7k files: 330 ms with pathspecs, 8 ms without).
+priv fn hk_scoped(head: [str], files: [str]) -> Vec<str> {
+    if files.len() <= 64u64 { return hk_with_files(head, files) }
+    [h.clone() for h in head]
+}
+
+priv fn hk_file_set(files: [str]) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for f in files { s.insert(f.clone()) }
+    s
+}
+
 // Index mode per path, from `git ls-files --stage`.
 pub fn hk_index_modes(root: str, files: [str]) -> Map<str, str> needs { std.sys.Process, std.sys.Env } {
     let m: Map<str, str> = Map.new()
     if files.len() == 0u64 { return m }
-    for l in hk_git_lines(root, hk_with_files(["ls-files", "--stage"], files)) {
+    let want = hk_file_set(files)
+    for l in hk_git_lines(root, hk_scoped(["ls-files", "--stage"], files)) {
         let tab = text_find(l, "\t") ?? l.len()
         if tab >= l.len() { continue }
-        m.insert(glob.drop_bytes(l, tab + 1u64), hk_first_field(l))
+        let path = glob.drop_bytes(l, tab + 1u64)
+        if want.contains(path) { m.insert(path, hk_first_field(l)) }
     }
     m
 }
@@ -49,8 +64,18 @@ priv fn hk_mode_exec(mode: str) -> bool {
     false
 }
 
+// The first 8000 bytes: all the shebang and binary sniffing look at, so big files are not read whole.
 priv fn hk_head_bytes(root: str, rel: str) -> Vec<u8> needs { std.sys.Fs } {
-    try { std.sys.Fs.read(std.path.join(root, rel))? } catch { std.sys.IoError { .. } => [] }
+    let fd = std.sys.Fs.open(std.path.join(root, rel), std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => { return [] } }
+    let buf = std.bytes.Bytes.with_capacity(8000u64)
+    let at = 0u64
+    while at < 8000u64 {
+        let got = std.sys.Fs.read_at(fd, at, 8000u64 - at, mut buf) catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 { break }
+        at = at + got
+    }
+    std.sys.Fs.close_quiet(move fd)
+    std.bytes.Bytes.into_vec(move buf)
 }
 
 priv fn hk_shebang(data: [u8]) -> bool { data.len() >= 2u64 && data[0] == 35u8 && data[1] == 33u8 }
@@ -61,16 +86,22 @@ priv fn hk_text_data(data: [u8]) -> bool {
 }
 
 // check-executables-have-shebangs (`exec` true) and check-shebang-scripts-are-executable (false).
-pub fn hk_shebang_modes(root: str, files: [str], exec: bool, mut msgs: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+pub fn hk_shebang_modes(root: str, files: [str], exec: bool, mut msgs: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let modes = hk_index_modes(root, files)
+    let cand: Vec<str> = []
     for f in files {
         let .Some(mode) = modes.get_cloned(f) else { continue }
-        if mode == "120000" || mode == "160000" || hk_mode_exec(mode) != exec { continue }
-        let data = hk_head_bytes(root, f)
-        if !hk_text_data(data) || hk_shebang(data) == exec { continue }
-        if exec { msgs.push("$f: marked executable but has no (or invalid) shebang! If it isn't supposed to be executable, try: `chmod -x ${sh_quote(f)}`") }
-        else { msgs.push("$f: has a shebang but is not marked executable! If it is supposed to be executable, try: `chmod +x ${sh_quote(f)}`") }
+        if mode != "120000" && mode != "160000" && hk_mode_exec(mode) == exec { cand.push(f.clone()) }
     }
+    hk_builtin_files(root, if exec { "shebang-exec" } else { "shebang-noexec" }, [], cand, mut msgs)
+}
+
+// One file whose index mode matched: sniff its head for a shebang (run on a worker by hk_shebang_modes).
+pub fn hk_shebang_file(root: str, f: str, exec: bool, mut msgs: Vec<str>) needs { std.sys.Fs } {
+    let data = hk_head_bytes(root, f)
+    if !hk_text_data(data) || hk_shebang(data) == exec { return }
+    if exec { msgs.push("$f: marked executable but has no (or invalid) shebang! If it isn't supposed to be executable, try: `chmod -x ${sh_quote(f)}`") }
+    else { msgs.push("$f: has a shebang but is not marked executable! If it is supposed to be executable, try: `chmod +x ${sh_quote(f)}`") }
 }
 
 // A symlink whose target is missing (os.path.exists follows the link; Fs.exists does not).
@@ -106,14 +137,23 @@ pub fn hk_max_kb(args: [str]) -> u64 {
     std.text.parse_u64(hk_arg_val(args, "--maxkb", "500")) ?? 500u64
 }
 
+// Size in bytes, following a symlink like os.stat; 0 when unreadable.
+priv fn hk_file_len(p: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) catch { std.sys.IoError { .. } => { return 0u64 } }
+    st.len
+}
+
 // check-added-large-files: only files this commit adds (all with `--enforce-all`), git-lfs files skipped.
 pub fn hk_large_files(root: str, args: [str], files: [str], mut msgs: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let kb = hk_max_kb(args)
-    let lfs = hk_lfs_files(root, files)
-    let added = if list_has(args, "--enforce-all") { [f.clone() for f in files] } else { hk_added_files(root) }
-    for f in files {
-        if lfs.contains(f) || !added.contains(f) { continue }
-        let size = hk_head_bytes(root, f).len()
+    let all = list_has(args, "--enforce-all")
+    let none: Vec<str> = []
+    let added = hk_file_set(if all { none } else { hk_added_files(root) })
+    let cand = [f.clone() for f in files if all || added.contains(f)]
+    let lfs = hk_file_set(hk_lfs_files(root, cand))
+    for f in cand {
+        if lfs.contains(f) { continue }
+        let size = hk_file_len(std.path.join(root, f))
         let have = (size + 1023u64) / 1024u64
         if have > kb { msgs.push("$f ($have KB) exceeds $kb KB.") }
     }
@@ -167,9 +207,10 @@ pub fn hk_new_submodules(root: str, files: [str], mut msgs: Vec<str>) needs { st
     let from = std.sys.Env.var("PRE_COMMIT_FROM_REF") ?? ""
     let to = std.sys.Env.var("PRE_COMMIT_TO_REF") ?? ""
     let range = if !from.is_empty() && !to.is_empty() { "$from...$to" } else { "--staged" }
-    for l in hk_git_lines(root, hk_with_files(["diff", "--diff-filter=A", "--raw", range], files)) {
+    let want = hk_file_set(files)
+    for l in hk_git_lines(root, hk_scoped(["diff", "--diff-filter=A", "--raw", range], files)) {
         let tab = text_find(l, "\t") ?? l.len()
-        if tab >= l.len() { continue }
+        if tab >= l.len() || !want.contains(glob.drop_bytes(l, tab + 1u64)) { continue }
         let meta = std.text.split(std.text.from_utf8_lossy(std.bytes.of_str(l)[0..tab]), " ")
         if meta.len() > 1u64 && meta[1] == "160000" { msgs.push("${glob.drop_bytes(l, tab + 1u64)}: new submodule introduced") }
     }
@@ -194,23 +235,29 @@ pub fn hk_protected_branch(root: str, args: [str], mut msgs: Vec<str>) needs { s
     if hit { msgs.push("committing to protected branch `$name` is not allowed") }
 }
 
+// f is `:mode_head mode_index sha_head sha_index status` from `git diff --cached --raw`.
 priv fn hk_destroyed_one(root: str, f: [str]) -> bool needs { std.sys.Process, std.sys.Env } {
-    if f[3] != "120000" || f[4] == "120000" || f[4] == "000000" { return false }
-    if f[6] == f[7] { return true }
-    let si = std.text.parse_u64(px_git_out(root, ["cat-file", "-s", f[7].clone()])) ?? 0u64
-    let sh = std.text.parse_u64(px_git_out(root, ["cat-file", "-s", f[6].clone()])) ?? 0u64
+    if f[0] != ":120000" || f[1] == "120000" || f[1] == "000000" { return false }
+    if f[2] == f[3] { return true }
+    let si = std.text.parse_u64(px_git_out(root, ["cat-file", "-s", f[3].clone()])) ?? 0u64
+    let sh = std.text.parse_u64(px_git_out(root, ["cat-file", "-s", f[2].clone()])) ?? 0u64
     if si > sh + 2u64 { return false }
-    std.text.trim_end(px_git_out(root, ["cat-file", "-p", f[6].clone()])) == std.text.trim_end(px_git_out(root, ["cat-file", "-p", f[7].clone()]))
+    std.text.trim_end(px_git_out(root, ["cat-file", "-p", f[2].clone()])) == std.text.trim_end(px_git_out(root, ["cat-file", "-p", f[3].clone()]))
 }
 
-// destroyed-symlinks: a symlink in HEAD staged as a plain file holding the same target text.
+// destroyed-symlinks: a symlink in HEAD staged as a plain file holding the same target text. The
+// staged side of `git status` is `git diff --cached`, without the work-tree scan.
 pub fn hk_destroyed_symlinks(root: str, files: [str], mut msgs: Vec<str>) needs { std.sys.Process, std.sys.Env } {
     if files.len() == 0u64 { return }
+    let want = hk_file_set(files)
     let bad: Vec<str> = []
-    for l in hk_git_lines(root, hk_with_files(["status", "--porcelain=v2"], files)) {
-        let f = std.text.split(l, " ")
-        if f.len() < 9u64 || f[0] != "1" { continue }
-        if hk_destroyed_one(root, f) { bad.push(std.text.join([f[i].clone() for i in 8u64..f.len()], " ")) }
+    for l in hk_git_lines(root, hk_scoped(["diff", "--cached", "--raw", "--no-renames", "--no-abbrev"], files)) {
+        let tab = text_find(l, "\t") ?? l.len()
+        if tab >= l.len() { continue }
+        let path = glob.drop_bytes(l, tab + 1u64)
+        let f = std.text.split(std.text.from_utf8_lossy(std.bytes.of_str(l)[0..tab]), " ")
+        if f.len() < 5u64 || !want.contains(path) { continue }
+        if hk_destroyed_one(root, f) { bad.push(path) }
     }
     if bad.len() == 0u64 { return }
     msgs.push("Destroyed symlinks:")

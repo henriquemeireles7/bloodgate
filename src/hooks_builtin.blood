@@ -78,19 +78,33 @@ priv fn hk_check_text(id: str, args: [str], rel: str, text: str, mut msgs: Vec<s
     hk_check_format(id, args, rel, text, mut msgs)
 }
 
-priv fn hk_builtin_file(root: str, id: str, args: [str], rel: str, mut msgs: Vec<str>) needs { std.sys.Fs } {
+// Stand-ins that look only at the path (or read just a file head themselves).
+pub fn hk_builtin_by_name(id: str) -> bool {
+    id == "check-illegal-windows-names" || id == "name-tests-test" || id == "shebang-exec" || id == "shebang-noexec"
+}
+
+priv fn hk_builtin_name(root: str, id: str, args: [str], rel: str, mut msgs: Vec<str>) needs { std.sys.Fs } {
     if id == "check-illegal-windows-names" { if hk_windows_name_bad(rel) { msgs.push("$rel: illegal Windows file name") }; return }
     if id == "name-tests-test" { hk_test_name(rel, args, mut msgs); return }
+    hk_shebang_file(root, rel, id == "shebang-exec", mut msgs)
+}
+
+// A read-only checker over one file's bytes, already known not to be binary (a fixer here only reports).
+pub fn hk_builtin_data(id: str, args: [str], rel: str, data: [u8], text: str, mut msgs: Vec<str>) {
+    if hk_builtin_is_fixer(id) { let _same = hk_fix_text(id, args, rel, text, mut msgs); return }
+    if id != "check-json" { hk_check_text(id, args, rel, text, mut msgs); return }
+    let bad = try { let _ = std.json.decode_value_bytes(data, 256u64)?; false } catch { std.json.Bad { .. } => true }
+    if bad { msgs.push("$rel: invalid JSON") }
+}
+
+// One stand-in on one file, run on a worker; a path-only check never opens the file.
+pub fn hk_builtin_file(root: str, id: str, args: [str], rel: str, mut msgs: Vec<str>) needs { std.sys.Fs } {
+    if hk_builtin_by_name(id) { hk_builtin_name(root, id, args, rel, mut msgs); return }
     let full = std.path.join(root, rel)
     let data = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => return }
     if hk_is_binary(data) { return }
-    if id == "check-json" {
-        let bad = try { let _ = std.json.decode_value_bytes(data, 256u64)?; false } catch { std.json.Bad { .. } => true }
-        if bad { msgs.push("$rel: invalid JSON") }
-        return
-    }
     let text = std.text.from_utf8_lossy(data)
-    if !hk_builtin_is_fixer(id) { hk_check_text(id, args, rel, text, mut msgs); return }
+    if !hk_builtin_is_fixer(id) { hk_builtin_data(id, args, rel, data, text, mut msgs); return }
     let fixed = hk_fix_text(id, args, rel, text, mut msgs)
     if fixed != text {
         try { std.sys.write_text(full, fixed)? } catch { std.sys.IoError { .. } => msgs.push("$rel: could not write fix") }
@@ -98,7 +112,7 @@ priv fn hk_builtin_file(root: str, id: str, args: [str], rel: str, mut msgs: Vec
 }
 
 // Stand-ins that look at the whole change through git rather than one file at a time.
-priv fn hk_git_check(root: str, id: str, args: [str], files: [str], mut msgs: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn hk_git_check(root: str, id: str, args: [str], files: [str], mut msgs: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     if id == "check-added-large-files" { hk_large_files(root, args, files, mut msgs); return }
     if id == "check-case-conflict" { hk_case_conflicts(root, files, mut msgs); return }
     if id == "check-executables-have-shebangs" || id == "check-shebang-scripts-are-executable" { hk_shebang_modes(root, files, id == "check-executables-have-shebangs", mut msgs); return }
@@ -109,11 +123,49 @@ priv fn hk_git_check(root: str, id: str, args: [str], files: [str], mut msgs: Ve
     hk_aws_credentials(root, args, files, mut msgs)
 }
 
-pub fn hk_run_builtin(root: str, j: HkJob, files: [str]) -> PxResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+priv struct HkFileMsgs {
+    idx: u64
+    msgs: Vec<str>
+}
+
+priv fn hk_builtin_worker(root: str, id: str, args: [str], files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<HkFileMsgs> needs { std.sys.Fs } {
+    let out: Vec<HkFileMsgs> = []
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= files.len() { break }
+        let m: Vec<str> = []
+        hk_builtin_file(root, id, args, files[i], mut m)
+        if m.len() > 0u64 { out.push(HkFileMsgs { idx: i, msgs: m }) }
+    }
+    out
+}
+
+// One file at a time on every core; messages come back in file order.
+priv fn hk_builtin_files(root: str, id: str, args: [str], files: [str], mut msgs: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let next_idx = std.sync.Atomic.new(0u64)
+    let w0 = std.tasks.Tasks.width()
+    let w = if w0 > files.len() / 32u64 + 1u64 { files.len() / 32u64 + 1u64 } else { w0 }
+    let got: Vec<HkFileMsgs> = []
+    if w <= 1u64 { got = hk_builtin_worker(root, id, args, files, next_idx) } else {
+        scope {
+            let tasks: Vec<std.tasks.Task<Vec<HkFileMsgs>, std.tasks.NoError>> = []
+            for _wi in 0u64..w { tasks.push(fork { hk_builtin_worker(root, id, args, files, next_idx) }) }
+            for t in move tasks {
+                for d in move std.tasks.Task.join_ok(move t) { got.push(move d) }
+            }
+        }
+    }
+    got.sort_by { (a: HkFileMsgs, b: HkFileMsgs) -> std.Ordering => if a.idx < b.idx { .Less } else if a.idx > b.idx { .Greater } else { .Equal } }
+    for g in got {
+        for m in g.msgs { msgs.push(m.clone()) }
+    }
+}
+
+pub fn hk_run_builtin(root: str, j: HkJob, files: [str]) -> PxResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
     let msgs: Vec<str> = []
     if hk_git_builtin(j.builtin) { hk_git_check(root, j.builtin, j.args, files, mut msgs) }
-    else { for f in files { hk_builtin_file(root, j.builtin, j.args, f, mut msgs) } }
+    else { hk_builtin_files(root, j.builtin, j.args, files, mut msgs) }
     let ms = ms_since(t0)
     PxResult { id: j.id.clone(), ok: msgs.len() == 0u64, code: if msgs.len() == 0u64 { 0u64 } else { 1u64 }, out: std.text.join(msgs, "\n"), ms }
 }

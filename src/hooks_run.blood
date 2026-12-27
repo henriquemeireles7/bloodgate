@@ -209,7 +209,7 @@ pub fn hk_run(root: str, opts: HkOpts, ext: ExtConfig) -> HkReport needs { std.s
         if !j.skip.is_empty() { rep.jobs.push(hk_skip(j, j.skip)); continue }
         let jf = hk_job_files(j, files)
         if jf.len() == 0u64 && !j.always_run { rep.jobs.push(hk_skip(j, "no matching files")); continue }
-        if hk_fixer_guess(j) { rep.jobs.push(hk_run_fixer(root, j, jf, restage)); continue }
+        if hk_fixer_guess(j) && !hk_readonly_fixer(j) { rep.jobs.push(hk_run_fixer(root, j, jf, restage)); continue }
         if !j.builtin.is_empty() { inproc.push((j.clone(), jf)); continue }
         let cwd = if j.root.is_empty() { root.clone() } else { std.path.join(root, j.root) }
         parallel_jobs.push(PxJob { id: j.id.clone(), cwd, script: hk_job_script(j, jf), timeout_ms: j.timeout_ms })
@@ -218,7 +218,7 @@ pub fn hk_run(root: str, opts: HkOpts, ext: ExtConfig) -> HkReport needs { std.s
     // Only checker jobs are blamed for edits, so with none there is nothing to diff before or after.
     let before: Vec<str> = if parallel_jobs.len() == 0u64 { [] } else { hk_worktree_changes(root) }
     let known = listed.is_some() && !hk_any_modified(rep.jobs)
-    for pair in inproc { rep.jobs.push(hk_result(pair.0, hk_exec_one(root, pair.0, pair.1, opts.all_files, known, files), pair.1.len())) }
+    for r in hk_run_inproc(root, inproc, opts.all_files, known, files) { rep.jobs.push(r.clone()) }
     let tpath = hk_timings_path(resolve_state_dir(root))
     let timings = hk_timings_load(tpath)
     let width = if !plan.parallel { 1u64 } else if opts.auto { hk_auto_width(parallel_jobs.len(), opts.width) } else { opts.width }

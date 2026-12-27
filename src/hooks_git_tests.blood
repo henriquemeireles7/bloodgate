@@ -9,7 +9,7 @@ priv fn hg_repo(tmp: str) -> str needs { std.sys.Process, std.sys.Env } {
 }
 
 test "shebang and mode checks read the index mode, as upstream does" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("hg-mode-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let root = hg_repo(std.test.TempDir.path(tmp))
@@ -31,10 +31,10 @@ test "large files, case conflicts and protected branches follow upstream's rules
         let tmp = std.test.TempDir.with_prefix("hg-big-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let root = hg_repo(std.test.TempDir.path(tmp))
-        assert sh_ok(root, "head -c 3000 /dev/zero > big.bin && head -c 3000 /dev/zero > old.bin && git add old.bin && git commit -qm old && cp old.bin old2.bin && git add big.bin && mkdir -p Docs && printf x > Docs/a && git add Docs/a")
+        assert sh_ok(root, "head -c 20000 /dev/zero > big.bin && head -c 3000 /dev/zero > old.bin && git add old.bin && git commit -qm old && cp old.bin old2.bin && git add big.bin && mkdir -p Docs && printf x > Docs/a && git add Docs/a")
         let m: Vec<str> = []
         hk_large_files(root, ["--maxkb=2"], ["big.bin", "old.bin"], mut m)
-        assert m == ["big.bin (3 KB) exceeds 2 KB."]
+        assert m == ["big.bin (20 KB) exceeds 2 KB."]
         let all: Vec<str> = []
         hk_large_files(root, ["--maxkb", "2", "--enforce-all"], ["big.bin", "old.bin"], mut all)
         assert all.len() == 2u64
@@ -50,6 +50,29 @@ test "large files, case conflicts and protected branches follow upstream's rules
         hk_protected_branch(root, [], mut q)
         hk_protected_branch(root, ["--pattern", "release/.*"], mut q)
         assert q == ["committing to protected branch `release/1` is not allowed"]
+    }
+}
+
+test "destroyed-symlinks finds a link staged as a file, with few or many paths" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("hg-link-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = hg_repo(std.test.TempDir.path(tmp))
+        assert sh_ok(root, "printf x > target && ln -s target lnk && ln -s target keep && git add -A && git commit -qm links && rm lnk && printf target > lnk && git add lnk")
+        let m: Vec<str> = []
+        hk_destroyed_symlinks(root, ["lnk", "keep"], mut m)
+        assert m.len() == 4u64 && m[0] == "Destroyed symlinks:" && m[1] == "- lnk"
+        let many: Vec<str> = ["keep"]
+        for i in 0u64..70u64 { many.push("missing-$i") }
+        let none: Vec<str> = []
+        hk_destroyed_symlinks(root, many, mut none)
+        assert none.len() == 0u64
+        many.push("lnk")
+        let again: Vec<str> = []
+        hk_destroyed_symlinks(root, many, mut again)
+        assert again.len() == 4u64 && again[1] == "- lnk"
+        let modes = hk_index_modes(root, many)
+        assert modes.len() == 2u64 && (modes.get_cloned("keep") ?? "") == "120000"
     }
 }
 

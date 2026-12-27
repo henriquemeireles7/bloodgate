@@ -1,0 +1,39 @@
+namespace clot
+
+// The shared one-pass run gives each job exactly what it gives alone, in each job's own file order.
+
+priv fn hb_job(id: str, args: [str]) -> HkJob {
+    HkJob { id: id.clone(), builtin: id.clone(), args: [a.clone() for a in args] }
+}
+
+test "batched read-only stand-ins match running each job alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("hb-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        let lt = "<<<"
+        let head = "-----BEGIN RSA "
+        std.sys.write_text(std.path.join(root, "a.txt"), "x\n${lt}<<<< HEAD\ny\r\n")?
+        std.sys.write_text(std.path.join(root, "c.txt"), "${lt}<<<< HEAD\n${head}PRIVATE KEY-----\r\n")?
+        std.sys.write_text(std.path.join(root, "b.json"), "{\"a\": }")?
+        std.sys.write_text(std.path.join(root, "bin.dat"), "${lt}<<<< HEAD\n\u{0}\n")?
+        let jobs: Vec<(HkJob, Vec<str>)> = [
+            (hb_job("check-merge-conflict", []), ["c.txt", "a.txt", "bin.dat", "gone.txt"]),
+            (hb_job("detect-private-key", []), ["a.txt", "c.txt"]),
+            (hb_job("check-json", []), ["b.json"]),
+            (hb_job("mixed-line-ending", ["--fix=no"]), ["a.txt", "c.txt"]),
+            (hb_job("check-illegal-windows-names", []), ["con.txt", "a.txt"]),
+        ]
+        let got = hk_run_batch(root, jobs)
+        assert got.len() == jobs.len()
+        for k in 0u64..jobs.len() {
+            let alone = hk_run_builtin(root, jobs[k].0, jobs[k].1)
+            assert got[k].id == jobs[k].0.id && got[k].ok == alone.ok && got[k].out == alone.out
+        }
+        assert got[0].out == "c.txt:1: merge conflict marker\na.txt:2: merge conflict marker"
+        assert got[1].out == "c.txt:2: private key" && !got[2].ok && got[4].out == "con.txt: illegal Windows file name"
+        assert got[3].out == "a.txt: mixed line endings\nc.txt: mixed line endings"
+        assert (std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(root, "a.txt"))?)).contains("\r\n")
+        assert hk_readonly_fixer(jobs[3].0) && !hk_readonly_fixer(hb_job("mixed-line-ending", [])) && !hk_batchable(hb_job("check-symlinks", []))
+    }
+}

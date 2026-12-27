@@ -1,0 +1,132 @@
+namespace clot
+
+// Read-only file stand-ins that run in one hook share a single pass: each file is read once and
+// handed to every job that wants it, instead of once per job.
+
+// A job's view of one file: which job, and where the file sits in that job's own list.
+priv struct HkWant {
+    job: u64
+    pos: u64
+}
+
+priv struct HkBatchHit {
+    job: u64
+    pos: u64
+    msgs: Vec<str>
+}
+
+priv struct HkBatchOut {
+    hits: Vec<HkBatchHit> = []
+    ns: Vec<u64> = []
+}
+
+// A fixer stand-in told only to report (mixed-line-ending --fix=no, pretty-format-json without --autofix).
+pub fn hk_readonly_fixer(j: HkJob) -> bool {
+    (j.builtin == "mixed-line-ending" && hk_arg_val(j.args, "--fix", "auto") == "no") || (j.builtin == "pretty-format-json" && !list_has(j.args, "--autofix"))
+}
+
+pub fn hk_batchable(j: HkJob) -> bool {
+    !j.builtin.is_empty() && !hk_git_builtin(j.builtin) && (!hk_builtin_is_fixer(j.builtin) || hk_readonly_fixer(j)) && j.builtin != "clot-check" && j.builtin != "bloodgate-check" && j.builtin != "branch-name"
+}
+
+priv fn hk_batch_any_reads(jobs: [(HkJob, Vec<str>)], want: [HkWant]) -> bool {
+    for w in want {
+        if !hk_builtin_by_name(jobs[w.job].0.builtin) { return true }
+    }
+    false
+}
+
+priv fn hk_batch_one(root: str, jobs: [(HkJob, Vec<str>)], rel: str, want: [HkWant], mut out: HkBatchOut) needs { std.sys.Fs, std.sys.Clock } {
+    let data: Vec<u8> = []
+    let readable = false
+    if hk_batch_any_reads(jobs, want) {
+        readable = try { data = std.sys.Fs.read(std.path.join(root, rel))?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let text = if readable && !hk_is_binary(data) { std.text.from_utf8_lossy(data) } else { "" }
+    let usable = readable && !hk_is_binary(data)
+    for w in want {
+        let j = jobs[w.job].0
+        let t0 = std.sys.Clock.now()
+        let m: Vec<str> = []
+        if hk_builtin_by_name(j.builtin) { hk_builtin_file(root, j.builtin, j.args, rel, mut m) }
+        else if usable { hk_builtin_data(j.builtin, j.args, rel, data, text, mut m) }
+        out.ns[w.job] = out.ns[w.job] + (std.sys.Clock.now() - t0)
+        if m.len() > 0u64 { out.hits.push(HkBatchHit { job: w.job, pos: w.pos, msgs: m }) }
+    }
+}
+
+priv fn hk_batch_worker(root: str, jobs: [(HkJob, Vec<str>)], files: [str], wants: [Vec<HkWant>], next_idx: std.sync.Atomic<u64>) -> HkBatchOut needs { std.sys.Fs, std.sys.Clock } {
+    let out = HkBatchOut { ns: [0u64 for _j in jobs] }
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= files.len() { break }
+        hk_batch_one(root, jobs, files[i], wants[i], mut out)
+    }
+    out
+}
+
+// Every file any job wants, once, with the jobs (and positions) that want it.
+priv fn hk_batch_union(jobs: [(HkJob, Vec<str>)], mut files: Vec<str>, mut wants: Vec<Vec<HkWant>>) {
+    let at: Map<str, u64> = Map.new()
+    for k in 0u64..jobs.len() {
+        let pos = 0u64
+        for f in jobs[k].1 {
+            let i = at.get_cloned(f) ?? files.len()
+            if i == files.len() { at.insert(f.clone(), i); files.push(f.clone()); wants.push([]) }
+            wants[i].push(HkWant { job: k, pos })
+            pos = pos + 1u64
+        }
+    }
+}
+
+priv fn hk_batch_results(jobs: [(HkJob, Vec<str>)], outs: [HkBatchOut], w: u64) -> Vec<PxResult> {
+    let hits: Vec<HkBatchHit> = []
+    let ms: Vec<u64> = [0u64 for _j in jobs]
+    for o in outs {
+        for h in o.hits { hits.push(h.clone()) }
+        for k in 0u64..jobs.len() { ms[k] = ms[k] + o.ns[k] }
+    }
+    hits.sort_by { (a: HkBatchHit, b: HkBatchHit) -> std.Ordering => if a.job != b.job { if a.job < b.job { .Less } else { .Greater } } else if a.pos < b.pos { .Less } else if a.pos > b.pos { .Greater } else { .Equal } }
+    let msgs: Vec<Vec<str>> = [[] for _j in jobs]
+    for h in hits {
+        for m in h.msgs { msgs[h.job].push(m.clone()) }
+    }
+    let res: Vec<PxResult> = []
+    for k in 0u64..jobs.len() {
+        let ok = msgs[k].len() == 0u64
+        res.push(PxResult { id: jobs[k].0.id.clone(), ok, code: if ok { 0u64 } else { 1u64 }, out: std.text.join(msgs[k], "\n"), ms: ms[k] / w / 1000000u64 })
+    }
+    res
+}
+
+// Runs the jobs in one pass over their files; results come back in job order, as each alone would give.
+pub fn hk_run_batch(root: str, jobs: [(HkJob, Vec<str>)]) -> Vec<PxResult> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let files: Vec<str> = []
+    let wants: Vec<Vec<HkWant>> = []
+    hk_batch_union(jobs, mut files, mut wants)
+    let next_idx = std.sync.Atomic.new(0u64)
+    let w0 = std.tasks.Tasks.width()
+    let w = if w0 > files.len() / 32u64 + 1u64 { files.len() / 32u64 + 1u64 } else { w0 }
+    let outs: Vec<HkBatchOut> = []
+    if w <= 1u64 { outs.push(hk_batch_worker(root, jobs, files, wants, next_idx)) } else {
+        scope {
+            let tasks: Vec<std.tasks.Task<HkBatchOut, std.tasks.NoError>> = []
+            for _wi in 0u64..w { tasks.push(fork { hk_batch_worker(root, jobs, files, wants, next_idx) }) }
+            for t in move tasks { outs.push(std.tasks.Task.join_ok(move t)) }
+        }
+    }
+    hk_batch_results(jobs, outs, if w <= 1u64 { 1u64 } else { w })
+}
+
+// In-process jobs in config order; two or more read-only file stand-ins share one pass.
+pub fn hk_run_inproc(root: str, inproc: [(HkJob, Vec<str>)], all_files: bool, known: bool, staged: [str]) -> Vec<HkJobResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
+    let batch: Vec<(HkJob, Vec<str>)> = [p.clone() for p in inproc if hk_batchable(p.0)]
+    let got: Vec<PxResult> = if batch.len() >= 2u64 { hk_run_batch(root, batch) } else { [] }
+    let out: Vec<HkJobResult> = []
+    let k = 0u64
+    for pair in inproc {
+        if got.len() > 0u64 && hk_batchable(pair.0) { out.push(hk_result(pair.0, got[k], pair.1.len())); k = k + 1u64; continue }
+        out.push(hk_result(pair.0, hk_exec_one(root, pair.0, pair.1, all_files, known, staged), pair.1.len()))
+    }
+    out
+}
