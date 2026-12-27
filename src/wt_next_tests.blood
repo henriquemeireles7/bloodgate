@@ -74,3 +74,31 @@ test "wt conflicts and isolate-db on real worktrees" {
         assert std.text.contains(read_text_or_empty(env.env_file), "COMPOSE_PROJECT_NAME='repo-wt")
     }
 }
+
+test "wt conflicts: the same final bytes in both worktrees is a same-file note, not a likely conflict" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-wt-same-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let a = std.test.TempDir.join(tmp, "a")?
+        let b = std.test.TempDir.join(tmp, "b")?
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        std.sys.write_text(std.path.join(a, "x.ts"), "export const x = 1\n")?
+        std.sys.write_text(std.path.join(b, "x.ts"), "export const x = 1\n")?
+        std.sys.write_text(std.path.join(a, "y.ts"), "export const y = 1\n")?
+        std.sys.write_text(std.path.join(b, "y.ts"), "export const y = 2\n")?
+        std.sys.write_text(std.path.join(a, "z.ts"), "export const z = 1\n")?
+        let same = WtConflict { kind: "same-lines", file: "x.ts", a: "a", b: "b", lines: "both add it", a_path: a.clone(), b_path: b.clone() }
+        wt_settle_identical(mut same)
+        assert same.kind == "same-file" && same.lines == "identical change"
+        let differ = WtConflict { kind: "same-lines", file: "y.ts", a: "a", b: "b", lines: "1", a_path: a.clone(), b_path: b.clone() }
+        wt_settle_identical(mut differ)
+        assert differ.kind == "same-lines" && differ.lines == "1"
+        let one_gone = WtConflict { kind: "same-lines", file: "z.ts", a: "a", b: "b", lines: "1", a_path: a.clone(), b_path: b.clone() }
+        wt_settle_identical(mut one_gone)
+        assert one_gone.kind == "same-lines"
+        let both_gone = WtConflict { kind: "same-lines", file: "w.ts", a: "a", b: "b", lines: "1", a_path: a.clone(), b_path: b.clone() }
+        wt_settle_identical(mut both_gone)
+        assert both_gone.kind == "same-file"
+    }
+}

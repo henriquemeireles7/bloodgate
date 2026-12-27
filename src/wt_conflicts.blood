@@ -4,7 +4,8 @@ namespace bloodgate
 // worktree is diffed (commits plus uncommitted and untracked work) against its merge-base with the
 // base branch, in parallel. Two worktrees that touch the same file are a "same-file" warning; two
 // that change the same or adjacent base lines, or both add the file, are a "same-lines" likely
-// conflict. Exit 1 when the current worktree is in a same-lines pair (or any pair with --all).
+// conflict, unless both end with the same bytes (identical changes merge cleanly). Exit 1 when the
+// current worktree is in a same-lines pair (or any pair with --all).
 
 @derive(std.Json, Eq, Show)
 pub struct WtFileChange {
@@ -29,6 +30,8 @@ pub struct WtConflict {
     pub a: str
     pub b: str
     pub lines: str = ""
+    pub a_path: str = ""
+    pub b_path: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -123,11 +126,29 @@ pub fn wt_find_conflicts(sets: [WtChangeSet]) -> Vec<WtConflict> {
             for fb in sets[j].files {
                 let .Some(k) = idx.get_cloned(fb.file) else { continue }
                 let lines = wt_overlap(sets[i].files[k], fb)
-                out.push(WtConflict { kind: if lines.is_empty() { "same-file" } else { "same-lines" }, file: fb.file.clone(), a: wt_label(sets[i]), b: wt_label(sets[j]), lines })
+                out.push(WtConflict { kind: if lines.is_empty() { "same-file" } else { "same-lines" }, file: fb.file.clone(), a: wt_label(sets[i]), b: wt_label(sets[j]), lines, a_path: sets[i].path.clone(), b_path: sets[j].path.clone() })
             }
         }
     }
     out
+}
+
+// Content id of `file` in the worktree at `path`: "-" when it is gone, "?" when it cannot be read
+// (a symlink, over 32 MiB, an I/O error), else its SHA-256.
+priv fn wt_file_id(path: str, file: str) -> str needs { std.sys.Fs } {
+    let full = std.path.join(path, file)
+    if !(std.sys.Fs.exists(full) ?? false) { return "-" }
+    try { sha256_hex(std.sys.Fs.read_regular_bounded_nofollow(full, 33554432u64)?.view_of()) } catch { std.sys.IoError { .. } => "?" }
+}
+
+// Both worktrees end with the same bytes (or both deleted it): the changes merge cleanly, so a
+// same-lines pair is only a same-file note. Unreadable content never counts as the same.
+pub fn wt_settle_identical(mut c: WtConflict) needs { std.sys.Fs } {
+    if c.kind != "same-lines" { return }
+    let a = wt_file_id(c.a_path, c.file)
+    if a == "?" || a != wt_file_id(c.b_path, c.file) { return }
+    c.kind = "same-file"
+    c.lines = "identical change"
 }
 
 priv fn wt_changes_script(base: str) -> str {
@@ -157,9 +178,11 @@ pub fn wt_conflicts(root: str, base_ref: str, all: bool) -> WtConflictReport nee
     }
     rep.worktrees = sets.len()
     let me = std.text.trim(px_git_out(root, ["rev-parse", "--show-toplevel"]))
-    for c in wt_find_conflicts(sets) {
+    let found = wt_find_conflicts(sets)
+    for c in mut found {
         let mine = c.a.ends_with("($me)") || c.b.ends_with("($me)")
         if !all && !mine { continue }
+        wt_settle_identical(mut c)
         if c.kind == "same-lines" { rep.ok = false }
         rep.conflicts.push(c.clone())
     }
@@ -195,7 +218,7 @@ pub fn wt_list_all_light(root: str) -> Vec<WtInfo> needs { std.sys.Process, std.
 pub fn format_wt_conflicts_text(rep: WtConflictReport) -> str {
     let out = std.text.Builder.new()
     for c in rep.conflicts {
-        let at = if c.lines.is_empty() { "" } else { " lines ${c.lines}" }
+        let at = if c.lines.is_empty() { "" } else if c.kind == "same-file" { " (${c.lines})" } else { " lines ${c.lines}" }
         let tag = if c.kind == "same-lines" { "likely conflict" } else { "same file" }
         out.push_line("${c.file}$at  $tag: ${c.a} <-> ${c.b}")
     }
