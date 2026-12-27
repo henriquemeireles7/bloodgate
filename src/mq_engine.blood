@@ -150,90 +150,6 @@ pub fn mq_partition(sets: [Vec<u64>], npkg: u64) -> Vec<u64> {
     out
 }
 
-priv fn mq_is_trailer(l: str) -> bool {
-    let parts = std.text.split(l, ": ")
-    if parts.len() < 2u64 || parts[0].is_empty() { return false }
-    let b: [u8] = parts[0]
-    for c in b {
-        let alnum = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
-        if !alnum && c != 45u8 { return false }
-    }
-    true
-}
-
-// A commit message's text and its trailer block (the last paragraph, when every line is `Key: value`).
-pub fn mq_split_trailers(msg: str) -> (str, Vec<str>) {
-    let ls = std.text.lines(std.text.trim(msg))
-    let blank = ls.len()
-    for i in 0u64..ls.len() {
-        if std.text.trim(ls[i]).is_empty() { blank = i }
-    }
-    if blank == ls.len() { return (std.text.trim(msg), []) }
-    let tail: Vec<str> = [ls[i].clone() for i in (blank + 1u64)..ls.len()]
-    for t in tail {
-        if !mq_is_trailer(t) { return (std.text.trim(msg), []) }
-    }
-    let head: Vec<str> = [ls[i].clone() for i in 0u64..blank]
-    (std.text.trim(std.text.join(head, "\n")), tail)
-}
-
-priv fn mq_push_new(mut xs: Vec<str>, x: str) {
-    if !xs.contains(x) { xs.push(x.clone()) }
-}
-
-// Co-authored-by for everyone in the squash: each message's own co-authors, then every author but `skip`.
-pub fn mq_coauthors(msgs: [str], authors: [str], skip: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for m in msgs {
-        let (_, tr) = mq_split_trailers(m)
-        for t in tr {
-            if t.starts_with("Co-authored-by: ") { mq_push_new(mut out, t) }
-        }
-    }
-    for a in authors {
-        if a != skip { mq_push_new(mut out, "Co-authored-by: $a") }
-    }
-    out
-}
-
-priv fn mq_subject(m: str) -> str {
-    let ls = std.text.lines(std.text.trim(m))
-    if ls.len() == 0u64 { "" } else { ls[0].clone() }
-}
-
-// The one commit a squash lands: the first commit's message, a list of every squashed subject before its
-// trailers, and the trailers with every co-author. Over `max_chars` the list is left out.
-pub fn mq_squash_message(msgs: [str], authors: [str], max_chars: u64) -> str {
-    if msgs.len() == 0u64 { return "" }
-    let (head, trailers) = mq_split_trailers(msgs[0])
-    let tr: Vec<str> = []
-    for t in trailers {
-        if !t.starts_with("Co-authored-by: ") { tr.push(t.clone()) }
-    }
-    for c in mq_coauthors(msgs, authors, if authors.len() > 0u64 { authors[0].clone() } else { "" }) { tr.push(c.clone()) }
-    let tail = if tr.len() == 0u64 { "" } else { "\n\n${std.text.join(tr, "\n")}" }
-    if msgs.len() == 1u64 { return "$head$tail\n" }
-    let subjects: Vec<str> = ["- ${mq_subject(m)}" for m in msgs]
-    let full = "$head\n\nSquashed ${msgs.len()} commits:\n${std.text.join(subjects, "\n")}$tail\n"
-    if max_chars > 0u64 && full.len() > max_chars { "$head$tail\n" } else { full }
-}
-
-// "Merge branch 'x'" and every author of the merged commits as a co-author.
-pub fn mq_merge_message(label: str, msgs: [str], authors: [str]) -> str {
-    let co = mq_coauthors(msgs, authors, "")
-    let tail = if co.len() == 0u64 { "" } else { "\n\n${std.text.join(co, "\n")}" }
-    "Merge branch '$label'$tail\n"
-}
-
-// (method, refusal). A merge method set by the target branch's policy is enforced; a car cannot pick another.
-pub fn mq_method(car_m: str, opt_m: str, pol_m: str, cfg_m: str) -> (str, str) {
-    let asked = if car_m.is_empty() { opt_m.clone() } else { car_m.clone() }
-    let m = if !pol_m.is_empty() { pol_m.clone() } else if !asked.is_empty() { asked.clone() } else if !cfg_m.is_empty() { cfg_m.clone() } else { "rebase" }
-    if m != "rebase" && m != "squash" && m != "merge" { return (m.clone(), "unknown merge method '$m' (rebase | squash | merge)") }
-    if !pol_m.is_empty() && !asked.is_empty() && asked != pol_m { return (m, "the target branch requires merge method $pol_m, not $asked") }
-    (m, "")
-}
-
 priv fn mq_wt_path(state_dir: str, k: u64) -> str {
     std.path.join(state_dir, if k == 0u64 { "train-wt" } else { "train-wt-$k" })
 }
@@ -410,9 +326,57 @@ priv fn tr_mark(mut cars: Vec<TrainCar>, idx: [u64], status: str, detail: str) {
     }
 }
 
+// Every commit of several plain-pick cars in one `git cherry-pick`, then one rev-list names each car's
+// landed sha (one new commit per pick: empty and redundant ones are kept). .None, with the worktree back at
+// `start`, when a car squashes or merges, a list was not read up front, or the pick stops on a conflict:
+// the caller then applies car by car and finds the clash.
+priv fn mq_pick_all(ctx: TrainCtx, wt: str, cars: [TrainCar], idx: [u64], prior0: [str], start: str) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Env } {
+    if idx.len() < 2u64 { return .None }
+    let prior = prior0.to_vec()
+    let counts: Vec<u64> = []
+    let args: Vec<str> = ["cherry-pick", "--allow-empty", "--keep-redundant-commits"]
+    for i in idx {
+        if cars[i].method == "squash" || cars[i].method == "merge" { return .None }
+        let l = match mq_listed_commits(ctx, cars[i].head, prior) {
+            .Some(x) => x
+            .None => { return .None }
+        }
+        counts.push(l.len())
+        for c in l { args.push(c.clone()) }
+        prior.push(cars[i].head.clone())
+    }
+    let n = args.len() - 3u64
+    if n == 0u64 { return .None }
+    let (ok, msg) = run_git_ok(wt, move args)
+    if !ok {
+        let _ = mq_undo(wt, msg, "cherry-pick", start)
+        return .None
+    }
+    let (lok, raw) = run_git_ok(wt, ["rev-list", "--reverse", "--first-parent", "${start}..HEAD"])
+    let made = px_nonempty_lines(raw)
+    if !lok || made.len() != n {
+        let _ = run_git_ok(wt, ["reset", "--hard", "--quiet", start.clone()])
+        return .None
+    }
+    let out: Vec<str> = []
+    let (cum, tip) = (0u64, start.clone())
+    for c in counts {
+        if c > 0u64 {
+            cum = cum + c
+            tip = made[cum - 1u64].clone()
+        }
+        out.push(tip.clone())
+    }
+    .Some(out)
+}
+
 // Applies the cars in order on a worktree reset to `start`; returns the indices that applied and the
 // new tip, recording each car's sha on it. A failed car leaves the worktree at the tip before it.
 priv fn mq_apply_group(ctx: TrainCtx, wt: str, mut cars: Vec<TrainCar>, idx: [u64], prior0: [str], start: str) -> (Vec<u64>, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if mq_pick_all(ctx, wt, cars, idx, prior0, start) is .Some(shas) {
+        for k in 0u64..idx.len() { cars[idx[k]].landed_sha = shas[k].clone() }
+        return (idx.to_vec(), shas[shas.len() - 1u64].clone())
+    }
     let applied: Vec<u64> = []
     let prior = prior0.to_vec()
     let tip = start.clone()
@@ -509,6 +473,7 @@ priv fn mq_build_chain(ctx: TrainCtx, mut cars: Vec<TrainCar>, mut slots: Vec<Mq
     let last = seq[seq.len() - 1u64]
     let wt = slots[last].wt.clone()
     if mq_index_of(fresh, last) == fresh.len() && !mq_prepare_wt(ctx.root, wt, ctx.base) { return false }
+    if mq_pick_chain(ctx, wt, mut cars, mut slots, seq) { return true }
     let tip = ctx.base.clone()
     let prior = ctx.landed.clone()
     for k in seq {
@@ -518,6 +483,30 @@ priv fn mq_build_chain(ctx: TrainCtx, mut cars: Vec<TrainCar>, mut slots: Vec<Mq
         for i in applied { prior.push(cars[i].head.clone()) }
         slots[k].applied = applied
         tip = t
+    }
+    true
+}
+
+// The whole chain in one pick when every car is a plain pick that applies: each slot gets its share.
+priv fn mq_pick_chain(ctx: TrainCtx, wt: str, mut cars: Vec<TrainCar>, mut slots: Vec<MqSlot>, seq: [u64]) -> bool needs { std.sys.Process, std.sys.Env } {
+    let all: Vec<u64> = []
+    for k in seq {
+        for i in slots[k].group.cars { all.push(i) }
+    }
+    let shas = match mq_pick_all(ctx, wt, cars, all, ctx.landed, ctx.base) {
+        .Some(x) => x
+        .None => { return false }
+    }
+    let (x, tip) = (0u64, ctx.base.clone())
+    for k in seq {
+        slots[k].start = tip.clone()
+        for i in slots[k].group.cars {
+            cars[i].landed_sha = shas[x].clone()
+            tip = shas[x].clone()
+            x = x + 1u64
+        }
+        slots[k].tip = tip.clone()
+        slots[k].applied = slots[k].group.cars.clone()
     }
     true
 }

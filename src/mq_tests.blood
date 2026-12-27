@@ -167,6 +167,31 @@ test "parallel windows land the same cars as one serial train and find the red o
     }
 }
 
+test "a car that clashes with the train tip is set aside and the rest land with their own shas" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for par in ["1", "2"] {
+            let tmp = std.test.TempDir.with_prefix("bg-mqpick-")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let t = std.test.TempDir.path(tmp)
+            let alice = mq_fx(t, "{\"steps\":[{\"id\":\"t\",\"cmd\":\"true\"}],\"merge_queue\":{\"parallel\":$par}}")
+            assert !alice.is_empty()
+            assert mq_car(alice, "c1", "same.txt") && mq_car(alice, "c2", "same.txt") && mq_car(alice, "c3", "f3.txt")
+            // c4 carries two commits: its landed sha is the second.
+            assert sh_ok(alice, "git checkout -q -b c4 main && echo a > f4a.txt && git add -A && git commit -qm 'feat: c4 a' -m 'Task: j_abcdef' && echo b > f4b.txt && git add -A && git commit -qm 'feat: c4 b' -m 'Task: j_abcdef' && git checkout -q main")
+            let tr = run_train(alice, ["c1", "c2", "c3", "c4"], TrainOptions {})
+            assert tr.cars[0].status == "landed" && tr.cars[2].status == "landed" && tr.cars[3].status == "landed"
+            assert tr.cars[1].status == "conflict" && tr.cars[1].detail.contains("same.txt")
+            let origin = std.path.join(t, "origin.git")
+            // The predicted clash goes to the back, so c1 lands last.
+            assert tr.cars[0].landed_sha == mq_origin(t, "refs/heads/main")
+            assert mq_git_out(origin, ["rev-list", "--count", "main"]) == "5"
+            assert mq_git_out(origin, ["log", "-1", "--format=%s", tr.cars[0].landed_sha.clone()]) == "feat: c1"
+            assert mq_git_out(origin, ["log", "-1", "--format=%s", tr.cars[2].landed_sha.clone()]) == "feat: c3"
+            assert mq_git_out(origin, ["log", "-1", "--format=%s", tr.cars[3].landed_sha.clone()]) == "feat: c4 b"
+        }
+    }
+}
+
 test "a later green tip clears a flaky red within pending_failure_depth, and retry_red re-gates a lone car" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("bg-mqdepth-")?
