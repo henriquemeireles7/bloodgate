@@ -150,3 +150,23 @@ test "changelog groups Conventional Commit subjects, newest first" {
     assert text == "## Breaking changes\n\n- new config (c3)\n\n## Features\n\n- second (e5)\n- **ci:** watcher (a1)\n\n## Fixes\n\n- off by one (b2)\n\n## Other\n\n- tidy things (d4)\n\n"
     assert format_changelog([]) == "No changes.\n"
 }
+
+test "submit takes a detached worktree commit as detached-<sha> and the drain lands it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-submit-det-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let alice = wf_fixture(std.test.TempDir.path(tmp), WF_RULES)
+        assert !alice.is_empty()
+        assert sh_ok(alice, "git fetch -q origin && git checkout -q --detach && printf 'd\\n' > d.txt && git add -A && git commit -qm 'feat: detached' -m 'Task: j_abcdef'")
+        let head = git_rev(alice, "HEAD")
+        let words: Vec<str> = ["submit", "--no-start", "--json"]
+        assert cmd_submit(parse_ext_args(words, 1u64, ext_bool_flags()), alice) == 0u8
+        let state = resolve_state_dir(alice)
+        let q = load_submits(state)
+        assert q.items.len() == 1u64 && q.items[0].branch == "detached-${short_sha(head)}" && q.items[0].head == head
+        assert drain_submits(alice, state, TrainOptions {}) == 1u64
+        let done = load_submits(state)
+        let origin = git_rev(std.path.join(std.test.TempDir.path(tmp), "origin.git"), "refs/heads/main")
+        assert done.items[0].status == "landed" && done.items[0].landed_sha == origin
+    }
+}

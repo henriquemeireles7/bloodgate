@@ -65,7 +65,7 @@ test "wait parks a card until its event fires; beat renews only the holder's cla
         assert !issue_beat(mut db, later, id, 5000)?.ok
         assert issue_claim(mut db, later, id, 1000)?.ok
         let beat = issue_beat(mut db, later, id, 90000)?
-        assert beat.ok && beat.lease_ms == 93000 && (issue_get(mut db, id)? ?? Issue { id: "", title: "" }).lease_ms == 93000
+        assert beat.ok && beat.title == "ship after deploy" && beat.lease_ms == 93000 && (issue_get(mut db, id)? ?? Issue { id: "", title: "" }).lease_ms == 93000
         assert !issue_beat(mut db, bob, id, 90000)?.ok
         assert [e.kind.clone() for e in issue_events_of(mut db, id)?] == ["created", "claimed", "waiting", "resumed", "claimed"]
     }

@@ -70,7 +70,10 @@ pub fn issue_beat(mut db: bsqlite.Database, ctx: IssueCtx, id: str, lease: i64) 
     let until = ctx.now_ms + lease
     let p: Vec<bsqlite.OwnedVal> = [iq_i(until), iq_i(ctx.now_ms), iq_text(id), iq_text(ctx.actor)]
     let n = db.exec_params("UPDATE issues SET lease_ms = ?, updated_ms = ? WHERE id = ? AND status = 'in_progress' AND assignee = ?", p.view_of())?
-    if n > 0 { return ClaimResult { ok: true, id: id.clone(), lease_ms: until } }
+    if n > 0 {
+        let title = match issue_get(mut db, id)? { .Some(it) => it.title, .None => "" }
+        return ClaimResult { ok: true, id: id.clone(), title, lease_ms: until }
+    }
     let why = match issue_get(mut db, id)? {
         .None => "no issue $id"
         .Some(it) => if it.status != "in_progress" { "$id is ${it.status}, not claimed" } else { "$id is held by ${it.assignee}, not ${ctx.actor}" }

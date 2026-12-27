@@ -326,8 +326,12 @@ pub fn cmd_submit(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
         return 2u8
     }
     let .Some(cfg) = ext_config_or_emit(a, root) else { return 2u8 }
-    let branch = a.word(0u64, git_branch_name(root))
-    let head = git_rev(root, "refs/heads/$branch")
+    let named = a.word(0u64, git_branch_name(root))
+    // A detached worktree (what `clot wt open` makes) rides the queue as detached-<sha>: the pin ref below
+    // holds its commit, so it needs no local branch.
+    let detached = named.is_empty() || named == "HEAD" || named == "detached"
+    let head = if detached { git_rev(root, "HEAD") } else { git_rev(root, "refs/heads/$named") }
+    let branch = if detached && !head.is_empty() { "detached-${short_sha(head)}" } else { named }
     let base = git_rev(root, "refs/remotes/${cfg.land_remote}/${cfg.land_branch}")
     let why = submit_refusal(root, cfg.land_branch, branch, head, base)
     if !why.is_empty() {
