@@ -175,3 +175,19 @@ test "submit takes a detached worktree commit as detached-<sha> and the drain la
         assert done.items[0].landed_sha != head && commits_finish_would_lose(alice, false) == 0u64
     }
 }
+
+test "train runs post_land_cmd after full-gate landing and warns on error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-train-post-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let alice = wf_fixture(std.test.TempDir.path(tmp), WF_RULES)
+        assert !alice.is_empty()
+        let stamp = std.path.join(std.test.TempDir.path(tmp), "post-land.ok")
+        assert sh_ok(alice, "git checkout -q -b p1 && printf 'p1\\n' > p1.txt && git add -A && git commit -qm 'feat: p1' -m 'Task: j_abcdef'")
+        let tr1 = run_train(alice, ["p1"], TrainOptions { post_land_cmd: "printf ok > '$stamp'" })
+        assert tr1.ok && read_text_or_empty(stamp) == "ok"
+        assert sh_ok(alice, "git checkout -q -b p2 origin/main && printf 'p2\\n' > p2.txt && git add -A && git commit -qm 'feat: p2' -m 'Task: j_abcdef'")
+        let tr2 = run_train(alice, ["p2"], TrainOptions { post_land_cmd: "echo train-post-boom >&2; exit 7" })
+        assert tr2.ok && tr2.detail.contains("post_land_cmd warning") && tr2.detail.contains("train-post-boom")
+    }
+}

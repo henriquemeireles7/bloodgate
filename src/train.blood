@@ -44,6 +44,8 @@ pub struct TrainOptions {
     pub gate: GateOptions = GateOptions {}
     // The repo's `ci_on_result` hook, run when a full-gate train records the tip it pushed as CI.
     pub ci_hook: str = ""
+    // Optional shell command run in the train worktree after a full-gate train push lands.
+    pub post_land_cmd: str = ""
 }
 
 priv struct TrainCtx {
@@ -366,8 +368,19 @@ pub fn run_train(root: str, branches: [str], opts: TrainOptions) -> TrainReport 
         record_ci_result(root, state_dir, opts.ci_hook, CiResult {
             sha: rep.tip.clone(), status: "pass", seconds: rep.elapsed_ms / 1000.0, at_s: now_epoch_s(), ran: 0, cached: 0, source: "train"
         })
+        maybe_train_post_land(std.path.join(state_dir, "train-wt"), opts.post_land_cmd, mut rep)
     }
     rep
+}
+
+priv fn maybe_train_post_land(cwd: str, cmd: str, mut rep: TrainReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if cmd.is_empty() { return }
+    let res = px_run(PxJob { id: "post_land", cwd: cwd.clone(), script: cmd.clone(), timeout_ms: 120000u64 })
+    if res.ok { return }
+    let out = if res.err.is_empty() { res.out.clone() } else { res.err.clone() }
+    let msg = tail_lines(out, 3u64)
+    let warn = if msg.is_empty() { "post_land_cmd warning: exited ${res.code}" } else { "post_land_cmd warning (exit ${res.code}): $msg" }
+    rep.detail = if rep.detail.is_empty() { warn } else { "${rep.detail}; $warn" }
 }
 
 pub fn format_train_text(rep: TrainReport) -> str {
