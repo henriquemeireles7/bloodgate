@@ -1,0 +1,334 @@
+namespace clot
+
+// Comprehensive tests for `clot gen` (Contract-to-Everything Generator):
+// Blood DSL & JSON parsing, strict validation & injection rejection, all 4 emitters,
+// determinism, `--check` zero-drift mode, `--only`, `--dry-run`, `init`, path traversal,
+// and real `blood check` compilation of generated Blood code.
+
+priv fn gen_sample_blood() -> str {
+    """
+    // Billing contract fixture
+    Contract {
+        service: "billing"
+        version: "1.0.0"
+        base_path: "/api/v1"
+        description: "Billing service API"
+        types: [
+            Type { name: "GetInvoiceReq", fields: [
+                Field { name: "id", kind: "str", required: true, doc: "Invoice ID" }
+            ] }
+            Type { name: "CreateInvoiceReq", fields: [
+                Field { name: "customer_id", kind: "str", required: true, doc: "Customer ID" }
+                Field { name: "amount_cents", kind: "i64", required: true, doc: "Amount in cents" }
+                Field { name: "paid", kind: "bool", required: false, doc: "Payment status" }
+                Field { name: "tags", kind: "Vec<str>", required: false, doc: "Labels" }
+            ] }
+            Type { name: "Invoice", fields: [
+                Field { name: "id", kind: "str", required: true, doc: "Invoice ID" }
+                Field { name: "amount_cents", kind: "i64", required: true, doc: "Amount in cents" }
+                Field { name: "paid", kind: "bool", required: false, doc: "Payment status" }
+            ] }
+        ]
+        ops: [
+            Op { name: "get_invoice", method: "GET", path: "/invoices/:id", input: "GetInvoiceReq", output: "Invoice", doc: "Fetch one invoice by ID" }
+            Op { name: "create_invoice", method: "POST", path: "/invoices", input: "CreateInvoiceReq", output: "Invoice", doc: "Create a new invoice" }
+        ]
+    }
+    """
+}
+
+priv fn gen_sample_json() -> str {
+    "{\"service\":\"billing\",\"version\":\"1.0.0\",\"base_path\":\"/api/v1\",\"description\":\"Billing service API\",\"types\":[{\"name\":\"GetInvoiceReq\",\"fields\":[{\"name\":\"id\",\"kind\":\"str\",\"required\":true,\"doc\":\"Invoice ID\"}],\"doc\":\"\"},{\"name\":\"CreateInvoiceReq\",\"fields\":[{\"name\":\"customer_id\",\"kind\":\"str\",\"required\":true,\"doc\":\"Customer ID\"},{\"name\":\"amount_cents\",\"kind\":\"i64\",\"required\":true,\"doc\":\"Amount in cents\"},{\"name\":\"paid\",\"kind\":\"bool\",\"required\":false,\"doc\":\"Payment status\"},{\"name\":\"tags\",\"kind\":\"Vec<str>\",\"required\":false,\"doc\":\"Labels\"}],\"doc\":\"\"},{\"name\":\"Invoice\",\"fields\":[{\"name\":\"id\",\"kind\":\"str\",\"required\":true,\"doc\":\"Invoice ID\"},{\"name\":\"amount_cents\",\"kind\":\"i64\",\"required\":true,\"doc\":\"Amount in cents\"},{\"name\":\"paid\",\"kind\":\"bool\",\"required\":false,\"doc\":\"Payment status\"}],\"doc\":\"\"}],\"ops\":[{\"name\":\"get_invoice\",\"method\":\"GET\",\"path\":\"/invoices/:id\",\"input\":\"GetInvoiceReq\",\"output\":\"Invoice\",\"doc\":\"Fetch one invoice by ID\"},{\"name\":\"create_invoice\",\"method\":\"POST\",\"path\":\"/invoices\",\"input\":\"CreateInvoiceReq\",\"output\":\"Invoice\",\"doc\":\"Create a new invoice\"}]}"
+}
+
+test "gen parses Blood DSL and JSON contracts with identical AST" {
+    let a = match parse_contract("billing.contract.blood", gen_sample_blood()) {
+        .Ok(s) => s
+        .Err(e) => { assert e == ""; ContractSpec {} }
+    }
+    let b = match parse_contract("billing.contract.json", gen_sample_json()) {
+        .Ok(s) => s
+        .Err(e) => { assert e == ""; ContractSpec {} }
+    }
+    assert a == b
+    assert a.service == "billing" && a.version == "1.0.0" && a.base_path == "/api/v1"
+    assert a.types.len() == 3u64 && a.ops.len() == 2u64
+}
+
+test "gen rejects malformed Blood DSL and JSON syntax" {
+    assert parse_blood_contract("NotContract {}").is_err()
+    assert parse_blood_contract("Contract { service: \"unterminated }").is_err()
+    assert parse_blood_contract("Contract { service: \"ok\", unknown_prop: \"x\" }").is_err()
+    assert parse_blood_contract("Contract { service: \"a\", service: \"b\" }").is_err()
+    assert parse_blood_contract("Contract { service: \"ok\" } trailing").is_err()
+    assert parse_json_contract("[1, 2, 3]").is_err()
+    assert parse_json_contract("{bad json").is_err()
+}
+
+test "gen rejects invalid identifiers, code injection, duplicates, and bad references" {
+    let base = match parse_contract("b.blood", gen_sample_blood()) {
+        .Ok(s) => s
+        .Err(_) => ContractSpec {}
+    }
+    let bad_svc = base.clone(); bad_svc.service = "billing; panic()"
+    assert gen_validate_contract(bad_svc).is_err()
+    let empty_svc = base.clone(); empty_svc.service = ""
+    assert gen_validate_contract(empty_svc).is_err()
+    let kw_svc = base.clone(); kw_svc.service = "match"
+    assert gen_validate_contract(kw_svc).is_err()
+    let bad_ver = base.clone(); bad_ver.version = "1.0\"\n}"
+    assert gen_validate_contract(bad_ver).is_err()
+    let bad_base = base.clone(); bad_base.base_path = "/api/:id"
+    assert gen_validate_contract(bad_base).is_err()
+
+    let dup_type = base.clone()
+    dup_type.types.push(ContractType { name: "Invoice", fields: [] })
+    assert gen_validate_contract(dup_type).is_err()
+
+    let bad_field = base.clone()
+    bad_field.types[0].fields[0].name = "id; drop"
+    assert gen_validate_contract(bad_field).is_err()
+
+    let bad_kind = base.clone()
+    bad_kind.types[0].fields[0].kind = "Vec<MissingType>"
+    assert gen_validate_contract(bad_kind).is_err()
+
+    let dup_op = base.clone()
+    dup_op.ops.push(dup_op.ops[0].clone())
+    assert gen_validate_contract(dup_op).is_err()
+
+    let bad_method = base.clone()
+    bad_method.ops[0].method = "TRACE"
+    assert gen_validate_contract(bad_method).is_err()
+
+    let bad_path = base.clone()
+    bad_path.ops[0].path = "/invoices/../etc/passwd"
+    assert gen_validate_contract(bad_path).is_err()
+
+    let unknown_param = base.clone()
+    unknown_param.ops[0].path = "/invoices/:nonexistent"
+    assert gen_validate_contract(unknown_param).is_err()
+
+    let dup_param = base.clone()
+    dup_param.ops[0].path = "/invoices/:id/:id"
+    assert gen_validate_contract(dup_param).is_err()
+
+    let unknown_out = base.clone()
+    unknown_out.ops[0].output = "GhostType"
+    assert gen_validate_contract(unknown_out).is_err()
+
+    // Direct cyclic struct reference rejected (Vec<Node> would be allowed, direct Node is cyclic)
+    let cyclic = base.clone()
+    cyclic.types.push(ContractType { name: "Node", fields: [
+        ContractField { name: "next", kind: "Node", required: true }
+    ] })
+    assert gen_validate_contract(cyclic).is_err()
+}
+
+test "gen escapes Blood string interpolation and doc injection safely" {
+    let escaped = gen_escape_blood_str("pay $$amount \"now\" \\ \n$${evil}")
+    assert escaped == "pay $$$$amount \\\"now\\\" \\\\ \\n$$$${evil}"
+    assert gen_sanitize_doc("line1\nline2\r\t|x") == "line1 line2  |x"
+    assert !gen_is_safe_out_dir("../../etc")
+    assert !gen_is_safe_out_dir("foo/../bar")
+    assert !gen_is_safe_out_dir("/")
+    assert !gen_is_safe_out_dir("")
+    assert gen_is_safe_out_dir("generated/billing")
+    assert gen_is_safe_out_dir("/tmp/clot-gen-out")
+}
+
+test "gen emitters are deterministic and emit all 4 contract artifacts" {
+    let spec = match parse_contract("b.blood", gen_sample_blood()) {
+        .Ok(s) => s
+        .Err(_) => ContractSpec {}
+    }
+    let targets = ["http", "cli", "mcp", "docs"]
+    let run1 = gen_emit_selected(spec, targets)
+    let run2 = gen_emit_selected(spec, targets)
+    assert run1 == run2
+    assert run1.len() == 4u64
+    assert run1[0].name == "http_handlers.blood"
+    assert run1[1].name == "cli_client.blood"
+    assert run1[2].name == "mcp_server.blood"
+    assert run1[3].name == "API.md"
+
+    // HTTP emitter checks
+    assert run1[0].content.contains("namespace billing.api")
+    assert run1[0].content.contains("@derive(std.Json, Eq, Show)")
+    assert run1[0].content.contains("pub fn dispatch_http(")
+    assert run1[0].content.contains("405u64") && run1[0].content.contains("404u64") && run1[0].content.contains("400u64")
+
+    // CLI emitter checks
+    assert run1[1].content.contains("namespace billing.cli")
+    assert run1[1].content.contains("pub fn dispatch_cli(")
+    assert run1[1].content.contains("--amount_cents") && run1[1].content.contains("--json") && run1[1].content.contains("--help")
+
+    // MCP emitter checks
+    assert run1[2].content.contains("namespace billing.mcp")
+    assert run1[2].content.contains("initialize") && run1[2].content.contains("tools/list") && run1[2].content.contains("tools/call")
+    assert run1[2].content.contains("-32601i64") && run1[2].content.contains("-32602i64")
+    assert run1[2].content.contains("inputSchema") && run1[2].content.contains("amount_cents")
+
+    // Docs emitter checks
+    assert run1[3].content.contains("<!-- Generated by clot gen — do not edit manually -->")
+    assert run1[3].content.contains("```mermaid") && run1[3].content.contains("flowchart LR")
+    assert run1[3].content.contains("`GET /api/v1/invoices/:id`")
+}
+
+test "gen --only filtering and target ordering" {
+    let t1 = match gen_select_targets("docs,http") {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    assert t1 == ["http", "docs"]
+    assert gen_select_targets("http,bogus").is_err()
+    assert gen_first_diff_line_bytes("a\nb\nc\n", "a\nx\nc\n") == 2u64
+    assert gen_first_diff_line_bytes("same", "same") == 0u64
+}
+
+test "gen CLI write, --check pass/drift, --only, --dry-run, and init end-to-end" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-gen-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+
+        // 1. `clot gen init` for Blood DSL and JSON
+        let starter_blood = std.path.join(root, "orders.contract.blood")
+        let starter_json = std.path.join(root, "orders.contract.json")
+        let a_init1 = parse_ext_args(["gen", "init", starter_blood.clone(), "--service", "orders", "--json"], 1u64, ext_bool_flags())
+        assert cmd_gen(a_init1, root) == 0u8
+        let a_init2 = parse_ext_args(["gen", "init", starter_json.clone(), "--service", "orders", "--json"], 1u64, ext_bool_flags())
+        assert cmd_gen(a_init2, root) == 0u8
+        // Refuses overwrite without --force
+        let a_init_dup = parse_ext_args(["gen", "init", starter_blood.clone(), "--service", "orders"], 1u64, ext_bool_flags())
+        assert cmd_gen(a_init_dup, root) == 1u8
+
+        // 2. `--dry-run` does not create output directory
+        let dry_dir = std.path.join(root, "dry_out")
+        let a_dry = parse_ext_args(["gen", starter_blood.clone(), "--out", dry_dir.clone(), "--dry-run"], 1u64, ext_bool_flags())
+        assert cmd_gen(a_dry, root) == 0u8
+        assert !(std.sys.Fs.exists(dry_dir) ?? true)
+
+        // 3. `--check` before write detects all 4 missing files without touching disk
+        let out_dir = std.path.join(root, "gen_out")
+        let a_chk_miss = parse_ext_args(["gen", starter_blood.clone(), "--out", out_dir.clone(), "--check"], 1u64, ext_bool_flags())
+        assert cmd_gen(a_chk_miss, root) == 1u8
+        assert !(std.sys.Fs.exists(out_dir) ?? true)
+
+        // 4. Write all 4 files, then `--check` passes with exit 0
+        let a_write = parse_ext_args(["gen", starter_blood.clone(), "--out", out_dir.clone()], 1u64, ext_bool_flags())
+        assert cmd_gen(a_write, root) == 0u8
+        let a_chk_ok = parse_ext_args(["gen", starter_blood.clone(), "--out", out_dir.clone(), "--check"], 1u64, ext_bool_flags())
+        assert cmd_gen(a_chk_ok, root) == 0u8
+
+        // 5. Modify one generated file -> `--check` exits 1 with exact drift line
+        let docs_p = std.path.join(out_dir, "API.md")
+        let orig_docs = std.sys.Fs.read_text(docs_p)?
+        let drifted = "$orig_docs\nmanual edit\n"
+        std.sys.write_text(docs_p, drifted)?
+        let a_chk_drift = parse_ext_args(["gen", starter_blood.clone(), "--out", out_dir.clone(), "--check"], 1u64, ext_bool_flags())
+        assert cmd_gen(a_chk_drift, root) == 1u8
+        let spec = match parse_contract(starter_blood, std.sys.Fs.read_text(starter_blood)?) {
+            .Ok(s) => s
+            .Err(_) => ContractSpec {}
+        }
+        let drifts = gen_check_dir(out_dir, gen_emit_selected(spec, ["http", "cli", "mcp", "docs"]))
+        assert drifts.len() == 1u64 && drifts[0].file == "API.md" && drifts[0].status == "changed" && drifts[0].line > 1u64
+
+        // 6. `--only http,docs` (space-separated AND `=` syntax)
+        let only_dir = std.path.join(root, "only_out")
+        let a_only = parse_ext_args(["gen", starter_json.clone(), "--out", only_dir.clone(), "--only", "http,docs"], 1u64, ext_bool_flags())
+        assert cmd_gen(a_only, root) == 0u8
+        assert (std.sys.Fs.exists(std.path.join(only_dir, "http_handlers.blood")) ?? false)
+        assert (std.sys.Fs.exists(std.path.join(only_dir, "API.md")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(only_dir, "cli_client.blood")) ?? true)
+
+        // 7. Path traversal rejected on `--out`
+        let a_trav = parse_ext_args(["gen", starter_blood.clone(), "--out", "../../evil"], 1u64, ext_bool_flags())
+        assert cmd_gen(a_trav, root) == 2u8
+    }
+}
+
+test "gen generated Blood files typecheck with real blood check" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-gen-compile-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let src_dir = std.path.join(root, "src")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.write_text(std.path.join(root, "package.blood"), "Package {\n    name: \"billing_gen_smoke\"\n    version: \"0.1.0\"\n    caps: [.Stdio]\n}\n")?
+        let spec = match parse_contract("billing.blood", gen_sample_blood()) {
+            .Ok(s) => s
+            .Err(e) => { assert e == ""; ContractSpec {} }
+        }
+        let files = gen_emit_selected(spec, ["http", "cli", "mcp"])
+        for f in files {
+            std.sys.write_text(std.path.join(src_dir, f.name), f.content)?
+        }
+        let smoke = """
+        namespace billing.smoke
+
+        priv fn h_get(req: billing.api.GetInvoiceReq) -> Result<billing.api.Invoice, str> {
+            .Ok(billing.api.Invoice { id: req.id.clone(), amount_cents: 4200i64, paid: true })
+        }
+
+        priv fn h_create(req: billing.api.CreateInvoiceReq) -> Result<billing.api.Invoice, str> {
+            .Ok(billing.api.Invoice { id: "new_$${req.customer_id}", amount_cents: req.amount_cents, paid: req.paid })
+        }
+
+        priv fn make_handlers() -> billing.api.Handlers {
+            billing.api.Handlers { get_invoice: h_get, create_invoice: h_create }
+        }
+
+        test "generated HTTP, CLI, and MCP work end-to-end" {
+            let h = make_handlers()
+            // HTTP 200, 405, 404, 400
+            let r_ok = billing.api.dispatch_http(h, "GET", "/api/v1/invoices/inv_42?foo=1", "")
+            assert r_ok.status == 200u64 && r_ok.body.contains("inv_42") && r_ok.body.contains("4200")
+            let r_post = billing.api.dispatch_http(h, "POST", "/api/v1/invoices", "{\\"customer_id\\":\\"c1\\",\\"amount_cents\\":990}")
+            assert r_post.status == 200u64 && r_post.body.contains("new_c1") && r_post.body.contains("990")
+            assert billing.api.dispatch_http(h, "DELETE", "/api/v1/invoices/inv_42", "").status == 405u64
+            assert billing.api.dispatch_http(h, "GET", "/api/v1/missing", "").status == 404u64
+            assert billing.api.dispatch_http(h, "POST", "/api/v1/invoices", "{bad").status == 400u64
+            assert billing.api.dispatch_http(h, "POST", "/api/v1/invoices", "").status == 400u64
+            assert billing.api.dispatch_http(h, "POST", "/api/v1/invoices", "{\\"customer_id\\":\\"c1\\"}").status == 400u64
+
+            // CLI ok + missing required flag + unknown command
+            let c_ok = billing.cli.dispatch_cli(h, ["get_invoice", "--id", "inv_42", "--json"])
+            assert c_ok.exit_code == 0u8 && c_ok.stdout.contains("inv_42")
+            assert billing.cli.dispatch_cli(h, ["get_invoice", "--json"]).exit_code == 2u8
+            assert billing.cli.dispatch_cli(h, ["unknown_cmd"]).exit_code == 2u8
+            assert billing.cli.dispatch_cli(h, ["--help"]).exit_code == 0u8
+
+            // MCP initialize, tools/list, tools/call ok, -32602 missing arg, -32601 unknown tool
+            let m_init = billing.mcp.handle_rpc(h, "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"method\\":\\"initialize\\"}")
+            assert m_init.contains("protocolVersion") && m_init.contains("billing")
+            let m_list = billing.mcp.handle_rpc(h, "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":2,\\"method\\":\\"tools/list\\"}")
+            assert m_list.contains("get_invoice") && m_list.contains("inputSchema")
+            let m_call = billing.mcp.handle_rpc(h, "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":3,\\"method\\":\\"tools/call\\",\\"params\\":{\\"name\\":\\"get_invoice\\",\\"arguments\\":{\\"id\\":\\"inv_42\\"}}}")
+            assert m_call.contains("inv_42") && m_call.contains("\\"isError\\":false")
+            let m_bad = billing.mcp.handle_rpc(h, "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":4,\\"method\\":\\"tools/call\\",\\"params\\":{\\"name\\":\\"get_invoice\\",\\"arguments\\":{}}}")
+            assert m_bad.contains("-32602")
+            let m_unk = billing.mcp.handle_rpc(h, "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":5,\\"method\\":\\"tools/call\\",\\"params\\":{\\"name\\":\\"nope\\",\\"arguments\\":{}}}")
+            assert m_unk.contains("-32601")
+        }
+        """
+        std.sys.write_text(std.path.join(src_dir, "smoke_tests.blood"), smoke)?
+        let cmd_chk = std.sys.command("blood")
+        cmd_chk.args = ["check"]
+        cmd_chk.cwd = root.clone()
+        let res_chk = std.sys.Process.run_status(cmd_chk)?
+        let code_chk = px_exit_code(res_chk.status)
+        if code_chk != 0u64 {
+            assert "$code_chk:${res_chk.stderr}:${res_chk.stdout}" == ""
+        }
+        let cmd_t = std.sys.command("blood")
+        cmd_t.args = ["test"]
+        cmd_t.cwd = root.clone()
+        let res_t = std.sys.Process.run_status(cmd_t)?
+        let code_t = px_exit_code(res_t.status)
+        if code_t != 0u64 {
+            assert "$code_t:${res_t.stderr}:${res_t.stdout}" == ""
+        }
+    }
+}

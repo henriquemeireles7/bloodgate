@@ -1,0 +1,207 @@
+namespace clot
+
+// Emitter 1: Blood HTTP API handlers (`http_handlers.blood`).
+// Generates `namespace <service>.api` with `@derive(std.Json, Eq, Show)` DTO structs,
+// typed `Handlers` callback table, route metadata, path parameter extraction, JSON decoding,
+// and structured 400/404/405 JSON error responses.
+
+priv fn emit_http_struct(spec: ContractSpec, t: ContractType, mut out: std.text.Builder) {
+    let doc = gen_sanitize_doc(t.doc)
+    if !doc.is_empty() { out.push_line("/// $doc") }
+    out.push_line("@derive(std.Json, Eq, Show)")
+    out.push_line("pub struct ${t.name} {")
+    if t.fields.len() == 0u64 {
+        out.push_line("    pub _empty: bool = false")
+    }
+    for f in t.fields {
+        let fdoc = gen_sanitize_doc(f.doc)
+        if !fdoc.is_empty() { out.push_line("    /// $fdoc") }
+        let bty = gen_blood_type(f.kind, f.required)
+        let def = gen_default_expr(f.kind, f.required)
+        out.push_line("    pub ${f.name}: $bty$def")
+    }
+    out.push_line("}")
+    out.push_line("")
+    let _ = spec
+}
+
+priv fn emit_http_core_types(spec: ContractSpec, mut out: std.text.Builder) {
+    out.push_line("@derive(std.Json, Eq, Show)")
+    out.push_line("pub struct HttpResponse {")
+    out.push_line("    pub status: u64")
+    out.push_line("    pub content_type: str = \"application/json\"")
+    out.push_line("    pub body: str")
+    out.push_line("}")
+    out.push_line("")
+    out.push_line("@derive(std.Json, Eq, Show)")
+    out.push_line("pub struct ApiError {")
+    out.push_line("    pub error: str")
+    out.push_line("    pub message: str")
+    out.push_line("}")
+    out.push_line("")
+    out.push_line("@derive(std.Json, Eq, Show)")
+    out.push_line("pub struct RouteInfo {")
+    out.push_line("    pub method: str")
+    out.push_line("    pub path: str")
+    out.push_line("    pub op: str")
+    out.push_line("}")
+    out.push_line("")
+    out.push_line("pub struct Handlers {")
+    if spec.ops.len() == 0u64 {
+        out.push_line("    pub _empty: bool = false")
+    }
+    for op in spec.ops {
+        out.push_line("    pub ${op.name}: fn(${op.input}) -> Result<${op.output}, str>")
+    }
+    out.push_line("}")
+    out.push_line("")
+}
+
+priv fn emit_http_helpers(mut out: std.text.Builder) {
+    out.push_line("pub fn http_ok(body: str) -> HttpResponse {")
+    out.push_line("    HttpResponse { status: 200u64, body: body.clone() }")
+    out.push_line("}")
+    out.push_line("")
+    out.push_line("pub fn http_err(status: u64, code: str, message: str) -> HttpResponse {")
+    out.push_line("    HttpResponse { status, body: std.json.encode(ApiError { error: code.clone(), message: message.clone() }) }")
+    out.push_line("}")
+    out.push_line("")
+    out.push_line("priv fn strip_query(path: str) -> str {")
+    out.push_line("    let at = try { std.text.find(path, \"?\")? } catch { NotFound { .. } => path.len() }")
+    out.push_line("    path[0u64..at].clone()")
+    out.push_line("}")
+    out.push_line("")
+    out.push_line("priv fn match_route(pattern: str, actual: str) -> Option<Map<str, str>> {")
+    out.push_line("    let clean = strip_query(actual)")
+    out.push_line("    if pattern == \"/\" { return if clean == \"/\" { .Some(Map.new()) } else { .None } }")
+    out.push_line("    if !clean.starts_with(\"/\") || clean == \"/\" { return .None }")
+    out.push_line("    let p_segs = std.text.split(pattern[1u64..pattern.len()].clone(), \"/\")")
+    out.push_line("    let a_segs = std.text.split(clean[1u64..clean.len()].clone(), \"/\")")
+    out.push_line("    if p_segs.len() != a_segs.len() { return .None }")
+    out.push_line("    let params: Map<str, str> = Map.new()")
+    out.push_line("    for i in 0u64..p_segs.len() {")
+    out.push_line("        let ps = p_segs[i]")
+    out.push_line("        if ps.starts_with(\":\") {")
+    out.push_line("            if a_segs[i].is_empty() { return .None }")
+    out.push_line("            params.insert(ps[1u64..ps.len()].clone(), a_segs[i].clone())")
+    out.push_line("        } else if ps != a_segs[i] {")
+    out.push_line("            return .None")
+    out.push_line("        }")
+    out.push_line("    }")
+    out.push_line("    .Some(params)")
+    out.push_line("}")
+    out.push_line("")
+}
+
+priv fn emit_http_param_assign(f: ContractField, mut out: std.text.Builder) {
+    let n = f.name
+    out.push_line("    if params.lookup(\"$n\") is .Some(pv) {")
+    if f.kind == "str" {
+        out.push_line("        req.$n = pv")
+    } else if f.kind == "i64" {
+        out.push_line("        let v = try { std.num.parse_i64(pv)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return http_err(400u64, \"invalid_param\", \"invalid i64 for $n\") } }")
+        out.push_line("        req.$n = v")
+    } else if f.kind == "u64" {
+        out.push_line("        let v = try { std.num.parse_u64(pv)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return http_err(400u64, \"invalid_param\", \"invalid u64 for $n\") } }")
+        out.push_line("        req.$n = v")
+    } else if f.kind == "f64" {
+        out.push_line("        let v = try { std.num.parse_f64(pv)? } catch { std.Malformed { .. } => { return http_err(400u64, \"invalid_param\", \"invalid f64 for $n\") } }")
+        out.push_line("        req.$n = v")
+    } else if f.kind == "bool" {
+        out.push_line("        if pv == \"true\" { req.$n = true } else if pv == \"false\" { req.$n = false } else { return http_err(400u64, \"invalid_param\", \"invalid bool for $n\") }")
+    }
+    out.push_line("    }")
+}
+
+priv fn emit_http_op_params(spec: ContractSpec, tidx: Map<str, u64>, op: ContractOp, params: [str], mut out: std.text.Builder) {
+    if params.len() == 0u64 { out.push_line("    let _ = params"); return }
+    let .Some(ti) = tidx.lookup(op.input) else { return }
+    for p in params {
+        for f in spec.types[ti].fields {
+            if f.name == p { emit_http_param_assign(f, mut out) }
+        }
+    }
+}
+
+priv fn emit_http_req_fields_check(spec: ContractSpec, tidx: Map<str, u64>, op: ContractOp, params: [str], mut out: std.text.Builder) {
+    let .Some(ti) = tidx.lookup(op.input) else { return }
+    let req_body: Vec<str> = []
+    for f in spec.types[ti].fields {
+        if f.required && !list_has(params, f.name) { req_body.push(f.name.clone()) }
+    }
+    if req_body.len() == 0u64 { return }
+    out.push_line("    if trimmed.is_empty() { return http_err(400u64, \"missing_body\", \"request body is required for ${op.name}\") }")
+    out.push_line("    let rb: [u8] = trimmed")
+    out.push_line("    let cur = std.json.Cursor.new(rb)")
+    for fname in req_body {
+        out.push_line("    let has_$fname = try { let _ = cur.field(\"$fname\")?; true } catch { std.json.Bad { .. } => false }")
+        out.push_line("    if !has_$fname { return http_err(400u64, \"missing_field\", \"missing required field '$fname'\") }")
+    }
+}
+
+priv fn emit_http_op_handler(spec: ContractSpec, tidx: Map<str, u64>, op: ContractOp, mut out: std.text.Builder) {
+    let params = gen_path_params(op.path)
+    out.push_line("priv fn handle_${op.name}(handlers: Handlers, params: Map<str, str>, body: str) -> HttpResponse {")
+    out.push_line("    let trimmed = std.text.trim(body)")
+    emit_http_req_fields_check(spec, tidx, op, params, mut out)
+    out.push_line("    let req = if trimmed.is_empty() {")
+    out.push_line("        ${op.input} {}")
+    out.push_line("    } else {")
+    out.push_line("        try { std.json.decode<${op.input}>(trimmed)? } catch { std.json.Bad { .. } => { return http_err(400u64, \"invalid_json\", \"request body is not valid ${op.input} JSON\") } }")
+    out.push_line("    }")
+    emit_http_op_params(spec, tidx, op, params, mut out)
+    out.push_line("    let run = handlers.${op.name}")
+    out.push_line("    match run(req) {")
+    out.push_line("        .Ok(res) => http_ok(std.json.encode(res))")
+    out.push_line("        .Err(msg) => http_err(400u64, \"handler_error\", msg)")
+    out.push_line("    }")
+    out.push_line("}")
+    out.push_line("")
+}
+
+priv fn emit_http_routes_and_dispatch(spec: ContractSpec, mut out: std.text.Builder) {
+    out.push_line("pub fn routes() -> Vec<RouteInfo> {")
+    out.push_line("    [")
+    for i in 0u64..spec.ops.len() {
+        let op = spec.ops[i]
+        let full = gen_escape_blood_str(gen_full_path(spec.base_path, op.path))
+        let comma = if i + 1u64 < spec.ops.len() { "," } else { "" }
+        out.push_line("        RouteInfo { method: \"${op.method}\", path: \"$full\", op: \"${op.name}\" }$comma")
+    }
+    out.push_line("    ]")
+    out.push_line("}")
+    out.push_line("")
+    out.push_line("pub fn dispatch_http(handlers: Handlers, method: str, path: str, body: str) -> HttpResponse {")
+    out.push_line("    let path_matched = false")
+    for op in spec.ops {
+        let full = gen_escape_blood_str(gen_full_path(spec.base_path, op.path))
+        out.push_line("    if match_route(\"$full\", path) is .Some(params) {")
+        out.push_line("        if method == \"${op.method}\" { return handle_${op.name}(handlers, params, body) }")
+        out.push_line("        path_matched = true")
+        out.push_line("    }")
+    }
+    if spec.ops.len() == 0u64 {
+        out.push_line("    let _ = handlers; let _ = method; let _ = path; let _ = body")
+    }
+    out.push_line("    if path_matched { return http_err(405u64, \"method_not_allowed\", \"method not allowed for path\") }")
+    out.push_line("    http_err(404u64, \"not_found\", \"route not found\")")
+    out.push_line("}")
+}
+
+pub fn gen_emit_http(spec: ContractSpec, tidx: Map<str, u64>) -> GenFile {
+    let out = std.text.Builder.new()
+    out.push_line("// Generated by clot gen — do not edit manually")
+    out.push_line("// Service: ${spec.service} v${spec.version}")
+    out.push_line("namespace ${spec.service}.api")
+    out.push_line("")
+    for t in spec.types {
+        emit_http_struct(spec, t, mut out)
+    }
+    emit_http_core_types(spec, mut out)
+    emit_http_helpers(mut out)
+    for op in spec.ops {
+        emit_http_op_handler(spec, tidx, op, mut out)
+    }
+    emit_http_routes_and_dispatch(spec, mut out)
+    GenFile { name: "http_handlers.blood", content: out.finish() }
+}

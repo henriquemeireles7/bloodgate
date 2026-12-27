@@ -1,0 +1,403 @@
+namespace clot
+
+// Contract-to-Everything (`clot gen`) AST, validation, type mapping, and escaping helpers.
+
+@derive(std.Json, Eq, Show)
+pub struct ContractField {
+    pub name: str = ""
+    pub kind: str = ""
+    pub required: bool = true
+    pub doc: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContractType {
+    pub name: str = ""
+    pub fields: Vec<ContractField> = []
+    pub doc: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContractOp {
+    pub name: str = ""
+    pub method: str = ""
+    pub path: str = ""
+    pub input: str = ""
+    pub output: str = ""
+    pub doc: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContractSpec {
+    pub service: str = ""
+    pub version: str = "1.0.0"
+    pub base_path: str = ""
+    pub description: str = ""
+    pub types: Vec<ContractType> = []
+    pub ops: Vec<ContractOp> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GenFile {
+    pub name: str
+    pub content: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GenDrift {
+    pub file: str
+    pub status: str
+    pub line: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GenReport {
+    pub ok: bool
+    pub mode: str
+    pub service: str = ""
+    pub out_dir: str = ""
+    pub files: Vec<str> = []
+    pub drifts: Vec<GenDrift> = []
+    pub error: str = ""
+}
+
+priv fn gen_is_lower(c: u8) -> bool { c >= 97u8 && c <= 122u8 }
+priv fn gen_is_upper(c: u8) -> bool { c >= 65u8 && c <= 90u8 }
+priv fn gen_is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+priv fn gen_is_alpha(c: u8) -> bool { gen_is_lower(c) || gen_is_upper(c) }
+priv fn gen_is_ident_char(c: u8) -> bool { gen_is_alpha(c) || gen_is_digit(c) || c == 95u8 }
+
+priv fn gen_is_reserved(s: str) -> bool {
+    match s {
+        "as" | "break" | "const" | "continue" | "defer" | "else" | "enum" | "errdefer" |
+        "fail" | "fails" | "false" | "fn" | "for" | "if" | "impl" | "in" | "is" | "layer" |
+        "let" | "linear" | "loop" | "match" | "move" | "mut" | "namespace" | "needs" |
+        "priv" | "provide" | "pub" | "return" | "service" | "struct" | "test" | "trait" |
+        "true" | "try" | "type" | "use" | "view" | "where" | "while" | "catch" => true
+        _ => false
+    }
+}
+
+pub fn gen_is_ident(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 64u64 { return false }
+    if !(gen_is_alpha(b[0]) || b[0] == 95u8) { return false }
+    for i in 1u64..b.len() {
+        if !gen_is_ident_char(b[i]) { return false }
+    }
+    !gen_is_reserved(s)
+}
+
+pub fn gen_is_service_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 48u64 { return false }
+    if !gen_is_lower(b[0]) { return false }
+    for i in 1u64..b.len() {
+        if !(gen_is_lower(b[i]) || gen_is_digit(b[i]) || b[i] == 95u8) { return false }
+    }
+    !gen_is_reserved(s)
+}
+
+pub fn gen_is_type_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 64u64 { return false }
+    if !gen_is_upper(b[0]) || !gen_is_ident(s) { return false }
+    s != "Option" && s != "Result" && s != "Vec" && s != "Map" && s != "Set"
+}
+
+pub fn gen_is_http_method(m: str) -> bool {
+    m == "GET" || m == "POST" || m == "PUT" || m == "PATCH" || m == "DELETE"
+}
+
+pub fn gen_is_scalar_kind(kind: str) -> bool {
+    kind == "str" || kind == "i64" || kind == "u64" || kind == "f64" || kind == "bool"
+}
+
+priv fn gen_is_safe_version(v: str) -> bool {
+    let b: [u8] = v
+    if b.len() == 0u64 || b.len() > 32u64 { return false }
+    for c in b {
+        let ok = gen_is_alpha(c) || gen_is_digit(c) || c == 46u8 || c == 45u8 || c == 43u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn gen_has_nul(s: str) -> bool {
+    let b: [u8] = s
+    std.bytes.find_byte(b, 0u64, b.len(), 0u8) < b.len()
+}
+
+priv fn gen_is_static_seg(seg: str) -> bool {
+    let b: [u8] = seg
+    if b.len() == 0u64 || seg == "." || seg == ".." { return false }
+    for c in b {
+        let ok = gen_is_alpha(c) || gen_is_digit(c) || c == 45u8 || c == 95u8 || c == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn gen_check_path_seg(seg: str, allow_params: bool, mut seen: Vec<str>) -> bool {
+    if !seg.starts_with(":") { return gen_is_static_seg(seg) }
+    if !allow_params { return false }
+    let name = seg[1u64..seg.len()].clone()
+    if !gen_is_ident(name) || list_has(seen, name) { return false }
+    seen.push(name)
+    true
+}
+
+pub fn gen_is_safe_path(p: str, allow_params: bool) -> bool {
+    if !p.starts_with("/") || p.len() > 256u64 { return false }
+    if p == "/" { return true }
+    if p.ends_with("/") { return false }
+    let seen: Vec<str> = []
+    for seg in std.text.split(p[1u64..p.len()].clone(), "/") {
+        if !gen_check_path_seg(seg, allow_params, mut seen) { return false }
+    }
+    true
+}
+
+pub fn gen_path_params(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.len() <= 1u64 { return out }
+    for seg in std.text.split(p[1u64..p.len()].clone(), "/") {
+        if seg.starts_with(":") && seg.len() > 1u64 { out.push(seg[1u64..seg.len()].clone()) }
+    }
+    out
+}
+
+pub fn gen_full_path(base_path: str, op_path: str) -> str {
+    if base_path.is_empty() || base_path == "/" { return op_path.clone() }
+    if op_path == "/" { return base_path.clone() }
+    "$base_path$op_path"
+}
+
+priv fn gen_norm_route_pattern(path: str) -> str {
+    if path == "/" { return "/" }
+    let parts: Vec<str> = []
+    for seg in std.text.split(path[1u64..path.len()].clone(), "/") {
+        parts.push(if seg.starts_with(":") { ":_" } else { seg.clone() })
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+pub fn gen_unwrap_generic(kind: str, prefix: str) -> Option<str> {
+    if !kind.starts_with(prefix) || !kind.ends_with(">") { return .None }
+    let inner = kind[prefix.len()..(kind.len() - 1u64)].clone()
+    if inner.is_empty() { return .None }
+    .Some(inner)
+}
+
+pub fn gen_blood_type(kind: str, required: bool) -> str {
+    if !required && !kind.starts_with("Option<") && !kind.starts_with("Vec<") && !gen_is_scalar_kind(kind) {
+        return "Option<$kind>"
+    }
+    kind.clone()
+}
+
+pub fn gen_default_expr(kind: str, required: bool) -> str {
+    if kind.starts_with("Option<") { return " = .None" }
+    if kind.starts_with("Vec<") { return " = []" }
+    if kind == "str" { return " = \"\"" }
+    if kind == "i64" { return " = 0i64" }
+    if kind == "u64" { return " = 0u64" }
+    if kind == "f64" { return " = 0.0" }
+    if kind == "bool" { return " = false" }
+    if !required { return " = .None" }
+    " = $kind {}"
+}
+
+pub fn gen_json_schema_type(kind: str) -> str {
+    if kind == "str" { return "string" }
+    if kind == "i64" || kind == "u64" { return "integer" }
+    if kind == "f64" { return "number" }
+    if kind == "bool" { return "boolean" }
+    if kind.starts_with("Vec<") { return "array" }
+    if gen_unwrap_generic(kind, "Option<") is .Some(inner) { return gen_json_schema_type(inner) }
+    "object"
+}
+
+priv fn gen_escape_byte(c: u8, mut b: std.bytes.Bytes) {
+    if c == 92u8 { b.push_str("\\\\"); return }
+    if c == 34u8 { b.push_str("\\\""); return }
+    if c == 36u8 { b.push_str("$$$$"); return }
+    if c == 10u8 { b.push_str("\\n"); return }
+    if c == 13u8 { b.push_str("\\r"); return }
+    if c == 9u8 { b.push_str("\\t"); return }
+    if c >= 32u8 && c != 127u8 { b.push_byte(c) }
+}
+
+priv fn gen_needs_escape(b: [u8]) -> bool {
+    for c in b {
+        if c == 92u8 || c == 34u8 || c == 36u8 || c < 32u8 || c == 127u8 { return true }
+    }
+    false
+}
+
+// Escape a string so it is 100% safe inside a Blood double-quoted literal (no quotes,
+// no backslashes, no `$` interpolation, no raw control chars).
+pub fn gen_escape_blood_str(s: str) -> str {
+    let raw: [u8] = s
+    if !gen_needs_escape(raw) { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    for c in raw {
+        gen_escape_byte(c, mut b)
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn gen_needs_doc_clean(b: [u8]) -> bool {
+    for c in b {
+        if c < 32u8 || c == 127u8 { return true }
+    }
+    false
+}
+
+// Single-line documentation string safe for `//` comments and Markdown cells.
+pub fn gen_sanitize_doc(s: str) -> str {
+    let raw: [u8] = s
+    if !gen_needs_doc_clean(raw) { return std.text.trim(s) }
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw {
+        if c == 10u8 || c == 13u8 || c == 9u8 { b.push_byte(32u8) }
+        else if c >= 32u8 && c != 127u8 { b.push_byte(c) }
+    }
+    std.text.trim(try { b.to_str()? } catch { std.Malformed { .. } => "" })
+}
+
+pub fn gen_type_index(spec: ContractSpec) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    for i in 0u64..spec.types.len() {
+        m.insert(spec.types[i].name.clone(), i)
+    }
+    m
+}
+
+pub fn gen_is_valid_kind_set(kind: str, known: Set<str>) -> bool {
+    if gen_is_scalar_kind(kind) || known.contains(kind) { return true }
+    if gen_unwrap_generic(kind, "Vec<") is .Some(inner) {
+        return gen_is_scalar_kind(inner) || known.contains(inner)
+    }
+    if gen_unwrap_generic(kind, "Option<") is .Some(inner) {
+        return gen_is_scalar_kind(inner) || known.contains(inner)
+    }
+    false
+}
+
+priv fn gen_find_field_idx(t: ContractType, name: str) -> Option<u64> {
+    for i in 0u64..t.fields.len() {
+        if t.fields[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn gen_collect_type_index(spec: ContractSpec) -> Result<(Set<str>, Map<str, u64>), str> {
+    let names: Set<str> = Set.new()
+    let idx: Map<str, u64> = Map.new()
+    for i in 0u64..spec.types.len() {
+        let t = spec.types[i]
+        if !gen_is_type_name(t.name) { return .Err("invalid type name '${t.name}'") }
+        if !names.insert(t.name.clone()) { return .Err("duplicate type '${t.name}'") }
+        if gen_has_nul(t.doc) { return .Err("NUL byte in doc of type '${t.name}'") }
+        idx.insert(t.name.clone(), i)
+    }
+    .Ok((names, idx))
+}
+
+priv fn gen_validate_type_fields(t: ContractType, names: Set<str>) -> Result<bool, str> {
+    let fnames: Set<str> = Set.new()
+    for f in t.fields {
+        if !gen_is_ident(f.name) { return .Err("invalid field name '${f.name}' in type '${t.name}'") }
+        if !fnames.insert(f.name.clone()) { return .Err("duplicate field '${f.name}' in type '${t.name}'") }
+        if !gen_is_valid_kind_set(f.kind, names) { return .Err("unknown or invalid field kind '${f.kind}' on '${t.name}.${f.name}'") }
+        if gen_has_nul(f.doc) { return .Err("NUL byte in doc of '${t.name}.${f.name}'") }
+    }
+    .Ok(true)
+}
+
+priv fn gen_direct_struct_ref(f: ContractField) -> Option<str> {
+    if gen_is_scalar_kind(f.kind) || f.kind.starts_with("Vec<") || f.kind.starts_with("Option<") {
+        return .None
+    }
+    .Some(f.kind.clone())
+}
+
+priv fn gen_field_dep_idx(f: ContractField, idx: Map<str, u64>) -> Option<u64> {
+    let .Some(dep) = gen_direct_struct_ref(f) else { return .None }
+    idx.lookup(dep)
+}
+
+// 3-color DFS cycle detection (0=unvisited, 1=visiting, 2=done) in O(V + E).
+priv fn gen_dfs_cycle(spec: ContractSpec, idx: Map<str, u64>, u: u64, mut color: Vec<u8>) -> bool {
+    if color[u] == 1u8 { return true }
+    if color[u] == 2u8 { return false }
+    color[u] = 1u8
+    for f in spec.types[u].fields {
+        let .Some(v) = gen_field_dep_idx(f, idx) else { continue }
+        if gen_dfs_cycle(spec, idx, v, mut color) { return true }
+    }
+    color[u] = 2u8
+    false
+}
+
+priv fn gen_validate_types(spec: ContractSpec) -> Result<(Set<str>, Map<str, u64>), str> {
+    let (names, idx) = gen_collect_type_index(spec)?
+    let color = Vec.filled<u8>(spec.types.len(), 0u8)
+    for i in 0u64..spec.types.len() {
+        let _ = gen_validate_type_fields(spec.types[i], names)?
+        if color[i] == 0u8 && gen_dfs_cycle(spec, idx, i, mut color) {
+            return .Err("cyclic direct struct reference involving type '${spec.types[i].name}' (use Vec<T>)")
+        }
+    }
+    .Ok((names, idx))
+}
+
+priv fn gen_validate_op_params(spec: ContractSpec, idx: Map<str, u64>, op: ContractOp) -> Result<bool, str> {
+    let params = gen_path_params(op.path)
+    if params.len() == 0u64 { return .Ok(true) }
+    let .Some(ti) = idx.lookup(op.input) else {
+        return .Err("op '${op.name}' has path params but unknown input type '${op.input}'")
+    }
+    for p in params {
+        let .Some(fi) = gen_find_field_idx(spec.types[ti], p) else {
+            return .Err("op '${op.name}' path param ':$p' is missing from input type '${op.input}'")
+        }
+        let kind = spec.types[ti].fields[fi].kind
+        if !gen_is_scalar_kind(kind) {
+            return .Err("op '${op.name}' path param ':$p' must have a scalar kind, got '$kind'")
+        }
+    }
+    .Ok(true)
+}
+
+priv fn gen_validate_one_op(spec: ContractSpec, idx: Map<str, u64>, op: ContractOp, names: Set<str>) -> Result<str, str> {
+    if !gen_is_ident(op.name) { return .Err("invalid op name '${op.name}'") }
+    if !gen_is_http_method(op.method) { return .Err("invalid HTTP method '${op.method}' on op '${op.name}'") }
+    if !gen_is_safe_path(op.path, true) { return .Err("invalid path '${op.path}' on op '${op.name}'") }
+    if !names.contains(op.input) { return .Err("unknown input type '${op.input}' on op '${op.name}'") }
+    if !names.contains(op.output) { return .Err("unknown output type '${op.output}' on op '${op.name}'") }
+    if gen_has_nul(op.doc) { return .Err("NUL byte in doc of op '${op.name}'") }
+    let _ = gen_validate_op_params(spec, idx, op)?
+    .Ok("${op.method} ${gen_norm_route_pattern(gen_full_path(spec.base_path, op.path))}")
+}
+
+priv fn gen_validate_ops(spec: ContractSpec, names: Set<str>, idx: Map<str, u64>) -> Result<bool, str> {
+    let op_names: Set<str> = Set.new()
+    let routes: Set<str> = Set.new()
+    for op in spec.ops {
+        if !op_names.insert(op.name.clone()) { return .Err("duplicate op '${op.name}'") }
+        let route_key = gen_validate_one_op(spec, idx, op, names)?
+        if !routes.insert(route_key.clone()) { return .Err("duplicate HTTP route '$route_key' on op '${op.name}'") }
+    }
+    .Ok(true)
+}
+
+pub fn gen_validate_contract(spec: ContractSpec) -> Result<bool, str> {
+    if !gen_is_service_name(spec.service) { return .Err("invalid service name '${spec.service}' (must match [a-z][a-z0-9_]*)") }
+    if !gen_is_safe_version(spec.version) { return .Err("invalid version '${spec.version}'") }
+    if !spec.base_path.is_empty() && !gen_is_safe_path(spec.base_path, false) { return .Err("invalid base_path '${spec.base_path}'") }
+    if gen_has_nul(spec.description) { return .Err("NUL byte in contract description") }
+    let (names, idx) = gen_validate_types(spec)?
+    gen_validate_ops(spec, names, idx)
+}

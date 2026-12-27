@@ -1,0 +1,316 @@
+namespace clot
+
+// Contract parser supporting both Blood-native DSL (`.contract.blood` / `.blood`)
+// and JSON (`.contract.json` / `.json`). Zero dependencies, single-pass byte scanner.
+
+priv struct ContractLexer {
+    b: Vec<u8>
+    i: u64 = 0
+    line: u64 = 1
+    col: u64 = 1
+    err: str = ""
+}
+
+priv fn cl_peek(lx: ContractLexer) -> u8 {
+    if lx.i < lx.b.len() { lx.b[lx.i] } else { 0u8 }
+}
+
+priv fn cl_adv(mut lx: ContractLexer) -> u8 {
+    if lx.i >= lx.b.len() { return 0u8 }
+    let c = lx.b[lx.i]
+    lx.i = lx.i + 1u64
+    if c == 10u8 { lx.line = lx.line + 1u64; lx.col = 1u64 } else { lx.col = lx.col + 1u64 }
+    c
+}
+
+priv fn cl_err(mut lx: ContractLexer, msg: str) {
+    if lx.err.is_empty() { lx.err = "line ${lx.line}:${lx.col}: $msg" }
+}
+
+priv fn cl_is_space(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 }
+
+priv fn cl_at_comment(lx: ContractLexer) -> bool {
+    lx.i + 1u64 < lx.b.len() && lx.b[lx.i] == 47u8 && lx.b[lx.i + 1u64] == 47u8
+}
+
+priv fn cl_skip_line(mut lx: ContractLexer) {
+    while lx.i < lx.b.len() && lx.b[lx.i] != 10u8 { let _ = cl_adv(mut lx) }
+}
+
+priv fn cl_skip_ws(mut lx: ContractLexer) {
+    while lx.i < lx.b.len() {
+        if cl_is_space(lx.b[lx.i]) { let _ = cl_adv(mut lx); continue }
+        if cl_at_comment(lx) { cl_skip_line(mut lx); continue }
+        break
+    }
+}
+
+priv fn cl_skip_comma(mut lx: ContractLexer) {
+    cl_skip_ws(mut lx)
+    if cl_peek(lx) == 44u8 { let _ = cl_adv(mut lx) }
+}
+
+priv fn cl_expect_byte(mut lx: ContractLexer, want: u8, label: str) -> bool {
+    cl_skip_ws(mut lx)
+    if cl_peek(lx) == want { let _ = cl_adv(mut lx); return true }
+    cl_err(mut lx, "expected $label")
+    return false
+}
+
+priv fn cl_read_ident(mut lx: ContractLexer) -> str {
+    cl_skip_ws(mut lx)
+    let from = lx.i
+    while lx.i < lx.b.len() {
+        let c = lx.b[lx.i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+        if !ok { break }
+        let _ = cl_adv(mut lx)
+    }
+    if lx.i == from { cl_err(mut lx, "expected identifier"); return "" }
+    std.text.from_utf8_lossy(lx.b.view_of()[from..lx.i])
+}
+
+priv fn cl_read_escape(mut lx: ContractLexer, mut out: std.bytes.Bytes) -> bool {
+    if lx.i >= lx.b.len() { cl_err(mut lx, "unterminated escape in string"); return false }
+    let e = cl_adv(mut lx)
+    if e == 34u8 { out.push_byte(34u8); return true }
+    if e == 92u8 { out.push_byte(92u8); return true }
+    if e == 110u8 { out.push_byte(10u8); return true }
+    if e == 114u8 { out.push_byte(13u8); return true }
+    if e == 116u8 { out.push_byte(9u8); return true }
+    cl_err(mut lx, "unsupported escape sequence in string")
+    false
+}
+
+priv fn cl_read_str_char(mut lx: ContractLexer, c: u8, mut out: std.bytes.Bytes) -> bool {
+    if c == 10u8 || c == 13u8 { cl_err(mut lx, "unterminated string literal"); return false }
+    if c == 92u8 { return cl_read_escape(mut lx, mut out) }
+    out.push_byte(c)
+    true
+}
+
+priv fn cl_read_str_escaped(mut lx: ContractLexer, from: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    if lx.i > from { out.push_bytes(lx.b.view_of()[from..lx.i]) }
+    while lx.i < lx.b.len() {
+        let c = cl_adv(mut lx)
+        if c == 34u8 { return try { out.to_str()? } catch { std.Malformed { .. } => "" } }
+        if !cl_read_str_char(mut lx, c, mut out) { return "" }
+    }
+    cl_err(mut lx, "unterminated string literal")
+    ""
+}
+
+priv fn cl_read_str(mut lx: ContractLexer) -> str {
+    if !cl_expect_byte(mut lx, 34u8, "string literal") { return "" }
+    let from = lx.i
+    while lx.i < lx.b.len() {
+        let c = lx.b[lx.i]
+        if c == 34u8 {
+            let end = lx.i
+            let _ = cl_adv(mut lx)
+            return std.text.from_utf8_lossy(lx.b.view_of()[from..end])
+        }
+        if c == 92u8 { return cl_read_str_escaped(mut lx, from) }
+        if c == 10u8 || c == 13u8 { cl_err(mut lx, "unterminated string literal"); return "" }
+        let _ = cl_adv(mut lx)
+    }
+    cl_err(mut lx, "unterminated string literal")
+    ""
+}
+
+priv fn cl_read_bool(mut lx: ContractLexer) -> bool {
+    let w = cl_read_ident(mut lx)
+    if w == "true" { return true }
+    if w == "false" { return false }
+    cl_err(mut lx, "expected 'true' or 'false', got '$w'")
+    return false
+}
+
+priv fn cl_expect_kw(mut lx: ContractLexer, kw: str) -> bool {
+    let got = cl_read_ident(mut lx)
+    if got == kw { return true }
+    cl_err(mut lx, "expected '$kw', got '$got'")
+    return false
+}
+
+priv fn cl_parse_field_kv(mut lx: ContractLexer, key: str, mut f: ContractField) {
+    if key == "name" { f.name = cl_read_str(mut lx); return }
+    if key == "kind" { f.kind = cl_read_str(mut lx); return }
+    if key == "required" { f.required = cl_read_bool(mut lx); return }
+    if key == "doc" { f.doc = cl_read_str(mut lx); return }
+    cl_err(mut lx, "unknown Field property '$key'")
+}
+
+priv fn cl_parse_field(mut lx: ContractLexer) -> ContractField {
+    let f = ContractField {}
+    if !cl_expect_kw(mut lx, "Field") || !cl_expect_byte(mut lx, 123u8, "'{'") { return f }
+    let seen: Vec<str> = []
+    loop {
+        cl_skip_ws(mut lx)
+        if !lx.err.is_empty() || cl_peek(lx) == 125u8 { break }
+        let key = cl_read_ident(mut lx)
+        if !cl_expect_byte(mut lx, 58u8, "':'") { return f }
+        if list_has(seen, key) { cl_err(mut lx, "duplicate Field property '$key'"); return f }
+        seen.push(key.clone())
+        cl_parse_field_kv(mut lx, key, mut f)
+        cl_skip_comma(mut lx)
+    }
+    let _ = cl_expect_byte(mut lx, 125u8, "'}'")
+    f
+}
+
+priv fn cl_parse_fields_list(mut lx: ContractLexer) -> Vec<ContractField> {
+    let out: Vec<ContractField> = []
+    if !cl_expect_byte(mut lx, 91u8, "'['") { return out }
+    loop {
+        cl_skip_ws(mut lx)
+        if !lx.err.is_empty() || cl_peek(lx) == 93u8 { break }
+        out.push(cl_parse_field(mut lx))
+        cl_skip_comma(mut lx)
+    }
+    let _ = cl_expect_byte(mut lx, 93u8, "']'")
+    out
+}
+
+priv fn cl_parse_type_kv(mut lx: ContractLexer, key: str, mut t: ContractType) {
+    if key == "name" { t.name = cl_read_str(mut lx); return }
+    if key == "fields" { t.fields = cl_parse_fields_list(mut lx); return }
+    if key == "doc" { t.doc = cl_read_str(mut lx); return }
+    cl_err(mut lx, "unknown Type property '$key'")
+}
+
+priv fn cl_parse_type(mut lx: ContractLexer) -> ContractType {
+    let t = ContractType {}
+    if !cl_expect_kw(mut lx, "Type") || !cl_expect_byte(mut lx, 123u8, "'{'") { return t }
+    let seen: Vec<str> = []
+    loop {
+        cl_skip_ws(mut lx)
+        if !lx.err.is_empty() || cl_peek(lx) == 125u8 { break }
+        let key = cl_read_ident(mut lx)
+        if !cl_expect_byte(mut lx, 58u8, "':'") { return t }
+        if list_has(seen, key) { cl_err(mut lx, "duplicate Type property '$key'"); return t }
+        seen.push(key.clone())
+        cl_parse_type_kv(mut lx, key, mut t)
+        cl_skip_comma(mut lx)
+    }
+    let _ = cl_expect_byte(mut lx, 125u8, "'}'")
+    t
+}
+
+priv fn cl_parse_types_list(mut lx: ContractLexer) -> Vec<ContractType> {
+    let out: Vec<ContractType> = []
+    if !cl_expect_byte(mut lx, 91u8, "'['") { return out }
+    loop {
+        cl_skip_ws(mut lx)
+        if !lx.err.is_empty() || cl_peek(lx) == 93u8 { break }
+        out.push(cl_parse_type(mut lx))
+        cl_skip_comma(mut lx)
+    }
+    let _ = cl_expect_byte(mut lx, 93u8, "']'")
+    out
+}
+
+priv fn cl_parse_op_kv(mut lx: ContractLexer, key: str, mut op: ContractOp) {
+    if key == "name" { op.name = cl_read_str(mut lx); return }
+    if key == "method" { op.method = cl_read_str(mut lx); return }
+    if key == "path" { op.path = cl_read_str(mut lx); return }
+    if key == "input" { op.input = cl_read_str(mut lx); return }
+    if key == "output" { op.output = cl_read_str(mut lx); return }
+    if key == "doc" { op.doc = cl_read_str(mut lx); return }
+    cl_err(mut lx, "unknown Op property '$key'")
+}
+
+priv fn cl_parse_op(mut lx: ContractLexer) -> ContractOp {
+    let op = ContractOp {}
+    if !cl_expect_kw(mut lx, "Op") || !cl_expect_byte(mut lx, 123u8, "'{'") { return op }
+    let seen: Vec<str> = []
+    loop {
+        cl_skip_ws(mut lx)
+        if !lx.err.is_empty() || cl_peek(lx) == 125u8 { break }
+        let key = cl_read_ident(mut lx)
+        if !cl_expect_byte(mut lx, 58u8, "':'") { return op }
+        if list_has(seen, key) { cl_err(mut lx, "duplicate Op property '$key'"); return op }
+        seen.push(key.clone())
+        cl_parse_op_kv(mut lx, key, mut op)
+        cl_skip_comma(mut lx)
+    }
+    let _ = cl_expect_byte(mut lx, 125u8, "'}'")
+    op
+}
+
+priv fn cl_parse_ops_list(mut lx: ContractLexer) -> Vec<ContractOp> {
+    let out: Vec<ContractOp> = []
+    if !cl_expect_byte(mut lx, 91u8, "'['") { return out }
+    loop {
+        cl_skip_ws(mut lx)
+        if !lx.err.is_empty() || cl_peek(lx) == 93u8 { break }
+        out.push(cl_parse_op(mut lx))
+        cl_skip_comma(mut lx)
+    }
+    let _ = cl_expect_byte(mut lx, 93u8, "']'")
+    out
+}
+
+priv fn cl_parse_contract_kv(mut lx: ContractLexer, key: str, mut spec: ContractSpec) {
+    if key == "service" { spec.service = cl_read_str(mut lx); return }
+    if key == "version" { spec.version = cl_read_str(mut lx); return }
+    if key == "base_path" { spec.base_path = cl_read_str(mut lx); return }
+    if key == "description" { spec.description = cl_read_str(mut lx); return }
+    if key == "types" { spec.types = cl_parse_types_list(mut lx); return }
+    if key == "ops" { spec.ops = cl_parse_ops_list(mut lx); return }
+    cl_err(mut lx, "unknown Contract property '$key'")
+}
+
+priv fn cl_parse_contract_body(mut lx: ContractLexer, mut spec: ContractSpec) {
+    let seen: Vec<str> = []
+    loop {
+        cl_skip_ws(mut lx)
+        if !lx.err.is_empty() || cl_peek(lx) == 125u8 { break }
+        let key = cl_read_ident(mut lx)
+        if !cl_expect_byte(mut lx, 58u8, "':'") { return }
+        if list_has(seen, key) { cl_err(mut lx, "duplicate Contract property '$key'"); return }
+        seen.push(key.clone())
+        cl_parse_contract_kv(mut lx, key, mut spec)
+        cl_skip_comma(mut lx)
+    }
+}
+
+pub fn parse_blood_contract(raw: str) -> Result<ContractSpec, str> {
+    let lx = ContractLexer { b: std.bytes.of_str(raw) }
+    let spec = ContractSpec {}
+    if !cl_expect_kw(mut lx, "Contract") || !cl_expect_byte(mut lx, 123u8, "'{'") { return .Err(lx.err) }
+    cl_parse_contract_body(mut lx, mut spec)
+    if !lx.err.is_empty() { return .Err(lx.err) }
+    if !cl_expect_byte(mut lx, 125u8, "'}'") { return .Err(lx.err) }
+    cl_skip_ws(mut lx)
+    if lx.i < lx.b.len() { return .Err("line ${lx.line}:${lx.col}: unexpected trailing content") }
+    .Ok(spec)
+}
+
+pub fn parse_json_contract(raw: str) -> Result<ContractSpec, str> {
+    let trimmed = std.text.trim(raw)
+    if !trimmed.starts_with("{") { return .Err("JSON contract must be a top-level JSON object") }
+    try {
+        let spec = std.json.decode<ContractSpec>(trimmed)?
+        .Ok(spec)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid JSON contract")
+    }
+}
+
+priv fn is_json_contract(path: str, raw: str) -> bool {
+    if path.ends_with(".json") { return true }
+    if path.ends_with(".blood") { return false }
+    std.text.trim(raw).starts_with("{")
+}
+
+pub fn parse_contract(path: str, raw: str) -> Result<ContractSpec, str> {
+    let spec = if is_json_contract(path, raw) {
+        parse_json_contract(raw)?
+    } else {
+        parse_blood_contract(raw)?
+    }
+    let _ = gen_validate_contract(spec)?
+    .Ok(spec)
+}

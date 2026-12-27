@@ -1,0 +1,296 @@
+namespace clot
+
+// CLI command & zero-drift CI mode for `clot gen`:
+// - `clot gen init [PATH] [--service NAME] [--json] [--force]`
+// - `clot gen <CONTRACT_FILE> [--out DIR] [--only http,cli,mcp,docs] [--check] [--json] [--dry-run]`
+
+pub fn gen_first_diff_line_bytes(ba: [u8], bb: [u8]) -> u64 {
+    let limit = if ba.len() < bb.len() { ba.len() } else { bb.len() }
+    let line = 1u64
+    for i in 0u64..limit {
+        if ba[i] != bb[i] { return line }
+        if ba[i] == 10u8 { line = line + 1u64 }
+    }
+    if ba.len() != bb.len() { return line }
+    0u64
+}
+
+pub fn gen_is_safe_out_dir(dir: str) -> bool {
+    if dir.is_empty() || dir == "/" || dir.len() > 512u64 { return false }
+    let b: [u8] = dir
+    if std.bytes.find_byte(b, 0u64, b.len(), 0u8) < b.len() { return false }
+    for seg in std.text.split(dir, "/") {
+        if seg == ".." { return false }
+    }
+    for seg in std.text.split(dir, "\\") {
+        if seg == ".." { return false }
+    }
+    true
+}
+
+priv fn gen_parse_target_list(raw_only: str, all: [str]) -> Result<Vec<str>, str> {
+    let wanted: Vec<str> = []
+    for tok in std.text.split(raw_only, ",") {
+        let t = std.text.trim(tok)
+        if t.is_empty() || !list_has(all, t) {
+            return .Err("invalid --only target '$t' (expected http, cli, mcp, docs)")
+        }
+        if !list_has(wanted, t) { wanted.push(t) }
+    }
+    .Ok(wanted)
+}
+
+pub fn gen_select_targets(raw_only: str) -> Result<Vec<str>, str> {
+    let all: Vec<str> = ["http", "cli", "mcp", "docs"]
+    if raw_only.is_empty() { return .Ok(all) }
+    let wanted = gen_parse_target_list(raw_only, all)?
+    let ordered: Vec<str> = []
+    for t in all {
+        if list_has(wanted, t) { ordered.push(t.clone()) }
+    }
+    .Ok(ordered)
+}
+
+pub fn gen_emit_selected(spec: ContractSpec, targets: [str]) -> Vec<GenFile> {
+    let tidx = gen_type_index(spec)
+    let out: Vec<GenFile> = []
+    for t in targets {
+        if t == "http" { out.push(gen_emit_http(spec, tidx)) }
+        else if t == "cli" { out.push(gen_emit_cli(spec, tidx)) }
+        else if t == "mcp" { out.push(gen_emit_mcp(spec, tidx)) }
+        else if t == "docs" { out.push(gen_emit_docs(spec, tidx)) }
+    }
+    out
+}
+
+priv fn gen_check_one(out_dir: str, f: GenFile) -> Option<GenDrift> needs { std.sys.Fs } {
+    let p = std.path.join(out_dir, f.name)
+    let disk: Vec<u8> = try { std.sys.Fs.read(p)? } catch { std.sys.IoError { .. } => {
+        let status = if std.sys.Fs.exists(p) ?? false { "changed" } else { "missing" }
+        let line = if status == "missing" { 0u64 } else { 1u64 }
+        return .Some(GenDrift { file: f.name.clone(), status, line })
+    } }
+    let want: [u8] = f.content
+    if disk.view_of() == want { return .None }
+    .Some(GenDrift { file: f.name.clone(), status: "changed", line: gen_first_diff_line_bytes(disk.view_of(), want) })
+}
+
+pub fn gen_check_dir(out_dir: str, files: [GenFile]) -> Vec<GenDrift> needs { std.sys.Fs } {
+    let drifts: Vec<GenDrift> = []
+    for f in files {
+        if gen_check_one(out_dir, f) is .Some(d) { drifts.push(d) }
+    }
+    drifts
+}
+
+pub fn gen_starter_spec(service: str) -> ContractSpec {
+    ContractSpec {
+        service: service.clone(),
+        version: "1.0.0",
+        base_path: "/api/v1",
+        description: "$service service API",
+        types: [
+            ContractType {
+                name: "GetItemReq",
+                doc: "Fetch a single item by ID",
+                fields: [
+                    ContractField { name: "id", kind: "str", required: true, doc: "Item identifier" }
+                ]
+            },
+            ContractType {
+                name: "Item",
+                doc: "Resource item",
+                fields: [
+                    ContractField { name: "id", kind: "str", required: true, doc: "Item identifier" },
+                    ContractField { name: "title", kind: "str", required: true, doc: "Display title" },
+                    ContractField { name: "active", kind: "bool", required: false, doc: "Whether item is active" }
+                ]
+            }
+        ],
+        ops: [
+            ContractOp {
+                name: "get_item",
+                method: "GET",
+                path: "/items/:id",
+                input: "GetItemReq",
+                output: "Item",
+                doc: "Fetch one item by ID"
+            }
+        ]
+    }
+}
+
+pub fn gen_starter_blood(service: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("Contract {")
+    b.push_line("    service: \"$service\"")
+    b.push_line("    version: \"1.0.0\"")
+    b.push_line("    base_path: \"/api/v1\"")
+    b.push_line("    description: \"$service service API\"")
+    b.push_line("    types: [")
+    b.push_line("        Type { name: \"GetItemReq\", doc: \"Fetch a single item by ID\", fields: [")
+    b.push_line("            Field { name: \"id\", kind: \"str\", required: true, doc: \"Item identifier\" }")
+    b.push_line("        ] }")
+    b.push_line("        Type { name: \"Item\", doc: \"Resource item\", fields: [")
+    b.push_line("            Field { name: \"id\", kind: \"str\", required: true, doc: \"Item identifier\" }")
+    b.push_line("            Field { name: \"title\", kind: \"str\", required: true, doc: \"Display title\" }")
+    b.push_line("            Field { name: \"active\", kind: \"bool\", required: false, doc: \"Whether item is active\" }")
+    b.push_line("        ] }")
+    b.push_line("    ]")
+    b.push_line("    ops: [")
+    b.push_line("        Op { name: \"get_item\", method: \"GET\", path: \"/items/:id\", input: \"GetItemReq\", output: \"Item\", doc: \"Fetch one item by ID\" }")
+    b.push_line("    ]")
+    b.push_line("}")
+    b.finish()
+}
+
+priv fn gen_format_check_text(rep: GenReport) -> str {
+    if rep.ok { return "gen check: ok (${rep.files.len()} file(s) in ${rep.out_dir})\n" }
+    let b = std.text.Builder.new()
+    b.push_line("gen check: drift detected (${rep.drifts.len()} file(s) in ${rep.out_dir})")
+    for d in rep.drifts {
+        let detail = if d.status == "missing" { "missing: ${d.file}" } else { "changed: ${d.file} (first diff at line ${d.line})" }
+        b.push_line("  $detail")
+    }
+    b.finish()
+}
+
+priv fn gen_format_text(rep: GenReport) -> str {
+    if !rep.error.is_empty() { return "gen: error: ${rep.error}\n" }
+    if rep.mode == "init" { return "gen init: wrote ${rep.files[0]} (service: ${rep.service})\n" }
+    if rep.mode == "check" { return gen_format_check_text(rep) }
+    let verb = if rep.mode == "dry-run" { "would write" } else { "wrote" }
+    let b = std.text.Builder.new()
+    b.push_line("gen: $verb ${rep.files.len()} file(s) for ${rep.service} -> ${rep.out_dir}")
+    for f in rep.files { b.push_line("  $f") }
+    b.finish()
+}
+
+priv fn gen_emit_err(a: ExtArgs, mode: str, msg: str, fix: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    if a.is_json() {
+        let rep = GenReport { ok: false, mode: mode.clone(), error: msg.clone() }
+        write_stdout("${std.json.encode(rep)}\n")
+    } else {
+        emit_cli_error(.Text, msg, "Contract generation failed.", fix)
+    }
+    code
+}
+
+priv fn gen_write_parent(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let dir = try { std.path.parent(path)? } catch { NotFound { .. } => "" }
+    if dir.is_empty() || dir == "." { return .Ok(true) }
+    try { std.sys.Fs.make_dir_all(dir)?; .Ok(true) } catch { std.sys.IoError { .. } => .Err("could not create parent directory '$dir'") }
+}
+
+priv fn gen_starter_content(path: str, service: str) -> str {
+    if !path.ends_with(".json") { return gen_starter_blood(service) }
+    let raw = std.json.encode(gen_starter_spec(service))
+    try { "${std.json.format_pretty(raw)?}\n" } catch { std.json.Bad { .. } => "$raw\n" }
+}
+
+priv fn cmd_gen_init(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let svc_arg = a.get("service")
+    let service = if svc_arg.is_empty() { "billing" } else { svc_arg }
+    if !gen_is_service_name(service) {
+        return gen_emit_err(a, "init", "invalid --service '$service' (must match [a-z][a-z0-9_]*)", "Pass a lowercase identifier, e.g. `--service billing`.", 2u8)
+    }
+    let path = a.word(1u64, "$service.contract.blood")
+    if !gen_is_safe_out_dir(path) {
+        return gen_emit_err(a, "init", "unsafe output path '$path'", "Use a path without '..' segments.", 2u8)
+    }
+    if !a.has("force") && (std.sys.Fs.exists(path) ?? false) {
+        return gen_emit_err(a, "init", "file already exists at '$path'", "Pass --force to overwrite or choose a new path.", 1u8)
+    }
+    if gen_write_parent(path) is .Err(msg) { return gen_emit_err(a, "init", msg, "Check permissions.", 1u8) }
+    let ok = try { std.sys.write_text(path, gen_starter_content(path, service))?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return gen_emit_err(a, "init", "could not write '$path'", "Check directory permissions.", 1u8) }
+    let rep = GenReport { ok: true, mode: "init", service, out_dir: path.clone(), files: [path] }
+    ext_emit(a, std.json.encode(rep), gen_format_text(rep))
+    0u8
+}
+
+priv fn gen_looks_like_contract(word: str) -> bool needs { std.sys.Fs } {
+    if word.ends_with(".blood") || word.ends_with(".json") { return true }
+    std.sys.Fs.exists(word) ?? false
+}
+
+priv fn gen_resolve_contract_and_only(a: ExtArgs) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let raw_only = a.get("only")
+    if raw_only != "true" { return .Ok((a.word(0u64, ""), raw_only)) }
+    if a.words.len() < 2u64 {
+        return .Err("--only requires a comma-separated list of targets (http,cli,mcp,docs)")
+    }
+    if gen_looks_like_contract(a.words[0]) { return .Ok((a.words[0].clone(), a.words[1].clone())) }
+    .Ok((a.words[1].clone(), a.words[0].clone()))
+}
+
+priv fn gen_file_matches(path: str, expected: str) -> bool needs { std.sys.Fs } {
+    let prev: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { return false } }
+    let want: [u8] = expected
+    prev.view_of() == want
+}
+
+priv fn gen_write_files(out_dir: str, files: [GenFile]) -> Result<bool, str> needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(out_dir)? } catch { std.sys.IoError { .. } => { return .Err("could not create output directory '$out_dir'") } }
+    for f in files {
+        let p = std.path.join(out_dir, f.name)
+        if gen_file_matches(p, f.content) { continue }
+        try { std.sys.write_text(p, f.content)? } catch { std.sys.IoError { .. } => { return .Err("could not write '$p'") } }
+    }
+    .Ok(true)
+}
+
+priv fn gen_finish_mode(a: ExtArgs, spec: ContractSpec, out_dir: str, files: [GenFile]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let names: Vec<str> = [f.name.clone() for f in files]
+    if a.has("check") {
+        let drifts = gen_check_dir(out_dir, files)
+        let ok = drifts.len() == 0u64
+        let rep = GenReport { ok, mode: "check", service: spec.service.clone(), out_dir: out_dir.clone(), files: names, drifts }
+        ext_emit(a, std.json.encode(rep), gen_format_text(rep))
+        return if ok { 0u8 } else { 1u8 }
+    }
+    if a.has("dry-run") {
+        let rep = GenReport { ok: true, mode: "dry-run", service: spec.service.clone(), out_dir: out_dir.clone(), files: names }
+        ext_emit(a, std.json.encode(rep), gen_format_text(rep))
+        return 0u8
+    }
+    if gen_write_files(out_dir, files) is .Err(msg) {
+        return gen_emit_err(a, "gen", msg, "Check permissions on '$out_dir'.", 1u8)
+    }
+    let rep = GenReport { ok: true, mode: "write", service: spec.service.clone(), out_dir: out_dir.clone(), files: names }
+    ext_emit(a, std.json.encode(rep), gen_format_text(rep))
+    0u8
+}
+
+priv fn gen_load_spec(path: str) -> Result<ContractSpec, str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => {
+        return .Err("could not read contract file '$path'")
+    } }
+    parse_contract(path, raw)
+}
+
+pub fn cmd_gen(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = root
+    if a.word(0u64, "") == "init" { return cmd_gen_init(a) }
+    let (contract_path, raw_only) = match gen_resolve_contract_and_only(a) {
+        .Ok(pair) => pair
+        .Err(msg) => { return gen_emit_err(a, "gen", msg, "Run `clot gen <CONTRACT_FILE> [--only http,cli,mcp,docs]`.", 2u8) }
+    }
+    if contract_path.is_empty() {
+        return gen_emit_err(a, "gen", "missing contract file path", "Run `clot gen <CONTRACT_FILE> [--out DIR] [--check]` or `clot gen init`.", 2u8)
+    }
+    let targets = match gen_select_targets(raw_only) {
+        .Ok(ts) => ts
+        .Err(msg) => { return gen_emit_err(a, "gen", msg, "Valid targets: http, cli, mcp, docs.", 2u8) }
+    }
+    let spec = match gen_load_spec(contract_path) {
+        .Ok(s) => s
+        .Err(msg) => { return gen_emit_err(a, "gen", msg, "Fix the contract schema or syntax and re-run `clot gen`.", 1u8) }
+    }
+    let out_arg = a.get("out")
+    let out_dir = if out_arg.is_empty() { "generated/${spec.service}" } else { out_arg }
+    if !gen_is_safe_out_dir(out_dir) {
+        return gen_emit_err(a, "gen", "unsafe --out directory '$out_dir'", "Pass a path without '..' segments.", 2u8)
+    }
+    gen_finish_mode(a, spec, out_dir, gen_emit_selected(spec, targets))
+}
