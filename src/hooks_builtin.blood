@@ -51,27 +51,38 @@ priv fn hk_check_lines(rel: str, text: str, id: str, mut msgs: Vec<str>) {
     }
 }
 
-priv fn hk_max_kb(args: [str]) -> u64 {
-    for a in args {
-        if a.starts_with("--maxkb=") {
-            return try { std.num.parse_u64(glob.drop_bytes(a, 8u64))? } catch { std.Malformed { .. } | std.Overflow { .. } => 500u64 }
-        }
-    }
-    500u64
+// Format validators: TOML, XML and YAML.
+priv fn hk_check_format(id: str, args: [str], rel: str, text: str, mut msgs: Vec<str>) {
+    let err = if id == "check-toml" { toml_problem(text) } else if id == "check-xml" { xml_problem(text) } else if id == "check-yaml" { yaml_problem(text, args) } else { "" }
+    if !err.is_empty() { msgs.push(if id == "check-xml" { "$rel: Failed to xml parse ($err)" } else { "$rel: $err" }) }
 }
 
-priv fn hk_fix_one(id: str, text: str) -> str {
-    if id == "trailing-whitespace" { hk_strip_trailing_ws(text) } else { hk_fix_eof(text) }
+// Fixers: the file's new text (the same text when nothing changes).
+priv fn hk_fix_text(id: str, args: [str], rel: str, text: str, mut msgs: Vec<str>) -> str {
+    if id == "trailing-whitespace" { return hk_strip_trailing_ws(text) }
+    if id == "end-of-file-fixer" { return hk_fix_eof(text) }
+    if id == "mixed-line-ending" { return hk_mixed_line_ending(text, args, rel, mut msgs) }
+    if id == "fix-byte-order-marker" { return if hk_has_bom(text) { glob.drop_bytes(text, 3u64) } else { text.clone() } }
+    if id == "file-contents-sorter" { return hk_sort_contents(text, args) }
+    if id == "pretty-format-json" { return hk_pretty_json(text, args, rel, mut msgs) }
+    text.clone()
+}
+
+// Checkers over one text file.
+priv fn hk_check_text(id: str, args: [str], rel: str, text: str, mut msgs: Vec<str>) {
+    if id == "check-merge-conflict" || id == "detect-private-key" { hk_check_lines(rel, text, id, mut msgs); return }
+    if id == "check-byte-order-marker" { if hk_has_bom(text) { msgs.push("$rel: has a UTF-8 BOM") }; return }
+    if id == "check-vcs-permalinks" { hk_check_permalinks(text, args, rel, mut msgs); return }
+    if id == "debug-statements" { hk_debug_statements(text, rel, mut msgs); return }
+    if id == "check-docstring-first" { hk_docstring_first(text, rel, mut msgs); return }
+    hk_check_format(id, args, rel, text, mut msgs)
 }
 
 priv fn hk_builtin_file(root: str, id: str, args: [str], rel: str, mut msgs: Vec<str>) needs { std.sys.Fs } {
+    if id == "check-illegal-windows-names" { if hk_windows_name_bad(rel) { msgs.push("$rel: illegal Windows file name") }; return }
+    if id == "name-tests-test" { hk_test_name(rel, args, mut msgs); return }
     let full = std.path.join(root, rel)
     let data = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => return }
-    if id == "check-added-large-files" {
-        let kb = hk_max_kb(args)
-        if data.len() > kb * 1024u64 { msgs.push("$rel: ${data.len() / 1024u64} KB exceeds $kb KB") }
-        return
-    }
     if hk_is_binary(data) { return }
     if id == "check-json" {
         let bad = try { let _ = std.json.decode_value_bytes(data, 256u64)?; false } catch { std.json.Bad { .. } => true }
@@ -79,17 +90,30 @@ priv fn hk_builtin_file(root: str, id: str, args: [str], rel: str, mut msgs: Vec
         return
     }
     let text = std.text.from_utf8_lossy(data)
-    if !hk_builtin_is_fixer(id) { hk_check_lines(rel, text, id, mut msgs); return }
-    let fixed = hk_fix_one(id, text)
+    if !hk_builtin_is_fixer(id) { hk_check_text(id, args, rel, text, mut msgs); return }
+    let fixed = hk_fix_text(id, args, rel, text, mut msgs)
     if fixed != text {
         try { std.sys.write_text(full, fixed)? } catch { std.sys.IoError { .. } => msgs.push("$rel: could not write fix") }
     }
 }
 
-pub fn hk_run_builtin(root: str, j: HkJob, files: [str]) -> PxResult needs { std.sys.Fs, std.sys.Clock } {
+// Stand-ins that look at the whole change through git rather than one file at a time.
+priv fn hk_git_check(root: str, id: str, args: [str], files: [str], mut msgs: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if id == "check-added-large-files" { hk_large_files(root, args, files, mut msgs); return }
+    if id == "check-case-conflict" { hk_case_conflicts(root, files, mut msgs); return }
+    if id == "check-executables-have-shebangs" || id == "check-shebang-scripts-are-executable" { hk_shebang_modes(root, files, id == "check-executables-have-shebangs", mut msgs); return }
+    if id == "check-symlinks" || id == "forbid-submodules" { hk_mode_kinds(root, id, files, mut msgs); return }
+    if id == "destroyed-symlinks" { hk_destroyed_symlinks(root, files, mut msgs); return }
+    if id == "forbid-new-submodules" { hk_new_submodules(root, files, mut msgs); return }
+    if id == "no-commit-to-branch" { hk_protected_branch(root, args, mut msgs); return }
+    hk_aws_credentials(root, args, files, mut msgs)
+}
+
+pub fn hk_run_builtin(root: str, j: HkJob, files: [str]) -> PxResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let t0 = std.sys.Clock.now()
     let msgs: Vec<str> = []
-    for f in files { hk_builtin_file(root, j.builtin, j.args, f, mut msgs) }
+    if hk_git_builtin(j.builtin) { hk_git_check(root, j.builtin, j.args, files, mut msgs) }
+    else { for f in files { hk_builtin_file(root, j.builtin, j.args, f, mut msgs) } }
     let ms = ms_since(t0)
     PxResult { id: j.id.clone(), ok: msgs.len() == 0u64, code: if msgs.len() == 0u64 { 0u64 } else { 1u64 }, out: std.text.join(msgs, "\n"), ms }
 }

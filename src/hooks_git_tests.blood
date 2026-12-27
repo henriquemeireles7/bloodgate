@@ -1,0 +1,69 @@
+namespace clot
+
+// The git-aware stand-ins against a real repository.
+
+priv fn hg_repo(tmp: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let root = std.path.join(tmp, "repo")
+    assert sh_ok(tmp, "mkdir -p repo") && git_init_repo(root) && commit_file(root, "README.md", "hi")
+    root
+}
+
+test "shebang and mode checks read the index mode, as upstream does" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("hg-mode-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = hg_repo(std.test.TempDir.path(tmp))
+        assert sh_ok(root, "printf 'echo\\n' > a.sh && printf '#!/bin/sh\\n' > b.sh && printf '#!/bin/sh\\n' > c.sh && chmod +x a.sh c.sh && ln -s gone link && ln -s a.sh good && git add -A")
+        let m: Vec<str> = []
+        hk_shebang_modes(root, ["a.sh", "b.sh", "c.sh"], true, mut m)
+        assert m.len() == 1u64 && m[0].starts_with("a.sh: marked executable but has no (or invalid) shebang!")
+        let n: Vec<str> = []
+        hk_shebang_modes(root, ["a.sh", "b.sh", "c.sh"], false, mut n)
+        assert n.len() == 1u64 && n[0].starts_with("b.sh: has a shebang but is not marked executable!")
+        let s: Vec<str> = []
+        hk_mode_kinds(root, "check-symlinks", ["link", "good", "a.sh"], mut s)
+        assert s == ["link: Broken symlink"]
+    }
+}
+
+test "large files, case conflicts and protected branches follow upstream's rules" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("hg-big-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = hg_repo(std.test.TempDir.path(tmp))
+        assert sh_ok(root, "head -c 3000 /dev/zero > big.bin && head -c 3000 /dev/zero > old.bin && git add old.bin && git commit -qm old && cp old.bin old2.bin && git add big.bin && mkdir -p Docs && printf x > Docs/a && git add Docs/a")
+        let m: Vec<str> = []
+        hk_large_files(root, ["--maxkb=2"], ["big.bin", "old.bin"], mut m)
+        assert m == ["big.bin (3 KB) exceeds 2 KB."]
+        let all: Vec<str> = []
+        hk_large_files(root, ["--maxkb", "2", "--enforce-all"], ["big.bin", "old.bin"], mut all)
+        assert all.len() == 2u64
+        assert sh_ok(root, "git commit -qm docs && mkdir -p docs && printf y > docs/b && git add docs/b")
+        let c: Vec<str> = []
+        hk_case_conflicts(root, ["docs/b"], mut c)
+        assert c == ["Case-insensitivity conflict found: Docs", "Case-insensitivity conflict found: docs"]
+        let b: Vec<str> = []
+        hk_protected_branch(root, [], mut b)
+        assert b == ["committing to protected branch `main` is not allowed"]
+        assert sh_ok(root, "git checkout -qb release/1")
+        let q: Vec<str> = []
+        hk_protected_branch(root, [], mut q)
+        hk_protected_branch(root, ["--pattern", "release/.*"], mut q)
+        assert q == ["committing to protected branch `release/1` is not allowed"]
+    }
+}
+
+test "detect-aws-credentials finds configured secrets in files and masks them" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("hg-aws-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        std.sys.write_text(std.path.join(root, "creds"), "[default]\naws_secret_access_key = notreallysecretvalue\n")?
+        std.sys.write_text(std.path.join(root, "app.cfg"), "key=notreallysecretvalue\n")?
+        std.sys.write_text(std.path.join(root, "ok.cfg"), "nothing\n")?
+        let m: Vec<str> = []
+        hk_aws_credentials(root, ["--credentials-file", "creds"], ["app.cfg", "ok.cfg"], mut m)
+        assert m == ["AWS secret found in app.cfg: notr************************"]
+        assert hk_aws_ini_keys("[p]\naws_session_token=tok\nother = x\n") == ["tok"]
+    }
+}

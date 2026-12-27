@@ -1,0 +1,37 @@
+namespace clot
+
+// Upstream pre-commit-hooks manifest defaults for the built-in stand-ins. A config that names no
+// `types`/`files` gets the hook's own: check-json reads JSON files only, debug-statements Python only.
+
+pub fn hk_stand_in_ids() -> Vec<str> {
+    ["check-yaml", "check-toml", "check-xml", "mixed-line-ending", "fix-byte-order-marker", "check-byte-order-marker",
+     "check-illegal-windows-names", "check-vcs-permalinks", "debug-statements", "name-tests-test", "check-docstring-first",
+     "pretty-format-json", "file-contents-sorter", "check-case-conflict", "check-executables-have-shebangs",
+     "check-shebang-scripts-are-executable", "check-symlinks", "destroyed-symlinks", "forbid-new-submodules",
+     "forbid-submodules", "no-commit-to-branch", "detect-aws-credentials"]
+}
+
+pub fn hk_manifest_exts(id: str) -> Vec<str> {
+    if id == "check-json" || id == "pretty-format-json" { return [".json", ".geojson", ".ipynb", ".webmanifest", ".har", ".avsc", ".jsonld", ".tfstate"] }
+    if id == "check-yaml" { return [".yaml", ".yml"] }
+    if id == "check-toml" { return [".toml"] }
+    if id == "check-xml" { return [".xml", ".xsd", ".xsl", ".xslt", ".svg", ".plist", ".csproj", ".xaml", ".kml", ".wsdl"] }
+    if id == "debug-statements" || id == "check-docstring-first" { return [".py", ".pyi"] }
+    []
+}
+
+priv fn hk_manifest_files(id: str) -> str {
+    if id == "name-tests-test" { return "(^|/)tests/.+\\.py$" }
+    if id == "file-contents-sorter" { return "^$" }
+    ""
+}
+
+// Fills the manifest's file filter into a built-in job the config left unfiltered.
+pub fn hk_apply_manifest(mut job: HkJob) {
+    if job.builtin.is_empty() { return }
+    if job.exts.len() == 0u64 && job.files_re.is_empty() {
+        job.exts = hk_manifest_exts(job.builtin)
+        job.files_re = hk_manifest_files(job.builtin)
+    }
+    if job.builtin == "no-commit-to-branch" { job.always_run = true }
+}

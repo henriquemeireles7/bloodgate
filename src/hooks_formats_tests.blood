@@ -1,0 +1,60 @@
+namespace clot
+
+// Format checks behind check-toml, check-xml, check-yaml and pretty-format-json.
+
+priv fn hf_all_fail(cases: [str], f: (str) -> str) -> bool {
+    for c in cases {
+        if f(c).is_empty() { return false }
+    }
+    true
+}
+
+priv fn hf_yaml(s: str) -> str { yaml_problem(s, []) }
+
+test "check-toml: TOML 1.0 documents pass, redefined tables, bad values and open strings fail" {
+    let good = "# c\ntitle = \"T \\\"x\\\" \\u00e9\"\n[owner]\nname = 'Tom'\ndob = 1979-05-27T07:32:00-08:00\n[database]\nports = [ 8000, 8001,\n  8002, ] # c\ndata = [ [\"d\", \"p\"], [3.14] ]\ntt = { cpu = 79.5, case = 72.0 }\non = true\n[servers.alpha]\nip = \"10.0.0.1\"\n[[products]]\nname = \"H\"\n[products.dims]\nw = 1\n[[products]]\nname = \"N\"\n[fruit]\napple.color = \"red\"\napple.taste.sweet = true\n[fruit.apple.texture]\nsmooth = true\n[n]\nhex = 0xDEAD_BEEF\noct = 0o755\nbin = 0b1101\nflt = -1.5e-3\ni = +1_000\nx = +inf\ny = nan\nld = 1979-05-27\nlt = 07:32:00.999\nldt = 1979-05-27 07:32:00\nz = 1979-05-27T07:32:00Z\nml = \"\"\"\nRoses \\\n  are red\"\"\"\"\nlit = '''\nraw \\ text'''\n\"a b\" = 1\n'' = 2\n[x.y]\n[x]\nq = 1\r\n"
+    assert toml_problem(good) == ""
+    assert toml_problem("") == ""
+    assert toml_problem("a = 1\na = 2\n") == "Cannot overwrite a value (at line 2, column 5)"
+    assert hf_all_fail(["[a]\n[a]\n", "a = 01\n", "a = \"x\n", "a = {b = 1,}\n", "a.b = 1\n[a]\n", "[a]\nb.c = 1\n[a.b]\n", "[a.b]\n[a]\nb.c = 1\n", "[a]\nb = 1\n[a.b]\n", "x = 1979-02-30\n", "a = [1, 2\n", "[[a]]\n[a]\n", "a = {b = 1}\n[a.c]\n", "a = 1 b = 2\n", "a = 1.\n", "a = 07:32\n", "= 1\n", "a = 'x\ny'\n", "a = \"\\q\"\n", "a = {b = 1}\na.c = 2\n", "a = 0x\n", "a = 2024-13-01\n"], toml_problem)
+}
+
+test "check-xml: well-formed documents pass, expat's errors carry line and column" {
+    let good = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE note [<!ENTITY writer \"Me\">]>\n<!-- c -->\n<note a=\"1\" b='&amp;&#x41;'><to>T&writer;</to><![CDATA[<x>]]><br/><?pi x?></note>\n<!-- end -->\n"
+    assert xml_problem(good) == "" && xml_problem("<a/>") == ""
+    assert xml_problem("<a><b></a>") == "mismatched tag: line 1, column 6"
+    assert xml_problem("<a></a>\n<b/>") == "junk after document element: line 2, column 0"
+    assert xml_problem("") == "no element found: line 1, column 0"
+    assert xml_problem("<a>&foo;</a>") == "undefined entity: line 1, column 3"
+    assert hf_all_fail(["<a>", "<a x=\"1\" x=\"2\"/>", "text<a/>", " <?xml version=\"1.0\"?><a/>", "<a x=1/>", "<a><!-- a -- b --></a>", "<a>&#0;</a>", "<a x=\"<\"/>", "<a><![CDATA[x</a>"], xml_problem)
+}
+
+test "check-yaml: real-world block, flow and scalar styles pass; what a safe loader refuses fails" {
+    let good = "# config\nversion: 2\nname: \"demo\"\nlist:\n  - a\n  - b: 1\n    c: 2\n  - - nested\n    - x\nurl: http://example.com:8080/path\ntime: 12:30\nquoted: \"a: b\"\nsingle: 'it''s'\nempty:\nsame:\n- one\n- two\nanchors:\n  base: &base\n    x: 1\n  derived:\n    <<: *base\n    y: 2\nblock: |\n  line one\n  key: not a key\nfolded: >-\n  some\n  text\nflow: [a, b, {c: d}]\nmulti_flow: [\n  1,\n  2\n]\nmulti_quote: \"hello\n  world\"\nplain_multi: this is\n  a long line\ntags: !!str 123\n? complex\n: value\n\"quoted key\": 1\nsteps:\n  - uses: actions/checkout@v4\n    with:\n      fetch-depth: 0\n  # note\n  - run: |\n      echo hi\n      echo: there\n  - name: x\n    if: $${{ github.event_name == 'push' }}\nwin: C:\\foo\ncmt: value # comment: x\n'@scope/pkg': 1\nkey : spaced\r\n"
+    assert hf_yaml(good) == ""
+    assert hf_yaml("---\na: 1\n...\n") == "" && hf_yaml("- a\n- b\n") == "" && hf_yaml("") == "" && hf_yaml("a:\n  x: 1\nb:\n  x: 2\n") == ""
+    assert hf_yaml("a: 1\na: 2\n") == "found duplicate key \"a\" (line 2, column 1)"
+    assert hf_yaml("a: b: c\n") == "mapping values are not allowed here (line 1, column 5)"
+    assert hf_yaml("a:\n    b: 1\n  c: 2\n") == "bad indentation of a mapping entry (line 3, column 3)"
+    assert hf_all_fail(["a:\n\tb: 1\n", "a: [1, 2\n", "a: \"x\n", "a: *nope\n", "a: !Ref x\n", "a: 1\n---\nb: 2\n", "a: 1\n  b: 2\n", "- a\nb: 1\n", "a: @x\n", "a: 1\n- x\n", "run: echo \"a: b\"\n", "a: [1}\n"], hf_yaml)
+    assert yaml_problem("a: !Ref x\n", ["--unsafe"]) == "" && yaml_problem("a: 1\n---\nb: 2\n", ["--allow-multiple-documents"]) == ""
+    assert yaml_problem("a: 1\na: 2\n", ["--unsafe"]) == "" && yaml_problem("a: b: c\n", ["--unsafe"]) != ""
+}
+
+test "pretty-format-json: Python's json.dumps layout, sorted keys, ascii escapes and float repr" {
+    let msgs: Vec<str> = []
+    let src = "{\"b\":1,\"a\":[1,2.50,{\"c\":null}],\"u\":\"\u{e9}\",\"e\":{},\"f\":[],\"g\":1e5,\"h\":1.5e-7,\"i\":1e16,\"j\":-0,\"k\":0.0001,\"l\":0.00001}"
+    let want = "{\n  \"a\": [\n    1,\n    2.5,\n    {\n      \"c\": null\n    }\n  ],\n  \"b\": 1,\n  \"e\": {},\n  \"f\": [],\n  \"g\": 100000.0,\n  \"h\": 1.5e-07,\n  \"i\": 1e+16,\n  \"j\": 0,\n  \"k\": 0.0001,\n  \"l\": 1e-05,\n  \"u\": \"\\u00e9\"\n}\n"
+    assert hk_pretty_json(src, ["--autofix"], "x.json", mut msgs) == want && msgs.len() == 0u64
+    assert hk_pretty_json(src, [], "x.json", mut msgs) == src && msgs == ["x.json: not pretty-formatted JSON (add --autofix to rewrite it)"]
+    assert hk_pretty_json("{\"z\":1,\"a\":2,\"a\":3}", ["--autofix", "--top-keys=z", "--indent=4"], "x.json", mut msgs) == "{\n    \"z\": 1,\n    \"a\": 3\n}\n"
+    assert hk_pretty_json("{\"b\":\"\u{e9}\",\"a\":1}", ["--autofix", "--no-sort-keys", "--no-ensure-ascii"], "x.json", mut msgs) == "{\n  \"b\": \"\u{e9}\",\n  \"a\": 1\n}\n"
+    let bad: Vec<str> = []
+    let _ = hk_pretty_json("{\"a\":}", ["--autofix"], "y.json", mut bad)
+    assert bad == ["Input File y.json is not a valid JSON, consider using check-json"]
+}
+
+test "check-yaml: nodes on the --- line, including bare tags and anchors, do not run off the line" {
+    assert hf_yaml("--- !!map\na: 1\n") == "" && hf_yaml("--- &x\na: 1\n") == "" && hf_yaml("--- |\n  text\n") == ""
+    assert hf_yaml("--- !!str\n") == "" && hf_yaml("--- # c\n") == "" && hf_yaml("--- \"a\n") != ""
+}

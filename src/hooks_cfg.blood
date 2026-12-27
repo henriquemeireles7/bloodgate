@@ -26,11 +26,14 @@ pub struct HkJob {
 }
 
 pub fn hk_builtin_ids() -> Vec<str> {
-    ["trailing-whitespace", "end-of-file-fixer", "check-merge-conflict", "detect-private-key", "check-added-large-files", "check-json", "clot-check", "bloodgate-check", "branch-name"]
+    let ids: Vec<str> = ["trailing-whitespace", "end-of-file-fixer", "check-merge-conflict", "detect-private-key", "check-added-large-files", "check-json", "clot-check", "bloodgate-check", "branch-name"]
+    for id in hk_stand_in_ids() { ids.push(id.clone()) }
+    ids
 }
 
 pub fn hk_builtin_is_fixer(id: str) -> bool {
-    id == "trailing-whitespace" || id == "end-of-file-fixer"
+    let fixers: Vec<str> = ["trailing-whitespace", "end-of-file-fixer", "mixed-line-ending", "fix-byte-order-marker", "file-contents-sorter", "pretty-format-json"]
+    fixers.contains(id)
 }
 
 priv fn hk_type_exts(t: str) -> Vec<str> {
@@ -81,6 +84,7 @@ priv fn hk_precommit_job(h: yml.Node, repo: str, hook: str) -> HkJob {
     if list_has(hk_builtin_ids(), id) {
         job.builtin = id.clone()
         job.fix = hk_builtin_is_fixer(id)
+        hk_apply_manifest(mut job)
         return job
     }
     job.skip = "needs network: remote repo $repo"
@@ -124,7 +128,7 @@ pub fn hk_parse_lefthook(src: str, hook: str) -> (Vec<HkJob>, bool) {
 
 priv fn hk_cfg_job(j: HookJobCfg) -> HkJob {
     let builtin = if list_has(hk_builtin_ids(), j.run) { j.run.clone() } else { "" }
-    HkJob {
+    let job = HkJob {
         id: if j.id.is_empty() { j.run.clone() } else { j.id.clone() }, source: "clot.json",
         run: if builtin.is_empty() { j.run.clone() } else { "" }, builtin: builtin.clone(),
         globs: j.glob.clone(), excludes: j.exclude.clone(), pass_files: j.pass_files,
@@ -133,6 +137,8 @@ priv fn hk_cfg_job(j: HookJobCfg) -> HkJob {
         files_re: j.files.clone(), exclude_re: j.exclude_regex.clone(), exts: j.exts.clone(), root: j.root.clone(),
         always_run: j.always_run || builtin == "branch-name"
     }
+    if j.glob.len() == 0u64 { hk_apply_manifest(mut job) }
+    job
 }
 
 pub struct HkPlan {

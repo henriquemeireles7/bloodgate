@@ -1,0 +1,187 @@
+namespace clot
+
+// Python stand-ins without a Python parser: a small tokenizer finds strings, comments and code, which is
+// all debug-statements and check-docstring-first look at.
+
+@derive(Eq, Show)
+pub struct HkPyTok {
+    // 1 string, 2 f-string, 3 code
+    pub kind: u64
+    pub line: u64
+    pub col: u64
+}
+
+pub struct HkPyScan {
+    pub toks: Vec<HkPyTok> = []
+    // Each line with comments dropped and every string shown as `""`.
+    pub code: Vec<str> = []
+}
+
+priv struct HkPyCur {
+    pub b: [u8]
+    pub i: u64 = 0
+    pub line: u64 = 1
+    pub start: u64 = 0
+    pub cur: Vec<u8> = []
+    pub coded: bool = false
+}
+
+priv fn hkpy_ident(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == 95u8 || c >= 128u8 }
+
+priv fn hkpy_quote(c: u8) -> bool { c == 34u8 || c == 39u8 }
+
+priv fn hkpy_prefix(w: str) -> bool {
+    let l = hk_ascii_lower(w)
+    l == "r" || l == "u" || l == "b" || l == "f" || l == "br" || l == "rb" || l == "fr" || l == "rf"
+}
+
+priv fn hkpy_newline(mut c: HkPyCur, mut s: HkPyScan) {
+    s.code.push(std.text.from_utf8_lossy(c.cur))
+    c.cur = []
+    c.line = c.line + 1u64
+    c.start = c.i
+    c.coded = false
+}
+
+priv fn hkpy_code(mut c: HkPyCur, mut s: HkPyScan, col: u64) {
+    if !c.coded { s.toks.push(HkPyTok { kind: 3u64, line: c.line, col }) }
+    c.coded = true
+}
+
+// Skips a string body from the opening quote at `c.i`; newlines inside count as lines.
+priv fn hkpy_skip_string(mut c: HkPyCur, mut s: HkPyScan) {
+    let q = c.b[c.i]
+    let n = c.b.len()
+    let triple = c.i + 2u64 < n && c.b[c.i + 1u64] == q && c.b[c.i + 2u64] == q
+    c.i = c.i + if triple { 3u64 } else { 1u64 }
+    while c.i < n {
+        let ch = c.b[c.i]
+        if ch == 92u8 && c.i + 1u64 < n {
+            c.i = c.i + 1u64
+            if c.b[c.i] == 10u8 { c.i = c.i + 1u64; hkpy_newline(mut c, mut s); continue }
+        } else if ch == q && (!triple || (c.i + 2u64 < n && c.b[c.i + 1u64] == q && c.b[c.i + 2u64] == q)) {
+            c.i = c.i + if triple { 3u64 } else { 1u64 }
+            return
+        } else if ch == 10u8 {
+            if !triple { return }
+            c.i = c.i + 1u64
+            hkpy_newline(mut c, mut s)
+            continue
+        }
+        c.i = c.i + 1u64
+    }
+}
+
+priv fn hkpy_string(mut c: HkPyCur, mut s: HkPyScan, from: u64, f: bool) {
+    s.toks.push(HkPyTok { kind: if f { 2u64 } else { 1u64 }, line: c.line, col: from - c.start })
+    if f { c.coded = true }
+    for x in std.bytes.of_str("\"\"") { c.cur.push(x) }
+    hkpy_skip_string(mut c, mut s)
+}
+
+priv fn hkpy_word(mut c: HkPyCur, mut s: HkPyScan) {
+    let from = c.i
+    while c.i < c.b.len() && hkpy_ident(c.b[c.i]) { c.i = c.i + 1u64 }
+    let w = std.text.from_utf8_lossy(c.b[from..c.i])
+    if c.i < c.b.len() && hkpy_quote(c.b[c.i]) && hkpy_prefix(w) {
+        hkpy_string(mut c, mut s, from, hk_ascii_lower(w).contains("f"))
+        return
+    }
+    hkpy_code(mut c, mut s, from - c.start)
+    for x in std.bytes.of_str(w) { c.cur.push(x) }
+}
+
+priv fn hkpy_step(mut c: HkPyCur, mut s: HkPyScan) {
+    let ch = c.b[c.i]
+    if ch == 10u8 { c.i = c.i + 1u64; hkpy_newline(mut c, mut s); return }
+    if ch == 35u8 {
+        while c.i < c.b.len() && c.b[c.i] != 10u8 { c.i = c.i + 1u64 }
+        return
+    }
+    if hkpy_quote(ch) { hkpy_string(mut c, mut s, c.i, false); return }
+    if hkpy_ident(ch) { hkpy_word(mut c, mut s); return }
+    c.i = c.i + 1u64
+    let cont = ch == 92u8 && c.i < c.b.len() && c.b[c.i] == 10u8
+    let blank = ch == 32u8 || ch == 9u8 || ch == 12u8 || ch == 13u8
+    if !blank && !cont { hkpy_code(mut c, mut s, c.i - 1u64 - c.start) }
+    if !cont { c.cur.push(ch) }
+}
+
+pub fn hkpy_scan(text: str) -> HkPyScan {
+    let s = HkPyScan {}
+    let c = HkPyCur { b: std.bytes.of_str(text) }
+    while c.i < c.b.len() { hkpy_step(mut c, mut s) }
+    s.code.push(std.text.from_utf8_lossy(c.cur))
+    s
+}
+
+// check-docstring-first: a string at column 0 is a docstring; it must come before any code, and only once.
+pub fn hk_docstring_first(text: str, rel: str, mut msgs: Vec<str>) {
+    let doc = 0u64
+    let code = 0u64
+    for t in hkpy_scan(text).toks {
+        if t.kind == 1u64 && t.col == 0u64 {
+            if doc > 0u64 { msgs.push("$rel:${t.line}: Multiple module docstrings (first docstring on line $doc)."); return }
+            if code > 0u64 { msgs.push("$rel:${t.line}: Module docstring appears after code (code seen on line $code)."); return }
+            doc = t.line
+        } else if code == 0u64 {
+            code = t.line
+        }
+    }
+}
+
+priv fn hkpy_debug_mod(name: str) -> bool {
+    list_has(["bpdb", "ipdb", "pdb", "pdbr", "pudb", "pydevd_pycharm", "q", "rdb", "rpdb", "wdb"], name)
+}
+
+priv fn hkpy_first_word(s: str) -> str {
+    let ws = std.text.split_whitespace(s)
+    if ws.len() == 0u64 { "" } else { ws[0].clone() }
+}
+
+// A one-line compound header (`if x: import pdb`) is dropped, so the statement after it is checked.
+priv fn hkpy_after_header(st: str) -> str {
+    let kw = hkpy_first_word(st)
+    let heads = ["if", "elif", "else", "else:", "try", "try:", "except", "except:", "finally", "finally:", "with", "for", "while", "def", "class", "async"]
+    if !list_has(heads, kw) { return st.clone() }
+    let at = text_find(st, ":") ?? st.len()
+    std.text.trim(glob.drop_bytes(st, if at < st.len() { at + 1u64 } else { at }))
+}
+
+priv fn hkpy_imports(st: str, at: str, mut msgs: Vec<str>) {
+    if st.starts_with("from ") {
+        let m = hkpy_first_word(glob.drop_bytes(st, 5u64))
+        if hkpy_debug_mod(m) { msgs.push("$at: $m imported") }
+        return
+    }
+    if !st.starts_with("import ") { return }
+    for part in std.text.split(glob.drop_bytes(st, 7u64), ",") {
+        let m = hkpy_first_word(part)
+        if hkpy_debug_mod(m) { msgs.push("$at: $m imported") }
+    }
+}
+
+priv fn hkpy_breakpoints(line: str, rel: str, n: u64, mut msgs: Vec<str>) {
+    let b: [u8] = line
+    let at = hk_find_at(line, "breakpoint(", 0u64)
+    while at < line.len() {
+        let ok = at == 0u64 || (!hkpy_ident(b[at - 1u64]) && b[at - 1u64] != 46u8)
+        if ok { msgs.push("$rel:$n:$at: breakpoint called") }
+        at = hk_find_at(line, "breakpoint(", at + 1u64)
+    }
+}
+
+// debug-statements: imports of debugger modules and calls to the `breakpoint` builtin, as `file:line:col: name reason`.
+pub fn hk_debug_statements(text: str, rel: str, mut msgs: Vec<str>) {
+    let n = 0u64
+    for line in hkpy_scan(text).code {
+        n = n + 1u64
+        let off = 0u64
+        for raw in std.text.split(line, ";") {
+            let lead = raw.len() - std.text.trim_start(raw).len()
+            hkpy_imports(hkpy_after_header(std.text.trim(raw)), "$rel:$n:${off + lead}", mut msgs)
+            off = off + raw.len() + 1u64
+        }
+        hkpy_breakpoints(line, rel, n, mut msgs)
+    }
+}

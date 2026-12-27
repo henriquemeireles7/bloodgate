@@ -1,0 +1,261 @@
+namespace clot
+
+// check-xml: an expat-style well-formedness check. One root element, matched tags, quoted and unique
+// attributes, known entities (any name once a DTD subset declares some), comments without "--", the
+// XML declaration only at the very start, and nothing but whitespace, comments and PIs outside the
+// root. Returns "" when the file is well formed, else expat's message with line and column.
+
+pub struct XpCur {
+    pub b: [u8]
+    pub i: u64 = 0
+    pub err: str = ""
+    pub at: u64 = 0
+    pub stack: Vec<str> = []
+    pub dtd: bool = false
+    pub seen_root: bool = false
+}
+
+priv fn xp_err(mut p: XpCur, msg: str) {
+    if p.err.is_empty() { p.err = msg.clone(); p.at = p.i }
+}
+
+priv fn xp_peek(p: XpCur) -> u8 { if p.i < p.b.len() { p.b[p.i] } else { 0u8 } }
+
+priv fn xp_at(p: XpCur, s: str) -> bool { bytes_match_at(p.b, p.i, s) }
+
+// `s` starts at byte `i` of `b`.
+priv fn bytes_match_at(b: [u8], i: u64, s: str) -> bool {
+    let t: [u8] = s
+    if i + t.len() > b.len() { return false }
+    for k in 0u64..t.len() {
+        if b[i + k] != t[k] { return false }
+    }
+    true
+}
+
+priv fn xp_space(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 }
+
+priv fn xp_ws(mut p: XpCur) {
+    while p.i < p.b.len() && xp_space(p.b[p.i]) { p.i = p.i + 1u64 }
+}
+
+priv fn xp_name_start(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == 95u8 || c == 58u8 || c >= 128u8 }
+
+priv fn xp_name_char(c: u8) -> bool { xp_name_start(c) || std.text.is_ascii_digit(c) || c == 45u8 || c == 46u8 }
+
+priv fn xp_name(mut p: XpCur) -> str {
+    let from = p.i
+    if !xp_name_start(xp_peek(p)) { xp_err(mut p, "not well-formed (invalid token)"); return "" }
+    while p.i < p.b.len() && xp_name_char(p.b[p.i]) { p.i = p.i + 1u64 }
+    std.text.from_utf8_lossy(p.b[from..p.i])
+}
+
+// Moves past the next `end`; a missing end is an unclosed token.
+priv fn xp_skip_to(mut p: XpCur, end: str) -> u64 {
+    let start = p.i
+    while p.i < p.b.len() {
+        if xp_at(p, end) { let at = p.i; p.i = p.i + end.len(); return at }
+        p.i = p.i + 1u64
+    }
+    p.i = start
+    xp_err(mut p, "unclosed token")
+    start
+}
+
+priv fn xp_char_ok(v: u64) -> bool {
+    if v == 9u64 || v == 10u64 || v == 13u64 { return true }
+    v >= 32u64 && !(v >= 55296u64 && v < 57344u64) && v != 65534u64 && v != 65535u64 && v <= 1114111u64
+}
+
+priv fn xp_char_ref(mut p: XpCur) {
+    let hex = xp_peek(p) == 120u8
+    if hex { p.i = p.i + 1u64 }
+    let v = 0u64
+    let n = 0u64
+    while p.i < p.b.len() && p.b[p.i] != 59u8 {
+        let c = p.b[p.i]
+        let ok = if hex { std.text.is_ascii_hexdigit(c) } else { std.text.is_ascii_digit(c) }
+        if !ok { xp_err(mut p, "not well-formed (invalid token)"); return }
+        let d = if std.text.is_ascii_digit(c) { (c - 48u8).to_u64() } else { ((c | 32u8) - 87u8).to_u64() }
+        if v < 1114112u64 { v = v * if hex { 16u64 } else { 10u64 } + d }
+        n = n + 1u64
+        p.i = p.i + 1u64
+    }
+    if n == 0u64 || p.i >= p.b.len() { xp_err(mut p, "not well-formed (invalid token)"); return }
+    if !xp_char_ok(v) { xp_err(mut p, "reference to invalid character number"); return }
+    p.i = p.i + 1u64
+}
+
+// An entity or character reference from its `&`.
+priv fn xp_entity(mut p: XpCur) {
+    let start = p.i
+    p.i = p.i + 1u64
+    if xp_peek(p) == 35u8 { p.i = p.i + 1u64; xp_char_ref(mut p); return }
+    let name = xp_name(mut p)
+    if !p.err.is_empty() { return }
+    if xp_peek(p) != 59u8 { xp_err(mut p, "not well-formed (invalid token)"); return }
+    p.i = p.i + 1u64
+    let known = name == "amp" || name == "lt" || name == "gt" || name == "quot" || name == "apos"
+    if !known && !p.dtd { p.i = start; xp_err(mut p, "undefined entity") }
+}
+
+priv fn xp_attr_value(mut p: XpCur) {
+    let q = xp_peek(p)
+    if q != 34u8 && q != 39u8 { xp_err(mut p, "not well-formed (invalid token)"); return }
+    p.i = p.i + 1u64
+    while p.err.is_empty() {
+        let c = xp_peek(p)
+        if p.i >= p.b.len() { xp_err(mut p, "unclosed token"); return }
+        if c == q { p.i = p.i + 1u64; return }
+        if c == 60u8 || (c < 32u8 && !xp_space(c)) { xp_err(mut p, "not well-formed (invalid token)"); return }
+        if c == 38u8 { xp_entity(mut p) } else { p.i = p.i + 1u64 }
+    }
+}
+
+priv fn xp_attr(mut p: XpCur, mut seen: Vec<str>) {
+    let at = p.i
+    let name = xp_name(mut p)
+    if !p.err.is_empty() { return }
+    xp_ws(mut p)
+    if xp_peek(p) != 61u8 { xp_err(mut p, "not well-formed (invalid token)"); return }
+    p.i = p.i + 1u64
+    xp_ws(mut p)
+    xp_attr_value(mut p)
+    if seen.contains(name) { p.i = at; xp_err(mut p, "duplicate attribute"); return }
+    seen.push(name)
+}
+
+priv fn xp_open_root(mut p: XpCur, at: u64) -> bool {
+    if p.stack.len() > 0u64 { return true }
+    if p.seen_root { p.i = at; xp_err(mut p, "junk after document element"); return false }
+    p.seen_root = true
+    true
+}
+
+priv fn xp_start_tag(mut p: XpCur) {
+    let at = p.i
+    p.i = p.i + 1u64
+    let name = xp_name(mut p)
+    if !p.err.is_empty() || !xp_open_root(mut p, at) { return }
+    let seen: Vec<str> = []
+    while p.err.is_empty() {
+        let had_ws = p.i < p.b.len() && xp_space(p.b[p.i])
+        xp_ws(mut p)
+        if xp_at(p, "/>") { p.i = p.i + 2u64; return }
+        if xp_peek(p) == 62u8 { p.i = p.i + 1u64; p.stack.push(name); return }
+        if p.i >= p.b.len() { xp_err(mut p, "unclosed token"); return }
+        if !had_ws { xp_err(mut p, "not well-formed (invalid token)"); return }
+        xp_attr(mut p, mut seen)
+    }
+}
+
+priv fn xp_end_tag(mut p: XpCur) {
+    let at = p.i
+    p.i = p.i + 2u64
+    let name = xp_name(mut p)
+    if !p.err.is_empty() { return }
+    xp_ws(mut p)
+    if xp_peek(p) != 62u8 { xp_err(mut p, "not well-formed (invalid token)"); return }
+    let open = p.stack.pop() ?? ""
+    if open != name { p.i = at; xp_err(mut p, if open.is_empty() { "junk after document element" } else { "mismatched tag" }); return }
+    p.i = p.i + 1u64
+}
+
+priv fn xp_comment(mut p: XpCur) {
+    p.i = p.i + 4u64
+    let from = p.i
+    let end = xp_skip_to(mut p, "-->")
+    if !p.err.is_empty() { return }
+    for k in from..end {
+        if p.b[k] == 45u8 && k + 1u64 < end && p.b[k + 1u64] == 45u8 { p.i = k; xp_err(mut p, "not well-formed (invalid token)"); return }
+    }
+}
+
+priv fn xp_pi(mut p: XpCur) {
+    let at = p.i
+    p.i = p.i + 2u64
+    let name = xp_name(mut p)
+    if !p.err.is_empty() { return }
+    if hk_ascii_lower(name) == "xml" && at > 0u64 { p.i = at; xp_err(mut p, "XML or text declaration not at start of entity"); return }
+    let _ = xp_skip_to(mut p, "?>")
+}
+
+// A quoted literal inside a DOCTYPE, skipped whole.
+priv fn xp_skip_quoted(mut p: XpCur) {
+    let q = p.b[p.i]
+    p.i = p.i + 1u64
+    while p.i < p.b.len() && p.b[p.i] != q { p.i = p.i + 1u64 }
+    if p.i >= p.b.len() { xp_err(mut p, "unclosed token"); return }
+    p.i = p.i + 1u64
+}
+
+priv fn xp_subset(mut p: XpCur) {
+    p.i = p.i + 1u64
+    p.dtd = true
+    while p.err.is_empty() {
+        if p.i >= p.b.len() { xp_err(mut p, "unclosed token"); return }
+        let c = p.b[p.i]
+        if c == 93u8 { p.i = p.i + 1u64; return }
+        if xp_at(p, "<!--") { xp_comment(mut p) }
+        else if c == 34u8 || c == 39u8 { xp_skip_quoted(mut p) }
+        else { p.i = p.i + 1u64 }
+    }
+}
+
+priv fn xp_doctype(mut p: XpCur) {
+    if p.seen_root { xp_err(mut p, "syntax error"); return }
+    p.i = p.i + 9u64
+    while p.err.is_empty() {
+        if p.i >= p.b.len() { xp_err(mut p, "unclosed token"); return }
+        let c = p.b[p.i]
+        if c == 62u8 { p.i = p.i + 1u64; return }
+        if c == 91u8 { xp_subset(mut p) }
+        else if c == 34u8 || c == 39u8 { xp_skip_quoted(mut p) }
+        else { p.i = p.i + 1u64 }
+    }
+}
+
+priv fn xp_cdata(mut p: XpCur) {
+    if p.stack.len() == 0u64 { xp_err(mut p, if p.seen_root { "junk after document element" } else { "syntax error" }); return }
+    p.i = p.i + 9u64
+    let _ = xp_skip_to(mut p, "]]>")
+}
+
+priv fn xp_markup(mut p: XpCur) {
+    if xp_at(p, "<!--") { xp_comment(mut p) }
+    else if xp_at(p, "<?") { xp_pi(mut p) }
+    else if xp_at(p, "<![CDATA[") { xp_cdata(mut p) }
+    else if xp_at(p, "<!DOCTYPE") { xp_doctype(mut p) }
+    else if xp_at(p, "</") { xp_end_tag(mut p) }
+    else { xp_start_tag(mut p) }
+}
+
+// One byte of character data: outside the root only whitespace is allowed.
+priv fn xp_text(mut p: XpCur) {
+    let c = p.b[p.i]
+    let outside = p.stack.len() == 0u64
+    if outside && !xp_space(c) { xp_err(mut p, if p.seen_root { "junk after document element" } else { "syntax error" }); return }
+    if c == 38u8 { xp_entity(mut p); return }
+    if c < 32u8 && !xp_space(c) { xp_err(mut p, "not well-formed (invalid token)"); return }
+    p.i = p.i + 1u64
+}
+
+priv fn xp_where(b: [u8], at: u64) -> str {
+    let line = 1u64
+    let col = 0u64
+    for k in 0u64..at {
+        if b[k] == 10u8 { line = line + 1u64; col = 0u64 } else { col = col + 1u64 }
+    }
+    "line $line, column $col"
+}
+
+pub fn xml_problem(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let p = XpCur { b: if hk_has_bom(text) { raw[3u64..raw.len()] } else { raw } }
+    while p.i < p.b.len() && p.err.is_empty() {
+        if p.b[p.i] == 60u8 { xp_markup(mut p) } else { xp_text(mut p) }
+    }
+    if p.err.is_empty() && (!p.seen_root || p.stack.len() > 0u64) { p.i = p.b.len(); xp_err(mut p, if p.seen_root { "unclosed token" } else { "no element found" }) }
+    if p.err.is_empty() { return "" }
+    "${p.err}: ${xp_where(p.b, p.at)}"
+}

@@ -1,0 +1,220 @@
+namespace clot
+
+// pre-commit-hooks stand-ins that ask git about the whole change: file modes, added files, symlinks,
+// submodules, the current branch, case conflicts, large files and AWS secrets from local config.
+
+pub fn hk_git_builtin(id: str) -> bool {
+    list_has(["check-added-large-files", "check-case-conflict", "check-executables-have-shebangs", "check-shebang-scripts-are-executable", "check-symlinks", "destroyed-symlinks", "forbid-new-submodules", "forbid-submodules", "no-commit-to-branch", "detect-aws-credentials"], id)
+}
+
+priv fn hk_git_text(root: str, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } {
+    let all: Vec<str> = ["-c", "core.quotePath=false"]
+    for a in args { all.push(a.clone()) }
+    px_git_out(root, move all)
+}
+
+priv fn hk_git_lines(root: str, move args: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+    [l.clone() for l in std.text.lines(hk_git_text(root, move args)) if !l.is_empty()]
+}
+
+priv fn hk_with_files(head: [str], files: [str]) -> Vec<str> {
+    let out = [h.clone() for h in head]
+    out.push("--")
+    for f in files { out.push(f.clone()) }
+    out
+}
+
+// Index mode per path, from `git ls-files --stage`.
+pub fn hk_index_modes(root: str, files: [str]) -> Map<str, str> needs { std.sys.Process, std.sys.Env } {
+    let m: Map<str, str> = Map.new()
+    if files.len() == 0u64 { return m }
+    for l in hk_git_lines(root, hk_with_files(["ls-files", "--stage"], files)) {
+        let tab = text_find(l, "\t") ?? l.len()
+        if tab >= l.len() { continue }
+        m.insert(glob.drop_bytes(l, tab + 1u64), hk_first_field(l))
+    }
+    m
+}
+
+priv fn hk_first_field(l: str) -> str {
+    let sp = text_find(l, " ") ?? l.len()
+    std.text.from_utf8_lossy(std.bytes.of_str(l)[0..sp])
+}
+
+priv fn hk_mode_exec(mode: str) -> bool {
+    let b: [u8] = mode
+    for c in b[(if b.len() > 3u64 { b.len() - 3u64 } else { 0u64 })..b.len()] {
+        if c == 49u8 || c == 51u8 || c == 53u8 || c == 55u8 { return true }
+    }
+    false
+}
+
+priv fn hk_head_bytes(root: str, rel: str) -> Vec<u8> needs { std.sys.Fs } {
+    try { std.sys.Fs.read(std.path.join(root, rel))? } catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn hk_shebang(data: [u8]) -> bool { data.len() >= 2u64 && data[0] == 35u8 && data[1] == 33u8 }
+
+priv fn hk_text_data(data: [u8]) -> bool {
+    let n = if data.len() > 8000u64 { 8000u64 } else { data.len() }
+    std.bytes.find_byte(data, 0u64, n, 0u8) >= n
+}
+
+// check-executables-have-shebangs (`exec` true) and check-shebang-scripts-are-executable (false).
+pub fn hk_shebang_modes(root: str, files: [str], exec: bool, mut msgs: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let modes = hk_index_modes(root, files)
+    for f in files {
+        let .Some(mode) = modes.get_cloned(f) else { continue }
+        if mode == "120000" || mode == "160000" || hk_mode_exec(mode) != exec { continue }
+        let data = hk_head_bytes(root, f)
+        if !hk_text_data(data) || hk_shebang(data) == exec { continue }
+        if exec { msgs.push("$f: marked executable but has no (or invalid) shebang! If it isn't supposed to be executable, try: `chmod -x ${sh_quote(f)}`") }
+        else { msgs.push("$f: has a shebang but is not marked executable! If it is supposed to be executable, try: `chmod +x ${sh_quote(f)}`") }
+    }
+}
+
+// A symlink whose target is missing (os.path.exists follows the link; Fs.exists does not).
+priv fn hk_link_broken(p: str) -> bool needs { std.sys.Fs } {
+    let target = std.sys.Fs.resolve(p) catch { _ => { return true } }
+    !(std.sys.Fs.exists(target) ?? false)
+}
+
+// check-symlinks (broken links) and forbid-submodules (any submodule among the files).
+pub fn hk_mode_kinds(root: str, id: str, files: [str], mut msgs: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let modes = hk_index_modes(root, files)
+    for f in files {
+        let mode = modes.get_cloned(f) ?? ""
+        if id == "check-symlinks" && mode == "120000" && hk_link_broken(std.path.join(root, f)) { msgs.push("$f: Broken symlink") }
+        if id == "forbid-submodules" && mode == "160000" { msgs.push("submodules are not allowed in this repository: $f") }
+    }
+}
+
+pub fn hk_added_files(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+    hk_git_lines(root, ["diff", "--staged", "--name-only", "--diff-filter=A"])
+}
+
+priv fn hk_lfs_files(root: str, files: [str]) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+    if files.len() == 0u64 { return [] }
+    let out: Vec<str> = []
+    for l in hk_git_lines(root, hk_with_files(["check-attr", "filter"], files)) {
+        if l.ends_with(": filter: lfs") { out.push(std.text.from_utf8_lossy(std.bytes.of_str(l)[0u64..(l.len() - 13u64)])) }
+    }
+    out
+}
+
+pub fn hk_max_kb(args: [str]) -> u64 {
+    std.text.parse_u64(hk_arg_val(args, "--maxkb", "500")) ?? 500u64
+}
+
+// check-added-large-files: only files this commit adds (all with `--enforce-all`), git-lfs files skipped.
+pub fn hk_large_files(root: str, args: [str], files: [str], mut msgs: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let kb = hk_max_kb(args)
+    let lfs = hk_lfs_files(root, files)
+    let added = if list_has(args, "--enforce-all") { [f.clone() for f in files] } else { hk_added_files(root) }
+    for f in files {
+        if lfs.contains(f) || !added.contains(f) { continue }
+        let size = hk_head_bytes(root, f).len()
+        let have = (size + 1023u64) / 1024u64
+        if have > kb { msgs.push("$f ($have KB) exceeds $kb KB.") }
+    }
+}
+
+priv fn hk_parents(f: str, mut out: Set<str>) {
+    let b: [u8] = f
+    let i = b.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if b[i] == 47u8 { out.insert(std.text.from_utf8_lossy(b[0..i])) }
+    }
+}
+
+priv fn hk_with_dirs(files: [str]) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for f in files {
+        s.insert(f.clone())
+        hk_parents(f, mut s)
+    }
+    s
+}
+
+// check-case-conflict: a new path (or its directories) equal to another path when case is ignored.
+pub fn hk_case_conflicts(root: str, files: [str], mut msgs: Vec<str>) needs { std.sys.Process, std.sys.Env } {
+    let rel_list = [f.clone() for f in files]
+    for a in hk_added_files(root) { rel_list.push(a.clone()) }
+    let relevant = hk_with_dirs(rel_list)
+    let repo = hk_with_dirs(hk_git_lines(root, ["ls-files"]))
+    let lower_repo: Set<str> = Set.new()
+    for p in repo.items_view() {
+        if !relevant.contains(p) { lower_repo.insert(hk_ascii_lower(p)) }
+    }
+    let lower_rel: Set<str> = Set.new()
+    let bad: Set<str> = Set.new()
+    for p in relevant.items_view() {
+        let l = hk_ascii_lower(p)
+        if lower_repo.contains(l) || lower_rel.contains(l) { bad.insert(l.clone()) }
+        lower_rel.insert(l)
+    }
+    let hits = [p.clone() for p in repo.items_view() if bad.contains(hk_ascii_lower(p)) && !relevant.contains(p)]
+    for p in relevant.items_view() {
+        if bad.contains(hk_ascii_lower(p)) { hits.push(p.clone()) }
+    }
+    hits.sort()
+    for p in hits { msgs.push("Case-insensitivity conflict found: $p") }
+}
+
+// forbid-new-submodules: a submodule added in the index (or between PRE_COMMIT_FROM_REF...TO_REF).
+pub fn hk_new_submodules(root: str, files: [str], mut msgs: Vec<str>) needs { std.sys.Process, std.sys.Env } {
+    let from = std.sys.Env.var("PRE_COMMIT_FROM_REF") ?? ""
+    let to = std.sys.Env.var("PRE_COMMIT_TO_REF") ?? ""
+    let range = if !from.is_empty() && !to.is_empty() { "$from...$to" } else { "--staged" }
+    for l in hk_git_lines(root, hk_with_files(["diff", "--diff-filter=A", "--raw", range], files)) {
+        let tab = text_find(l, "\t") ?? l.len()
+        if tab >= l.len() { continue }
+        let meta = std.text.split(std.text.from_utf8_lossy(std.bytes.of_str(l)[0..tab]), " ")
+        if meta.len() > 1u64 && meta[1] == "160000" { msgs.push("${glob.drop_bytes(l, tab + 1u64)}: new submodule introduced") }
+    }
+    if msgs.len() > 0u64 { msgs.push("This commit introduces new submodules. Did you unintentionally `git add .`? To fix: git rm {thesubmodule}  # no trailing slash. Also check .gitmodules") }
+}
+
+// no-commit-to-branch: `--branch` (default main and master) or a `--pattern` regex matched at the start.
+pub fn hk_protected_branch(root: str, args: [str], mut msgs: Vec<str>) needs { std.sys.Process, std.sys.Env } {
+    let (ok, out) = run_git_ok(root, ["symbolic-ref", "HEAD"])
+    if !ok { return }
+    let parts = std.text.split(std.text.trim(out), "/")
+    let name = std.text.join([parts[i].clone() for i in 2u64..parts.len()], "/")
+    let branches = hk_arg_vals(args, "--branch")
+    for b in hk_arg_vals(args, "-b") { branches.push(b.clone()) }
+    if branches.len() == 0u64 { branches = ["master", "main"] }
+    let pats = hk_arg_vals(args, "--pattern")
+    for p in hk_arg_vals(args, "-p") { pats.push(p.clone()) }
+    let hit = branches.contains(name)
+    for p in pats {
+        if rx.compile("^(?:$p)").search(name) { hit = true }
+    }
+    if hit { msgs.push("committing to protected branch `$name` is not allowed") }
+}
+
+priv fn hk_destroyed_one(root: str, f: [str]) -> bool needs { std.sys.Process, std.sys.Env } {
+    if f[3] != "120000" || f[4] == "120000" || f[4] == "000000" { return false }
+    if f[6] == f[7] { return true }
+    let si = std.text.parse_u64(px_git_out(root, ["cat-file", "-s", f[7].clone()])) ?? 0u64
+    let sh = std.text.parse_u64(px_git_out(root, ["cat-file", "-s", f[6].clone()])) ?? 0u64
+    if si > sh + 2u64 { return false }
+    std.text.trim_end(px_git_out(root, ["cat-file", "-p", f[6].clone()])) == std.text.trim_end(px_git_out(root, ["cat-file", "-p", f[7].clone()]))
+}
+
+// destroyed-symlinks: a symlink in HEAD staged as a plain file holding the same target text.
+pub fn hk_destroyed_symlinks(root: str, files: [str], mut msgs: Vec<str>) needs { std.sys.Process, std.sys.Env } {
+    if files.len() == 0u64 { return }
+    let bad: Vec<str> = []
+    for l in hk_git_lines(root, hk_with_files(["status", "--porcelain=v2"], files)) {
+        let f = std.text.split(l, " ")
+        if f.len() < 9u64 || f[0] != "1" { continue }
+        if hk_destroyed_one(root, f) { bad.push(std.text.join([f[i].clone() for i in 8u64..f.len()], " ")) }
+    }
+    if bad.len() == 0u64 { return }
+    msgs.push("Destroyed symlinks:")
+    for b in bad { msgs.push("- $b") }
+    msgs.push("You should unstage affected files: git reset HEAD -- ${sh_join(bad)}")
+    msgs.push("And retry commit. As a long term solution you may try to explicitly tell git that your environment does not support symlinks: git config core.symlinks false")
+}

@@ -1,0 +1,444 @@
+namespace clot
+
+// check-yaml: a structural YAML check, line by line. It tracks the block collections by indent and
+// reports what a safe loader refuses: tabs in indentation, a duplicate key in one mapping, a key or
+// "- " entry at an indent no open collection has, ": " inside a plain value, unclosed quotes and
+// brackets, undefined aliases, tags a safe loader cannot build, and a second document. `--unsafe`
+// (parse only) keeps the syntax checks and drops keys, tags, aliases and documents, as upstream does.
+
+@derive(Copy, Eq, Show)
+pub enum YmMode {
+    Block
+    Plain
+    Scalar
+    Quote
+    Flow
+}
+
+@derive(Copy)
+pub struct YmFrame {
+    pub indent: u64
+    pub seq: bool
+    pub id: u64
+    pub opener: bool
+}
+
+pub struct YmCur {
+    pub b: [u8]
+    pub err: str = ""
+    pub at: u64 = 0
+    pub ls: u64 = 0
+    pub mode: YmMode = YmMode.Block
+    pub min: u64 = 0
+    pub quote: u8 = 0
+    pub flow: Vec<u8> = []
+    pub frames: Vec<YmFrame> = []
+    pub keys: Set<str> = Set.new()
+    pub anchors: Set<str> = Set.new()
+    pub next_id: u64 = 0
+    pub docs: u64 = 0
+    pub content: bool = false
+    pub unsafe: bool = false
+    pub multi: bool = false
+    pub custom_tags: bool = false
+}
+
+priv fn ym_err(mut p: YmCur, at: u64, move msg: str) {
+    if p.err.is_empty() { p.err = msg; p.at = at }
+}
+
+priv fn ym_sp(c: u8) -> bool { c == 32u8 || c == 9u8 }
+
+priv fn ym_skip_sp(p: YmCur, k: u64, e: u64) -> u64 {
+    let j = k
+    while j < e && ym_sp(p.b[j]) { j = j + 1u64 }
+    j
+}
+
+// A `-`, `?` or `:` indicator: the byte followed by whitespace or the end of the line.
+priv fn ym_indicator(p: YmCur, c: u64, e: u64, ch: u8) -> bool {
+    p.b[c] == ch && (c + 1u64 >= e || ym_sp(p.b[c + 1u64]))
+}
+
+priv fn ym_marker(p: YmCur, s: u64, e: u64, m: str) -> bool {
+    let t: [u8] = m
+    if s + 3u64 > e { return false }
+    for k in 0u64..3u64 {
+        if p.b[s + k] != t[k] { return false }
+    }
+    s + 3u64 >= e || ym_sp(p.b[s + 3u64])
+}
+
+priv fn ym_comment_at(p: YmCur, k: u64, from: u64) -> bool {
+    p.b[k] == 35u8 && (k == from || ym_sp(p.b[k - 1u64]))
+}
+
+priv fn ym_text(p: YmCur, a: u64, z: u64) -> str { std.text.from_utf8_lossy(p.b[a..z]) }
+
+priv fn ym_where(p: YmCur) -> str {
+    let line = 1u64
+    let col = 1u64
+    for k in 0u64..p.at {
+        if p.b[k] == 10u8 { line = line + 1u64; col = 1u64 } else { col = col + 1u64 }
+    }
+    "line $line, column $col"
+}
+
+// --- frames ---
+
+priv fn ym_top(p: YmCur) -> Option<YmFrame> {
+    let n = p.frames.len()
+    if n == 0u64 { return .None }
+    .Some(p.frames[n - 1u64])
+}
+
+priv fn ym_set_opener(mut p: YmCur, v: bool) {
+    let n = p.frames.len()
+    if n == 0u64 { return }
+    let t = p.frames.pop() ?? YmFrame { indent: 0u64, seq: false, id: 0u64, opener: false }
+    p.frames.push(YmFrame { indent: t.indent, seq: t.seq, id: t.id, opener: v })
+}
+
+priv fn ym_push(mut p: YmCur, col: u64, seq: bool) {
+    p.next_id = p.next_id + 1u64
+    p.frames.push(YmFrame { indent: col, seq: seq, id: p.next_id, opener: false })
+}
+
+// Closes the collections a line at `col` ends; a key also ends a sequence at its own indent.
+priv fn ym_pop(mut p: YmCur, col: u64, seq: bool) -> bool {
+    let popped = false
+    while ym_top(p) is .Some(t) {
+        if t.indent < col || (t.indent == col && (seq || !t.seq)) { break }
+        let _ = p.frames.pop() ?? t
+        popped = true
+    }
+    popped
+}
+
+priv fn ym_same_indent(mut p: YmCur, t: YmFrame, at: u64, col: u64, seq: bool) {
+    if t.seq == seq { return }
+    if !t.opener { ym_err(mut p, at, "expected <block end>, but found '-'"); return }
+    ym_push(mut p, col, true)
+}
+
+// Places a key (seq false) or "- " entry (seq true) at `col`: continue the open collection there,
+// or open a nested one under an entry that has no value yet. `inline` nodes follow a "- " on its line.
+priv fn ym_place(mut p: YmCur, at: u64, col: u64, seq: bool, inline: bool) {
+    let popped = ym_pop(mut p, col, seq)
+    let top = ym_top(p)
+    if top is .Some(t) {
+        if t.indent == col { ym_same_indent(mut p, t, at, col, seq); return }
+        if !popped && !inline && !t.opener { ym_err(mut p, at, "mapping values are not allowed here"); return }
+    }
+    if popped { ym_err(mut p, at, if seq { "bad indentation of a sequence entry" } else { "bad indentation of a mapping entry" }); return }
+    ym_push(mut p, col, seq)
+}
+
+priv fn ym_scalar_place(mut p: YmCur, at: u64, col: u64) -> u64 {
+    let popped = ym_pop(mut p, col, false)
+    let top = ym_top(p)
+    if top is .Some(t) {
+        if t.indent == col { ym_err(mut p, at, "could not find expected ':'"); return 0u64 }
+        if popped || !t.opener { ym_err(mut p, at, "bad indentation of a scalar"); return 0u64 }
+        return t.indent + 1u64
+    }
+    if popped { ym_err(mut p, at, "bad indentation of a scalar") }
+    0u64
+}
+
+// --- tokens ---
+
+priv fn ym_token_end(p: YmCur, k: u64, e: u64) -> u64 {
+    let j = k
+    while j < e && !ym_sp(p.b[j]) && (p.flow.len() == 0u64 || !ym_flow_char(p.b[j])) { j = j + 1u64 }
+    j
+}
+
+priv fn ym_flow_char(c: u8) -> bool { c == 44u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 }
+
+priv fn ym_tag_ok(tag: str) -> bool {
+    if tag == "!" { return true }
+    let std_tags: Vec<str> = ["null", "bool", "int", "float", "binary", "timestamp", "omap", "pairs", "set", "str", "seq", "map", "merge"]
+    if tag.starts_with("!!") { return std_tags.contains(std.text.from_utf8_lossy(std.bytes.of_str(tag)[2u64..tag.len()])) }
+    let long = "!<tag:yaml.org,2002:"
+    if tag.starts_with(long) && tag.ends_with(">") { return std_tags.contains(std.text.from_utf8_lossy(std.bytes.of_str(tag)[long.len()..(tag.len() - 1u64)])) }
+    false
+}
+
+// An anchor (&a), alias (*a) or tag (!t) at `k`; returns where the token ends.
+priv fn ym_prop(mut p: YmCur, k: u64, e: u64) -> u64 {
+    let z = ym_token_end(p, k, e)
+    let ch = p.b[k]
+    let name = ym_text(p, k + 1u64, z)
+    let checked = !p.unsafe
+    if ch == 38u8 { let _ = p.anchors.insert(name.clone()) }
+    else if ch == 42u8 { if checked && !p.anchors.contains(name) { ym_err(mut p, k, "found undefined alias \"$name\"") } }
+    else if checked && !p.custom_tags && !ym_tag_ok(ym_text(p, k, z)) { ym_err(mut p, k, "could not determine a constructor for the tag '${ym_text(p, k, z)}'") }
+    z
+}
+
+priv fn ym_is_prop(c: u8) -> bool { c == 38u8 || c == 33u8 }
+
+// Anchors and tags before a node; returns where the node itself starts.
+priv fn ym_props(mut p: YmCur, k: u64, e: u64) -> u64 {
+    let j = k
+    while j < e && p.err.is_empty() && ym_is_prop(p.b[j]) {
+        let z = ym_prop(mut p, j, e)
+        j = ym_skip_sp(p, z, e)
+    }
+    j
+}
+
+// Where a quoted scalar opened before `k` closes on this line, as the offset after the quote; e + 1 if open.
+priv fn ym_quote_end(p: YmCur, k: u64, e: u64, q: u8) -> u64 {
+    let j = k
+    while j < e {
+        let c = p.b[j]
+        if q == 34u8 && c == 92u8 { j = j + 2u64; continue }
+        if c == q && q == 39u8 && j + 1u64 < e && p.b[j + 1u64] == 39u8 { j = j + 2u64; continue }
+        if c == q { return j + 1u64 }
+        j = j + 1u64
+    }
+    e + 1u64
+}
+
+priv fn ym_closed(p: YmCur, k: u64, e: u64, q: u8) -> bool { ym_quote_end(p, k, e, q) <= e }
+
+// The `:` that ends an implicit key starting at `c`, or e when the line holds no key.
+priv fn ym_key_colon(p: YmCur, c: u64, e: u64) -> u64 {
+    let ch = p.b[c]
+    let from = c
+    if ch == 34u8 || ch == 39u8 {
+        if !ym_closed(p, c + 1u64, e, ch) { return e }
+        from = ym_quote_end(p, c + 1u64, e, ch)
+        if from > e { return e }
+    } else if ch == 91u8 || ch == 123u8 { return e }
+    for k in from..e {
+        if ym_comment_at(p, k, c) { return e }
+        if ym_indicator(p, k, e, 58u8) { return k }
+    }
+    e
+}
+
+// --- values ---
+
+priv fn ym_plain_text(mut p: YmCur, v: u64, e: u64) {
+    for k in v..e {
+        if ym_comment_at(p, k, v) { return }
+        if ym_indicator(p, k, e, 58u8) { ym_err(mut p, k, "mapping values are not allowed here"); return }
+    }
+}
+
+priv fn ym_bad_start(c: u8) -> bool { c == 64u8 || c == 96u8 || c == 37u8 || c == 44u8 || c == 93u8 || c == 125u8 }
+
+priv fn ym_value_kind(mut p: YmCur, v: u64, e: u64, min: u64) {
+    let ch = p.b[v]
+    if ch == 42u8 { let _ = ym_prop(mut p, v, e); return }
+    if ch == 124u8 || ch == 62u8 { p.mode = YmMode.Scalar; p.min = min; return }
+    if ch == 34u8 || ch == 39u8 { p.quote = ch; p.mode = YmMode.Quote; ym_quote_line(mut p, v + 1u64, e); return }
+    if ch == 91u8 || ch == 123u8 { p.mode = YmMode.Flow; ym_flow_line(mut p, v, e); return }
+    if ym_bad_start(ch) { ym_err(mut p, v, "found character '${ym_text(p, v, v + 1u64)}' that cannot start any token"); return }
+    if ym_indicator(p, v, e, 45u8) { ym_err(mut p, v, "sequence entries are not allowed here"); return }
+    ym_plain_text(mut p, v, e)
+    p.mode = YmMode.Plain
+    p.min = min
+}
+
+// The value after a key or "- ": empty (the entry opens a nested block), or a node of some kind.
+priv fn ym_value(mut p: YmCur, v0: u64, e: u64, min: u64) {
+    let v = ym_props(mut p, v0, e)
+    if !p.err.is_empty() { return }
+    if v >= e || ym_comment_at(p, v, v) { ym_set_opener(mut p, true); return }
+    ym_set_opener(mut p, false)
+    ym_value_kind(mut p, v, e, min)
+}
+
+priv fn ym_add_key(mut p: YmCur, c: u64, kc: u64) {
+    if p.unsafe { return }
+    let raw = std.text.trim_end(ym_text(p, c, kc))
+    let q = p.b[c]
+    let key = if (q == 34u8 || q == 39u8) && raw.len() >= 2u64 { std.text.from_utf8_lossy(std.bytes.of_str(raw)[1u64..(raw.len() - 1u64)]) } else { raw }
+    if key == "<<" { return }
+    let id = if ym_top(p) is .Some(t) { t.id } else { 0u64 }
+    let slot = "$id\n$key"
+    if p.keys.contains(slot) { ym_err(mut p, c, "found duplicate key \"$key\"") } else { let _ = p.keys.insert(slot) }
+}
+
+priv fn ym_key_line(mut p: YmCur, c: u64, e: u64, inline: bool) {
+    let col = c - p.ls
+    let k = ym_props(mut p, c, e)
+    if !p.err.is_empty() { return }
+    let kc = ym_key_colon(p, k, e)
+    ym_place(mut p, c, col, false, inline)
+    if !p.err.is_empty() { return }
+    ym_add_key(mut p, k, kc)
+    ym_value(mut p, ym_skip_sp(p, kc + 1u64, e), e, col + 1u64)
+}
+
+priv fn ym_dash(mut p: YmCur, c: u64, e: u64, inline: bool) {
+    let col = c - p.ls
+    ym_place(mut p, c, col, true, inline)
+    if !p.err.is_empty() { return }
+    let k = ym_skip_sp(p, c + 1u64, e)
+    if k >= e || ym_comment_at(p, k, k) { ym_set_opener(mut p, true); return }
+    ym_set_opener(mut p, false)
+    ym_node(mut p, k, e, true, col + 1u64)
+}
+
+// A complex key ("? k") or its value (": v"): placed like a key, without the duplicate check.
+priv fn ym_explicit(mut p: YmCur, c: u64, e: u64, inline: bool) {
+    let col = c - p.ls
+    if p.b[c] == 63u8 { ym_place(mut p, c, col, false, inline) }
+    if !p.err.is_empty() { return }
+    ym_value(mut p, ym_skip_sp(p, c + 1u64, e), e, col + 1u64)
+}
+
+priv fn ym_has_key(mut p: YmCur, c: u64, e: u64) -> bool {
+    let j = c
+    while j < e && ym_is_prop(p.b[j]) { j = ym_skip_sp(p, ym_token_end(p, j, e), e) }
+    j < e && ym_key_colon(p, j, e) < e
+}
+
+priv fn ym_node(mut p: YmCur, c: u64, e: u64, inline: bool, min: u64) {
+    if ym_indicator(p, c, e, 45u8) { ym_dash(mut p, c, e, inline); return }
+    if ym_indicator(p, c, e, 63u8) || ym_indicator(p, c, e, 58u8) { ym_explicit(mut p, c, e, inline); return }
+    if ym_has_key(mut p, c, e) { ym_key_line(mut p, c, e, inline); return }
+    let own = if inline { min } else { ym_scalar_place(mut p, c, c - p.ls) }
+    if p.err.is_empty() { ym_value(mut p, c, e, own) }
+}
+
+// --- quotes and flow collections, which may span lines ---
+
+priv fn ym_quote_line(mut p: YmCur, k: u64, e: u64) {
+    if ym_closed(p, k, e, p.quote) { p.quote = 0u8; p.mode = YmMode.Block }
+}
+
+priv fn ym_flow_close(mut p: YmCur, k: u64) -> bool {
+    let want = if p.b[k] == 93u8 { 91u8 } else { 123u8 }
+    let open = p.flow.pop() ?? 0u8
+    let bad = open != want
+    if bad { ym_err(mut p, k, "unexpected '${ym_text(p, k, k + 1u64)}' in a flow collection") }
+    let done = bad || p.flow.len() == 0u64
+    if done { p.mode = YmMode.Block }
+    done
+}
+
+priv fn ym_token_start(p: YmCur, k: u64, from: u64) -> bool {
+    if k == from { return true }
+    let c = p.b[k - 1u64]
+    ym_sp(c) || c == 91u8 || c == 123u8 || c == 44u8 || c == 58u8
+}
+
+// One byte of a flow collection; returns the next offset (e once the collection closes).
+priv fn ym_flow_step(mut p: YmCur, k: u64, from: u64, e: u64) -> u64 {
+    let c = p.b[k]
+    if p.quote != 0u8 {
+        let z = ym_quote_end(p, k, e, p.quote)
+        if z > e { return e }
+        p.quote = 0u8
+        return z
+    }
+    let start = ym_token_start(p, k, from)
+    if (c == 34u8 || c == 39u8) && start { p.quote = c; return k + 1u64 }
+    if c == 35u8 && (k == from || ym_sp(p.b[k - 1u64])) { return e }
+    if c == 91u8 || c == 123u8 { p.flow.push(c); return k + 1u64 }
+    if c == 93u8 || c == 125u8 { return if ym_flow_close(mut p, k) { e } else { k + 1u64 } }
+    if start && (c == 38u8 || c == 42u8 || c == 33u8) { return ym_prop(mut p, k, e) }
+    k + 1u64
+}
+
+priv fn ym_flow_line(mut p: YmCur, from: u64, e: u64) {
+    let k = from
+    while k < e && p.err.is_empty() && p.mode == YmMode.Flow { k = ym_flow_step(mut p, k, from, e) }
+}
+
+// --- lines and documents ---
+
+priv fn ym_new_doc(mut p: YmCur, at: u64) {
+    p.frames = []
+    p.anchors = Set.new()
+    p.docs = p.docs + 1u64
+    p.content = true
+    if p.docs > 1u64 && !p.multi && !p.unsafe { ym_err(mut p, at, "expected a single document in the stream") }
+}
+
+priv fn ym_tab_indent(mut p: YmCur, c: u64, e: u64) {
+    let k = ym_skip_sp(p, c, e)
+    if k >= e || p.b[k] == 35u8 { return }
+    ym_err(mut p, c, "found character '\\t' that cannot start any token")
+}
+
+// A line at column 0 that starts or ends a document, or a directive.
+// A node on the `---` line itself (`--- !tag`, `--- |`, `--- text`).
+priv fn ym_doc_value(mut p: YmCur, v: u64, e: u64) {
+    let w = ym_props(mut p, v, e)
+    if w < e && p.err.is_empty() && !ym_comment_at(p, w, w) { ym_value_kind(mut p, w, e, 0u64) }
+}
+
+priv fn ym_doc_line(mut p: YmCur, s: u64, e: u64) -> bool {
+    if ym_marker(p, s, e, "---") {
+        ym_new_doc(mut p, s)
+        let v = ym_skip_sp(p, s + 3u64, e)
+        if v < e && p.err.is_empty() && !ym_comment_at(p, v, v) { ym_doc_value(mut p, v, e) }
+        return true
+    }
+    if ym_marker(p, s, e, "...") { p.frames = []; p.content = false; p.mode = YmMode.Block; return true }
+    if p.b[s] == 37u8 && !p.content {
+        if ym_text(p, s, e).starts_with("%TAG") { p.custom_tags = true }
+        return true
+    }
+    false
+}
+
+priv fn ym_block_line(mut p: YmCur, s: u64, c: u64, e: u64) {
+    if c >= e { return }
+    let ch = p.b[c]
+    if ch == 9u8 { ym_tab_indent(mut p, c, e); return }
+    if ch == 35u8 { return }
+    if c == s && ym_doc_line(mut p, s, e) { return }
+    if !p.content { p.content = true; p.docs = p.docs + 1u64 }
+    if p.docs > 1u64 && !p.multi && !p.unsafe { ym_err(mut p, c, "expected a single document in the stream"); return }
+    ym_node(mut p, c, e, false, 0u64)
+}
+
+// A line in Plain or Scalar mode: true while it still belongs to the open scalar.
+priv fn ym_continues(mut p: YmCur, s: u64, c: u64, e: u64) -> bool {
+    if c >= e { return true }
+    if c == s && (ym_marker(p, s, e, "---") || ym_marker(p, s, e, "...")) { return false }
+    if c - s < p.min { return false }
+    if p.mode == YmMode.Plain {
+        if p.b[c] == 35u8 { p.mode = YmMode.Block; return true }
+        ym_plain_text(mut p, c, e)
+    }
+    true
+}
+
+priv fn ym_line(mut p: YmCur, s: u64, e0: u64) {
+    let e = if e0 > s && p.b[e0 - 1u64] == 13u8 { e0 - 1u64 } else { e0 }
+    p.ls = s
+    let c = s
+    while c < e && p.b[c] == 32u8 { c = c + 1u64 }
+    let mode = p.mode
+    if mode == YmMode.Quote { ym_quote_line(mut p, s, e); return }
+    if mode == YmMode.Flow { ym_flow_line(mut p, s, e); return }
+    if (mode == YmMode.Plain || mode == YmMode.Scalar) && ym_continues(mut p, s, c, e) { return }
+    p.mode = YmMode.Block
+    ym_block_line(mut p, s, c, e)
+}
+
+pub fn yaml_problem(text: str, args: [str]) -> str {
+    let raw = std.bytes.of_str(text)
+    let p = YmCur { b: if hk_has_bom(text) { raw[3u64..raw.len()] } else { raw } }
+    p.unsafe = list_has(args, "--unsafe")
+    p.multi = list_has(args, "-m") || list_has(args, "--multi") || list_has(args, "--allow-multiple-documents")
+    let i = 0u64
+    let n = p.b.len()
+    while i < n && p.err.is_empty() {
+        let e = std.bytes.find_byte(p.b, i, n, 10u8)
+        ym_line(mut p, i, e)
+        i = e + 1u64
+    }
+    if p.err.is_empty() && (p.mode == YmMode.Quote || p.mode == YmMode.Flow) { ym_err(mut p, n, "found unexpected end of stream") }
+    if p.err.is_empty() { return "" }
+    "${p.err} (${ym_where(p)})"
+}

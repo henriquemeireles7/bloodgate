@@ -1,0 +1,59 @@
+namespace clot
+
+// Line-ending, BOM, sorter, name and Python stand-ins.
+
+test "mixed-line-ending: auto picks the most common ending, --fix forces one, no only reports" {
+    let m: Vec<str> = []
+    assert hk_mixed_line_ending("a\r\nb\nc\n", [], "f", mut m) == "a\nb\nc\n"
+    assert hk_mixed_line_ending("a\r\nb\nc", ["--fix=crlf"], "f", mut m) == "a\r\nb\r\nc\r\n"
+    assert hk_mixed_line_ending("a\r\nb\r\nc\n", ["--fix", "auto"], "f", mut m) == "a\r\nb\r\nc\r\n"
+    assert m.len() == 0u64
+    assert hk_mixed_line_ending("a\r\nb\n", ["--fix=no"], "f", mut m) == "a\r\nb\n" && m == ["f: mixed line endings"]
+    assert hk_has_bom("\u{feff}x") && !hk_has_bom("x")
+}
+
+test "file-contents-sorter, name-tests-test, Windows names and permalinks follow upstream" {
+    assert hk_sort_contents("b\na\n\nB\n", []) == "B\na\nb\n"
+    assert hk_sort_contents("b\na\n\nB\n", ["--ignore-case"]) == "a\nb\nB\n"
+    assert hk_sort_contents("a\na\r\n", ["--unique"]) == "a\n" && hk_sort_contents("\n\n", []) == ""
+    let m: Vec<str> = []
+    hk_test_name("tests/foo_test.py", [], mut m)
+    hk_test_name("tests/conftest.py", [], mut m)
+    hk_test_name("tests/test_foo.py", ["--pytest-test-first"], mut m)
+    assert m.len() == 0u64
+    hk_test_name("tests/test_foo.py", [], mut m)
+    assert m == ["tests/test_foo.py does not match pattern \".*_test\\.py\""]
+    for bad in ["CON.txt", "a/aux", "a:b", "a/dir./x", "x ", "lpt1", "q?"] { assert hk_windows_name_bad(bad) }
+    for ok in ["con1", "normal/file.txt", "CONSOLE.md", ".github/x", "dir./x"] { assert !hk_windows_name_bad(ok) }
+    let p: Vec<str> = []
+    hk_check_permalinks("see https://github.com/o/r/blob/main/f.py#L3\nok https://github.com/o/r/blob/0123abcd/f.py#L3\n", [], "d.md", mut p)
+    assert p.len() == 2u64 && p[0] == "d.md:1:see https://github.com/o/r/blob/main/f.py#L3"
+    assert hk_permalink_line("https://git.corp/o/r/blob/dev/x#L1", ["git.corp"]) && !hk_permalink_line("https://git.corp/o/r/blob/dev/x#L1", ["github.com"])
+}
+
+test "debug-statements and check-docstring-first read Python tokens, not text" {
+    let m: Vec<str> = []
+    hk_debug_statements("import os\nimport pdb\nx = 1; import ipdb\nimport pdb.x\nfrom q import x\nif x: breakpoint()\nprint('import pdb')\n# import pdb\ns = \"\"\"\nimport pdb\n\"\"\"\n", "f.py", mut m)
+    assert m.len() == 4u64
+    assert std.text.contains(m[0], "f.py:2:") && std.text.contains(m[0], "pdb imported")
+    assert std.text.contains(m[1], "ipdb imported") && std.text.contains(m[2], "q imported") && std.text.contains(m[3], "breakpoint called")
+    let d: Vec<str> = []
+    hk_docstring_first("\"\"\"doc\"\"\"\nimport os\n", "a.py", mut d)
+    hk_docstring_first("# c\n\nimport os\n", "b.py", mut d)
+    assert d.len() == 0u64
+    hk_docstring_first("import os\n\"\"\"late\"\"\"\n", "c.py", mut d)
+    hk_docstring_first("\"\"\"a\"\"\"\n'b'\n", "d.py", mut d)
+    assert d == ["c.py:2: Module docstring appears after code (code seen on line 1).", "d.py:2: Multiple module docstrings (first docstring on line 1)."]
+}
+
+test "stand-ins get upstream file filters when the config names none" {
+    let pc = "repos:\n  - repo: https://github.com/pre-commit/pre-commit-hooks\n    rev: v5\n    hooks:\n      - id: check-json\n      - id: check-yaml\n        files: ^conf/\n      - id: no-commit-to-branch\n      - id: check-ast\n"
+    let jobs = hk_parse_precommit(pc, "pre-commit")
+    assert jobs[0].builtin == "check-json" && list_has(jobs[0].exts, ".json") && !list_has(jobs[0].exts, ".ts")
+    assert hk_job_files(jobs[0], ["a.json", "b.ts"]) == ["a.json"]
+    assert jobs[1].builtin == "check-yaml" && jobs[1].exts.len() == 0u64 && jobs[1].files_re == "^conf/"
+    assert jobs[2].always_run && jobs[2].builtin == "no-commit-to-branch"
+    assert jobs[3].builtin.is_empty() && !jobs[3].skip.is_empty()
+    for id in ["pretty-format-json", "mixed-line-ending", "file-contents-sorter", "fix-byte-order-marker"] { assert hk_builtin_is_fixer(id) }
+    assert !hk_builtin_is_fixer("check-yaml")
+}

@@ -1,0 +1,374 @@
+namespace clot
+
+// check-toml: a TOML 1.0 validator with tomllib's rules: strings and escapes, numbers, dates, arrays,
+// inline tables, and the table rules (no table or key twice, dotted keys cannot reopen a table defined
+// elsewhere, inline tables are closed). Returns "" for a valid file, else the first problem and where.
+
+pub struct TomlP {
+    pub b: [u8]
+    pub i: u64 = 0
+    pub err: str = ""
+    pub at: u64 = 0
+    // path -> implicit | header | dotted:<section> | value | inline | aot
+    pub kinds: Map<str, str> = Map.new()
+    pub counts: Map<str, u64> = Map.new()
+    pub table: str = ""
+    pub section: u64 = 0
+    pub num: rx.Regex
+    pub float: rx.Regex
+    pub radix: rx.Regex
+    pub date: rx.Regex
+    pub time: rx.Regex
+}
+
+priv fn tp_err(mut p: TomlP, msg: str) {
+    if p.err.is_empty() { p.err = msg.clone(); p.at = p.i }
+}
+
+priv fn tp_peek(p: TomlP) -> u8 { if p.i < p.b.len() { p.b[p.i] } else { 0u8 } }
+
+priv fn tp_at(p: TomlP, s: str) -> bool { bytes_match_at(p.b, p.i, s) }
+
+priv fn tp_ws(mut p: TomlP) {
+    while tp_peek(p) == 32u8 || tp_peek(p) == 9u8 { p.i = p.i + 1u64 }
+}
+
+priv fn tp_ctrl_bad(c: u8) -> bool { (c < 32u8 && c != 9u8) || c == 127u8 }
+
+priv fn tp_comment(mut p: TomlP) {
+    if tp_peek(p) != 35u8 { return }
+    while p.i < p.b.len() && p.b[p.i] != 10u8 {
+        let c = p.b[p.i]
+        if tp_ctrl_bad(c) && !(c == 13u8 && p.i + 1u64 < p.b.len() && p.b[p.i + 1u64] == 10u8) { tp_err(mut p, "Illegal character in a comment"); return }
+        p.i = p.i + 1u64
+    }
+}
+
+priv fn tp_end_stmt(mut p: TomlP) {
+    tp_ws(mut p)
+    tp_comment(mut p)
+    if p.i >= p.b.len() { return }
+    if tp_at(p, "\r\n") { p.i = p.i + 2u64; return }
+    if tp_peek(p) == 10u8 { p.i = p.i + 1u64; return }
+    tp_err(mut p, "Expected newline or end of document after a statement")
+}
+
+priv fn tp_hex_n(mut p: TomlP, n: u64) {
+    let v = 0u64
+    for _ in 0u64..n {
+        let c = tp_peek(p)
+        if !std.text.is_ascii_hexdigit(c) { tp_err(mut p, "Invalid hex value"); return }
+        let d = if std.text.is_ascii_digit(c) { (c - 48u8).to_u64() } else { ((c | 32u8) - 87u8).to_u64() }
+        v = v * 16u64 + d
+        p.i = p.i + 1u64
+    }
+    if (v >= 55296u64 && v < 57344u64) || v > 1114111u64 { tp_err(mut p, "Escaped character is not a Unicode scalar value") }
+}
+
+// The escape after a backslash in a basic string.
+priv fn tp_escape(mut p: TomlP) {
+    let c = tp_peek(p)
+    p.i = p.i + 1u64
+    if c == 117u8 { tp_hex_n(mut p, 4u64); return }
+    if c == 85u8 { tp_hex_n(mut p, 8u64); return }
+    let simple: [u8] = "btnfr\"\\"
+    if std.bytes.find_byte(simple, 0u64, simple.len(), c) >= simple.len() { p.i = p.i - 1u64; tp_err(mut p, "Unescaped '\\' in a string") }
+}
+
+// A one-line string from the opening quote; returns its raw body.
+priv fn tp_line_str(mut p: TomlP, q: u8) -> str {
+    p.i = p.i + 1u64
+    let from = p.i
+    while p.i < p.b.len() {
+        let c = p.b[p.i]
+        if c == q { p.i = p.i + 1u64; return std.text.from_utf8_lossy(p.b[from..(p.i - 1u64)]) }
+        if c == 92u8 && q == 34u8 { p.i = p.i + 1u64; tp_escape(mut p); continue }
+        if c == 10u8 || tp_ctrl_bad(c) { tp_err(mut p, if c == 10u8 { "Unterminated string" } else { "Illegal character in a string" }); return "" }
+        p.i = p.i + 1u64
+    }
+    tp_err(mut p, "Unterminated string")
+    ""
+}
+
+priv fn tp_run(p: TomlP, c: u8) -> u64 {
+    let n = 0u64
+    while p.i + n < p.b.len() && p.b[p.i + n] == c { n = n + 1u64 }
+    n
+}
+
+// A line-ending backslash in a multi-line basic string: skips the whitespace and newlines after it.
+priv fn tp_line_cont(mut p: TomlP) -> bool {
+    let j = p.i
+    while j < p.b.len() && (p.b[j] == 32u8 || p.b[j] == 9u8) { j = j + 1u64 }
+    let nl = j < p.b.len() && (p.b[j] == 10u8 || (p.b[j] == 13u8 && j + 1u64 < p.b.len() && p.b[j + 1u64] == 10u8))
+    if !nl { return false }
+    p.i = j
+    while p.i < p.b.len() && (p.b[p.i] == 32u8 || p.b[p.i] == 9u8 || p.b[p.i] == 10u8 || p.b[p.i] == 13u8) { p.i = p.i + 1u64 }
+    true
+}
+
+priv fn tp_ml_char(mut p: TomlP, q: u8) {
+    let c = p.b[p.i]
+    p.i = p.i + 1u64
+    if c == 92u8 && q == 34u8 {
+        if !tp_line_cont(mut p) { tp_escape(mut p) }
+        return
+    }
+    if c == 13u8 && tp_peek(p) == 10u8 { p.i = p.i + 1u64; return }
+    if c != 10u8 && tp_ctrl_bad(c) { p.i = p.i - 1u64; tp_err(mut p, "Illegal character in a string") }
+}
+
+// A multi-line string from its three opening quotes; up to two quotes may sit before the closing three.
+priv fn tp_ml_str(mut p: TomlP, q: u8) {
+    p.i = p.i + 3u64
+    if tp_at(p, "\r\n") { p.i = p.i + 2u64 } else if tp_peek(p) == 10u8 { p.i = p.i + 1u64 }
+    while p.i < p.b.len() && p.err.is_empty() {
+        let n = tp_run(p, q)
+        if n >= 3u64 {
+            if n > 5u64 { tp_err(mut p, "Unterminated string"); return }
+            p.i = p.i + n
+            return
+        }
+        if n > 0u64 { p.i = p.i + n; continue }
+        tp_ml_char(mut p, q)
+    }
+    tp_err(mut p, "Unterminated string")
+}
+
+priv fn tp_bare(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == 95u8 || c == 45u8 }
+
+priv fn tp_key_part(mut p: TomlP) -> str {
+    let c = tp_peek(p)
+    if c == 34u8 || c == 39u8 { return tp_line_str(mut p, c) }
+    let from = p.i
+    while p.i < p.b.len() && tp_bare(p.b[p.i]) { p.i = p.i + 1u64 }
+    if p.i == from { tp_err(mut p, "Invalid initial character for a key part"); return "" }
+    std.text.from_utf8_lossy(p.b[from..p.i])
+}
+
+priv fn tp_key(mut p: TomlP) -> Vec<str> {
+    let segs: Vec<str> = [tp_key_part(mut p)]
+    while p.err.is_empty() {
+        tp_ws(mut p)
+        if tp_peek(p) != 46u8 { break }
+        p.i = p.i + 1u64
+        tp_ws(mut p)
+        segs.push(tp_key_part(mut p))
+    }
+    segs
+}
+
+priv fn tp_kind(p: TomlP, path: str) -> str { p.kinds.get_cloned(path) ?? "" }
+
+// Prefixes of a header key: values and inline tables cannot hold tables; arrays of tables continue in
+// their last element.
+priv fn tp_header_prefix(mut p: TomlP, segs: [str]) -> str {
+    let cur = ""
+    for k in 0u64..(segs.len() - 1u64) {
+        cur = "$cur\n${segs[k]}"
+        let kind = tp_kind(p, cur)
+        if kind == "value" || kind == "inline" { tp_err(mut p, "Cannot redefine a value as a table"); return cur }
+        if kind == "aot" { cur = "$cur\n#${p.counts.get_cloned(cur) ?? 0u64}" }
+        if kind.is_empty() { p.kinds.insert(cur.clone(), "implicit") }
+    }
+    cur
+}
+
+priv fn tp_header(mut p: TomlP) {
+    let aot = tp_at(p, "[[")
+    p.i = p.i + if aot { 2u64 } else { 1u64 }
+    tp_ws(mut p)
+    let segs = tp_key(mut p)
+    if !p.err.is_empty() { return }
+    tp_ws(mut p)
+    if aot && !tp_at(p, "]]") { tp_err(mut p, "Expected ']]' at the end of an array declaration"); return }
+    if !aot && tp_peek(p) != 93u8 { tp_err(mut p, "Expected ']' at the end of a table declaration"); return }
+    p.i = p.i + if aot { 2u64 } else { 1u64 }
+    p.section = p.section + 1u64
+    let full = "${tp_header_prefix(mut p, segs)}\n${segs[segs.len() - 1u64]}"
+    if !p.err.is_empty() { return }
+    let kind = tp_kind(p, full)
+    if aot && (kind.is_empty() || kind == "aot") {
+        let n = (p.counts.get_cloned(full) ?? 0u64) + 1u64
+        p.counts.insert(full.clone(), n)
+        p.kinds.insert(full.clone(), "aot")
+        p.table = "$full\n#$n"
+        return
+    }
+    if !aot && (kind.is_empty() || kind == "implicit") { p.kinds.insert(full.clone(), "header"); p.table = full; return }
+    tp_err(mut p, "Cannot declare a table twice")
+}
+
+// The dotted prefixes of a key in table `t`, as tables made here; returns the full path.
+priv fn tp_define(mut p: TomlP, t: str, segs: [str]) -> str {
+    let mine = "dotted:${p.section}"
+    let cur = t.clone()
+    for k in 0u64..(segs.len() - 1u64) {
+        cur = "$cur\n${segs[k]}"
+        let kind = tp_kind(p, cur)
+        if kind.is_empty() { p.kinds.insert(cur.clone(), mine.clone()); continue }
+        if kind != mine && kind != "implicit" { tp_err(mut p, "Cannot redefine namespace"); return "" }
+    }
+    let full = "$cur\n${segs[segs.len() - 1u64]}"
+    if !tp_kind(p, full).is_empty() { tp_err(mut p, "Cannot overwrite a value") }
+    full
+}
+
+priv fn tp_keyval(mut p: TomlP, t: str) {
+    let segs = tp_key(mut p)
+    if !p.err.is_empty() { return }
+    tp_ws(mut p)
+    if tp_peek(p) != 61u8 { tp_err(mut p, "Expected '=' after a key in a key/value pair"); return }
+    p.i = p.i + 1u64
+    tp_ws(mut p)
+    let full = tp_define(mut p, t, segs)
+    if !p.err.is_empty() { return }
+    let inline = tp_value(mut p, full)
+    if p.err.is_empty() { p.kinds.insert(full, if inline { "inline" } else { "value" }) }
+}
+
+priv fn tp_skip_blank(mut p: TomlP) {
+    while p.i < p.b.len() && p.err.is_empty() {
+        let c = p.b[p.i]
+        if c == 32u8 || c == 9u8 || c == 10u8 { p.i = p.i + 1u64 }
+        else if tp_at(p, "\r\n") { p.i = p.i + 2u64 }
+        else if c == 35u8 { tp_comment(mut p) }
+        else { return }
+    }
+}
+
+priv fn tp_array(mut p: TomlP, path: str) {
+    p.i = p.i + 1u64
+    let n = 0u64
+    while p.err.is_empty() {
+        tp_skip_blank(mut p)
+        if tp_peek(p) == 93u8 { p.i = p.i + 1u64; return }
+        let elem = "$path\n#e$n"
+        let _ = tp_value(mut p, elem)
+        n = n + 1u64
+        tp_skip_blank(mut p)
+        let c = tp_peek(p)
+        if c == 93u8 { p.i = p.i + 1u64; return }
+        if c != 44u8 { tp_err(mut p, "Unclosed array"); return }
+        p.i = p.i + 1u64
+    }
+}
+
+priv fn tp_inline(mut p: TomlP, path: str) {
+    p.i = p.i + 1u64
+    tp_ws(mut p)
+    if tp_peek(p) == 125u8 { p.i = p.i + 1u64; return }
+    while p.err.is_empty() {
+        tp_ws(mut p)
+        tp_keyval(mut p, path)
+        tp_ws(mut p)
+        let c = tp_peek(p)
+        if c == 125u8 && p.err.is_empty() { p.i = p.i + 1u64; return }
+        if c != 44u8 { tp_err(mut p, "Unclosed inline table"); return }
+        p.i = p.i + 1u64
+    }
+}
+
+// True when the value is an inline table, which no later key or header may extend.
+priv fn tp_value(mut p: TomlP, path: str) -> bool {
+    let c = tp_peek(p)
+    if c == 34u8 || c == 39u8 {
+        let triple = if c == 34u8 { tp_at(p, "\"\"\"") } else { tp_at(p, "'''") }
+        if triple { tp_ml_str(mut p, c) } else { let _ = tp_line_str(mut p, c) }
+        return false
+    }
+    if c == 91u8 { tp_array(mut p, path); return false }
+    if c == 123u8 { tp_inline(mut p, path); return true }
+    tp_scalar(mut p)
+    false
+}
+
+priv fn tp_line(mut p: TomlP) {
+    tp_ws(mut p)
+    let c = tp_peek(p)
+    if c == 35u8 || c == 10u8 || c == 13u8 { tp_end_stmt(mut p); return }
+    if c == 91u8 { tp_header(mut p) } else { tp_keyval(mut p, p.table) }
+    if p.err.is_empty() { tp_end_stmt(mut p) }
+}
+
+priv fn tp_where(b: [u8], at: u64) -> str {
+    let line = 1u64
+    let col = 1u64
+    for k in 0u64..at {
+        if b[k] == 10u8 { line = line + 1u64; col = 1u64 } else { col = col + 1u64 }
+    }
+    "at line $line, column $col"
+}
+
+pub fn toml_problem(text: str) -> str {
+    let p = TomlP {
+        b: std.bytes.of_str(text),
+        num: rx.compile("^[+-]?(0|[1-9](_?[0-9])*)$"),
+        float: rx.compile("^[+-]?(0|[1-9](_?[0-9])*)(\\.[0-9](_?[0-9])*)?([eE][+-]?[0-9](_?[0-9])*)?$"),
+        radix: rx.compile("^(0x[0-9A-Fa-f](_?[0-9A-Fa-f])*|0o[0-7](_?[0-7])*|0b[01](_?[01])*)$"),
+        date: rx.compile("^(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})([Tt ](?P<h>[0-9]{2}):(?P<mi>[0-9]{2}):(?P<s>[0-9]{2})(\\.[0-9]+)?([Zz]|[+-](?P<oh>[0-9]{2}):(?P<om>[0-9]{2}))?)?$"),
+        time: rx.compile("^(?P<h>[0-9]{2}):(?P<mi>[0-9]{2}):(?P<s>[0-9]{2})(\\.[0-9]+)?$")
+    }
+    while p.i < p.b.len() && p.err.is_empty() { tp_line(mut p) }
+    if p.err.is_empty() { return "" }
+    "${p.err} (${tp_where(p.b, p.at)})"
+}
+
+priv fn tp_stop(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 44u8 || c == 93u8 || c == 125u8 || c == 35u8 || c == 10u8 || c == 13u8
+}
+
+priv fn tp_two(m: Map<str, str>, k: str, dflt: u64) -> u64 {
+    let s = m.get_cloned(k) ?? ""
+    if s.is_empty() { return dflt }
+    let v = 0u64
+    let t: [u8] = s
+    for c in t { v = v * 10u64 + (c - 48u8).to_u64() }
+    v
+}
+
+priv fn tp_month_days(y: u64, mo: u64) -> u64 {
+    if mo == 2u64 { return if (y % 4u64 == 0u64 && y % 100u64 != 0u64) || y % 400u64 == 0u64 { 29u64 } else { 28u64 } }
+    if mo == 4u64 || mo == 6u64 || mo == 9u64 || mo == 11u64 { 30u64 } else { 31u64 }
+}
+
+priv fn tp_clock_ok(m: Map<str, str>) -> bool {
+    tp_two(m, "h", 0u64) < 24u64 && tp_two(m, "mi", 0u64) < 60u64 && tp_two(m, "s", 0u64) < 60u64
+        && tp_two(m, "oh", 0u64) < 24u64 && tp_two(m, "om", 0u64) < 60u64
+}
+
+priv fn tp_date_ok(m: Map<str, str>) -> bool {
+    let y = tp_two(m, "y", 0u64)
+    let mo = tp_two(m, "mo", 1u64)
+    let d = tp_two(m, "d", 1u64)
+    mo >= 1u64 && mo <= 12u64 && d >= 1u64 && d <= tp_month_days(y, mo) && tp_clock_ok(m)
+}
+
+// A date followed by a space and a time is one value ("1979-05-27 07:32:00").
+priv fn tp_date_space(p: TomlP, from: u64) -> bool {
+    let j = p.i
+    j - from == 10u64 && j + 3u64 < p.b.len() && p.b[j] == 32u8 && std.text.is_ascii_digit(p.b[j + 1u64])
+        && std.text.is_ascii_digit(p.b[j + 2u64]) && p.b[j + 3u64] == 58u8
+}
+
+priv fn tp_scalar_ok(p: TomlP, tok: str) -> bool {
+    if tok == "true" || tok == "false" { return true }
+    let t = if tok.starts_with("+") || tok.starts_with("-") { std.text.from_utf8_lossy(std.bytes.of_str(tok)[1u64..tok.len()]) } else { tok.clone() }
+    if t == "inf" || t == "nan" { return true }
+    if p.num.search(tok) || p.float.search(tok) || p.radix.search(tok) { return true }
+    if p.date.named(tok) is .Some(m) { return tp_date_ok(m) }
+    if p.time.named(tok) is .Some(m) { return tp_clock_ok(m) }
+    false
+}
+
+priv fn tp_scalar(mut p: TomlP) {
+    let from = p.i
+    while p.i < p.b.len() && !tp_stop(p.b[p.i]) { p.i = p.i + 1u64 }
+    if tp_date_space(p, from) {
+        p.i = p.i + 1u64
+        while p.i < p.b.len() && !tp_stop(p.b[p.i]) { p.i = p.i + 1u64 }
+    }
+    if p.i == from { tp_err(mut p, "Invalid value"); return }
+    let tok = std.text.from_utf8_lossy(p.b[from..p.i])
+    if !tp_scalar_ok(p, tok) { p.i = from; tp_err(mut p, "Invalid value") }
+}

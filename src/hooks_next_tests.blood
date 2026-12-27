@@ -1,7 +1,7 @@
 namespace clot
 
 test "hooks migrate: pre-commit, lefthook and husky jobs land in clot.json" {
-    let pc = "repos:\n  - repo: https://github.com/pre-commit/pre-commit-hooks\n    rev: v4\n    hooks:\n      - id: trailing-whitespace\n      - id: check-yaml\n  - repo: local\n    hooks:\n      - id: lint\n        entry: eslint\n        language: system\n        stages: [pre-push]\n"
+    let pc = "repos:\n  - repo: https://github.com/pre-commit/pre-commit-hooks\n    rev: v4\n    hooks:\n      - id: trailing-whitespace\n      - id: check-ast\n  - repo: local\n    hooks:\n      - id: lint\n        entry: eslint\n        language: system\n        stages: [pre-push]\n"
     let lh = "pre-commit:\n  commands:\n    fmt:\n      glob: \"*.ts\"\n      run: prettier --write {staged_files}\n"
     let m = hk_migrate_texts(pc, lh, ["pre-commit=#!/bin/sh\n. \"$$(dirname \"$$0\")/_/husky.sh\"\nbun test\n", "commit-msg=npx commitlint --edit\n"])
     let ids: Vec<str> = ["${j.hook}:${j.id}" for j in m.jobs]

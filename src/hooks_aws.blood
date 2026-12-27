@@ -1,0 +1,73 @@
+namespace clot
+
+// detect-aws-credentials: collects the secret keys from local AWS/boto config files and environment
+// variables, then fails when a staged file contains one. Nothing leaves the machine.
+
+priv fn hk_expand_home(p: str) -> str needs { std.sys.Env } {
+    if !p.starts_with("~/") { return p.clone() }
+    std.path.join(std.sys.Env.var("HOME") ?? "", glob.drop_bytes(p, 2u64))
+}
+
+// Secret values from one INI file; a file with keys before any `[section]` gives none, as upstream.
+pub fn hk_aws_ini_keys(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_section = false
+    for raw in std.text.lines(text) {
+        let l = std.text.trim(raw)
+        if l.is_empty() || l.starts_with("#") || l.starts_with(";") { continue }
+        if l.starts_with("[") { in_section = true; continue }
+        if !in_section { return [] }
+        let eq = text_find(l, "=") ?? (text_find(l, ":") ?? l.len())
+        if eq >= l.len() { continue }
+        let k = hk_ascii_lower(std.text.trim(std.text.from_utf8_lossy(std.bytes.of_str(l)[0..eq])))
+        let v = std.text.trim(glob.drop_bytes(l, eq + 1u64))
+        if !v.is_empty() && (k == "aws_secret_access_key" || k == "aws_security_token" || k == "aws_session_token") { out.push(v) }
+    }
+    out
+}
+
+priv fn hk_aws_files(args: [str]) -> Vec<str> needs { std.sys.Env } {
+    let files: Vec<str> = ["~/.aws/config", "~/.aws/credentials", "/etc/boto.cfg", "~/.boto"]
+    for f in hk_arg_vals(args, "--credentials-file") { files.push(f.clone()) }
+    for v in ["AWS_CONFIG_FILE", "AWS_CREDENTIAL_FILE", "AWS_SHARED_CREDENTIALS_FILE", "BOTO_CONFIG"] {
+        if std.sys.Env.var(v) is .Some(p) { files.push(p.clone()) }
+    }
+    files
+}
+
+pub fn hk_aws_keys(root: str, args: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let keys: Set<str> = Set.new()
+    for f in hk_aws_files(args) {
+        let p = hk_expand_home(f)
+        let full = if std.path.is_abs(p) { p } else { std.path.join(root, p) }
+        for k in hk_aws_ini_keys(read_text_or_empty(full)) { keys.insert(k.clone()) }
+    }
+    for v in ["AWS_SECRET_ACCESS_KEY", "AWS_SECURITY_TOKEN", "AWS_SESSION_TOKEN"] {
+        let val = std.sys.Env.var(v) ?? ""
+        if !val.is_empty() { keys.insert(val) }
+    }
+    let out: Vec<str> = [k.clone() for k in keys.items_view()]
+    out.sort()
+    out
+}
+
+// The first four characters, then stars up to 28, as upstream prints it.
+pub fn hk_aws_hidden(k: str) -> str {
+    let b: [u8] = k
+    let head = std.text.from_utf8_lossy(b[0..(if b.len() < 4u64 { b.len() } else { 4u64 })])
+    "$head${std.text.repeat("*", 28u64 - head.len())}"
+}
+
+pub fn hk_aws_credentials(root: str, args: [str], files: [str], mut msgs: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let keys = hk_aws_keys(root, args)
+    if keys.len() == 0u64 {
+        if !list_has(args, "--allow-missing-credentials") { msgs.push("No AWS keys were found in the configured credential files and environment variables. Please ensure you have the correct setting for --credentials-file") }
+        return
+    }
+    for f in files {
+        let text = read_text_or_empty(std.path.join(root, f))
+        for k in keys {
+            if text.contains(k) { msgs.push("AWS secret found in $f: ${hk_aws_hidden(k)}") }
+        }
+    }
+}

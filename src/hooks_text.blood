@@ -1,0 +1,267 @@
+namespace clot
+
+// pre-commit-hooks stand-ins that read one text file: line endings, byte-order marks, Windows-safe
+// names, GitHub permalinks, sorted files and Python test names. Each follows the upstream hook's rule.
+
+// Every value given for a repeatable flag, as `--name=value` or `--name value`.
+pub fn hk_arg_vals(args: [str], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let eq = "$name="
+    let i = 0u64
+    while i < args.len() {
+        if args[i].starts_with(eq) { out.push(glob.drop_bytes(args[i], eq.len())) }
+        if args[i] == name && i + 1u64 < args.len() {
+            out.push(args[i + 1u64].clone())
+            i = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn hk_arg_val(args: [str], name: str, dflt: str) -> str {
+    let vs = hk_arg_vals(args, name)
+    if vs.len() == 0u64 { dflt.clone() } else { vs[0].clone() }
+}
+
+@derive(Eq, Show)
+pub struct HkEolLine {
+    pub body: str
+    // 0 none, 1 CR, 2 CRLF, 3 LF
+    pub eol: u64
+}
+
+// Lines split the way Python's bytes.splitlines(keepends) does: on CR, CRLF and LF.
+pub fn hk_eol_lines(text: str) -> Vec<HkEolLine> {
+    let b: [u8] = text
+    let out: Vec<HkEolLine> = []
+    let start = 0u64
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c != 10u8 && c != 13u8 { i = i + 1u64; continue }
+        let crlf = c == 13u8 && i + 1u64 < b.len() && b[i + 1u64] == 10u8
+        let eol = if crlf { 2u64 } else if c == 13u8 { 1u64 } else { 3u64 }
+        out.push(HkEolLine { body: std.text.from_utf8_lossy(b[start..i]), eol })
+        i = if crlf { i + 2u64 } else { i + 1u64 }
+        start = i
+    }
+    if start < b.len() { out.push(HkEolLine { body: std.text.from_utf8_lossy(b[start..b.len()]), eol: 0u64 }) }
+    out
+}
+
+priv fn hk_eol_str(eol: u64) -> str {
+    if eol == 1u64 { "\r" } else if eol == 2u64 { "\r\n" } else { "\n" }
+}
+
+// Upstream rewrites every line, the last one included, with the chosen ending.
+priv fn hk_eol_join(lines: [HkEolLine], eol: u64) -> str {
+    let out = std.text.Builder.new()
+    let end = hk_eol_str(eol)
+    for l in lines {
+        out.push_str(l.body)
+        out.push_str(end)
+    }
+    out.finish()
+}
+
+priv fn hk_eol_count(lines: [HkEolLine], eol: u64) -> u64 {
+    let n = 0u64
+    for l in lines {
+        if l.eol == eol { n = n + 1u64 }
+    }
+    n
+}
+
+priv fn hk_nonzero(n: u64) -> u64 { if n > 0u64 { 1u64 } else { 0u64 } }
+
+// mixed-line-ending: `--fix=auto` (default) picks the most common ending, ties going to LF, then CRLF;
+// `--fix=lf|crlf` forces one; `--fix=no` only reports.
+pub fn hk_mixed_line_ending(text: str, args: [str], rel: str, mut msgs: Vec<str>) -> str {
+    let fix = hk_arg_val(args, "--fix", "auto")
+    let lines = hk_eol_lines(text)
+    let cr = hk_eol_count(lines, 1u64)
+    let crlf = hk_eol_count(lines, 2u64)
+    let lf = hk_eol_count(lines, 3u64)
+    let mixed = hk_nonzero(cr) + hk_nonzero(crlf) + hk_nonzero(lf) > 1u64
+    if fix == "no" {
+        if mixed { msgs.push("$rel: mixed line endings") }
+        return text.clone()
+    }
+    if fix == "auto" {
+        if !mixed { return text.clone() }
+        let target = if lf >= crlf && lf >= cr { 3u64 } else if crlf >= cr { 2u64 } else { 1u64 }
+        return hk_eol_join(lines, target)
+    }
+    let target = if fix == "crlf" { 2u64 } else { 3u64 }
+    if cr + crlf + lf == hk_eol_count(lines, target) { return text.clone() }
+    hk_eol_join(lines, target)
+}
+
+pub fn hk_has_bom(text: str) -> bool {
+    let b: [u8] = text
+    b.len() >= 3u64 && b[0] == 239u8 && b[1] == 187u8 && b[2] == 191u8
+}
+
+// ASCII-only lowercase, as Python's bytes.lower.
+pub fn hk_ascii_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) { out.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hk_win_bad_byte(c: u8) -> bool {
+    c < 32u8 || c == 60u8 || c == 62u8 || c == 58u8 || c == 34u8 || c == 92u8 || c == 124u8 || c == 63u8 || c == 42u8
+}
+
+// COM or LPT followed by one digit or a superscript 1, 2 or 3.
+priv fn hk_win_port(stem: str) -> bool {
+    let b: [u8] = stem
+    if b.len() < 4u64 || b.len() > 5u64 { return false }
+    let head = hk_ascii_lower(std.text.from_utf8_lossy(b[0..3]))
+    if head != "com" && head != "lpt" { return false }
+    if b.len() == 4u64 { return std.text.is_ascii_digit(b[3]) }
+    b[3] == 194u8 && (b[4] == 185u8 || b[4] == 178u8 || b[4] == 179u8)
+}
+
+priv fn hk_win_reserved(part: str) -> bool {
+    let dot = text_find(part, ".") ?? part.len()
+    let stem = std.text.from_utf8_lossy(std.bytes.of_str(part)[0..dot])
+    let l = hk_ascii_lower(stem)
+    l == "con" || l == "prn" || l == "aux" || l == "nul" || hk_win_port(stem)
+}
+
+priv fn hk_ends_dot_space(s: str) -> bool { s.ends_with(".") || s.ends_with(" ") }
+
+// check-illegal-windows-names: upstream's file regex, rule by rule.
+pub fn hk_windows_name_bad(rel: str) -> bool {
+    let b: [u8] = rel
+    for c in b {
+        if hk_win_bad_byte(c) { return true }
+    }
+    let parts = std.text.split(rel, "/")
+    for i in 0u64..parts.len() {
+        if hk_win_reserved(parts[i]) { return true }
+        let last = i + 1u64 == parts.len()
+        if (last || i > 0u64) && hk_ends_dot_space(parts[i]) { return true }
+    }
+    false
+}
+
+priv fn hk_find_at(s: str, n: str, from: u64) -> u64 {
+    try { std.text.find_from(s, n, from)? } catch { std.NotFound { .. } => s.len() }
+}
+
+// End of a run of bytes that are none of `stop`.
+priv fn hk_run_until(b: [u8], i: u64, stop: [u8]) -> u64 {
+    let j = i
+    while j < b.len() && std.bytes.find_byte(stop, 0u64, stop.len(), b[j]) >= stop.len() { j = j + 1u64 }
+    j
+}
+
+// A 4..64 hex run followed by `/` is a commit SHA, which upstream accepts as permanent.
+priv fn hk_sha_ref(b: [u8], i: u64) -> bool {
+    let j = i
+    while j < b.len() && j - i <= 64u64 && std.text.is_ascii_hexdigit(b[j]) { j = j + 1u64 }
+    let n = j - i
+    n >= 4u64 && n <= 64u64 && j < b.len() && b[j] == 47u8
+}
+
+// `OWNER/REPO/blob/REF/PATH#L<digit>` with REF not a SHA, starting at `i`.
+priv fn hk_permalink_at(b: [u8], i: u64) -> bool {
+    let j = hk_run_until(b, i, "/ ")
+    if j == i || j >= b.len() { return false }
+    let k = hk_run_until(b, j + 1u64, "/ ")
+    if k == j + 1u64 || !std.text.from_utf8_lossy(b[k..b.len()]).starts_with("/blob/") { return false }
+    let r = k + 6u64
+    if hk_sha_ref(b, r) { return false }
+    let e = hk_run_until(b, r, "/. ")
+    if e == r || e >= b.len() || b[e] != 47u8 { return false }
+    let f = hk_run_until(b, e + 1u64, "# ")
+    f > e + 1u64 && f + 2u64 < b.len() && b[f + 1u64] == 76u8 && std.text.is_ascii_digit(b[f + 2u64])
+}
+
+pub fn hk_permalink_line(l: str, domains: [str]) -> bool {
+    let b: [u8] = l
+    for d in domains {
+        let pre = "https://$d/"
+        let at = hk_find_at(l, pre, 0u64)
+        while at < l.len() {
+            if hk_permalink_at(b, at + pre.len()) { return true }
+            at = hk_find_at(l, pre, at + 1u64)
+        }
+    }
+    false
+}
+
+pub fn hk_check_permalinks(text: str, args: [str], rel: str, mut msgs: Vec<str>) {
+    let domains: Vec<str> = ["github.com"]
+    for d in hk_arg_vals(args, "--additional-github-domain") { domains.push(d.clone()) }
+    let n = 0u64
+    let before = msgs.len()
+    for l in std.text.lines(text) {
+        n = n + 1u64
+        if hk_permalink_line(l, domains) { msgs.push("$rel:$n:$l") }
+    }
+    if msgs.len() > before { msgs.push("Non-permanent github link detected. On any page on github press [y] to load a permalink.") }
+}
+
+// Key that sorts by lowercase, then by original position (Python's sort is stable).
+priv fn hk_case_key(l: str, i: u64) -> str {
+    let k = std.text.Builder.new()
+    k.push_str(hk_ascii_lower(l))
+    k.push_byte(0u8)
+    let idx = "$i"
+    k.push_str(std.text.repeat("0", 12u64 - idx.len()))
+    k.push_str(idx)
+    k.push_byte(0u8)
+    k.push_str(l)
+    k.finish()
+}
+
+priv fn hk_after_key(k: str) -> str {
+    let b: [u8] = k
+    let last = std.bytes.rfind_byte(b, 0u8) ?? 0u64
+    std.text.from_utf8_lossy(b[(last + 1u64)..b.len()])
+}
+
+priv fn hk_strip_eol(s: str) -> str {
+    let b: [u8] = s
+    let e = b.len()
+    while e > 0u64 && (b[e - 1u64] == 10u8 || b[e - 1u64] == 13u8) { e = e - 1u64 }
+    std.text.from_utf8_lossy(b[0..e])
+}
+
+// file-contents-sorter: drops blank lines, sorts (`--ignore-case`, `--unique`), ends with one newline.
+pub fn hk_sort_contents(text: str, args: [str]) -> str {
+    let lines: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let uniq = list_has(args, "--unique")
+    for raw in std.text.split(text, "\n") {
+        let l = hk_strip_eol(raw)
+        if std.text.trim(l).is_empty() || (uniq && seen.contains(l)) { continue }
+        seen.insert(l.clone())
+        lines.push(l)
+    }
+    if list_has(args, "--ignore-case") {
+        let keys = [hk_case_key(lines[i], i) for i in 0u64..lines.len()]
+        keys.sort()
+        lines = [hk_after_key(k) for k in keys]
+    } else {
+        lines.sort()
+    }
+    if lines.len() == 0u64 { return "" }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+// name-tests-test: files under tests/ must be named like tests (`--pytest` default, `--pytest-test-first`,
+// `--django` / `--unittest`); `__init__.py` and `conftest.py` are exempt.
+pub fn hk_test_name(rel: str, args: [str], mut msgs: Vec<str>) {
+    let base = std.path.file_name(rel) ?? rel
+    if base == "__init__.py" || base == "conftest.py" { return }
+    let first = list_has(args, "--pytest-test-first")
+    let unit = list_has(args, "--django") || list_has(args, "--unittest")
+    let ok = if first { base.starts_with("test_") && base.ends_with(".py") } else if unit { base.starts_with("test") && base.len() >= 7u64 && base.ends_with(".py") } else { base.ends_with("_test.py") }
+    let pat = if first { "test_.*\\.py" } else if unit { "test.*\\.py" } else { ".*_test\\.py" }
+    if !ok { msgs.push("$rel does not match pattern \"$pat\"") }
+}

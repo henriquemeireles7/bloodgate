@@ -1,0 +1,239 @@
+namespace clot
+
+// The writing half of pretty-format-json: Python json.dumps output with an indent, `: ` after keys,
+// keys ordered by --top-keys then sorted by code point, the last of duplicate keys kept in the first's place.
+
+pub struct JpOpts {
+    pub indent: str = "  "
+    pub ascii: bool = true
+    pub sort: bool = true
+    pub top: Vec<str> = []
+}
+
+priv fn jp_strip_zeros(ds: str) -> (str, u64) {
+    let b: [u8] = ds
+    let s = 0u64
+    while s < b.len() && b[s] == 48u8 { s = s + 1u64 }
+    let e = b.len()
+    while e > s && b[e - 1u64] == 48u8 { e = e - 1u64 }
+    (std.text.from_utf8_lossy(b[s..e]), s)
+}
+
+priv fn jp_exp_text(e: i64) -> str {
+    let a = if e < 0i64 { 0i64 - e } else { e }
+    let d = "$a"
+    "${if e < 0i64 { "-" } else { "+" }}${if d.len() < 2u64 { "0" } else { "" }}$d"
+}
+
+// Python float repr from shortest digits `ds` with the decimal point after `decpt` of them.
+pub fn jp_float_repr(neg: bool, ds: str, decpt: i64) -> str {
+    let sign = if neg { "-" } else { "" }
+    if ds.is_empty() { return "${sign}0.0" }
+    let n = ds.len().to_i64()
+    if decpt <= -4i64 || decpt > 16i64 {
+        let rest = glob.drop_bytes(ds, 1u64)
+        let head = std.text.from_utf8_lossy(std.bytes.of_str(ds)[0..1])
+        return "$sign$head${if rest.is_empty() { "" } else { ".$rest" }}e${jp_exp_text(decpt - 1i64)}"
+    }
+    if decpt <= 0i64 { return "${sign}0.${std.text.repeat("0", (0i64 - decpt).to_u64())}$ds" }
+    if decpt >= n { return "$sign$ds${std.text.repeat("0", (decpt - n).to_u64())}.0" }
+    let k = decpt.to_u64()
+    "$sign${std.text.from_utf8_lossy(std.bytes.of_str(ds)[0..k])}.${glob.drop_bytes(ds, k)}"
+}
+
+priv fn jp_parse_i64(s: str) -> i64 {
+    let neg = s.starts_with("-")
+    let body = if neg || s.starts_with("+") { glob.drop_bytes(s, 1u64) } else { s.clone() }
+    let v = (std.text.parse_u64(body) ?? 99999u64).to_i64()
+    if neg { 0i64 - v } else { v }
+}
+
+// A JSON number as Python prints it after json.loads: ints as written (`-0` is `0`), floats as repr.
+pub fn jp_canon_num(lit: str) -> str {
+    let neg = lit.starts_with("-")
+    let body = if neg { glob.drop_bytes(lit, 1u64) } else { lit.clone() }
+    let e_at = text_find(std.text.lower(body), "e") ?? body.len()
+    let mant = std.text.from_utf8_lossy(std.bytes.of_str(body)[0..e_at])
+    let dot = text_find(mant, ".") ?? mant.len()
+    if e_at == body.len() && dot == mant.len() { return if lit == "-0" { "0" } else { lit.clone() } }
+    let ip = std.text.from_utf8_lossy(std.bytes.of_str(mant)[0..dot])
+    let fp = glob.drop_bytes(mant, dot + 1u64)
+    let ex = if e_at < body.len() { jp_parse_i64(glob.drop_bytes(body, e_at + 1u64)) } else { 0i64 }
+    let (ds, lead) = jp_strip_zeros("$ip$fp")
+    let decpt = ip.len().to_i64() + ex - lead.to_i64()
+    if !ds.is_empty() && decpt > 309i64 { return if neg { "-Infinity" } else { "Infinity" } }
+    if decpt < -323i64 { return jp_float_repr(neg, "", 0i64) }
+    jp_float_repr(neg, ds, decpt)
+}
+
+priv fn jp_hex4_text(v: u32) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = [92u8, 117u8]
+    let n = v.to_u64()
+    for sh in [12u64, 8u64, 4u64, 0u64] { out.push(digits[(n >> sh) & 15u64]) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn jp_push_utf8(mut out: Vec<u8>, cp: u32) {
+    let v = cp.to_u64()
+    if v < 128u64 { out.push(v.to_u8()); return }
+    if v < 2048u64 { out.push((192u64 | (v >> 6u64)).to_u8()); out.push((128u64 | (v & 63u64)).to_u8()); return }
+    if v < 65536u64 {
+        out.push((224u64 | (v >> 12u64)).to_u8())
+        out.push((128u64 | ((v >> 6u64) & 63u64)).to_u8())
+        out.push((128u64 | (v & 63u64)).to_u8())
+        return
+    }
+    out.push((240u64 | (v >> 18u64)).to_u8())
+    out.push((128u64 | ((v >> 12u64) & 63u64)).to_u8())
+    out.push((128u64 | ((v >> 6u64) & 63u64)).to_u8())
+    out.push((128u64 | (v & 63u64)).to_u8())
+}
+
+priv fn jp_short_escape(cp: u32) -> str {
+    if cp == 34u32 { "\\\"" } else if cp == 92u32 { "\\\\" } else if cp == 10u32 { "\\n" } else if cp == 13u32 { "\\r" } else if cp == 9u32 { "\\t" } else if cp == 8u32 { "\\b" } else if cp == 12u32 { "\\f" } else { "" }
+}
+
+priv fn jp_push_text(mut out: Vec<u8>, s: str) {
+    for x in std.bytes.of_str(s) { out.push(x) }
+}
+
+priv fn jp_push_cp(mut out: Vec<u8>, cp: u32, ascii: bool) {
+    let short = jp_short_escape(cp)
+    if !short.is_empty() { jp_push_text(mut out, short); return }
+    let surrogate = cp >= 55296u32 && cp < 57344u32
+    if cp < 32u32 || surrogate || (ascii && cp > 126u32 && cp < 65536u32) { jp_push_text(mut out, jp_hex4_text(cp)); return }
+    if ascii && cp >= 65536u32 {
+        let v = cp - 65536u32
+        jp_push_text(mut out, jp_hex4_text(55296u32 + v / 1024u32))
+        jp_push_text(mut out, jp_hex4_text(56320u32 + v % 1024u32))
+        return
+    }
+    jp_push_utf8(mut out, cp)
+}
+
+priv fn jp_push_str(mut out: Vec<u8>, s: [u32], ascii: bool) {
+    out.push(34u8)
+    for cp in s { jp_push_cp(mut out, cp, ascii) }
+    out.push(34u8)
+}
+
+priv fn jp_cp_text(s: [u32]) -> str {
+    let out: Vec<u8> = []
+    for cp in s { jp_push_utf8(mut out, cp) }
+    std.text.from_utf8_lossy(out)
+}
+
+// Fixed-width hex per code point, so plain string order is code point order.
+priv fn jp_sort_key(s: [u32], i: u64) -> str {
+    let k = std.text.Builder.new()
+    for cp in s { k.push_str(glob.drop_bytes(jp_hex4_text(cp / 65536u32), 4u64)); k.push_str(glob.drop_bytes(jp_hex4_text(cp % 65536u32), 2u64)) }
+    let idx = "$i"
+    k.push_str(" ${std.text.repeat("0", 12u64 - idx.len())}$idx")
+    k.finish()
+}
+
+priv fn jp_key_index(k: str) -> u64 {
+    let sp = std.bytes.rfind_byte(std.bytes.of_str(k), 32u8) ?? 0u64
+    std.text.parse_u64(glob.drop_bytes(k, sp + 1u64)) ?? 0u64
+}
+
+// Pair order: --top-keys first in their given order, then the rest (sorted unless --no-sort-keys).
+pub fn jp_order(ps: [JpPair], o: JpOpts) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for t in o.top {
+        for i in 0u64..ps.len() {
+            if jp_cp_text(ps[i].key) == t { order.push(i) }
+        }
+    }
+    let rest = [jp_sort_key(ps[i].key, i) for i in 0u64..ps.len() if !o.top.contains(jp_cp_text(ps[i].key))]
+    if o.sort { rest.sort() }
+    for k in rest { order.push(jp_key_index(k)) }
+    order
+}
+
+// Python's dict(): a repeated key keeps its first place and its last value.
+priv fn jp_dedupe(ps: [JpPair], order: [u64]) -> Vec<u64> {
+    let place: Map<str, u64> = Map.new()
+    let out: Vec<u64> = []
+    for i in order {
+        let k = jp_cp_text(ps[i].key)
+        if place.get_cloned(k) is .Some(at) { out[at] = i; continue }
+        place.insert(k, out.len())
+        out.push(i)
+    }
+    out
+}
+
+priv fn jp_newline(mut out: Vec<u8>, o: JpOpts, depth: u64) {
+    out.push(10u8)
+    for _ in 0u64..depth { jp_push_text(mut out, o.indent) }
+}
+
+priv fn jp_dump_obj(mut out: Vec<u8>, ps: [JpPair], o: JpOpts, depth: u64) {
+    if ps.len() == 0u64 { jp_push_text(mut out, "{}"); return }
+    out.push(123u8)
+    let first = true
+    for i in jp_dedupe(ps, jp_order(ps, o)) {
+        if !first { out.push(44u8) }
+        first = false
+        jp_newline(mut out, o, depth + 1u64)
+        jp_push_str(mut out, ps[i].key, o.ascii)
+        jp_push_text(mut out, ": ")
+        jp_dump(mut out, ps[i].val, o, depth + 1u64)
+    }
+    jp_newline(mut out, o, depth)
+    out.push(125u8)
+}
+
+priv fn jp_dump(mut out: Vec<u8>, n: JpNode, o: JpOpts, depth: u64) {
+    match n {
+        .Obj(ps) => jp_dump_obj(mut out, ps, o, depth),
+        .Arr(xs) => {
+            if xs.len() == 0u64 { jp_push_text(mut out, "[]"); return }
+            out.push(91u8)
+            for i in 0u64..xs.len() {
+                if i > 0u64 { out.push(44u8) }
+                jp_newline(mut out, o, depth + 1u64)
+                jp_dump(mut out, xs[i], o, depth + 1u64)
+            }
+            jp_newline(mut out, o, depth)
+            out.push(93u8)
+        }
+        .Text(s) => jp_push_str(mut out, s, o.ascii),
+        .Num(t) => jp_push_text(mut out, t),
+        .Word(w) => jp_push_text(mut out, w),
+    }
+}
+
+priv fn jp_indent_num(s: str) -> Option<u64> {
+    let v = std.text.parse_u64(s) catch { _ => { return .None } }
+    .Some(v)
+}
+
+pub fn jp_opts(args: [str]) -> JpOpts {
+    let ind = hk_arg_val(args, "--indent", "2")
+    let n = jp_indent_num(ind)
+    let top = hk_arg_val(args, "--top-keys", "")
+    JpOpts {
+        indent: if n is .Some(k) { std.text.repeat(" ", k) } else { ind.clone() },
+        ascii: !list_has(args, "--no-ensure-ascii"), sort: !list_has(args, "--no-sort-keys"),
+        top: if top.is_empty() { [] } else { std.text.split(top, ",") }
+    }
+}
+
+pub fn jp_pretty(n: JpNode, o: JpOpts) -> str {
+    let out: Vec<u8> = []
+    jp_dump(mut out, n, o, 0u64)
+    out.push(10u8)
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn hk_pretty_json(text: str, args: [str], rel: str, mut msgs: Vec<str>) -> str {
+    let .Some(n) = jp_parse(text) else { msgs.push("Input File $rel is not a valid JSON, consider using check-json"); return text.clone() }
+    let pretty = jp_pretty(n, jp_opts(args))
+    if pretty == text { return text.clone() }
+    if list_has(args, "--autofix") { return pretty }
+    msgs.push("$rel: not pretty-formatted JSON (add --autofix to rewrite it)")
+    text.clone()
+}

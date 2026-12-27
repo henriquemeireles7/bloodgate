@@ -1,0 +1,191 @@
+namespace clot
+
+// pretty-format-json: reads JSON the way Python's json.loads does and writes it the way json.dumps
+// does with an indent (`--indent`, `--no-sort-keys`, `--no-ensure-ascii`, `--top-keys`, `--autofix`).
+// Strings are kept as code points so escapes and sorting match Python byte for byte.
+
+pub enum JpNode {
+    Obj(Vec<JpPair>)
+    Arr(Vec<JpNode>)
+    Text(Vec<u32>)
+    Num(str)
+    Word(str)
+}
+
+pub struct JpPair {
+    pub key: Vec<u32>
+    pub val: JpNode
+}
+
+pub struct JpCur {
+    pub b: [u8]
+    pub i: u64 = 0
+    pub bad: bool = false
+    pub depth: u64 = 0
+}
+
+priv fn jp_ws(mut c: JpCur) {
+    while c.i < c.b.len() && (c.b[c.i] == 32u8 || c.b[c.i] == 9u8 || c.b[c.i] == 10u8 || c.b[c.i] == 13u8) { c.i = c.i + 1u64 }
+}
+
+priv fn jp_fail(mut c: JpCur) -> JpNode {
+    c.bad = true
+    .Word("")
+}
+
+priv fn jp_hex4(mut c: JpCur) -> u32 {
+    if c.i + 4u64 > c.b.len() { c.bad = true; return 0u32 }
+    let v = 0u64
+    for k in 0u64..4u64 {
+        let h = c.b[c.i + k]
+        let d = if std.text.is_ascii_digit(h) { (h - 48u8).to_u64() } else if h >= 97u8 && h <= 102u8 { (h - 87u8).to_u64() } else if h >= 65u8 && h <= 70u8 { (h - 55u8).to_u64() } else { 99u64 }
+        if d > 15u64 { c.bad = true; return 0u32 }
+        v = v * 16u64 + d
+    }
+    c.i = c.i + 4u64
+    v.to_u32()
+}
+
+priv fn jp_escape_cp(e: u8) -> u32 {
+    if e == 110u8 { 10u32 } else if e == 116u8 { 9u32 } else if e == 114u8 { 13u32 } else if e == 98u8 { 8u32 } else if e == 102u8 { 12u32 } else { e.to_u32() }
+}
+
+priv fn jp_simple_escape(e: u8) -> bool {
+    let b: [u8] = "\"\\/bfnrt"
+    std.bytes.find_byte(b, 0u64, b.len(), e) < b.len()
+}
+
+priv fn jp_escape(mut c: JpCur, mut out: Vec<u32>) {
+    let e = c.b[c.i]
+    c.i = c.i + 1u64
+    if e != 117u8 {
+        if !jp_simple_escape(e) { c.bad = true }
+        out.push(jp_escape_cp(e))
+        return
+    }
+    let hi = jp_hex4(mut c)
+    let pair = hi >= 55296u32 && hi < 56320u32 && c.i + 6u64 <= c.b.len() && c.b[c.i] == 92u8 && c.b[c.i + 1u64] == 117u8
+    if !pair { out.push(hi); return }
+    let save = c.i
+    c.i = c.i + 2u64
+    let lo = jp_hex4(mut c)
+    if lo >= 56320u32 && lo < 57344u32 { out.push(65536u32 + (hi - 55296u32) * 1024u32 + (lo - 56320u32)); return }
+    c.i = save
+    out.push(hi)
+}
+
+// One UTF-8 sequence starting at `c.i` as a code point.
+priv fn jp_utf8(mut c: JpCur) -> u32 {
+    let b0 = c.b[c.i]
+    let n = if b0 < 128u8 { 1u64 } else if b0 >= 240u8 { 4u64 } else if b0 >= 224u8 { 3u64 } else { 2u64 }
+    if c.i + n > c.b.len() { c.i = c.b.len(); return 65533u32 }
+    let v = if n == 1u64 { b0.to_u32() } else if n == 2u64 { (b0 & 31u8).to_u32() } else if n == 3u64 { (b0 & 15u8).to_u32() } else { (b0 & 7u8).to_u32() }
+    for k in 1u64..n { v = v * 64u32 + (c.b[c.i + k] & 63u8).to_u32() }
+    c.i = c.i + n
+    v
+}
+
+priv fn jp_string(mut c: JpCur) -> Vec<u32> {
+    let out: Vec<u32> = []
+    c.i = c.i + 1u64
+    while c.i < c.b.len() {
+        let ch = c.b[c.i]
+        if ch == 34u8 { c.i = c.i + 1u64; return out }
+        if ch < 32u8 { c.bad = true; return out }
+        if ch == 92u8 && c.i + 1u64 < c.b.len() { c.i = c.i + 1u64; jp_escape(mut c, mut out); continue }
+        out.push(jp_utf8(mut c))
+    }
+    c.bad = true
+    out
+}
+
+priv fn jp_digits(mut c: JpCur) -> u64 {
+    let from = c.i
+    while c.i < c.b.len() && std.text.is_ascii_digit(c.b[c.i]) { c.i = c.i + 1u64 }
+    c.i - from
+}
+
+// Python's NUMBER_RE: -?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?
+priv fn jp_number(mut c: JpCur) -> JpNode {
+    let from = c.i
+    if c.b[c.i] == 45u8 { c.i = c.i + 1u64 }
+    let lead = c.i
+    if jp_digits(mut c) == 0u64 { return jp_fail(mut c) }
+    if c.b[lead] == 48u8 && c.i - lead > 1u64 { return jp_fail(mut c) }
+    if c.i + 1u64 < c.b.len() && c.b[c.i] == 46u8 && std.text.is_ascii_digit(c.b[c.i + 1u64]) {
+        c.i = c.i + 1u64
+        let _ = jp_digits(mut c)
+    }
+    if c.i < c.b.len() && (c.b[c.i] == 101u8 || c.b[c.i] == 69u8) {
+        let save = c.i
+        c.i = c.i + 1u64
+        if c.i < c.b.len() && (c.b[c.i] == 43u8 || c.b[c.i] == 45u8) { c.i = c.i + 1u64 }
+        if jp_digits(mut c) == 0u64 { c.i = save }
+    }
+    .Num(jp_canon_num(std.text.from_utf8_lossy(c.b[from..c.i])))
+}
+
+priv fn jp_word(mut c: JpCur) -> JpNode {
+    for w in ["true", "false", "null", "NaN", "Infinity", "-Infinity"] {
+        if std.text.from_utf8_lossy(c.b[c.i..c.b.len()]).starts_with(w) { c.i = c.i + w.len(); return .Word(w.clone()) }
+    }
+    jp_fail(mut c)
+}
+
+priv fn jp_array(mut c: JpCur) -> JpNode {
+    let xs: Vec<JpNode> = []
+    c.i = c.i + 1u64
+    jp_ws(mut c)
+    if c.i < c.b.len() && c.b[c.i] == 93u8 { c.i = c.i + 1u64; return .Arr(xs) }
+    while !c.bad {
+        xs.push(jp_value(mut c))
+        jp_ws(mut c)
+        if c.i >= c.b.len() { return jp_fail(mut c) }
+        let ch = c.b[c.i]
+        c.i = c.i + 1u64
+        if ch == 93u8 { return .Arr(xs) }
+        if ch != 44u8 { return jp_fail(mut c) }
+    }
+    .Arr(xs)
+}
+
+priv fn jp_object(mut c: JpCur) -> JpNode {
+    let ps: Vec<JpPair> = []
+    c.i = c.i + 1u64
+    jp_ws(mut c)
+    if c.i < c.b.len() && c.b[c.i] == 125u8 { c.i = c.i + 1u64; return .Obj(ps) }
+    while !c.bad {
+        jp_ws(mut c)
+        if c.i >= c.b.len() || c.b[c.i] != 34u8 { return jp_fail(mut c) }
+        let key = jp_string(mut c)
+        jp_ws(mut c)
+        if c.i >= c.b.len() || c.b[c.i] != 58u8 { return jp_fail(mut c) }
+        c.i = c.i + 1u64
+        ps.push(JpPair { key, val: jp_value(mut c) })
+        jp_ws(mut c)
+        if c.i >= c.b.len() { return jp_fail(mut c) }
+        let ch = c.b[c.i]
+        c.i = c.i + 1u64
+        if ch == 125u8 { return .Obj(ps) }
+        if ch != 44u8 { return jp_fail(mut c) }
+    }
+    .Obj(ps)
+}
+
+priv fn jp_value(mut c: JpCur) -> JpNode {
+    jp_ws(mut c)
+    if c.i >= c.b.len() || c.depth > 512u64 { return jp_fail(mut c) }
+    let ch = c.b[c.i]
+    c.depth = c.depth + 1u64
+    let v = if ch == 123u8 { jp_object(mut c) } else if ch == 91u8 { jp_array(mut c) } else if ch == 34u8 { .Text(jp_string(mut c)) } else if ch == 45u8 && c.i + 1u64 < c.b.len() && c.b[c.i + 1u64] == 73u8 { jp_word(mut c) } else if ch == 45u8 || std.text.is_ascii_digit(ch) { jp_number(mut c) } else { jp_word(mut c) }
+    c.depth = c.depth - 1u64
+    v
+}
+
+pub fn jp_parse(text: str) -> Option<JpNode> {
+    let c = JpCur { b: std.bytes.of_str(text) }
+    let v = jp_value(mut c)
+    jp_ws(mut c)
+    if c.bad || c.i < c.b.len() { return .None }
+    .Some(v)
+}
