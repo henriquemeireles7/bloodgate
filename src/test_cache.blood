@@ -33,7 +33,7 @@ pub struct TcOpts {
 @derive(std.Json, Eq, Show)
 pub struct TcResult {
     pub file: str = ""
-    // cached | pass | fail
+    // cached | pass | fail | skip (the file holds no tests)
     pub status: str = ""
     pub traced: bool = false
     pub recorded: bool = false
@@ -54,6 +54,9 @@ pub struct TcReport {
     pub traced: u64 = 0u64
     pub failed: u64 = 0u64
     pub recorded: u64 = 0u64
+    pub skipped: u64 = 0u64
+    // Test cases across every file (cached ones from their receipt), for test-count floors.
+    pub tests: u64 = 0u64
     pub unsound: u64 = 0u64
     pub shadow: bool = false
     pub ms: u64 = 0u64
@@ -223,6 +226,47 @@ priv fn tc_ignored(p: str, ignore: [str]) -> bool {
     false
 }
 
+// Tool caches whose entries are named by their content (bun's package store, Blood's build and verdict
+// caches). A test reads them and parallel tests write them, yet what it read is fixed by inputs that are
+// traced (the lockfile, the sources), so they are not dependencies.
+pub fn tc_tool_cache_ignores(home: str, xdg: str, blood_db: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !home.is_empty() {
+        out.push(std.path.join(home, ".bun/install/cache"))
+        out.push(std.path.join(home, ".cache/blood"))
+    }
+    if !xdg.is_empty() { out.push(std.path.join(xdg, "blood")) }
+    if !blood_db.is_empty() { out.push(std.path.normalize(blood_db)) }
+    out
+}
+
+// How far before a run a change still counts as during it. Linux file times come from the coarse
+// kernel clock (one tick, at most 10 ms), so 50 ms covers it; elsewhere keep git's 2 s racy rule.
+pub fn tc_racy_ns() -> i64 { if std.os.linux() { 50000000 } else { 2000000000 } }
+
+// A run that found no tests in the file: a helper module, not a failure.
+pub fn tc_no_tests(out: str) -> bool {
+    out.contains("no matching tests") || out.contains("No tests found")
+}
+
+// Test cases from a Blood test summary line (`passed=N failed=M`), for runs without a JUnit report.
+pub fn tc_out_tests(out: str) -> u64 {
+    let at = try { std.text.rfind(out, " passed=")? } catch { NotFound { .. } => return 0u64 }
+    let line_end = try { std.text.find_from(out, "\n", at)? } catch { NotFound { .. } => out.len() }
+    let line = out[at..line_end].clone()
+    tc_kv(line, "passed") + tc_kv(line, "failed")
+}
+
+priv fn tc_kv(line: str, name: str) -> u64 {
+    let key = " $name="
+    let at = try { std.text.find(line, key)? } catch { NotFound { .. } => return 0u64 }
+    let from = at + key.len()
+    let b: [u8] = line
+    let end = from
+    while end < b.len() && b[end] >= 48u8 && b[end] <= 57u8 { end = end + 1u64 }
+    std.num.parse_u64(line[from..end].clone()) ?? 0u64
+}
+
 // ---- one run ----
 
 pub struct TcJunit {
@@ -324,6 +368,8 @@ priv fn tc_tally(mut rep: TcReport, results: [TcResult]) {
         if r.status != "cached" { rep.ran = rep.ran + 1u64 }
         if r.traced { rep.traced = rep.traced + 1u64 }
         if r.status == "fail" { rep.failed = rep.failed + 1u64 }
+        if r.status == "skip" { rep.skipped = rep.skipped + 1u64 }
+        rep.tests = rep.tests + r.tests
         if r.recorded { rep.recorded = rep.recorded + 1u64 }
         if r.unsound { rep.unsound = rep.unsound + 1u64 }
     }
@@ -342,6 +388,7 @@ priv fn tc_run_misses(o: TcOpts, dir: str, tk: [u8], keys: [str], hit: [bool], c
     for p in o.ignore { ignore.push(std.path.normalize(p)) }
     ignore.push(std.path.normalize(tmp))
     if std.sys.Env.var_non_empty("TMPDIR") is .Some(t) { ignore.push(std.path.normalize(t)) }
+    for p in tc_tool_cache_ignores(std.sys.Env.var_non_empty("HOME") ?? "", std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "", std.sys.Env.var_non_empty("BLOOD_DB") ?? "") { ignore.push(p.clone()) }
     let jobs: Vec<PxJob> = []
     let idx: Vec<u64> = []
     let traced: Vec<bool> = []
@@ -358,7 +405,7 @@ priv fn tc_run_misses(o: TcOpts, dir: str, tk: [u8], keys: [str], hit: [bool], c
         idx.push(i)
         traced.push(tr)
     }
-    let started = std.sys.Clock.wall().ns - 2000000000
+    let started = std.sys.Clock.wall().ns - tc_racy_ns()
     let ran = px_run_all(jobs, o.workers)
     for j in 0u64..ran.len() {
         let i = idx[j]
@@ -374,11 +421,12 @@ priv fn tc_settle(o: TcOpts, dir: str, tk: [u8], k: str, jd: str, r: PxResult, t
     let pass = r.ok && j.ok && j.failures == 0u64
     res.ms = r.ms
     res.traced = traced
-    res.tests = std.text.count(j.inner, "<testcase ")
+    res.tests = if wants_junit { std.text.count(j.inner, "<testcase ") } else { tc_out_tests(r.out) }
     res.unsound = was_hit && !pass
     res.status = if pass { "pass" } else { "fail" }
     frag = j.inner.clone()
     if !pass {
+        if !r.timed_out && !was_hit && tc_no_tests("${r.out}${r.err}") { res.status = "skip"; res.why = "no tests in this file"; return }
         res.why = if !r.ok { if r.timed_out { "timed out" } else { "exit ${r.code}" } } else if !j.ok { "no JUnit report at {junit}" } else { "${j.failures} failing" }
         res.log = px_tail("${r.out}${r.err}", 40u64)
         return
@@ -386,7 +434,7 @@ priv fn tc_settle(o: TcOpts, dir: str, tk: [u8], k: str, jd: str, r: PxResult, t
     if !traced { return }
     let slot = tc_slot(res.file, o.run)
     let stamp = std.num.parse_u64(std.text.trim(read_text_or_empty(std.path.join(jd, "tr/start")))) ?? 0u64
-    let since = if stamp > 2000000000u64 { stamp.to_i64() - 2000000000 } else { start_ns }
+    let since = if stamp > 2000000000u64 { stamp.to_i64() - tc_racy_ns() } else { start_ns }
     let (deps, why) = tc_deps_of(o.root, tt_collect(std.path.join(jd, "tr"), o.root), ignore)
     if wants_junit && res.tests == 0u64 && why.is_empty() { tc_cool_off(dir, slot, mut res, "no tests ran"); return }
     if !why.is_empty() { tc_cool_off(dir, slot, mut res, why); return }
@@ -450,7 +498,7 @@ pub fn format_tc_text(rep: TcReport) -> str {
         if r.unsound { out.push_line("UNSOUND ${r.file}: cached as a pass, failed for real") }
     }
     let mode = if rep.shadow { " (shadow: every file ran)" } else { "" }
-    out.push_line("clot test: ${rep.files} files, ${rep.cached} cached, ${rep.ran} ran (${rep.traced} traced, ${rep.recorded} recorded), ${rep.failed} failed in ${rep.ms} ms$mode")
+    out.push_line("clot test: ${rep.files} files, ${rep.cached} cached, ${rep.ran} ran (${rep.traced} traced, ${rep.recorded} recorded), ${rep.failed} failed, ${rep.skipped} without tests, ${rep.tests} tests in ${rep.ms} ms$mode")
     out.finish()
 }
 

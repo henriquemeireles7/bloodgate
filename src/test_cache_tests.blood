@@ -92,8 +92,8 @@ test "a traced pass is cached until a file it read or a directory it listed chan
         std.sys.write_text(std.path.join(root, "t/a.sh"), "cat data.txt >/dev/null && ls fx >/dev/null\n")?
         std.sys.write_text(std.path.join(root, "t/w.sh"), "echo x > written.txt\n")?
         std.sys.write_text(std.path.join(root, "data.txt"), "one\n")?
-        // Files changed in the 2 s before a run are never cached (the racy-clean rule), so let them age.
-        let _ = px_run(PxJob { id: "age", script: "sleep 2.1" })
+        // Files changed just before a run are never cached (the racy-clean rule), so let them age.
+        let _ = px_run(PxJob { id: "age", script: "sleep 0.2" })
         let junit = std.path.join(root, "out.xml")
         let r1 = tc_t_report(root, junit)
         assert r1.failed == 0u64 && r1.recorded == 1u64 && r1.cached == 0u64
@@ -104,7 +104,7 @@ test "a traced pass is cached until a file it read or a directory it listed chan
         assert r2.cached == 1u64 && r2.results[0].status == "cached" && r2.results[1].status == "pass"
         assert read_text_or_empty(junit).contains("tests=\"2\"")
         std.sys.write_text(std.path.join(root, "data.txt"), "two\n")?
-        let _ = px_run(PxJob { id: "age", script: "sleep 2.1" })
+        let _ = px_run(PxJob { id: "age", script: "sleep 0.2" })
         let r3 = tc_t_report(root, junit)
         assert r3.cached == 0u64 && r3.recorded == 1u64
         assert tc_t_report(root, junit).cached == 1u64
@@ -123,4 +123,32 @@ test "fchdir moves the cwd only when it worked, and an fd that is not a path mak
     assert acc.contains_str("/r/y") && !acc.contains_str("/r/lib/y")
     assert !tt_fold("fchdir(5<pipe:[1]>) = 0", ["/r"], mut acc).is_empty()
     assert !tt_fold("getdents64(5<pipe:[1]>, 0x1234 /* 0 entries */, 32768) = 0", ["/r"], mut acc).is_empty()
+}
+
+test "a Blood summary line counts tests, an empty file is spotted, and tool caches are skipped" {
+    assert tc_out_tests("building\nok listed=0 picked=4 executed=1 passed=3 failed=1 skipped=0 refused=0\n") == 4u64
+    assert tc_out_tests("ok listed=0 picked=2 passed=2 failed=0") == 2u64
+    assert tc_out_tests("3 pass\n0 fail\n") == 0u64
+    assert tc_no_tests("error: no matching tests in src/helpers.blood") && tc_no_tests("No tests found!")
+    assert !tc_no_tests("2 failing")
+    let ig = tc_tool_cache_ignores("/h", "/x", "/h/db//")
+    assert ig.contains("/h/.bun/install/cache") && ig.contains("/h/.cache/blood") && ig.contains("/x/blood") && ig.contains("/h/db")
+    assert tc_tool_cache_ignores("", "", "").is_empty()
+    assert tc_ignored("/h/.cache/blood/v1/ws/ab/f36", ig) && !tc_ignored("/h/.cache/bloodx", ig)
+    assert if std.os.linux() { tc_racy_ns() == 50000000 } else { tc_racy_ns() == 2000000000 }
+}
+
+test "a file without tests is a skip, and runs without JUnit still count their tests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-test-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        std.sys.Fs.make_dir_all(std.path.join(root, "t"))?
+        std.sys.write_text(std.path.join(root, "t/h.sh"), "echo 'no matching tests in t/h.sh' >&2; exit 2\n")?
+        std.sys.write_text(std.path.join(root, "t/ok.sh"), "echo 'ok listed=0 picked=3 executed=3 passed=3 failed=0'\n")?
+        std.sys.write_text(std.path.join(root, "t/bad.sh"), "echo 'boom'; exit 2\n")?
+        let rep = tc_run(TcOpts { root: root.clone(), run: "sh {file}", files: ["t/h.sh", "t/ok.sh", "t/bad.sh"], workers: 3u64, trace: "never" })
+        assert rep.results[0].status == "skip" && rep.results[1].status == "pass" && rep.results[2].status == "fail"
+        assert rep.skipped == 1u64 && rep.failed == 1u64 && rep.tests == 3u64
+    }
 }

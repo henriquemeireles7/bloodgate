@@ -116,6 +116,11 @@ priv fn self_pid_str() -> str needs { std.sys.Fs } {
     std.text.trim(target)
 }
 
+// An ssh ControlMaster process: it renames itself `ssh: <socket> [mux]`.
+pub fn wt_ssh_mux(cmdline: str) -> bool {
+    cmdline.starts_with("ssh: ") && cmdline.contains(" [mux]")
+}
+
 // Live processes (excluding self) whose cwd is inside `dir` (Linux /proc).
 pub fn wt_active_pids_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let found: Vec<str> = []
@@ -130,6 +135,9 @@ pub fn wt_active_pids_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
         let cwd = try { std.sys.Fs.read_link("/proc/$name/cwd")? } catch { std.sys.IoError { .. } => { continue } }
         if cwd == resolved || cwd.starts_with(prefix) {
             let comm = std.text.trim(read_text_or_empty("/proc/$name/comm"))
+            // An ssh connection master left by `git push` (ControlPersist) only sits in the folder; it
+            // holds no file in it and outlives the push, so it does not count as using the worktree.
+            if comm == "ssh" && wt_ssh_mux(read_text_or_empty("/proc/$name/cmdline")) { continue }
             found.push(if comm.is_empty() { name.clone() } else { "$name($comm)" })
             if found.len() >= 5u64 { break }
         }

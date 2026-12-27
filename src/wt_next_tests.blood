@@ -156,3 +156,9 @@ test "wt list counts unpushed commits for all worktrees in one walk, as each wor
         assert wt_head_times(dir, light).len() == 6u64
     }
 }
+
+test "an ssh connection master left by a push does not hold a worktree" {
+    assert wt_ssh_mux("ssh: /home/u/.ssh/cm/abc [mux]\u{0}")
+    assert !wt_ssh_mux("ssh\u{0}git@github.com\u{0}git-receive-pack\u{0}")
+    assert !wt_ssh_mux("sh\u{0}-c\u{0}ssh: x [mux]")
+}
