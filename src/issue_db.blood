@@ -100,9 +100,11 @@ pub fn issue_open(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clo
 }
 
 priv fn issue_open_once(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    // Trusted: the store is ours, under the git dir, so skip bsqlite's whole-file admission walk on every open.
+    let db = bsqlite.Database.open_rw_trusted(path)?
     db.set_busy_timeout(std.time.millis(5000i64))
-    let ready = try issue_schema_ready(mut db)
+    // WAL plus NORMAL: a commit skips its fsync, a power cut can lose only the last few writes, never the file.
+    let ready = try { let _ = db.exec("PRAGMA synchronous=NORMAL")?; issue_schema_ready(mut db)? }
     if ready is .Err(e) {
         bsqlite.Database.close(move db)
         fail e

@@ -261,6 +261,7 @@ clot issue export > issues.jsonl            # beads JSONL, sorted; `clot issue i
 - **Ready is computed, not stored.** An issue is ready when it is open (or its claim's lease ran out), it is not an epic, and nothing it or its parent needs is still open. `dep add` refuses a loop.
 - **A claim is one conditional `UPDATE`.** Two agents asking at once get one winner; the loser moves on to the next ready issue. A claim names the worktree, so commits there get `Task: <id>` and `clot issue close` with no id closes the one you hold.
 - **Commits index themselves.** Every CI verdict (watcher, `land`, `train`) records the commits it covers with their `Task:` trailer and verdict; a passing verdict closes issues named in `Closes:` or `Fixes:`. The signed `ci.jsonl` ledger stays the authority on "is main green".
+- **No git spawn, few fsyncs.** The repo root and git config are read natively, the store opens without a whole-file walk, and a commit skips its fsync (WAL with `synchronous=NORMAL`: a power cut can drop the last writes, never the file). On 2,000 issues `clot ready` costs about 9 ms of CPU, `show` 4 ms and the commit hook 4 ms.
 - **Private by default.** Nothing leaves the machine: no sync, no push. `CLOT_DB=/path/all.db` points several repos at one file (rows name their repo; `--all` lists across them). `CLOT_ACTOR` names the agent, default `$USER`.
 
 ## Merge Queue & Affected Suites

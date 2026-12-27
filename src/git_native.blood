@@ -17,6 +17,46 @@ pub fn git_dir_native(root: str) -> str needs { std.sys.Fs } {
     std.path.normalize(if std.path.is_abs(dir) { dir } else { std.path.join(root, dir) })
 }
 
+// What `git rev-parse --show-toplevel` prints, without the spawn: the nearest real directory at or above
+// `start` holding a `.git` dir or gitdir file. Empty when git's own env vars move the repo or none is found.
+pub fn git_toplevel_native(start: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("GIT_DIR") is .Some(_) || std.sys.Env.var("GIT_WORK_TREE") is .Some(_) { return "" }
+    let dir = try { std.sys.Fs.resolve(start)? } catch { std.sys.IoError { .. } => { return "" } }
+    while true {
+        if !git_dir_native(dir).is_empty() { return dir }
+        let up = std.path.parent(dir) ?? dir
+        if up == dir { return "" }
+        dir = up
+    }
+    ""
+}
+
+// Whether `git config` could name `word` for this repo: false only when no config git reads here holds `word`
+// or an include (repo, worktree, global, XDG, the usual system paths, $GIT_CONFIG_* files, and the
+// GIT_CONFIG_KEY_n / GIT_CONFIG_PARAMETERS overrides). Saves the hook a git spawn per commit; doubt says true.
+pub fn git_config_may_name(root: str, word: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let gd = git_dir_native(root)
+    let home = std.sys.Env.var("HOME") ?? ""
+    if gd.is_empty() || home.is_empty() || std.sys.Env.var("GIT_DIR") is .Some(_) { return true }
+    let texts: Vec<str> = [std.sys.Env.var("GIT_CONFIG_PARAMETERS") ?? ""]
+    let n = try { std.num.parse_u64(std.sys.Env.var("GIT_CONFIG_COUNT") ?? "0")? } catch { std.Malformed { .. } | std.Overflow { .. } => { return true } }
+    for i in 0u64..std.num.min(n, 1000u64) { texts.push(std.sys.Env.var("GIT_CONFIG_KEY_$i") ?? "") }
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    let files: Vec<str> = [std.path.join(git_common_dir_native(gd), "config"), std.path.join(gd, "config.worktree"), std.path.join(home, ".gitconfig"), std.path.join(xdg, "git/config")]
+    for v in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG"] { if std.sys.Env.var(v) is .Some(p) { files.push(p) } }
+    for f in git_system_configs() { files.push(f.clone()) }
+    for f in files { texts.push(read_text_or_empty(f)) }
+    for t in texts {
+        let low = std.text.lower(t)
+        if low.contains(word) || low.contains("include") { return true }
+    }
+    false
+}
+
+priv fn git_system_configs() -> Vec<str> {
+    ["/etc/gitconfig", "/usr/local/etc/gitconfig", "/opt/homebrew/etc/gitconfig", "/opt/local/etc/gitconfig", "/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig", "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig"]
+}
+
 // What `git rev-parse --git-common-dir` names: the `commondir` target of a linked worktree, else the git dir.
 pub fn git_common_dir_native(git_dir: str) -> str needs { std.sys.Fs } {
     if git_dir.is_empty() { return "" }

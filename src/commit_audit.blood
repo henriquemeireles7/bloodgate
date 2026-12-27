@@ -111,7 +111,8 @@ pub fn add_trailer(msg: str, line: str) -> str {
 priv fn task_source(root: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let key = "Task"
     let cmd = ""
-    for l in px_nonempty_lines(px_git_out(root, ["config", "--get-regexp", "^(bloodgate|clot)\\.task"])) {
+    let conf = if git_config_may_name(root, "task") { px_git_out(root, ["config", "--get-regexp", "^(bloodgate|clot)\\.task"]) } else { "" }
+    for l in px_nonempty_lines(conf) {
         let p = try { std.text.split_once(l, " ")? } catch { std.NotFound { .. } => { continue } }
         if p.before == "clot.tasktrailer" || (p.before == "bloodgate.tasktrailer" && key == "Task") { key = std.text.trim(p.after) }
         if p.before == "clot.taskcmd" || (p.before == "bloodgate.taskcmd" && cmd.is_empty()) { cmd = std.text.trim(p.after) }
@@ -135,7 +136,13 @@ pub fn prepare_commit_msg(root: str, file: str, source: str) -> str needs { std.
     if task.is_empty() { return "no task: set CLOT_TASK or git config clot.taskCmd" }
     let next = add_trailer(msg, "$key: $task")
     if next == msg { return "kept: the message is empty" }
-    let ok = try { std.sys.write_text(file, next)?; true } catch { std.sys.IoError { .. } => false }
+    // In place, like git's own editors: an atomic rename with two fsyncs buys nothing for a message file.
+    let ok = try {
+        let fd = std.sys.Fs.open(file, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, next)?
+        true
+    } catch { std.sys.IoError { .. } => false }
     if ok { "added $key: $task" } else { "could not write $file" }
 }
 

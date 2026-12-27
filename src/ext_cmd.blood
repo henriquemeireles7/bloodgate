@@ -33,9 +33,11 @@ pub fn ext_root(mut a: ExtArgs) -> str needs { std.sys.Fs, std.sys.Process, std.
     out[0].clone()
 }
 
-priv fn ext_root_plain(a: ExtArgs) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn ext_root_plain(a: ExtArgs) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let given = a.get("root")
     let start = if given.is_empty() { "." } else { given }
+    let near = git_toplevel_native(start)
+    if !near.is_empty() { return near }
     let top = px_git_out(start, ["rev-parse", "--show-toplevel"])
     if top.is_empty() { start } else { top }
 }
