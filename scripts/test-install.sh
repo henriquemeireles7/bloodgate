@@ -2,7 +2,8 @@
 # Installer test with no network: pack the fresh build like a release, install it from a file:// mirror,
 # run it, then prove a tampered archive is refused. When OpenSSL 3.5+ is here it also signs the mirror with
 # throwaway SLH-DSA + Ed25519 keys made inside the temp dir, and proves the installer accepts good
-# signatures, refuses a bad one, warns on an unsigned release and refuses it with CLOT_REQUIRE_SIG=1.
+# signatures, refuses a bad one and a release whose signatures were deleted. It also covers an unsigned
+# mirror with CLOT_REQUIRE_SIG=0, the pre-rename bloodgate-* asset names and a pinned pre-signing release.
 set -eu
 bin=${1:-./build/clot-next}
 scan=${2:-./build/clot-scan-next}
@@ -51,20 +52,42 @@ if [ -n "$O" ]; then
   (cd "$tmp/mirror" && { sha256sum "$asset" 2>/dev/null || shasum -a 256 "$asset"; } > SHA256SUMS)
   inst good2 || fail "re-signed mirror broke"
   mv "$tmp/mirror/SHA256SUMS.slh.sig" "$tmp/mirror/SHA256SUMS.ed25519.sig" "$tmp/"
-  inst unsigned || fail "an unsigned release was refused without CLOT_REQUIRE_SIG"
-  grep -q 'warning: this release is not signed' "$tmp/unsigned.log" || fail "an unsigned release gave no warning"
+  if inst unsigned; then fail "a release with its signatures deleted was installed"; fi
+  [ ! -e "$tmp/unsigned/bin/clot" ] || fail "an unsigned release left a binary behind"
   if CLOT_REQUIRE_SIG=1 inst required; then fail "CLOT_REQUIRE_SIG=1 installed an unsigned release"; fi
   [ ! -e "$tmp/required/bin/clot" ] || fail "CLOT_REQUIRE_SIG=1 left a binary behind"
   unset CLOT_INSTALL_KEYS_DIR
-  signed="signatures good/bad/unsigned/required ok ($O)"
+  signed="signatures good/bad/deleted/required ok ($O)"
 fi
 
-inst prefix || { cat "$tmp/prefix.log"; fail "install failed"; }
+if inst nosig; then fail "an unsigned mirror was installed without CLOT_REQUIRE_SIG=0"; fi
+CLOT_REQUIRE_SIG=0 inst prefix || { cat "$tmp/prefix.log"; fail "install failed"; }
+grep -q 'warning: this release is not signed' "$tmp/prefix.log" || fail "an unsigned mirror gave no warning"
 "$tmp/prefix/bin/clot" version | grep -q "^clot "
 "$tmp/prefix/bin/clot-scan" --version >/dev/null
 "$tmp/prefix/bin/bloodgate" version | grep -q "^clot " || fail "the bloodgate alias does not run clot"
 "$tmp/prefix/bin/bloodgate-scan" --version >/dev/null || fail "the bloodgate-scan alias does not run"
 printf 'x' >> "$tmp/mirror/$asset"
-if inst bad; then fail "a tampered archive was installed"; fi
+if CLOT_REQUIRE_SIG=0 inst bad; then fail "a tampered archive was installed"; fi
 [ ! -e "$tmp/bad/bin/clot" ] || fail "tampered binary left behind"
-echo "test-install: install, run and tamper refusal ok ($asset); $signed"
+
+# A release made before the rename: bloodgate-*.tar.gz holding bloodgate + bloodgate-scan.
+rm -rf "$tmp/mirror" "$tmp/pack"; mkdir -p "$tmp/mirror" "$tmp/pack"
+cp "$bin" "$tmp/pack/bloodgate"; cp "$scan" "$tmp/pack/bloodgate-scan"
+old="bloodgate-${asset#clot-}"
+tar -czf "$tmp/mirror/$old" -C "$tmp/pack" bloodgate bloodgate-scan
+(cd "$tmp/mirror" && { sha256sum "$old" 2>/dev/null || shasum -a 256 "$old"; } > SHA256SUMS)
+CLOT_REQUIRE_SIG=0 inst legacy || { cat "$tmp/legacy.log"; fail "a release with the old asset name did not install"; }
+"$tmp/legacy/bin/clot" version | grep -q "^clot " || fail "the old asset name did not install clot"
+"$tmp/legacy/bin/clot-scan" --version >/dev/null || fail "the old asset name did not install clot-scan"
+
+# A release made before signing passes on its pinned SHA256SUMS hash alone (v0.1.0's bytes here); the
+# archive must still match it, and CLOT_REQUIRE_SIG=1 still wants signatures.
+printf '%s  %s\n' da456b3907533f889ec969d37e8103a2f10ab507215b6d30f60a4260034a0e44 bloodgate-linux-x86_64.tar.gz \
+  39ee05df63eb4b31559fe74c9318566d7cf5385d6e0821afb61a145097bdea0a bloodgate-macos-arm64.tar.gz > "$tmp/mirror/SHA256SUMS"
+if inst pinned; then fail "a fake archive passed under a pinned SHA256SUMS"; fi
+grep -q 'pinned one of v0.1.0' "$tmp/pinned.log" || { cat "$tmp/pinned.log"; fail "the pinned v0.1.0 SHA256SUMS was not recognised"; }
+grep -q 'SHA-256 mismatch' "$tmp/pinned.log" || fail "a pinned release skipped the archive hash"
+if CLOT_REQUIRE_SIG=1 inst pinned-req; then fail "CLOT_REQUIRE_SIG=1 took a pinned hash for a signature"; fi
+if grep -q 'pinned one' "$tmp/pinned-req.log"; then fail "CLOT_REQUIRE_SIG=1 accepted a pinned hash"; fi
+echo "test-install: install, run, tamper, deleted-signature, old-name and pinned-hash checks ok ($asset); $signed"

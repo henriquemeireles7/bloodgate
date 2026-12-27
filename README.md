@@ -225,14 +225,14 @@ A cache that skips work is only as good as its proof that the work was done. clo
 
 Every release's `SHA256SUMS` is signed twice on the maintainer's own machine, where the private keys stay: once with **SLH-DSA-SHAKE-128s** (FIPS 205, built only from hashes, so a quantum computer does not break it) and once with **Ed25519**. Both must verify.
 
-- **`install.sh` checks both** with OpenSSL 3.5+ when one is installed (macOS: `brew install openssl`), else with a clot already on the machine. A bad signature always stops the install. An unsigned release only warns, for the older tags; set `CLOT_REQUIRE_SIG=1` to refuse it.
+- **`install.sh` checks both** with OpenSSL 3.5+ when one is installed (macOS: `brew install openssl`), else with a clot already on the machine. A bad signature always stops the install, and so does a release whose signatures are missing, so nobody can strip them off a download. The tags made before signing (v0.1.0 to v0.5.0) install only when their `SHA256SUMS` matches a hash pinned in `install.sh`. `CLOT_REQUIRE_SIG=1` also refuses when nothing on the machine can check signatures.
 - **`clot verify-release DIR`** checks a downloaded release with its own SLH-DSA verifier, written in Blood and tested against OpenSSL, and the public keys compiled into it. It then checks every file in the folder against the signed `SHA256SUMS`, and fails if none of the listed files is there.
 - **Public keys** are in [`keys/`](keys), in `install.sh` and in [`src/release_sig.blood`](src/release_sig.blood). Maintainers sign with [`scripts/sign-release.sh`](scripts/sign-release.sh).
 - **What stays classical, honestly.** GitHub's TLS certificates, SSH host keys and git's SHA-1 object ids are GitHub's to change. A quantum attacker who could forge those still cannot forge a release that passes both signatures. Pushes over SSH already agree keys with ML-KEM (`mlkem768x25519-sha256`).
 
 ### How clot tests and releases itself
 
-clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 141 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download or a bad signature is refused.
+clot runs no GitHub Actions. Its own `clot.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 141 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download, a bad signature or a stripped one is refused.
 
 - **Landing:** `clot land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
 - **GitHub is a mirror:** we push there for discovery and backup only, so there are no Actions, checks or statuses. Verdicts live in the signed ledger `.git/bloodgate/ci.jsonl` (`clot ci status`). `ci_on_result` runs [`scripts/on-red.sh`](scripts/on-red.sh), which only acts on a red-main bisect.
