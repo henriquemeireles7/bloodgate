@@ -504,6 +504,10 @@ pub fn wt_finish(wt_path: str, pool_override: str, recycle: bool, force: bool, d
         let (ok_rm, err_rm) = run_git_retry(repo_root, rm_args)
         if !ok_rm { return .Err("git worktree remove failed: $err_rm") }
         drop_slot_from_store(store_path, lock_path, repo_root, wt_real)
+        // Blood's workspace cache for the removed folder (about 1 GB), plus any left by folders that
+        // are gone and idle for 10 minutes.
+        let _ = blood_ws_forget(wt_real)
+        let _ = blood_ws_sweep(600u64)
     }
     let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
     .Ok(WtFinishReport { ok: true, action: "finish", recycled: recycle, removed: !recycle, path: wt_real, elapsed_ms, dry_run: false })
@@ -528,6 +532,7 @@ priv fn prune_pool_slots(repo_root: str, move slots: Vec<WtSlot>, do_prune: bool
         // Never remove work: a dirty slot or one holding commits no other ref has stays.
         if stale && !git_is_dirty(s.path) && wt_unpushed(s.path) == 0u64 {
             let _ = run_git_ok(repo_root, ["worktree", "remove", s.path.clone()])
+            let _ = blood_ws_forget(s.path)
             pruned = pruned + 1u64
             continue
         }

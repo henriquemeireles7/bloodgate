@@ -40,5 +40,11 @@ test "a script builds once into the cache and a broken one does not" {
         assert !try { std.sys.Fs.stat(std.path.join(root, "bad"))?; true } catch { std.sys.IoError { .. } => false }
         let left = try { std.sys.Fs.list(root)?.len() } catch { std.sys.IoError { .. } => 99u64 }
         assert left == 1u64
+        // The throwaway build folders take their Blood workspace caches with them.
+        let kept: u64 = 0
+        for (_, o) in blood_ws_entries(blood_ws_roots()) {
+            if blood_ws_under(o, root) { kept = kept + 1u64 }
+        }
+        assert kept == 0u64
     }
 }

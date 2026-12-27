@@ -1,0 +1,58 @@
+namespace clot
+
+priv fn bw_t_cache(ws: str, name: str, origin: str) needs { std.sys.Fs } {
+    let d = std.path.join(ws, name)
+    let _ = try { std.sys.Fs.make_dir_all(std.path.join(d, "f36"))?; std.sys.write_text(std.path.join(d, "origin"), "{\"version\":1,\"kind\":0,\"slot\":null,\"physical_path\":\"$origin\",\"file_id\":{\"dev\":1,\"low\":2,\"high\":0}}")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn bw_t_has(ws: str, name: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(ws, name)) ?? false
+}
+
+test "the cache folder is read from the origin file, and odd files give nothing" {
+    assert blood_ws_origin_path("{\"version\":1,\"physical_path\":\"/a/b c\",\"x\":1}") == "/a/b c"
+    assert blood_ws_origin_path("{\"physical_path\":\"rel/path\"}").is_empty()
+    assert blood_ws_origin_path("{\"physical_path\":\"/a\\\"b\"}").is_empty()
+    assert blood_ws_origin_path("{\"physical_path\":\"/a").is_empty()
+    assert blood_ws_origin_path("").is_empty()
+}
+
+test "forget drops only the caches of a removed folder and its subfolders" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-bws-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let ws = std.path.join(root, "ws")
+        let live = std.path.join(root, "live")
+        let _ = try { std.sys.Fs.make_dir_all(live)?; true } catch { std.sys.IoError { .. } => false }
+        let gone = std.path.join(root, "wt-a")
+        bw_t_cache(ws, "00000000000000000000000000000001", gone)
+        bw_t_cache(ws, "00000000000000000000000000000002", "$gone/packages/p")
+        bw_t_cache(ws, "00000000000000000000000000000003", "$gone-b")
+        bw_t_cache(ws, "00000000000000000000000000000004", live)
+        bw_t_cache(ws, "not-a-cache-name", gone)
+        assert blood_ws_forget_in([ws.clone()], "/") == 0u64
+        assert blood_ws_forget_in([ws.clone()], live) == 0u64
+        assert blood_ws_forget_in([ws.clone()], "$gone/") == 2u64
+        assert !bw_t_has(ws, "00000000000000000000000000000001") && !bw_t_has(ws, "00000000000000000000000000000002")
+        assert bw_t_has(ws, "00000000000000000000000000000003") && bw_t_has(ws, "00000000000000000000000000000004")
+        assert bw_t_has(ws, "not-a-cache-name")
+    }
+}
+
+test "sweep drops idle caches of missing folders and keeps fresh or live ones" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-bws-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let ws = std.path.join(root, "ws")
+        bw_t_cache(ws, "0000000000000000000000000000000a", std.path.join(root, "gone"))
+        bw_t_cache(ws, "0000000000000000000000000000000b", root)
+        let now = now_epoch_s()
+        assert blood_ws_sweep_in([ws.clone()], now, 600u64) == 0u64
+        assert bw_t_has(ws, "0000000000000000000000000000000a")
+        assert blood_ws_sweep_in([ws.clone()], now + 601u64, 600u64) == 1u64
+        assert !bw_t_has(ws, "0000000000000000000000000000000a") && bw_t_has(ws, "0000000000000000000000000000000b")
+        assert blood_ws_sweep_in([std.path.join(root, "nope")], now + 601u64, 600u64) == 0u64
+    }
+}

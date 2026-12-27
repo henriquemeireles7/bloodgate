@@ -1,0 +1,93 @@
+namespace clot
+
+// The Blood compiler keeps one workspace cache per folder it builds in (<cache>/blood/v1/ws/<32 hex>),
+// about 1 GB for a full clot checkout, and never drops it when the folder goes away. Every finished
+// worktree and every `clot x` build folder used to leave one behind. `blood_ws_forget` drops the caches
+// that belong to a folder clot just removed; `blood_ws_sweep` drops caches whose folder is gone and that
+// have not changed for a while (so a build that is just starting in a new folder keeps its cache).
+
+pub fn blood_ws_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let all: Vec<str> = []
+    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(d) { all.push(std.path.join(d, "blood/v1/ws")) }
+    if std.sys.Env.var_non_empty("HOME") is .Some(h) { all.push(std.path.join(h, ".cache/blood/v1/ws")) }
+    let out: Vec<str> = []
+    for r in all {
+        if !out.contains(r) && (std.sys.Fs.exists(r) ?? false) { out.push(r.clone()) }
+    }
+    out
+}
+
+// The folder a cache belongs to, from its `origin` file. Empty when unknown or escaped, so an odd
+// file never leads to a removal.
+pub fn blood_ws_origin_path(origin_json: str) -> str {
+    let key = "\"physical_path\":\""
+    let at = try { std.text.find(origin_json, key)? } catch { NotFound { .. } => return "" }
+    let rest = origin_json[(at + key.len())..origin_json.len()]
+    let end = try { std.text.find(rest, "\"")? } catch { NotFound { .. } => return "" }
+    let p = rest[0u64..end]
+    if p.is_empty() || !p.starts_with("/") || std.text.contains(p, "\\") { return "" }
+    p.clone()
+}
+
+priv fn blood_ws_name_ok(name: str) -> bool {
+    if name.len() != 32u64 { return false }
+    for b in std.bytes.of_str(name) {
+        let hex = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !hex { return false }
+    }
+    true
+}
+
+priv fn blood_ws_under(p: str, dir: str) -> bool {
+    p == dir || p.starts_with("$dir/")
+}
+
+// Each cache in the roots with the folder it belongs to.
+priv fn blood_ws_entries(roots: [str]) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for root in roots {
+        for e in list_names(root) {
+            if e.kind != .Dir || !blood_ws_name_ok(e.name) { continue }
+            let dir = std.path.join(root, e.name)
+            let raw = try { std.sys.Fs.read_text(std.path.join(dir, "origin"))? } catch { _ => "" }
+            let origin = blood_ws_origin_path(raw)
+            if !origin.is_empty() { out.push((dir, origin)) }
+        }
+    }
+    out
+}
+
+priv fn blood_ws_drop(dir: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(dir)?; 1u64 } catch { std.sys.IoError { .. } => 0u64 }
+}
+
+// Drop the caches of `folder` and of every folder under it. Call it after removing the folder.
+pub fn blood_ws_forget_in(roots: [str], folder: str) -> u64 needs { std.sys.Fs } {
+    let gone: u64 = 0
+    let f = if folder.ends_with("/") && folder.len() > 1u64 { folder[0u64..(folder.len() - 1u64)].clone() } else { folder.clone() }
+    if f.is_empty() || f == "/" { return gone }
+    for (dir, origin) in blood_ws_entries(roots) {
+        if blood_ws_under(origin, f) && !(std.sys.Fs.exists(origin) ?? true) { gone = gone + blood_ws_drop(dir) }
+    }
+    gone
+}
+
+// Drop caches whose folder no longer exists and that have not changed for `min_age_s` seconds.
+pub fn blood_ws_sweep_in(roots: [str], now_s: u64, min_age_s: u64) -> u64 needs { std.sys.Fs } {
+    let gone: u64 = 0
+    for (dir, origin) in blood_ws_entries(roots) {
+        if std.sys.Fs.exists(origin) ?? true { continue }
+        let m = mtime_s(dir)
+        if m == 0u64 || now_s < m + min_age_s { continue }
+        gone = gone + blood_ws_drop(dir)
+    }
+    gone
+}
+
+pub fn blood_ws_forget(folder: str) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    blood_ws_forget_in(blood_ws_roots(), folder)
+}
+
+pub fn blood_ws_sweep(min_age_s: u64) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    blood_ws_sweep_in(blood_ws_roots(), now_epoch_s(), min_age_s)
+}

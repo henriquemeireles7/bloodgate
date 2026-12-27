@@ -102,7 +102,10 @@ priv fn x_build(blood: str, o: XOpts, src: str, bin: str) -> bool needs { std.sy
     }
     let built = ok && px_run(PxJob { id: "x-build", cwd: tmp.clone(), script: "${sh_quote(blood)} build ${if o.dev { "--dev" } else { "--release" }} -o bin" }).ok
     let placed = built && try { std.sys.Fs.rename(std.path.join(tmp, "bin"), bin)?; true } catch { std.sys.IoError { .. } => false }
+    let real_tmp = try { std.path.resolve(tmp)? } catch { std.sys.IoError { .. } => tmp.clone() }
     let _ = try { std.sys.Fs.remove_tree(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    // blood keeps a workspace cache per build folder; this folder is gone, so is its cache.
+    let _ = blood_ws_forget(real_tmp)
     placed
 }
 
