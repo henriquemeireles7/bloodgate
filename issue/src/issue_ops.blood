@@ -1,15 +1,20 @@
 namespace clot
 
-// Issues, dependencies and claims (issue_db.blood holds the store). Statuses: open, in_progress, closed.
+// Issues, dependencies and claims (issue_db.blood holds the store; issue_work.blood the work engine on top).
+// Statuses: open, in_progress, waiting (parked until an event fires), stopped (failed max_tries times), closed.
 // "Ready" is derived, not stored: open (or claimed with an expired lease), not an epic, and nothing it or
 // its parent `needs` is still open. A claim is one conditional UPDATE, so two agents can never both win.
 //
 // Transitions (each is one conditional UPDATE; only import also writes `status`, copying it as given):
 //   open        -> in_progress   claim / start (lease set)
 //   in_progress -> in_progress   claim by the holder (renew) or by anyone once the lease has lapsed
-//   in_progress -> open          unclaim / release
-//   open, in_progress -> closed  close / done (lease cleared, reason kept)
-//   closed      -> open          reopen
+//   in_progress -> in_progress   beat (the holder renews its lease, no event row)
+//   in_progress -> open          unclaim / release; fail or heal under max_tries (tries + 1)
+//   in_progress -> stopped       fail or heal that reaches max_tries
+//   open, in_progress -> waiting wait --on EVENT (lease cleared)
+//   waiting     -> open          fire EVENT
+//   any but closed -> closed     close / done (lease cleared, reason and proof kept)
+//   closed, stopped -> open      reopen (tries back to 0)
 
 @derive(std.Json, Eq, Show)
 pub struct Issue {
@@ -30,6 +35,10 @@ pub struct Issue {
     pub updated_ms: i64 = 0
     pub closed_ms: i64 = 0
     pub reason: str = ""
+    pub tries: i64 = 0
+    pub max_tries: i64 = 3
+    pub wait_on: str = ""
+    pub proof: str = ""
 }
 
 @derive(Eq, Show)
@@ -42,6 +51,7 @@ pub struct NewIssue {
     pub parent: str = ""
     // (kind, other id): `needs` other, `blocks` other, `related`, `discovered-from`.
     pub links: Vec<(str, str)> = []
+    pub max_tries: i64 = 3
 }
 
 @derive(std.Json, Eq, Show)
@@ -67,7 +77,7 @@ pub fn issue_dep_kinds() -> Vec<str> { ["blocks", "related", "discovered-from"] 
 pub const ISSUE_LEASE_MS: i64 = 7200000
 pub const ISSUE_LEASE_MAX_MS: i64 = 31536000000
 
-priv const ISSUE_COLS: str = "id, repo, title, body, kind, status, priority, assignee, worktree, lease_ms, labels, parent, created_by, created_ms, updated_ms, closed_ms, reason"
+priv const ISSUE_COLS: str = "id, repo, title, body, kind, status, priority, assignee, worktree, lease_ms, labels, parent, created_by, created_ms, updated_ms, closed_ms, reason, tries, max_tries, wait_on, proof"
 
 
 pub fn issue_from_row(r: bsqlite.OutRow) -> Issue {
@@ -76,7 +86,8 @@ pub fn issue_from_row(r: bsqlite.OutRow) -> Issue {
         status: iq_str(r, 5u64), priority: iq_int(r, 6u64), assignee: iq_str(r, 7u64), worktree: iq_str(r, 8u64),
         lease_ms: iq_int(r, 9u64), labels: issue_labels_of(iq_str(r, 10u64)), parent: iq_str(r, 11u64),
         created_by: iq_str(r, 12u64), created_ms: iq_int(r, 13u64), updated_ms: iq_int(r, 14u64),
-        closed_ms: iq_int(r, 15u64), reason: iq_str(r, 16u64)
+        closed_ms: iq_int(r, 15u64), reason: iq_str(r, 16u64), tries: iq_int(r, 17u64), max_tries: iq_int(r, 18u64),
+        wait_on: iq_str(r, 19u64), proof: iq_str(r, 20u64)
     }
 }
 
@@ -111,6 +122,7 @@ pub fn issue_check_new(n: NewIssue) -> str {
     if std.text.trim(n.title).is_empty() { return "an issue needs a title" }
     if !list_has(issue_kinds(), n.kind) { return "unknown kind '${n.kind}' (task, bug, feature, epic, chore)" }
     if n.priority < 0 || n.priority > 4 { return "priority runs from 0 (most urgent) to 4 (backlog)" }
+    if n.max_tries < 1 || n.max_tries > 100 { return "max tries runs from 1 to 100" }
     for (k, _) in n.links {
         if k != "needs" && !list_has(issue_dep_kinds(), k) { return "unknown link '$k' (needs, blocks, related, discovered-from)" }
     }
@@ -141,9 +153,9 @@ priv fn issue_create_in(mut db: bsqlite.Database, ctx: IssueCtx, n: NewIssue) ->
     let id = issue_id_for(seed, digits)
     let p: Vec<bsqlite.OwnedVal> = [
         iq_text(id), iq_text(ctx.repo), iq_text(std.text.trim(n.title)), iq_text(n.body), iq_text(n.kind), iq_i(n.priority),
-        iq_text(issue_labels_text(n.labels)), iq_text(n.parent), iq_text(ctx.actor), iq_i(ctx.now_ms), iq_i(ctx.now_ms)
+        iq_text(issue_labels_text(n.labels)), iq_text(n.parent), iq_text(ctx.actor), iq_i(ctx.now_ms), iq_i(ctx.now_ms), iq_i(n.max_tries)
     ]
-    let _ = db.exec_params("INSERT INTO issues(id, repo, title, body, kind, priority, labels, parent, created_by, created_ms, updated_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", p.view_of())?
+    let _ = db.exec_params("INSERT INTO issues(id, repo, title, body, kind, priority, labels, parent, created_by, created_ms, updated_ms, max_tries) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", p.view_of())?
     for (k, other) in n.links {
         if k == "needs" { issue_dep_put(mut db, ctx, id, other, "blocks")? } else if k == "blocks" { issue_dep_put(mut db, ctx, other, id, "blocks")? } else { issue_dep_put(mut db, ctx, id, other, k)? }
     }
@@ -218,11 +230,13 @@ pub struct IssueFilter {
     pub limit: u64 = 200
 }
 
-// Open and in-progress issues by default; `status` "all" or a status name widens or narrows it. The plain
+// Every issue not closed by default; `status` "all" or a status name widens or narrows it. The plain
 // default walks the queue index once per status instead of sorting every issue of the repo.
 pub fn issue_list(mut db: bsqlite.Database, ctx: IssueCtx, f: IssueFilter) -> Vec<Issue> needs { std.sys.Fs } fails { bsqlite.Error } {
     if f.status.is_empty() && !f.all && f.assignee.is_empty() && f.kind.is_empty() && f.label.is_empty() {
-        return issue_merge_queue(issue_in_status(mut db, ctx, "in_progress", f.limit)?, issue_in_status(mut db, ctx, "open", f.limit)?, f.limit)
+        let held = issue_merge_queue(issue_in_status(mut db, ctx, "in_progress", f.limit)?, issue_in_status(mut db, ctx, "open", f.limit)?, f.limit)
+        let parked = issue_merge_queue(issue_in_status(mut db, ctx, "waiting", f.limit)?, issue_in_status(mut db, ctx, "stopped", f.limit)?, f.limit)
+        return issue_merge_queue(held, parked, f.limit)
     }
     let sql = std.text.Builder.new()
     sql.push_str("SELECT ${ISSUE_COLS} FROM issues WHERE 1 = 1")
@@ -280,15 +294,24 @@ pub struct ClaimResult {
 // ran out, or the actor already holds it (which renews it); refuses work that still waits on something.
 pub fn issue_claim(mut db: bsqlite.Database, ctx: IssueCtx, id: str, lease: i64) -> ClaimResult needs { std.sys.Fs } fails { bsqlite.Error } {
     let .Some(it) = issue_get(mut db, id)? else { return ClaimResult { ok: false, id: id.clone(), why: "no issue $id" } }
-    if it.status == "closed" { return ClaimResult { ok: false, id: id.clone(), title: it.title, why: "$id is closed" } }
+    let off = issue_unclaimable(it)
+    if !off.is_empty() { return ClaimResult { ok: false, id: id.clone(), title: it.title, why: off } }
     let waits = issue_waiting_on(mut db, id)?
     if !waits.is_empty() { return ClaimResult { ok: false, id: id.clone(), title: it.title, why: "$id waits on ${std.text.join(waits, ", ")}" } }
     let until = ctx.now_ms + lease
     let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.actor), iq_text(ctx.worktree), iq_i(until), iq_i(ctx.now_ms), iq_text(id), iq_i(ctx.now_ms), iq_text(ctx.actor)]
-    let n = db.exec_params("UPDATE issues SET status = 'in_progress', assignee = ?, worktree = ?, lease_ms = ?, updated_ms = ? WHERE id = ? AND status != 'closed' AND (status = 'open' OR lease_ms < ? OR assignee = ?)", p.view_of())?
+    let n = db.exec_params("UPDATE issues SET status = 'in_progress', assignee = ?, worktree = ?, lease_ms = ?, updated_ms = ? WHERE id = ? AND status IN ('open', 'in_progress') AND (status = 'open' OR lease_ms < ? OR assignee = ?)", p.view_of())?
     if n == 0 { return ClaimResult { ok: false, id: id.clone(), title: it.title, why: "$id is claimed by ${it.assignee} until ${issue_clock(it.lease_ms)}" } }
     issue_event(mut db, ctx, id, "claimed", "until ${issue_clock(until)} in ${ctx.worktree}")?
     ClaimResult { ok: true, id: id.clone(), title: it.title, lease_ms: until }
+}
+
+// Why a claim may not take `it` whatever its lease says: closed, parked on an event, or stopped. "" when it may.
+priv fn issue_unclaimable(it: Issue) -> str {
+    if it.status == "closed" { return "${it.id} is closed" }
+    if it.status == "waiting" { return "${it.id} waits for event '${it.wait_on}'; `clot issue fire ${it.wait_on}` resumes it" }
+    if it.status == "stopped" { return "${it.id} stopped after ${it.tries} failed tries; `clot issue reopen ${it.id}` retries it" }
+    ""
 }
 
 // The most urgent ready issue nobody holds, claimed. Losing a race moves on to the next one.
@@ -327,12 +350,12 @@ pub fn issue_held_in(mut db: bsqlite.Database, worktree: str) -> str needs { std
 // --- changes ---
 
 // Closes `id` and returns the issues that became ready because of it.
-pub fn issue_close(mut db: bsqlite.Database, ctx: IssueCtx, id: str, reason: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn issue_close(mut db: bsqlite.Database, ctx: IssueCtx, id: str, reason: str, proof: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
     let waiting = issue_waiters(mut db, id)?
-    let p: Vec<bsqlite.OwnedVal> = [iq_i(ctx.now_ms), iq_i(ctx.now_ms), iq_text(reason), iq_text(id)]
-    let n = db.exec_params("UPDATE issues SET status = 'closed', closed_ms = ?, updated_ms = ?, reason = ?, lease_ms = 0, worktree = '' WHERE id = ? AND status != 'closed'", p.view_of())?
+    let p: Vec<bsqlite.OwnedVal> = [iq_i(ctx.now_ms), iq_i(ctx.now_ms), iq_text(reason), iq_text(proof), iq_text(id)]
+    let n = db.exec_params("UPDATE issues SET status = 'closed', closed_ms = ?, updated_ms = ?, reason = ?, proof = ?, lease_ms = 0, worktree = '', wait_on = '' WHERE id = ? AND status != 'closed'", p.view_of())?
     if n == 0 { return .None }
-    issue_event(mut db, ctx, id, "closed", reason)?
+    issue_event(mut db, ctx, id, "closed", if proof.is_empty() { reason.clone() } else { "$reason (proof: $proof)" })?
     let freed: Vec<str> = []
     for w in waiting {
         if issue_waiting_on(mut db, w)?.is_empty() { freed.push(w.clone()) }
@@ -360,14 +383,14 @@ priv fn issue_waiters(mut db: bsqlite.Database, id: str) -> Vec<str> needs { std
 
 pub fn issue_reopen(mut db: bsqlite.Database, ctx: IssueCtx, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [iq_i(ctx.now_ms), iq_text(id)]
-    let n = db.exec_params("UPDATE issues SET status = 'open', closed_ms = 0, reason = '', assignee = '', updated_ms = ? WHERE id = ? AND status = 'closed'", p.view_of())?
+    let n = db.exec_params("UPDATE issues SET status = 'open', closed_ms = 0, reason = '', proof = '', assignee = '', tries = 0, updated_ms = ? WHERE id = ? AND status IN ('closed', 'stopped')", p.view_of())?
     if n > 0 { issue_event(mut db, ctx, id, "reopened", "")? }
     n > 0
 }
 
 // One field of one issue. `field` is a column name from a fixed list, never user text.
 pub fn issue_set(mut db: bsqlite.Database, ctx: IssueCtx, id: str, field: str, move val: bsqlite.OwnedVal, shown: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !list_has(["title", "body", "kind", "priority", "labels", "parent", "assignee"], field) { fail bsqlite.Error.Usage }
+    if !list_has(["title", "body", "kind", "priority", "labels", "parent", "assignee", "max_tries"], field) { fail bsqlite.Error.Usage }
     let p: Vec<bsqlite.OwnedVal> = [move val, iq_i(ctx.now_ms), iq_text(id)]
     let n = db.exec_params("UPDATE issues SET $field = ?, updated_ms = ? WHERE id = ?", p.view_of())?
     if n > 0 { issue_event(mut db, ctx, id, "set", "$field = $shown")? }

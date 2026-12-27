@@ -267,6 +267,37 @@ clot issue export > issues.jsonl            # beads JSONL, sorted; `clot issue i
 - **No git spawn, few fsyncs.** The repo root and git config are read natively, the store opens without a whole-file walk, and a commit skips its fsync (WAL with `synchronous=NORMAL`: a power cut can drop the last writes, never the file). On 2,000 issues `clot ready` costs about 9 ms of CPU, `show` 4 ms and the commit hook 4 ms.
 - **Private by default.** Nothing leaves the machine: no sync, no push. `CLOT_DB=/path/all.db` points several repos at one file (rows name their repo; `--all` lists across them). `CLOT_ACTOR` names the agent, default `$USER`.
 
+### Work queue: retries, waits, and one log for everything
+
+The same store runs background jobs and boards. A card is in one of five states, and every move between them is one conditional `UPDATE` plus one event row:
+
+| From | Command | To |
+|---|---|---|
+| open | `claim` | in_progress (holder + lease) |
+| in_progress | `beat` | in_progress (lease pushed out, no event) |
+| in_progress | `fail`, or `watch --heal` on a dead lease | open (tries + 1), or stopped at `--max-tries` (default 3) |
+| open, in_progress | `wait --on EVENT` | waiting |
+| waiting | `fire EVENT` | open |
+| any but closed | `close --proof SHA` | closed |
+| closed, stopped | `reopen` | open (tries back to 0) |
+
+```sh
+clot issue create "Nightly export" --max-tries 5
+clot issue claim && clot issue beat --lease 10m     # a long job keeps its claim
+clot issue fail --reason "S3 timed out"             # back to open, try 1 of 5
+clot issue wait --on deploy-done                    # park it until something happens
+clot issue fire deploy-done                         # resumes every card waiting on it
+clot issue close --proof 3f2a9c1                    # what proves it is done
+clot issue watch --heal                             # dead claims become failed tries (exit 1 while any are left)
+clot issue stats --since 7d                         # counts, failure rate, lead and cycle time p50/p90
+clot issue events --kind failed --limit 20          # the event log, oldest first
+clot issue audit                                    # cards that break a rule; exit 1 when any do
+```
+
+- **Observability is the event log.** Metrics (`stats`), logs and audit trail (`events`), monitoring (`watch`), self-healing (`watch --heal`) and integrity checks (`audit`) all read the same `events` table, so they cannot disagree. Nothing extra runs in the background.
+- **Fast on a big store.** On 2,000 cards and 6,000 events, `stats`, `events` and `audit` each cost 6 to 10 ms of CPU, about 5 ms of which is process start and store open. The event log walks a time index and a kind index instead of sorting, and `audit` judges every card in one scan.
+- **Upgrade every binary together.** Stores upgrade in place to schema 3 on first open. An older `clot-issue` can still read them, but it would claim waiting or stopped cards.
+
 ## Merge Queue & Affected Suites
 
 ```sh

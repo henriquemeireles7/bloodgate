@@ -4,7 +4,7 @@ namespace clot
 // short transaction and closes it; `--json` prints the same data for agents.
 
 priv fn issue_usage() -> str {
-    "clot issue create|list|ready|show|claim|unclaim|close|reopen|update|dep|comment|log|export|import|prime"
+    "clot issue create|list|ready|show|claim|beat|close|fail|wait|fire|unclaim|reopen|update|dep|comment|stats|events|audit|watch|log|export|import|prime"
 }
 
 pub fn cmd_issue(a: ExtArgs, sub: str, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
@@ -36,7 +36,8 @@ pub fn cmd_issue(a: ExtArgs, sub: str, root: str) -> u8 needs { std.sys.Fs, std.
 // close in between cannot slip under it, and a refused command (exit code not 0) changes nothing.
 // create and import open their own.
 priv fn issue_run(mut db: bsqlite.Database, ctx: IssueCtx, sub: str, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
-    if !list_has(["claim", "start", "close", "done", "dep", "unclaim", "release", "reopen", "update", "set", "comment"], sub) { return issue_dispatch(mut db, ctx, sub, a)? }
+    let writes = list_has(["claim", "start", "close", "done", "dep", "unclaim", "release", "reopen", "update", "set", "comment", "fail", "wait", "fire", "beat"], sub) || (sub == "watch" && a.has("heal"))
+    if !writes { return issue_dispatch(mut db, ctx, sub, a)? }
     issue_tx_begin(mut db)?
     let res = try issue_dispatch(mut db, ctx, sub, a)
     let keep = match res { .Ok(code) => code == 0u8, .Err(_) => false }
@@ -67,6 +68,7 @@ priv fn issue_dispatch_more(mut db: bsqlite.Database, ctx: IssueCtx, sub: str, a
     if sub == "export" { return issue_cmd_export(mut db, ctx, a)? }
     if sub == "import" { return issue_cmd_import(mut db, ctx, a)? }
     if sub == "prime" { return issue_cmd_prime(mut db, ctx, a)? }
+    if list_has(issue_work_subs(), sub) { return issue_dispatch_work(mut db, ctx, sub, a)? }
     emit_cli_error(ext_format(a), "unknown issue command '$sub'", "Known: ${issue_usage()}.", "Run `clot issue create \"title\"`, then `clot ready`.")
     2u8
 }
@@ -134,7 +136,14 @@ priv fn issue_split_list(xs: Vec<str>) -> Vec<str> {
 priv fn issue_line(it: Issue) -> str {
     let who = if it.assignee.is_empty() { "" } else { "  @${it.assignee}" }
     let tags = if it.labels.is_empty() { "" } else { "  [${std.text.join(it.labels, ",")}]" }
-    "${it.id}  P${it.priority} ${it.kind}  ${it.status}  ${it.title}$who$tags"
+    "${it.id}  P${it.priority} ${it.kind}  ${issue_state_text(it)}  ${it.title}$who$tags"
+}
+
+// The status, with what it waits on or how many tries it used.
+priv fn issue_state_text(it: Issue) -> str {
+    if it.status == "waiting" { return "waiting on ${it.wait_on}" }
+    if it.status == "stopped" || it.tries > 0 { return "${it.status} ${it.tries}/${it.max_tries}" }
+    it.status.clone()
 }
 
 priv fn issue_lines(items: [Issue], empty: str) -> str {
@@ -159,7 +168,8 @@ priv fn issue_cmd_create(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) ->
     if !a.get("parent").is_empty() && parent.is_empty() { return issue_refuse(a, "no issue '${a.get("parent")}' for --parent", "Run `clot issue list` for ids.") }
     let n = NewIssue {
         title: std.text.join(a.words, " "), body: a.get("body"), kind: if a.get("kind").is_empty() { "task" } else { a.get("kind") },
-        priority: issue_priority_of(a.get("priority"), 2), labels: issue_split_list(a.all("label")), parent, links
+        priority: issue_priority_of(a.get("priority"), 2), labels: issue_split_list(a.all("label")), parent, links,
+        max_tries: a.num("max-tries", 3u64).to_i64()
     }
     let bad = issue_check_new(n)
     if !bad.is_empty() { return issue_refuse(a, bad, "Run `clot issue create \"title\" [--priority 0-4] [--kind bug] [--needs ID]`.") }
@@ -211,9 +221,12 @@ priv fn issue_show_text(v: IssueView) -> str {
     let b = std.text.Builder.new()
     b.push_line("${it.id}  ${it.title}")
     b.push_line("  ${it.status}  P${it.priority} ${it.kind}${if v.ready { "  ready" } else { "" }}${if it.parent.is_empty() { "" } else { "  parent ${it.parent}" }}")
-    if !it.assignee.is_empty() { b.push_line("  held by ${it.assignee} until ${issue_clock(it.lease_ms)}${if it.worktree.is_empty() { "" } else { " in ${it.worktree}" }}") }
+    if it.status == "in_progress" { b.push_line("  held by ${it.assignee} until ${issue_clock(it.lease_ms)}${if it.worktree.is_empty() { "" } else { " in ${it.worktree}" }}") } else if !it.assignee.is_empty() { b.push_line("  last held by ${it.assignee}") }
     if !it.labels.is_empty() { b.push_line("  labels ${std.text.join(it.labels, ", ")}") }
     if !it.reason.is_empty() { b.push_line("  closed: ${it.reason}") }
+    if !it.proof.is_empty() { b.push_line("  proof: ${it.proof}") }
+    if it.tries > 0 { b.push_line("  tries ${it.tries} of ${it.max_tries}") }
+    if !it.wait_on.is_empty() { b.push_line("  waits for event '${it.wait_on}'") }
     if !it.body.is_empty() { b.push_line(""); for l in std.text.lines(it.body) { b.push_line("  $l") } }
     for d in v.deps {
         let line = if d.issue == it.id { "${if d.kind == "blocks" { "needs" } else { d.kind }} ${d.on}" } else { "${if d.kind == "blocks" { "blocks" } else { d.kind }} ${d.issue}" }
@@ -248,7 +261,7 @@ priv fn issue_cmd_close(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> 
     let id = issue_target(mut db, ctx, a)?
     if id.is_empty() { return issue_refuse(a, "close needs an issue id", "Run `clot issue close ID [--reason TEXT]`, or claim one first.") }
     let reason = if a.get("reason").is_empty() { "done" } else { a.get("reason") }
-    let freed = issue_close(mut db, ctx, id, reason)?
+    let freed = issue_close(mut db, ctx, id, reason, a.get("proof"))?
     let .Some(now) = freed else { return issue_refuse(a, "$id is already closed", "Run `clot issue reopen $id` first.") }
     let more = if now.is_empty() { "" } else { "ready now: ${std.text.join(now, ", ")}\n" }
     ext_emit(a, std.json.encode(CloseResult { ok: true, id: id.clone(), ready_now: now }), "closed $id\n$more")
@@ -259,7 +272,7 @@ priv fn issue_cmd_flip(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs, reop
     let id = issue_target(mut db, ctx, a)?
     let done = if id.is_empty() { false } else if reopen { issue_reopen(mut db, ctx, id)? } else { issue_unclaim(mut db, ctx, id)? }
     let what = if reopen { "reopened" } else { "unclaimed" }
-    if !done { return issue_refuse(a, "nothing to change for '${a.word(0u64, id)}'", if reopen { "Only a closed issue reopens." } else { "Only a claimed issue unclaims." }) }
+    if !done { return issue_refuse(a, "nothing to change for '${a.word(0u64, id)}'", if reopen { "Only a closed or stopped issue reopens." } else { "Only a claimed issue unclaims." }) }
     ext_emit(a, "{\"ok\":true,\"id\":${std.json.encode(id)}}", "$what $id\n")
     0u8
 }
@@ -273,11 +286,9 @@ priv fn issue_cmd_update(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) ->
         if f == "kind" && !list_has(issue_kinds(), a.get(f)) { return issue_refuse(a, "unknown kind '${a.get(f)}'", "Use task, bug, feature, epic or chore.") }
         if issue_set(mut db, ctx, id, f, iq_text(a.get(f)), a.get(f))? { changed = changed + 1u64 }
     }
-    if a.has("priority") {
-        let p = issue_priority_of(a.get("priority"), -1)
-        if p < 0 { return issue_refuse(a, "priority runs from 0 to 4", "Run `clot issue update $id --priority 1`.") }
-        if issue_set(mut db, ctx, id, "priority", iq_i(p), "P$p")? { changed = changed + 1u64 }
-    }
+    let (nums, refused) = issue_update_nums(mut db, ctx, a, id)?
+    if refused is .Some(code) { return code }
+    changed = changed + nums
     if a.has("label") {
         let l = issue_labels_text(issue_split_list(a.all("label")))
         if issue_set(mut db, ctx, id, "labels", iq_text(l), l)? { changed = changed + 1u64 }
@@ -290,6 +301,22 @@ priv fn issue_cmd_update(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) ->
     let it = issue_get(mut db, id)? ?? Issue { id: id.clone(), title: "" }
     ext_emit(a, std.json.encode(it), if changed == 0u64 { "nothing to change\n" } else { "updated ${issue_line(it)}\n" })
     0u8
+}
+
+// update's number fields (priority, max-tries): how many changed, or the refusal's exit code.
+priv fn issue_update_nums(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs, id: str) -> (u64, Option<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let changed = 0u64
+    if a.has("priority") {
+        let p = issue_priority_of(a.get("priority"), -1)
+        if p < 0 { return (0u64, .Some(issue_refuse(a, "priority runs from 0 to 4", "Run `clot issue update $id --priority 1`."))) }
+        if issue_set(mut db, ctx, id, "priority", iq_i(p), "P$p")? { changed = changed + 1u64 }
+    }
+    if a.has("max-tries") {
+        let m = a.num("max-tries", 0u64).to_i64()
+        if m < 1 || m > 100 { return (0u64, .Some(issue_refuse(a, "max tries runs from 1 to 100", "Run `clot issue update $id --max-tries 5`."))) }
+        if issue_set(mut db, ctx, id, "max_tries", iq_i(m), "$m")? { changed = changed + 1u64 }
+    }
+    (changed, .None)
 }
 
 priv fn issue_cmd_dep(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
@@ -359,7 +386,9 @@ priv fn issue_cmd_prime(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> 
     b.push_line("- Find work: `clot ready` (add --json). Take it: `clot issue claim [ID]` (no ID takes the top one).")
     b.push_line("- New work you find: `clot issue create \"title\" --discovered-from ID [--priority 0-4] [--needs ID]`.")
     b.push_line("- Commits get `Task: ID` from your claim; `Closes: ID` in a message closes it when CI passes.")
-    b.push_line("- Finish: `clot issue close [ID] --reason \"what shipped\"`; it prints what became ready.")
+    b.push_line("- Finish: `clot issue close [ID] --reason \"what shipped\" --proof SHA-or-URL`; it prints what became ready.")
+    b.push_line("- Long work: `clot issue beat` keeps the claim. Broke: `clot issue fail --reason R` (it stops after max tries).")
+    b.push_line("- Blocked on something outside: `clot issue wait --on EVENT`; `clot issue fire EVENT` resumes it.")
     b.push_line(if held.is_empty() { "- You hold nothing in this worktree." } else { "- You hold $held in this worktree." })
     b.push_line("")
     b.push_str(issue_lines(ready, "nothing is ready"))

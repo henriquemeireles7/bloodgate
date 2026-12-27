@@ -36,9 +36,13 @@ pub struct Bead {
     pub close_reason: str = ""
     pub dependencies: Vec<BeadDep> = []
     pub comments: Vec<BeadComment> = []
-    // clot's own: which repo the issue belongs to and how long its claim lasts.
+    // clot's own: which repo the issue belongs to, how long its claim lasts, and the work engine's fields.
     pub repo: str = ""
     pub lease_until: str = ""
+    pub tries: i64 = 0
+    pub max_tries: i64 = 3
+    pub wait_on: str = ""
+    pub proof: str = ""
 }
 
 priv fn bead_time(ms: i64) -> str { if ms > 0 { issue_rfc3339(ms) } else { "" } }
@@ -55,7 +59,8 @@ pub fn issue_to_bead(it: Issue, deps: [IssueDep], comments: [IssueEvent]) -> Bea
         created_by: it.created_by.clone(), updated_at: bead_time(it.updated_ms), closed_at: bead_time(it.closed_ms),
         close_reason: it.reason.clone(), dependencies: bd,
         comments: [BeadComment { author: c.actor.clone(), text: c.detail.clone(), created_at: bead_time(c.at_ms) } for c in comments],
-        repo: it.repo.clone(), lease_until: if it.status == "in_progress" { bead_time(it.lease_ms) } else { "" }
+        repo: it.repo.clone(), lease_until: if it.status == "in_progress" { bead_time(it.lease_ms) } else { "" },
+        tries: it.tries, max_tries: it.max_tries, wait_on: it.wait_on.clone(), proof: it.proof.clone()
     }
 }
 
@@ -83,7 +88,7 @@ pub struct ImportReport {
 // beads statuses clot derives instead of storing: `blocked` comes from dependencies, `deferred` and
 // `pinned` stay open. A tombstone (a deleted issue) is skipped.
 priv fn bead_status(s: str) -> str {
-    if s == "closed" || s == "in_progress" { s.clone() } else if s == "tombstone" { "" } else { "open" }
+    if s == "closed" || s == "in_progress" || s == "waiting" || s == "stopped" { s.clone() } else if s == "tombstone" { "" } else { "open" }
 }
 
 // Loads JSONL from bd, br or `clot issue export` in one transaction. An issue already here is replaced
@@ -140,8 +145,9 @@ priv fn issue_put_bead(mut db: bsqlite.Database, ctx: IssueCtx, b: Bead) -> bool
         iq_text(if b.issue_type.is_empty() { "task" } else { b.issue_type.clone() }), iq_text(status), iq_i(std.num.min(std.num.max(b.priority, 0), 4)),
         iq_text(b.assignee), iq_i(issue_parse_time(b.lease_until)), iq_text(issue_labels_text(b.labels)),
         iq_text(if b.created_by.is_empty() { ctx.actor.clone() } else { b.created_by.clone() }), iq_i(created), iq_i(updated),
-        iq_i(if status == "closed" { std.num.max(issue_parse_time(b.closed_at), updated) } else { 0 }), iq_text(b.close_reason)
+        iq_i(if status == "closed" { std.num.max(issue_parse_time(b.closed_at), updated) } else { 0 }), iq_text(b.close_reason),
+        iq_i(std.num.max(b.tries, 0)), iq_i(std.num.min(std.num.max(b.max_tries, 1), 100)), iq_text(b.wait_on), iq_text(b.proof)
     ]
-    let sql = "INSERT INTO issues(id, repo, title, body, kind, status, priority, assignee, lease_ms, labels, created_by, created_ms, updated_ms, closed_ms, reason) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET repo = excluded.repo, title = excluded.title, body = excluded.body, kind = excluded.kind, status = excluded.status, priority = excluded.priority, assignee = excluded.assignee, lease_ms = excluded.lease_ms, labels = excluded.labels, updated_ms = excluded.updated_ms, closed_ms = excluded.closed_ms, reason = excluded.reason WHERE excluded.updated_ms >= issues.updated_ms"
+    let sql = "INSERT INTO issues(id, repo, title, body, kind, status, priority, assignee, lease_ms, labels, created_by, created_ms, updated_ms, closed_ms, reason, tries, max_tries, wait_on, proof) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET repo = excluded.repo, title = excluded.title, body = excluded.body, kind = excluded.kind, status = excluded.status, priority = excluded.priority, assignee = excluded.assignee, lease_ms = excluded.lease_ms, labels = excluded.labels, updated_ms = excluded.updated_ms, closed_ms = excluded.closed_ms, reason = excluded.reason, tries = excluded.tries, max_tries = excluded.max_tries, wait_on = excluded.wait_on, proof = excluded.proof WHERE excluded.updated_ms >= issues.updated_ms"
     db.exec_params(sql, p.view_of())? > 0
 }

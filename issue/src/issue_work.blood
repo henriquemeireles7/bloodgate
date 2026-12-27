@@ -1,0 +1,307 @@
+namespace clot
+
+// The work engine on the issue store. A card (an issue) is claimed with a lease, kept alive with `beat`, fails
+// and retries up to max_tries before it stops, parks on an event (`wait --on deploy`) until something fires
+// it, and closes with a proof. Every change is one row in `events`, and that log plus the issues table is the
+// whole state: metrics (`stats`), the log (`events`), invariant checks (`audit`), monitoring and
+// self-healing (`watch --heal`) all read it, so nothing else can drift out of step.
+
+@derive(std.Json, Eq, Show)
+pub struct WorkResult {
+    pub ok: bool
+    pub id: str = ""
+    pub status: str = ""
+    pub tries: i64 = 0
+    pub max_tries: i64 = 0
+    pub why: str = ""
+}
+
+priv fn work_refused(id: str, why: str) -> WorkResult { WorkResult { ok: false, id: id.clone(), why: why.clone() } }
+
+// The holder gives its claim back after a failed try: open again under max_tries, else stopped.
+pub fn issue_fail(mut db: bsqlite.Database, ctx: IssueCtx, id: str, reason: str) -> WorkResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(it) = issue_get(mut db, id)? else { return work_refused(id, "no issue $id") }
+    if it.status != "in_progress" { return work_refused(id, "$id is ${it.status}, not claimed") }
+    if it.assignee != ctx.actor { return work_refused(id, "$id is held by ${it.assignee}, not ${ctx.actor}") }
+    issue_retry(mut db, ctx, it, "failed", reason)?
+}
+
+// One more try used up. `kind` is the event: `failed` (the holder said so) or `healed` (its lease ran out).
+// The UPDATE matches the holder and the try count it read, so a card that changed meanwhile is left alone.
+priv fn issue_retry(mut db: bsqlite.Database, ctx: IssueCtx, it: Issue, kind: str, why: str) -> WorkResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tries = it.tries + 1
+    let status = if tries >= it.max_tries { "stopped" } else { "open" }
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(status), iq_i(tries), iq_i(ctx.now_ms), iq_text(it.id), iq_text(it.assignee), iq_i(it.tries)]
+    let n = db.exec_params("UPDATE issues SET status = ?, tries = ?, assignee = '', worktree = '', lease_ms = 0, updated_ms = ? WHERE id = ? AND status = 'in_progress' AND assignee = ? AND tries = ?", p.view_of())?
+    if n == 0 { return work_refused(it.id, "${it.id} changed under this command; run it again") }
+    issue_event(mut db, ctx, it.id, kind, "try $tries of ${it.max_tries}${if why.is_empty() { "" } else { ": $why" }}")?
+    if status == "stopped" { issue_event(mut db, ctx, it.id, "stopped", "after $tries tries")? }
+    WorkResult { ok: true, id: it.id.clone(), status, tries, max_tries: it.max_tries }
+}
+
+// Parks open work, or work the actor holds (or whose lease ran out), until `on` fires. The lease is dropped:
+// waiting work holds no agent.
+pub fn issue_wait(mut db: bsqlite.Database, ctx: IssueCtx, id: str, on: str) -> WorkResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(it) = issue_get(mut db, id)? else { return work_refused(id, "no issue $id") }
+    let held_by_other = it.status == "in_progress" && it.assignee != ctx.actor && it.lease_ms >= ctx.now_ms
+    if it.status != "open" && it.status != "in_progress" { return work_refused(id, "$id is ${it.status}; only open or claimed work waits") }
+    if held_by_other { return work_refused(id, "$id is held by ${it.assignee} until ${issue_clock(it.lease_ms)}") }
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(on), iq_i(ctx.now_ms), iq_text(id), iq_text(it.status)]
+    let _ = db.exec_params("UPDATE issues SET status = 'waiting', wait_on = ?, assignee = '', worktree = '', lease_ms = 0, updated_ms = ? WHERE id = ? AND status = ?", p.view_of())?
+    issue_event(mut db, ctx, id, "waiting", on)?
+    WorkResult { ok: true, id: id.clone(), status: "waiting", tries: it.tries, max_tries: it.max_tries }
+}
+
+// Every card of the repo waiting on `event`, back in the queue in queue order. Firing an event nobody
+// waits on is not an error: triggers fire whether or not work is parked on them.
+pub fn issue_fire(mut db: bsqlite.Database, ctx: IssueCtx, event: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo), iq_text(event)]
+    let ids = [iq_str(r, 0u64) for r in db.query_params("SELECT id FROM issues WHERE repo = ? AND status = 'waiting' AND wait_on = ? ORDER BY priority, created_ms", p.view_of())?.rows]
+    for id in ids {
+        let u: Vec<bsqlite.OwnedVal> = [iq_i(ctx.now_ms), iq_text(id)]
+        let _ = db.exec_params("UPDATE issues SET status = 'open', wait_on = '', updated_ms = ? WHERE id = ? AND status = 'waiting'", u.view_of())?
+        issue_event(mut db, ctx, id, "resumed", event)?
+    }
+    ids
+}
+
+// The holder's heartbeat: pushes its lease out without an event row, so a beat a minute keeps the log small.
+pub fn issue_beat(mut db: bsqlite.Database, ctx: IssueCtx, id: str, lease: i64) -> ClaimResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let until = ctx.now_ms + lease
+    let p: Vec<bsqlite.OwnedVal> = [iq_i(until), iq_i(ctx.now_ms), iq_text(id), iq_text(ctx.actor)]
+    let n = db.exec_params("UPDATE issues SET lease_ms = ?, updated_ms = ? WHERE id = ? AND status = 'in_progress' AND assignee = ?", p.view_of())?
+    if n > 0 { return ClaimResult { ok: true, id: id.clone(), lease_ms: until } }
+    let why = match issue_get(mut db, id)? {
+        .None => "no issue $id"
+        .Some(it) => if it.status != "in_progress" { "$id is ${it.status}, not claimed" } else { "$id is held by ${it.assignee}, not ${ctx.actor}" }
+    }
+    ClaimResult { ok: false, id: id.clone(), why }
+}
+
+// Claims whose lease ran out: their agent died or stalled.
+pub fn issue_dead(mut db: bsqlite.Database, ctx: IssueCtx) -> Vec<Issue> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo), iq_i(ctx.now_ms)]
+    issue_rows(mut db, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND status = 'in_progress' AND lease_ms < ? ORDER BY priority, created_ms", p.view_of())?
+}
+
+// Self-healing: each dead claim counts as a failed try, so a card that keeps killing its agent stops instead
+// of looping forever.
+pub fn issue_heal(mut db: bsqlite.Database, ctx: IssueCtx, dead: [Issue]) -> Vec<WorkResult> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<WorkResult> = []
+    for it in dead { out.push(issue_retry(mut db, ctx, it, "healed", "the lease of ${it.assignee} ran out at ${issue_clock(it.lease_ms)}")?) }
+    out
+}
+
+// --- metrics, from the issues table and the event log ---
+
+@derive(std.Json, Eq, Show)
+pub struct IssueStats {
+    pub repo: str = ""
+    pub since_ms: i64 = 0
+    pub open: u64 = 0
+    pub in_progress: u64 = 0
+    pub waiting: u64 = 0
+    pub stopped: u64 = 0
+    pub closed: u64 = 0
+    // Claims whose lease ran out (now).
+    pub dead: u64 = 0
+    // Events since `since_ms`.
+    pub created: u64 = 0
+    pub closed_since: u64 = 0
+    pub failed: u64 = 0
+    pub healed: u64 = 0
+    pub resumed: u64 = 0
+    // failed / (failed + closed_since), in percent.
+    pub fail_pct: u64 = 0
+    // Created -> closed, and first claim -> closed, for what closed since `since_ms`.
+    pub lead_p50_ms: i64 = 0
+    pub lead_p90_ms: i64 = 0
+    pub cycle_p50_ms: i64 = 0
+    pub cycle_p90_ms: i64 = 0
+}
+
+pub fn issue_stats(mut db: bsqlite.Database, ctx: IssueCtx, since: i64) -> IssueStats needs { std.sys.Fs } fails { bsqlite.Error } {
+    let s = IssueStats { repo: ctx.repo.clone(), since_ms: since, dead: issue_dead(mut db, ctx)?.len() }
+    let rp: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo)]
+    for r in db.query_params("SELECT status, count(*) FROM issues WHERE repo = ? GROUP BY status", rp.view_of())?.rows { stats_count_status(mut s, iq_str(r, 0u64), iq_int(r, 1u64).to_u64()) }
+    let one = issue_one_repo(mut db, ctx.repo)?
+    let join = if one { "" } else { " JOIN issues i ON i.id = e.issue" }
+    let mine = if one { "" } else { " AND i.repo = ?" }
+    // One events_kind range per counted kind: the cost follows those events, not the comments.
+    for kind in ["created", "closed", "failed", "healed", "resumed"] {
+        let ep: Vec<bsqlite.OwnedVal> = [iq_text(kind), iq_i(since)]
+        if !one { ep.push(iq_text(ctx.repo)) }
+        for r in db.query_params("SELECT count(*) FROM events e$join WHERE e.kind = ? AND e.at_ms >= ?$mine", ep.view_of())?.rows { stats_count_event(mut s, kind, iq_int(r, 0u64).to_u64()) }
+    }
+    let done = s.failed + s.closed_since
+    s.fail_pct = if done == 0u64 { 0u64 } else { s.failed * 100u64 / done }
+    let cp: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo), iq_i(since)]
+    let rows = db.query_params("SELECT id, created_ms, closed_ms FROM issues WHERE repo = ? AND status = 'closed' AND closed_ms >= ?", cp.view_of())?.rows
+    let lead = [iq_int(r, 2u64) - iq_int(r, 1u64) for r in rows]
+    let cycle = stats_cycle(mut db, rows)?
+    s.lead_p50_ms = stats_pct(lead, 50u64)
+    s.lead_p90_ms = stats_pct(lead, 90u64)
+    s.cycle_p50_ms = stats_pct(cycle, 50u64)
+    s.cycle_p90_ms = stats_pct(cycle, 90u64)
+    s
+}
+
+// True when every card in the store is `repo`'s (the usual one-repo .git store), so
+// queries can skip the join to issues. Two index probes, about 25 us.
+priv fn issue_one_repo(mut db: bsqlite.Database, repo: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(repo)]
+    if !db.query_params("SELECT 1 FROM issues WHERE repo < ? LIMIT 1", p.view_of())?.rows.is_empty() { return false }
+    db.query_params("SELECT 1 FROM issues WHERE repo > ? LIMIT 1", p.view_of())?.rows.is_empty()
+}
+
+// Close time minus first claim for each closed row (id, created_ms, closed_ms) ever claimed.
+// One walk over the claims made since the oldest of these cards was created (claims never
+// precede creation), then a map lookup per card: no join and no per-card query.
+priv fn stats_cycle(mut db: bsqlite.Database, rows: [bsqlite.OutRow]) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if rows.is_empty() { return [] }
+    let lo = iq_int(rows[0u64], 1u64)
+    for r in rows { if iq_int(r, 1u64) < lo { lo = iq_int(r, 1u64) } }
+    let first: Map<str, i64> = Map.new()
+    let p: Vec<bsqlite.OwnedVal> = [iq_i(lo)]
+    for r in db.query_params("SELECT issue, at_ms FROM events WHERE at_ms >= ? AND kind = 'claimed'", p.view_of())?.rows {
+        let id = iq_str(r, 0u64)
+        let at = iq_int(r, 1u64)
+        if (first.lookup(id) ?? at + 1) > at { first.insert(id, at) }
+    }
+    let out: Vec<i64> = []
+    for r in rows {
+        if first.lookup(iq_str(r, 0u64)) is .Some(at) { out.push(iq_int(r, 2u64) - at) }
+    }
+    out
+}
+
+priv fn stats_count_status(mut s: IssueStats, status: str, n: u64) {
+    if status == "open" { s.open = n } else if status == "in_progress" { s.in_progress = n } else if status == "waiting" { s.waiting = n } else if status == "stopped" { s.stopped = n } else if status == "closed" { s.closed = n }
+}
+
+priv fn stats_count_event(mut s: IssueStats, kind: str, n: u64) {
+    if kind == "created" { s.created = n } else if kind == "closed" { s.closed_since = n } else if kind == "failed" { s.failed = n } else if kind == "healed" { s.healed = n } else if kind == "resumed" { s.resumed = n }
+}
+
+// The nearest-rank percentile of `xs`; 0 for none.
+pub fn stats_pct(xs: [i64], pct: u64) -> i64 {
+    if xs.is_empty() { return 0 }
+    let v: Vec<i64> = [x for x in xs]
+    v.sort_unstable()
+    let rank = (v.len() * pct + 99u64) / 100u64
+    v[if rank == 0u64 { 0u64 } else { rank - 1u64 }]
+}
+
+// --- the event log ---
+
+@derive(std.Json, Eq, Show)
+pub struct WorkEvent {
+    pub issue: str
+    pub at_ms: i64
+    pub actor: str
+    pub kind: str
+    pub detail: str
+}
+
+// The newest `limit` events of the repo since `since` (of one kind, when given), oldest first.
+pub fn issue_log_events(mut db: bsqlite.Database, ctx: IssueCtx, since: i64, kind: str, limit: u64) -> Vec<WorkEvent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    // One walk down events_at from the newest. A tiebreak on rowid or an `(? = '' OR kind = ?)`
+    // clause makes bsqlite sort every event instead (65 ms on 6,000 events, against 0.15 ms).
+    let one = issue_one_repo(mut db, ctx.repo)?
+    let p: Vec<bsqlite.OwnedVal> = []
+    if !one { p.push(iq_text(ctx.repo)) }
+    p.push(iq_i(since))
+    if !kind.is_empty() { p.push(iq_text(kind)) }
+    p.push(iq_i(limit.to_i64()))
+    let join = if one { " WHERE" } else { " JOIN issues i ON i.id = e.issue WHERE i.repo = ? AND" }
+    let by = if kind.is_empty() { "" } else { " AND e.kind = ?" }
+    let rs = db.query_params("SELECT e.issue, e.at_ms, e.actor, e.kind, e.detail, e.rowid FROM events e$join e.at_ms >= ?$by ORDER BY e.at_ms DESC LIMIT ?", p.view_of())?
+    // Order the page here (at most `limit` rows), so events of one millisecond keep the order they happened in.
+    let got: Vec<LogRow> = [LogRow { ev: WorkEvent { issue: iq_str(r, 0u64), at_ms: iq_int(r, 1u64), actor: iq_str(r, 2u64), kind: iq_str(r, 3u64), detail: iq_str(r, 4u64) }, seq: iq_int(r, 5u64) } for r in rs.rows]
+    got.sort_by { (a: LogRow, b: LogRow) -> std.Ordering => if a.ev.at_ms != b.ev.at_ms { a.ev.at_ms.cmp(b.ev.at_ms) } else { a.seq.cmp(b.seq) } }
+    [g.ev.clone() for g in got]
+}
+
+priv struct LogRow {
+    ev: WorkEvent
+    seq: i64
+}
+
+// --- audit: the rules every card keeps ---
+
+@derive(std.Json, Eq, Show)
+pub struct AuditFinding {
+    pub id: str
+    pub rule: str
+    pub detail: str
+}
+
+// (rule, what is wrong), in report order. Rules 0-5 judge one card on its own (audit_card_hits).
+priv fn audit_rules() -> Vec<(str, str)> {
+    [
+        ("unknown-status", "its status is none of open, in_progress, waiting, stopped, closed"),
+        ("claim-without-holder", "it is claimed but nobody holds it"),
+        ("lease-without-claim", "it has a lease but is not claimed"),
+        ("wait-without-event", "it waits, but on no event, so nothing resumes it"),
+        ("over-tries", "it used all its tries but did not stop"),
+        ("closed-without-time", "it is closed with no close time"),
+        ("missing-parent", "its parent does not exist"),
+        ("missing-dependency", "it links to a card that does not exist")
+    ]
+}
+
+// One row (id, status, assignee, lease_ms, wait_on, tries, max_tries, closed_ms, parent)
+// against rules 0-5, in order.
+priv fn audit_card_hits(r: bsqlite.OutRow) -> Vec<bool> {
+    let status = iq_str(r, 1u64)
+    let held = status == "in_progress"
+    let live = held || status == "open" || status == "waiting"
+    [
+        !live && status != "stopped" && status != "closed",
+        held && iq_str(r, 2u64).is_empty(),
+        !held && iq_int(r, 3u64) != 0,
+        status == "waiting" && iq_str(r, 4u64).is_empty(),
+        live && iq_int(r, 5u64) >= iq_int(r, 6u64),
+        status == "closed" && iq_int(r, 7u64) <= 0
+    ]
+}
+
+priv struct AuditHit {
+    rank: u64
+    id: str
+    detail: str
+}
+
+// One scan of the repo's cards and one of the links, judged here: about 2 ms on 2,000
+// cards, against 4.6 ms for one query per rule.
+pub fn issue_audit(mut db: bsqlite.Database, ctx: IssueCtx) -> Vec<AuditFinding> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo)]
+    let rows = db.query_params("SELECT id, status, assignee, lease_ms, wait_on, tries, max_tries, closed_ms, parent FROM issues WHERE repo = ?", p.view_of())?.rows
+    let mine: Map<str, bool> = Map.new()
+    for r in rows { mine.insert(iq_str(r, 0u64), true) }
+    // Cards of other repos in a shared store still count as existing parents and links.
+    let others: Map<str, bool> = Map.new()
+    if !issue_one_repo(mut db, ctx.repo)? {
+        let none: Vec<bsqlite.OwnedVal> = []
+        for r in db.query_params("SELECT id FROM issues", none.view_of())?.rows { others.insert(iq_str(r, 0u64), true) }
+    }
+    let hits: Vec<AuditHit> = []
+    for r in rows {
+        let id = iq_str(r, 0u64)
+        let k = 0u64
+        for hit in audit_card_hits(r) {
+            if hit { hits.push(AuditHit { rank: k, id: id.clone(), detail: "" }) }
+            k = k + 1u64
+        }
+        let parent = iq_str(r, 8u64)
+        if !parent.is_empty() && !mine.contains(parent) && !others.contains(parent) { hits.push(AuditHit { rank: 6u64, id: id.clone(), detail: "" }) }
+    }
+    let none: Vec<bsqlite.OwnedVal> = []
+    for d in db.query_params("SELECT issue, on_id FROM deps", none.view_of())?.rows {
+        let on = iq_str(d, 1u64)
+        if mine.contains(iq_str(d, 0u64)) && !mine.contains(on) && !others.contains(on) { hits.push(AuditHit { rank: 7u64, id: iq_str(d, 0u64), detail: "it links to $on, which does not exist" }) }
+    }
+    hits.sort_by { (a: AuditHit, b: AuditHit) -> std.Ordering => if a.rank != b.rank { a.rank.cmp(b.rank) } else { std.text.cmp(a.id, b.id) } }
+    let rules = audit_rules()
+    [AuditFinding { id: h.id.clone(), rule: rules[h.rank].0.clone(), detail: if h.detail.is_empty() { rules[h.rank].1.clone() } else { h.detail.clone() } } for h in hits]
+}

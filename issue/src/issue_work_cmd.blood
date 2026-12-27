@@ -1,0 +1,153 @@
+namespace clot
+
+// `clot issue fail|wait|fire|beat|watch|stats|audit|events`: the work engine's command line (issue_work.blood).
+
+pub fn issue_work_subs() -> Vec<str> { ["fail", "wait", "fire", "beat", "watch", "stats", "audit", "events"] }
+
+pub fn issue_dispatch_work(mut db: bsqlite.Database, ctx: IssueCtx, sub: str, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    if sub == "fail" { return issue_cmd_fail(mut db, ctx, a)? }
+    if sub == "wait" { return issue_cmd_wait(mut db, ctx, a)? }
+    if sub == "fire" { return issue_cmd_fire(mut db, ctx, a)? }
+    if sub == "beat" { return issue_cmd_beat(mut db, ctx, a)? }
+    if sub == "watch" { return issue_cmd_watch(mut db, ctx, a)? }
+    if sub == "stats" { return issue_cmd_stats(mut db, ctx, a)? }
+    if sub == "audit" { return issue_cmd_audit(mut db, ctx, a)? }
+    issue_cmd_events(mut db, ctx, a)?
+}
+
+priv fn issue_work_emit(a: ExtArgs, r: WorkResult, text: str) -> u8 needs { std.sys.Stdio } {
+    if !r.ok { return issue_refuse(a, r.why, "Run `clot issue show ${r.id}`.") }
+    ext_emit(a, std.json.encode(r), text)
+    0u8
+}
+
+priv fn issue_cmd_fail(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let id = issue_target(mut db, ctx, a)?
+    if id.is_empty() { return issue_refuse(a, "fail needs an issue id", "Run `clot issue fail ID --reason \"what broke\"`, or claim one first.") }
+    let r = issue_fail(mut db, ctx, id, a.get("reason"))?
+    let text = if r.status == "stopped" { "stopped $id after ${r.tries} tries; `clot issue reopen $id` retries it\n" } else { "failed $id (try ${r.tries} of ${r.max_tries}); it is back in the queue\n" }
+    issue_work_emit(a, r, text)
+}
+
+priv fn issue_cmd_wait(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let id = issue_target(mut db, ctx, a)?
+    let on = std.text.trim(a.get("on"))
+    if id.is_empty() || on.is_empty() || on.len() > 200u64 { return issue_refuse(a, "wait needs an issue id and --on EVENT (up to 200 characters)", "Run `clot issue wait ID --on deploy-done`.") }
+    let r = issue_wait(mut db, ctx, id, on)?
+    issue_work_emit(a, r, "$id waits for '$on'; `clot issue fire $on` resumes it\n")
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FireResult {
+    pub event: str
+    pub resumed: Vec<str> = []
+}
+
+priv fn issue_cmd_fire(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let event = std.text.trim(a.word(0u64, ""))
+    if event.is_empty() { return issue_refuse(a, "fire needs an event name", "Run `clot issue fire deploy-done`.") }
+    let ids = issue_fire(mut db, ctx, event)?
+    let text = if ids.is_empty() { "fired '$event': nothing was waiting\n" } else { "fired '$event': resumed ${std.text.join(ids, ", ")}\n" }
+    ext_emit(a, std.json.encode(FireResult { event: event.clone(), resumed: ids }), text)
+    0u8
+}
+
+priv fn issue_cmd_beat(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let id = issue_target(mut db, ctx, a)?
+    if id.is_empty() { return issue_refuse(a, "beat needs an issue id", "Run `clot issue beat ID [--lease 2h]` while you hold it.") }
+    let r = issue_beat(mut db, ctx, id, issue_duration_ms(a.get("lease"), ISSUE_LEASE_MS))?
+    if !r.ok { return issue_refuse(a, r.why, "Run `clot issue claim $id` to take it again.") }
+    ext_emit(a, std.json.encode(r), "$id held until ${issue_clock(r.lease_ms)}\n")
+    0u8
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WatchReport {
+    pub dead: Vec<Issue> = []
+    pub healed: Vec<WorkResult> = []
+}
+
+// Monitoring: exit 1 while dead claims are left; `--heal` frees them (each a failed try) and exits 0.
+priv fn issue_cmd_watch(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let dead = issue_dead(mut db, ctx)?
+    let healed = if a.has("heal") { issue_heal(mut db, ctx, dead)? } else { [] }
+    let b = std.text.Builder.new()
+    for it in dead { b.push_line("dead  ${it.id}  held by ${it.assignee}, lease ran out ${issue_clock(it.lease_ms)}  ${it.title}") }
+    for h in healed { b.push_line(if h.ok { "healed ${h.id}: ${h.status} (try ${h.tries} of ${h.max_tries})" } else { "skipped ${h.id}: ${h.why}" }) }
+    if dead.is_empty() { b.push_line("no dead claims") }
+    ext_emit(a, std.json.encode(WatchReport { dead: dead.clone(), healed }), b.finish())
+    if dead.is_empty() || a.has("heal") { 0u8 } else { 1u8 }
+}
+
+priv fn issue_cmd_stats(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let window = issue_duration_ms(a.get("since"), 7i64 * 86400000)
+    let s = issue_stats(mut db, ctx, ctx.now_ms - window)?
+    ext_emit(a, std.json.encode(s), issue_stats_text(s, window))
+    0u8
+}
+
+priv fn issue_stats_text(s: IssueStats, window: i64) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("${s.repo}: ${s.open} open, ${s.in_progress} in progress (${s.dead} dead), ${s.waiting} waiting, ${s.stopped} stopped, ${s.closed} closed")
+    b.push_line("last ${issue_span(window)}: ${s.created} created, ${s.closed_since} closed, ${s.failed} failed (${s.fail_pct}%), ${s.healed} healed, ${s.resumed} resumed")
+    b.push_line("lead time p50 ${issue_span(s.lead_p50_ms)} p90 ${issue_span(s.lead_p90_ms)}; cycle time p50 ${issue_span(s.cycle_p50_ms)} p90 ${issue_span(s.cycle_p90_ms)}")
+    b.finish()
+}
+
+// "3d", "5h", "12m", "40s": the largest whole unit.
+pub fn issue_span(ms: i64) -> str {
+    if ms >= 86400000 { return "${ms / 86400000}d" }
+    if ms >= 3600000 { return "${ms / 3600000}h" }
+    if ms >= 60000 { return "${ms / 60000}m" }
+    "${ms / 1000}s"
+}
+
+priv fn issue_cmd_audit(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let found = issue_audit(mut db, ctx)?
+    let b = std.text.Builder.new()
+    for f in found { b.push_line("${f.id}  ${f.rule}: ${f.detail}") }
+    if found.is_empty() { b.push_line("audit: every card keeps the rules") }
+    ext_emit(a, std.json.encode(found), b.finish())
+    if found.is_empty() { 0u8 } else { 1u8 }
+}
+
+priv fn issue_cmd_events(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let since = if a.get("since").is_empty() { 0 } else { ctx.now_ms - issue_duration_ms(a.get("since"), 86400000) }
+    let rows = issue_log_events(mut db, ctx, since, a.get("kind"), a.num("limit", 50u64))?
+    let b = std.text.Builder.new()
+    for e in rows { b.push_line("${issue_clock(e.at_ms)} ${e.issue} ${e.actor} ${e.kind}${if e.detail.is_empty() { "" } else { ": ${e.detail}" }}") }
+    ext_emit(a, std.json.encode(rows), if rows.is_empty() { "no events\n" } else { b.finish() })
+    0u8
+}
+
+// `clot issue --help`.
+pub fn issue_help() -> str {
+    """
+clot issue: a local issue tracker and work queue in .git/clot/issues.db (no server, no network).
+
+Cards
+  create "title" [--priority 0-4] [--kind bug] [--needs ID] [--parent ID] [--max-tries 3] [--claim]
+  list [--status S] [--mine] [--label L] [--all]    show [ID]    update ID --title T ...
+  dep add|rm ID OTHER [--kind related]              comment ID "text"
+
+Work
+  ready                      what can be taken now, most urgent first
+  claim [ID] [--lease 2h]    take one (no ID: the top ready card); the holder renews by claiming again
+  beat [ID] [--lease 2h]     keep a claim alive (no event row)
+  close|done [ID] [--reason TEXT] [--proof URL-or-SHA]      prints what became ready
+  fail [ID] [--reason TEXT]  give it back after a failed try; at max tries it stops
+  wait [ID] --on EVENT       park it until `fire EVENT`;   fire EVENT   resume what waits on it
+  unclaim [ID]    reopen ID (closed or stopped; tries go back to 0)
+
+Observe (all derived from one event log)
+  stats [--since 7d]         counts, throughput, fail rate, lead and cycle time p50/p90
+  events [--since 1d] [--kind failed] [--limit 50]          the log
+  audit                      rule breaks (exit 1 when any)
+  watch [--heal]             dead claims (exit 1 when any); --heal frees each as a failed try
+
+Data
+  export [FILE]    import [FILE]   (beads JSONL both ways)    log    prime
+
+Every command takes --json. Statuses: open, in_progress, waiting, stopped, closed.
+"""
+}

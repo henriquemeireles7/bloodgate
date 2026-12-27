@@ -40,11 +40,11 @@ test "ready lists open work by priority and hides an issue until what it needs c
         assert it_ids(issue_ready(mut db, ctx, 10u64)?) == [schema.clone(), docs.clone()]
         assert issue_waiting_on(mut db, child)? == [docs.clone()]
         let none: Vec<str> = []
-        let freed = issue_close(mut db, ctx, schema, "done")? ?? none.clone()
+        let freed = issue_close(mut db, ctx, schema, "done", "")? ?? none.clone()
         assert freed == [api.clone()]
-        assert issue_close(mut db, ctx, schema, "again")?.is_none()
+        assert issue_close(mut db, ctx, schema, "again", "")?.is_none()
         assert it_ids(issue_ready(mut db, ctx, 10u64)?) == [api.clone(), docs.clone()]
-        let freed2 = issue_close(mut db, ctx, docs, "done")? ?? none.clone()
+        let freed2 = issue_close(mut db, ctx, docs, "done", "")? ?? none.clone()
         assert freed2.len() == 2u64 && freed2.contains(epic) && freed2.contains(child)
         assert it_ids(issue_ready(mut db, ctx, 10u64)?) == [api.clone(), child.clone()]
         assert issue_dep_add(mut db, ctx, schema, api, "blocks")?.contains("loop")

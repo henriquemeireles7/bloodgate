@@ -6,7 +6,8 @@ namespace clot
 // No network, no daemon: each command opens the file, does one short transaction and closes it.
 
 // 2: issues_parent and commits_task, so closing an issue and showing its commits read only what they need.
-pub const ISSUE_SCHEMA_VERSION: i64 = 2
+// 3: the work engine: tries, max_tries, wait_on and proof on each issue, and events_at and events_kind for the event log.
+pub const ISSUE_SCHEMA_VERSION: i64 = 3
 
 priv const ISSUE_SCHEMA: str = """
 CREATE TABLE IF NOT EXISTS issues (
@@ -15,7 +16,9 @@ CREATE TABLE IF NOT EXISTS issues (
   assignee TEXT NOT NULL DEFAULT '', worktree TEXT NOT NULL DEFAULT '', lease_ms INTEGER NOT NULL DEFAULT 0,
   labels TEXT NOT NULL DEFAULT '', parent TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '',
   created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0,
-  closed_ms INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT ''
+  closed_ms INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '',
+  tries INTEGER NOT NULL DEFAULT 0, max_tries INTEGER NOT NULL DEFAULT 3, wait_on TEXT NOT NULL DEFAULT '',
+  proof TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS issues_queue ON issues(repo, status, priority, created_ms);
 CREATE INDEX IF NOT EXISTS issues_worktree ON issues(worktree);
@@ -29,6 +32,8 @@ CREATE TABLE IF NOT EXISTS events (
   issue TEXT NOT NULL, at_ms INTEGER NOT NULL, actor TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS events_issue ON events(issue, at_ms);
+CREATE INDEX IF NOT EXISTS events_at ON events(at_ms);
+CREATE INDEX IF NOT EXISTS events_kind ON events(kind, at_ms);
 CREATE TABLE IF NOT EXISTS commits (
   sha TEXT PRIMARY KEY, repo TEXT NOT NULL, subject TEXT NOT NULL, author TEXT NOT NULL DEFAULT '',
   at_ms INTEGER NOT NULL DEFAULT 0, task TEXT NOT NULL DEFAULT '', ci TEXT NOT NULL DEFAULT ''
@@ -41,6 +46,8 @@ CREATE TABLE IF NOT EXISTS links (
 CREATE INDEX IF NOT EXISTS links_issue ON links(issue);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 """
+
+priv const ISSUE_V3_COLUMNS: str = "ALTER TABLE issues ADD COLUMN tries INTEGER NOT NULL DEFAULT 0; ALTER TABLE issues ADD COLUMN max_tries INTEGER NOT NULL DEFAULT 3; ALTER TABLE issues ADD COLUMN wait_on TEXT NOT NULL DEFAULT ''; ALTER TABLE issues ADD COLUMN proof TEXT NOT NULL DEFAULT '';"
 
 // Who is acting, where, and when: one per command.
 @derive(Eq, Show)
@@ -122,11 +129,26 @@ pub fn issue_open_existing(path: str) -> Option<bsqlite.Database> needs { std.sy
 }
 
 priv fn issue_schema_ready(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let v = db.query("PRAGMA user_version")?
-    if !v.rows.is_empty() && iq_int(v.rows[0u64], 0u64) >= ISSUE_SCHEMA_VERSION { return }
+    if issue_user_version(mut db)? >= ISSUE_SCHEMA_VERSION { return }
     let mode = db.query("PRAGMA journal_mode")?
     if mode.rows.is_empty() || iq_str(mode.rows[0u64], 0u64) != "wal" { let _ = db.exec("PRAGMA journal_mode=WAL")? }
-    let _ = db.exec("BEGIN IMMEDIATE; ${ISSUE_SCHEMA} PRAGMA user_version=${ISSUE_SCHEMA_VERSION}; COMMIT")?
+    issue_tx_begin(mut db)?
+    // Read again under the write lock: another process may have upgraded the store while this one waited.
+    let res = try issue_schema_upgrade(mut db, issue_user_version(mut db)?)
+    issue_tx_end(mut db, res is .Ok(_))?
+    if res is .Err(e) { fail e }
+}
+
+priv fn issue_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let v = db.query("PRAGMA user_version")?
+    if v.rows.is_empty() { 0 } else { iq_int(v.rows[0u64], 0u64) }
+}
+
+priv fn issue_schema_upgrade(mut db: bsqlite.Database, old: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if old >= ISSUE_SCHEMA_VERSION { return }
+    // A store from before 3 has its issues table already, so CREATE skips it: add the work-engine columns.
+    let add = if old >= 1 && old < 3 { ISSUE_V3_COLUMNS } else { "" }
+    let _ = db.exec("${ISSUE_SCHEMA} ${add} PRAGMA user_version=${ISSUE_SCHEMA_VERSION};")?
 }
 
 // Runs `body` in one write transaction: all of it lands or none of it does.

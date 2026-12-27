@@ -1,0 +1,180 @@
+namespace clot
+
+// The work engine against real stores in temp dirs: retries that stop, events that resume parked work,
+// heartbeats, self-healing of dead claims, metrics and audit from the one event log, and the v2 -> v3 upgrade.
+
+priv fn wt_status(mut db: bsqlite.Database, id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    (issue_get(mut db, id)? ?? Issue { id: "", title: "", status: "missing" }).status
+}
+
+// One `clot issue …` command line in `repo`.
+priv fn wt_run(repo: str, words: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    cmd_issue(parse_ext_args(words, 2u64, ["json", "heal"]), words[1u64], repo)
+}
+
+test "fail gives a card back until max tries, then stops it; reopen starts it over" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-work-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let ann = it_ctx(std.test.TempDir.join(tmp, "issues.db")?, "ann", 1000)
+        let bob = it_ctx(ann.db_path, "bob", 1000)
+        let db = issue_open(ann.db_path)?
+        defer { bsqlite.Database.close(move db) }
+        let id = issue_create(mut db, ann, NewIssue { title: "flaky deploy", max_tries: 2 })?
+        assert !issue_fail(mut db, ann, id, "x")?.ok
+        assert issue_claim(mut db, ann, id, 60000)?.ok
+        let theirs = issue_fail(mut db, bob, id, "not mine")?
+        assert !theirs.ok && theirs.why.contains("held by ann")
+        let once = issue_fail(mut db, ann, id, "timeout")?
+        assert once.ok && once.status == "open" && once.tries == 1 && wt_status(mut db, id)? == "open"
+        assert issue_claim(mut db, bob, id, 60000)?.ok
+        let twice = issue_fail(mut db, bob, id, "timeout again")?
+        assert twice.ok && twice.status == "stopped" && twice.tries == 2
+        let refused = issue_claim(mut db, ann, id, 60000)?
+        assert !refused.ok && refused.why.contains("stopped after 2")
+        assert issue_ready(mut db, ann, 10u64)?.is_empty() && issue_list(mut db, ann, IssueFilter {})?.len() == 1u64
+        assert issue_reopen(mut db, ann, id)?
+        let back = issue_get(mut db, id)? ?? Issue { id: "", title: "" }
+        assert back.status == "open" && back.tries == 0 && it_ids(issue_ready(mut db, ann, 10u64)?) == [id.clone()]
+        assert [e.kind.clone() for e in issue_events_of(mut db, id)?] == ["created", "claimed", "failed", "claimed", "failed", "stopped", "reopened"]
+        assert issue_audit(mut db, ann)?.is_empty()
+    }
+}
+
+test "wait parks a card until its event fires; beat renews only the holder's claim" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-work-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let ann = it_ctx(std.test.TempDir.join(tmp, "issues.db")?, "ann", 1000)
+        let bob = it_ctx(ann.db_path, "bob", 2000)
+        let db = issue_open(ann.db_path)?
+        defer { bsqlite.Database.close(move db) }
+        let id = issue_create(mut db, ann, NewIssue { title: "ship after deploy" })?
+        let other = issue_create(mut db, ann, NewIssue { title: "unrelated", priority: 3 })?
+        assert issue_claim(mut db, ann, id, 60000)?.ok
+        assert !issue_wait(mut db, bob, id, "deploy")?.ok
+        let parked = issue_wait(mut db, ann, id, "deploy")?
+        let it = issue_get(mut db, id)? ?? Issue { id: "", title: "" }
+        assert parked.ok && it.status == "waiting" && it.wait_on == "deploy" && it.lease_ms == 0 && it.assignee.is_empty()
+        assert issue_claim(mut db, bob, id, 60000)?.why.contains("waits for event 'deploy'")
+        assert it_ids(issue_ready(mut db, bob, 10u64)?) == [other.clone()]
+        assert issue_fire(mut db, bob, "deploy-staging")?.is_empty() && wt_status(mut db, id)? == "waiting"
+        assert issue_fire(mut db, bob, "deploy")? == [id.clone()] && wt_status(mut db, id)? == "open"
+        assert issue_fire(mut db, bob, "deploy")?.is_empty()
+        let later = it_ctx(ann.db_path, "ann", 3000)
+        assert !issue_beat(mut db, later, id, 5000)?.ok
+        assert issue_claim(mut db, later, id, 1000)?.ok
+        let beat = issue_beat(mut db, later, id, 90000)?
+        assert beat.ok && beat.lease_ms == 93000 && (issue_get(mut db, id)? ?? Issue { id: "", title: "" }).lease_ms == 93000
+        assert !issue_beat(mut db, bob, id, 90000)?.ok
+        assert [e.kind.clone() for e in issue_events_of(mut db, id)?] == ["created", "claimed", "waiting", "resumed", "claimed"]
+    }
+}
+
+test "watch heals dead claims as failed tries; stats, events and audit read the one log" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-work-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t0 = it_ctx(std.test.TempDir.join(tmp, "issues.db")?, "ann", 1000)
+        let db = issue_open(t0.db_path)?
+        defer { bsqlite.Database.close(move db) }
+        let x = issue_create(mut db, t0, NewIssue { title: "kills its agent", max_tries: 2 })?
+        let y = issue_create(mut db, t0, NewIssue { title: "fine" })?
+        assert issue_claim(mut db, t0, x, 1000)?.ok && issue_claim(mut db, t0, y, 600000)?.ok
+        let t1 = it_ctx(t0.db_path, "watcher", 5000)
+        assert it_ids(issue_dead(mut db, t1)?) == [x.clone()]
+        let first = issue_heal(mut db, t1, issue_dead(mut db, t1)?)?
+        assert first.len() == 1u64 && first[0u64].status == "open" && first[0u64].tries == 1
+        assert issue_claim(mut db, it_ctx(t0.db_path, "bob", 5000), x, 1000)?.ok
+        let t2 = it_ctx(t0.db_path, "watcher", 9000)
+        assert issue_heal(mut db, t2, issue_dead(mut db, t2)?)?[0u64].status == "stopped" && issue_dead(mut db, t2)?.is_empty()
+        assert issue_close(mut db, it_ctx(t0.db_path, "ann", 61000), y, "done", "abc123")?.is_some()
+        let s = issue_stats(mut db, it_ctx(t0.db_path, "ann", 70000), 0)?
+        assert s.stopped == 1u64 && s.closed == 1u64 && s.open == 0u64 && s.created == 2u64 && s.closed_since == 1u64 && s.healed == 2u64
+        assert s.lead_p50_ms == 60000 && s.cycle_p90_ms == 60000 && s.dead == 0u64
+        assert issue_stats(mut db, it_ctx(t0.db_path, "ann", 70000), 65000)?.created == 0u64
+        let healed = issue_log_events(mut db, t2, 0, "healed", 10u64)?
+        assert [e.at_ms for e in healed] == [5000, 9000] && healed[1u64].detail.contains("try 2 of 2")
+        assert issue_log_events(mut db, t2, 0, "", 2u64)?.len() == 2u64
+        assert (issue_get(mut db, y)? ?? Issue { id: "", title: "" }).proof == "abc123"
+        assert issue_audit(mut db, t2)?.is_empty()
+        let _ = db.exec("UPDATE issues SET lease_ms = 5 WHERE status = 'closed'; INSERT INTO deps(issue, on_id, kind) VALUES('${x}', 'cl-gone', 'blocks')")?
+        assert [f.rule.clone() for f in issue_audit(mut db, t2)?] == ["lease-without-claim", "missing-dependency"]
+        let _ = db.exec("INSERT INTO events(issue, at_ms, actor, kind, detail) VALUES('${x}', 99999, 'ann', 'note', 'first'); INSERT INTO events(issue, at_ms, actor, kind, detail) VALUES('${x}', 99999, 'ann', 'note', 'second')")?
+        assert [e.detail.clone() for e in issue_log_events(mut db, t2, 99999, "note", 10u64)?] == ["first", "second"]
+        assert [e.detail.clone() for e in issue_log_events(mut db, t2, 99999, "", 1u64)?] == ["second"]
+        // A second repo in the same store: every read stays inside its own repo.
+        let web = IssueCtx { db_path: t0.db_path.clone(), repo: "web", actor: "zed", worktree: "/wt/zed", now_ms: 62000 }
+        let z = issue_create(mut db, web, NewIssue { title: "elsewhere" })?
+        assert issue_claim(mut db, web, z, 1000)?.ok
+        let _ = db.exec("INSERT INTO deps(issue, on_id, kind) VALUES('${z}', 'cl-lost', 'blocks')")?
+        assert issue_log_events(mut db, t2, 0, "created", 10u64)?.len() == 2u64 && issue_log_events(mut db, web, 0, "", 10u64)?.len() == 2u64
+        let s2 = issue_stats(mut db, it_ctx(t0.db_path, "ann", 70000), 0)?
+        assert s2.created == 2u64 && s2.lead_p50_ms == 60000 && s2.cycle_p90_ms == 60000 && issue_stats(mut db, web, 0)?.created == 1u64
+        assert [f.id.clone() for f in issue_audit(mut db, web)?] == [z.clone()]
+        assert [f.rule.clone() for f in issue_audit(mut db, t2)?] == ["lease-without-claim", "missing-dependency"]
+    }
+}
+
+test "a schema 2 store upgrades in place and keeps its issues" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-work-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let ctx = it_ctx(std.test.TempDir.join(tmp, "issues.db")?, "ann", 1000)
+        let old = bsqlite.Database.open_rw_trusted(ctx.db_path)?
+        let made = try old.exec("CREATE TABLE issues (id TEXT PRIMARY KEY, repo TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'task', status TEXT NOT NULL DEFAULT 'open', priority INTEGER NOT NULL DEFAULT 2, assignee TEXT NOT NULL DEFAULT '', worktree TEXT NOT NULL DEFAULT '', lease_ms INTEGER NOT NULL DEFAULT 0, labels TEXT NOT NULL DEFAULT '', parent TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0, closed_ms INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT ''); INSERT INTO issues(id, repo, title) VALUES('cl-0ld1', 'app', 'from v2'); PRAGMA user_version=2;")
+        bsqlite.Database.close(move old)
+        assert made is .Ok(_)
+        let db = issue_open(ctx.db_path)?
+        defer { bsqlite.Database.close(move db) }
+        let it = issue_get(mut db, "cl-0ld1")? ?? Issue { id: "", title: "" }
+        assert it.title == "from v2" && it.tries == 0 && it.max_tries == 3 && it.wait_on.is_empty()
+        assert iq_int(db.query("PRAGMA user_version")?.rows[0u64], 0u64) == ISSUE_SCHEMA_VERSION
+        assert issue_claim(mut db, ctx, "cl-0ld1", 60000)?.ok && issue_fail(mut db, ctx, "cl-0ld1", "x")?.tries == 1
+        let again = issue_open(ctx.db_path)?
+        bsqlite.Database.close(move again)
+    }
+}
+
+test "work words: percentiles, spans, help, and refusals change nothing" {
+    assert stats_pct([5, 1, 3], 50u64) == 3 && stats_pct([5, 1, 3], 90u64) == 5 && stats_pct([], 50u64) == 0 && stats_pct([7], 1u64) == 7
+    assert issue_span(90000000) == "1d" && issue_span(7200000) == "2h" && issue_span(61000) == "1m" && issue_span(500) == "0s"
+    assert issue_wants_help(["issue", "--help"]) && issue_wants_help(["issue", "claim", "-h"]) && issue_wants_help(["issue", "help"])
+    assert !issue_wants_help(["issue", "create", "--", "--help"]) && !issue_wants_help(["issue", "list"])
+    assert issue_help().contains("fire EVENT") && issue_help().contains("watch [--heal]")
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-work-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "app")?
+        assert it_sh_ok(std.test.TempDir.path(tmp), "mkdir app") && it_git_init(repo)
+        assert wt_run(repo, ["issue", "create", "one", "--max-tries", "0"]) == 1u8 && wt_run(repo, ["issue", "create", "one"]) == 0u8
+        assert wt_run(repo, ["issue", "fail"]) == 1u8 && wt_run(repo, ["issue", "wait", "one"]) == 1u8 && wt_run(repo, ["issue", "fire"]) == 1u8
+        assert wt_run(repo, ["issue", "stats"]) == 0u8 && wt_run(repo, ["issue", "audit"]) == 0u8 && wt_run(repo, ["issue", "watch"]) == 0u8 && wt_run(repo, ["issue", "events"]) == 0u8
+    }
+}
+
+test "audit reports every broken rule, in rule order, and nothing on a sound card" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-work-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let c = it_ctx(std.test.TempDir.join(tmp, "issues.db")?, "ann", 1000)
+        let db = issue_open(c.db_path)?
+        defer { bsqlite.Database.close(move db) }
+        let ids: Vec<str> = []
+        for n in 0u64..9u64 { ids.push(issue_create(mut db, c, NewIssue { title: "card $n" })?) }
+        let breaks = [
+            "status = 'lost'", "status = 'in_progress', assignee = ''", "lease_ms = 5", "status = 'waiting', wait_on = ''",
+            "tries = 3", "status = 'closed', closed_ms = 0", "parent = 'cl-nowhere'"
+        ]
+        let k = 0u64
+        for set in breaks {
+            let _ = db.exec("UPDATE issues SET $set WHERE id = '${ids[k]}'")?
+            k = k + 1u64
+        }
+        let _ = db.exec("INSERT INTO deps(issue, on_id, kind) VALUES('${ids[7u64]}', 'cl-void', 'blocks'); UPDATE issues SET status = 'stopped', tries = 3 WHERE id = '${ids[8u64]}'")?
+        let found = issue_audit(mut db, c)?
+        assert [f.rule.clone() for f in found] == ["unknown-status", "claim-without-holder", "lease-without-claim", "wait-without-event", "over-tries", "closed-without-time", "missing-parent", "missing-dependency"]
+        assert [f.id.clone() for f in found] == [ids[0u64].clone(), ids[1u64].clone(), ids[2u64].clone(), ids[3u64].clone(), ids[4u64].clone(), ids[5u64].clone(), ids[6u64].clone(), ids[7u64].clone()]
+        assert found[7u64].detail.contains("cl-void")
+    }
+}
