@@ -155,7 +155,7 @@ test "land refuses a failing gate, a dirty tree and a red main without touching 
         assert dirty.status == "dirty_tree" && origin_main(base) == before
         std.sys.Fs.remove(std.path.join(alice, "wip.txt"))?
         let red = CiResult { sha: before.clone(), status: "fail", seconds: 1.0, at_s: 1, ran: 1, cached: 0 }
-        append_line(ci_ledger_path(resolve_state_dir(alice)), std.json.encode(red))
+        append_ci_result(resolve_state_dir(alice), red)
         let blocked = run_land(alice, [step("test", "true", [])], LandOptions {})
         assert blocked.status == "red_main" && origin_main(base) == before
         let fix = run_land(alice, [step("test", "true", [])], LandOptions { allow_red: true })

@@ -189,7 +189,7 @@ priv fn task_cache_ready(state_dir: str, n: TaskNode) -> bool needs { std.sys.Fs
     true
 }
 
-priv fn task_try_hit(root: str, state_dir: str, mut n: TaskNode, opts: TaskOpts) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn task_try_hit(root: str, state_dir: str, mut n: TaskNode, opts: TaskOpts) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     if opts.no_cache || !n.cache || !task_cache_ready(state_dir, n) { return false }
     if !opts.dry_run && n.outputs.len() > 0u64 && !sc_restore(root, state_dir, n.key, n.outputs) { return false }
     n.status = "cached"
@@ -202,7 +202,7 @@ priv fn task_job(root: str, n: TaskNode) -> PxJob needs { std.sys.Env } {
     PxJob { id: n.id.clone(), cwd: std.path.join(root, n.dir), script: n.cmd.clone(), env: .Some(px_env_with(["BLOODGATE_PACKAGE=${n.pkg}", "BLOODGATE_PACKAGE_DIR=${n.dir}", "BLOODGATE_TASK=${n.task}"])) }
 }
 
-priv fn task_finish(root: str, state_dir: str, mut n: TaskNode, r: PxResult) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn task_finish(root: str, state_dir: str, mut n: TaskNode, r: PxResult) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let log = std.text.trim("${r.out}\n${r.err}")
     n.status = if r.ok { "passed" } else { "failed" }
     n.ms = r.ms

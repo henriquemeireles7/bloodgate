@@ -4,7 +4,8 @@ namespace bloodgate
 // <state>/cache/<receipt key>/out; when the same inputs come back and the outputs are gone (a fresh
 // worktree, `git clean`), they are copied back instead of running the step again. Copies are
 // copy-on-write where the file system allows it (reflink on Linux, clonefile on macOS), so a
-// restore costs metadata, not bytes. The step's full log is kept next to it for replay.
+// restore costs metadata, not bytes. Each entry carries a signed SHA-256 manifest of its outputs, and a
+// restore that does not hash back to it is thrown away. The step's full log is kept next to it for replay.
 
 pub fn sc_dir(state_dir: str, key: str) -> str {
     std.path.join(std.path.join(state_dir, "cache"), key)
@@ -27,24 +28,61 @@ priv fn sc_copy_all(from_root: str, to_root: str, paths: [str]) -> bool needs { 
     px_run(PxJob { id: "cache-copy", cwd: ".", script: std.text.join(parts, " && "), timeout_ms: 600000u64 }).ok
 }
 
-pub fn sc_save(root: str, state_dir: str, key: str, outputs: [str], log: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv const CACHE_V1: str = "bloodgate-cache-v1"
+
+priv fn manifest_body(key: str, digest: str) -> str { "$CACHE_V1\nkey=$key\ndigest=$digest\n" }
+
+pub fn sc_drop(state_dir: str, key: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(sc_dir(state_dir, key))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// The cached copy is hashed after the copy and its digest signed, so a restore can prove the bytes it
+// puts back are the bytes the passing run produced.
+pub fn sc_save(root: str, state_dir: str, key: str, outputs: [str], log: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let dir = sc_dir(state_dir, key)
     let _ = try { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text(std.path.join(dir, "log"), log)?; true } catch { std.sys.IoError { .. } => false }
     if outputs.len() == 0u64 { return }
     let out = std.path.join(dir, "out")
-    if !sc_copy_all(root, out, outputs) {
-        let _ = px_run(PxJob { id: "cache-drop", cwd: ".", script: "rm -rf ${sh_quote(out)}", timeout_ms: 60000u64 })
+    let tk = trust_key()
+    let digest = if sc_copy_all(root, out, outputs) { outputs_digest(out, outputs) } else { "" }
+    if digest.is_empty() || tk.len() == 0u64 {
+        sc_drop(state_dir, key)
+        return
     }
+    let body = manifest_body(key, digest)
+    let _ = try { std.sys.Fs.write_atomic(std.path.join(dir, "manifest"), std.bytes.of_str("${body}mac=${trust_mac(tk, std.bytes.of_str(body))}\n"))?; true } catch { std.sys.IoError { .. } => false }
 }
 
-// True when every output was restored from the cache.
-pub fn sc_restore(root: str, state_dir: str, key: str, outputs: [str]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    if outputs.len() == 0u64 { return false }
+// The signed digest of a cache entry, or "" when the manifest is missing, edited or from another key.
+priv fn sc_manifest_digest(state_dir: str, key: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let lines = read_text_or_empty(std.path.join(sc_dir(state_dir, key), "manifest")).lines()
+    if lines.len() < 4u64 || lines[0] != CACHE_V1 || lines[1] != "key=$key" || !lines[2].starts_with("digest=") || !lines[3].starts_with("mac=") { return "" }
+    let digest = lines[2][7u64..lines[2].len()].clone()
+    if !trust_ok(trust_key(), std.bytes.of_str(manifest_body(key, digest)), lines[3][4u64..lines[3].len()]) { return "" }
+    digest
+}
+
+// Copy a cache entry back and return the digest of what landed, checked against its signed manifest.
+// A mismatch removes the restored files and the entry, and returns "".
+pub fn sc_restore_digest(root: str, state_dir: str, key: str, outputs: [str]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    if outputs.len() == 0u64 { return "" }
+    let want = sc_manifest_digest(state_dir, key)
+    if want.is_empty() { return "" }
     let out = std.path.join(sc_dir(state_dir, key), "out")
     for o in outputs {
-        if !(std.sys.Fs.exists(std.path.join(out, o)) ?? false) { return false }
+        if !(std.sys.Fs.exists(std.path.join(out, o)) ?? false) { return "" }
     }
-    sc_copy_all(out, root, outputs)
+    if sc_copy_all(out, root, outputs) && outputs_digest(root, outputs) == want { return want }
+    let rms: Vec<str> = []
+    for o in outputs { rms.push("rm -rf ${sh_quote(std.path.join(root, o))}") }
+    let _ = px_run(PxJob { id: "cache-reject", cwd: ".", script: std.text.join(rms, " && "), timeout_ms: 60000u64 })
+    sc_drop(state_dir, key)
+    ""
+}
+
+// True when every output was restored from the cache and matches its signed digest.
+pub fn sc_restore(root: str, state_dir: str, key: str, outputs: [str]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    !sc_restore_digest(root, state_dir, key, outputs).is_empty()
 }
 
 pub fn sc_log(state_dir: str, key: str) -> str needs { std.sys.Fs } {

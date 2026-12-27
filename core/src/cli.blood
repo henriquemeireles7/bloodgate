@@ -35,6 +35,7 @@ pub struct ParsedArgs {
     pub wt_size_override: Option<u64> = .None
     pub wt_max_age_override: Option<u64> = .None
     pub workers_override: Option<u64> = .None
+    pub audit_override: Option<u64> = .None
     pub no_defaults: bool = false
     pub no_deps: bool = false
     pub no_conventional: bool = false
@@ -179,7 +180,7 @@ priv fn is_value_flag(flag: str) -> bool {
         || flag == "--name" || flag == "--base" || flag == "--pool-dir"
         || flag == "--size" || flag == "--max-age-min"
         || flag == "--only" || flag == "--remote" || flag == "--sha"
-        || flag == "--interval" || flag == "--tries"
+        || flag == "--interval" || flag == "--tries" || flag == "--audit"
 }
 
 priv fn apply_numeric_flag(flag: str, val: str, mut out: ParsedArgs) {
@@ -204,6 +205,7 @@ priv fn apply_numeric_flag(flag: str, val: str, mut out: ParsedArgs) {
     else if flag == "--max-age-min" { out.wt_max_age_override = .Some(v) }
     else if flag == "--interval" { out.interval_override = .Some(v) }
     else if flag == "--tries" { out.tries_override = .Some(v) }
+    else if flag == "--audit" { out.audit_override = .Some(if v > 100u64 { 100u64 } else { v }) }
 }
 
 priv fn apply_value_flag(flag: str, val: str, mut out: ParsedArgs) {

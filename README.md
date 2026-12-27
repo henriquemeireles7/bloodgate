@@ -164,7 +164,7 @@ Declare the steps that must pass before code reaches main once, in `bloodgate.js
 }
 ```
 
-- **`inputs`** are git paths. A step that passed on the same git object ids of its inputs (`git ls-tree HEAD -- inputs`, or the whole tree when empty) is not run again. The receipt lives in the git common dir, so every worktree of a clone shares it. A dirty tree never reads or writes receipts.
+- **`inputs`** are git paths. A step that passed on the same content of its inputs (SHA-256 of every tracked file under them, or the whole tree when empty) is not run again. The receipt lives in the git common dir, so every worktree of a clone shares it. A dirty tree never reads or writes receipts.
 - **`after`** orders steps; independent steps run in parallel (`--workers N`, default 4). A failed step blocks the steps after it. Chain steps that share one tool's cache or lock (bloodgate chains `blood check`, `blood test` and `blood build`, which share Blood's build cache).
 - **`min_tests`** refuses a pass when the suite shrank below the floor; **`outputs`** must exist after a pass.
 
@@ -188,16 +188,28 @@ bloodgate ci latest-green .          # newest green first-parent commit: what to
 - **`ci_autostart: true`** in `bloodgate.json` makes every `land` start the watcher when none runs, so it self-heals without cron.
 - **`ci_on_result`** is a shell hook run after each verdict with `$1` sha, `$2` pass|fail, `$3` seconds, `$4` failed steps, `$5` ci|land. A failing hook never changes the verdict.
 
+### What makes a cached pass trustworthy
+
+A cache that skips work is only as good as its proof that the work was done. bloodgate signs that proof.
+
+- **Signed receipts.** Each receipt carries an HMAC-SHA-256 tag under a 256-bit machine key in `~/.local/state/bloodgate/trust.key` (mode 0600, outside every repo; `BLOODGATE_KEY_FILE` moves it). The tag covers the receipt's own key, time, test count and output digest, so an edited test count, a hand-written receipt or one copied from another step is ignored and the step runs.
+- **Outputs are hashed, not just found.** A cached step needs outputs that hash to the digest its receipt signed. A stale or swapped binary is replaced from the cache, never trusted in place.
+- **Verified restores.** Each cache entry has a signed SHA-256 manifest. A restore that does not hash back to it is deleted and the step runs.
+- **Signed CI ledger.** Every `ci.jsonl` line is tagged the same way. An unsigned or edited "pass" is ignored, so it cannot turn main green or unlock a release.
+- **Spot audits.** `--audit 5` (or `"audit_pct": 5`) re-runs 5% of receipt hits. A hit that no longer passes fails the gate, loses its receipt and cache entry, and is logged in `audit.jsonl`.
+- **Hash-only, so post-quantum.** Fingerprints are bloodgate's own SHA-256 of file contents, not git's SHA-1 object ids, and the tags are HMAC-SHA-256. A quantum computer leaves both with 128-bit security.
+- **The honest limit.** Any process running as your OS user can read the key. This stops agents and scripts from faking passes through the repo and catches corruption. It does not stop someone who already runs code as you. For that boundary, run the CI watcher as its own OS user.
+
 ### How bloodgate tests and releases itself
 
-bloodgate runs no GitHub Actions. Its own `bloodgate.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 78 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download is refused.
+bloodgate runs no GitHub Actions. Its own `bloodgate.json` is the CI: it checks that no package asks for `.Net`, runs `blood check`, the test suite (with a floor of 106 tests), `bandage`, both builds, a strict self-check, a speed and memory gate (median `check` under 100 ms, under 10 MB, `--deep` under 35 MB), and an offline installer test that also proves a tampered download is refused.
 
 - **Landing:** `bloodgate land` on our server runs the gate and pushes. The watcher covers anything else that reaches main.
 - **The green check on GitHub:** `ci_on_result` runs [`scripts/ci-status.sh`](scripts/ci-status.sh), which posts each verdict as a `bloodgate/ci` commit status. It uses `gh`'s login, or a token file named by `git config bloodgate.statusTokenFile` (fine-grained, "Commit statuses: write" on this repo only).
 - **Releases:** [`scripts/release.sh`](scripts/release.sh) builds a tag only when our CI passed it. It builds Linux x86-64 natively and cross-builds macOS arm64 with zig ([`scripts/zig-cc-macos.sh`](scripts/zig-cc-macos.sh)), uploads a draft with `SHA256SUMS`, and installs the draft through `install.sh`. After a smoke test on a real Mac, `--publish` makes it the latest release.
 - **Forks:** pull requests from forks get no automatic CI, so the server never runs untrusted code. A maintainer runs `bloodgate ci run --sha <commit>` after reading the change.
 
-On bloodgate itself, a cold `bloodgate gate .` (check, 78 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 30 ms.
+On bloodgate itself, a cold `bloodgate gate .` (check, 106 tests, bandage, both builds, self-check, perf, installer) takes about 30 s of wall time on 8 cores; the same tree again takes about 30 ms.
 
 ## Merge Queue & Affected Suites
 

@@ -1,0 +1,153 @@
+namespace bloodgate
+
+// Tamper-evident local trust. Gate receipts, cache manifests and CI ledger lines carry an HMAC-SHA-256 tag
+// under a 256-bit key that lives outside every repo, in an owner-only file. HMAC-SHA-256 is hash-only,
+// so it stays sound against a quantum computer (Grover leaves 128 bits). Scope, honestly: any process of
+// the same OS user can read the key, so this stops hand-written, copied or corrupted receipts and cache
+// poisoning through the repo, not a deliberate attacker running as you. Run the CI watcher as its own
+// OS user for that boundary.
+
+pub fn trust_key_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOODGATE_KEY_FILE") is .Some(v) { return v }
+    let base = if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(x) {
+        x
+    } else if std.sys.Env.var_non_empty("HOME") is .Some(h) {
+        std.path.join(h, ".local/state")
+    } else {
+        return ""
+    }
+    std.path.join(std.path.join(base, "bloodgate"), "trust.key")
+}
+
+// n bytes from the kernel's CSPRNG; empty when it cannot be read.
+pub fn os_random(n: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let got = try {
+        let fd = std.sys.Fs.open("/dev/urandom", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while buf.len() < n {
+            if std.sys.Fs.read_some_max(fd, mut buf, n - buf.len())? == 0u64 { break }
+        }
+        buf.len() == n
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let out: Vec<u8> = []
+    if got { for b in buf.view_of() { out.push(b) } }
+    out
+}
+
+priv fn parse_key_text(text: str) -> Vec<u8> {
+    let t = text.trim()
+    if t.len() != 64u64 || !std.enc.is_lower_hex(t) { return [] }
+    try { std.enc.hex_decode_vec(t)? } catch { std.Malformed { .. } => [] }
+}
+
+// Write a fresh key next to its final path (0600, exclusive create), then rename it into place.
+// Two first runs racing only cost one of them its receipts.
+priv fn create_key(path: str) needs { std.sys.Fs } {
+    let fresh = os_random(32u64)
+    let salt = os_random(8u64)
+    if fresh.len() != 32u64 || salt.len() != 8u64 { return }
+    let tmp = "${path}.${std.enc.hex_str(salt)}.tmp"
+    let _ = try {
+        let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+        std.sys.Fs.make_dir_all(parent)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .ReadWriteCreateNew, 384u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "${std.enc.hex_str(fresh)}\n")?
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// The machine key, created on first use. Empty when there is no home to keep it in: every check then fails
+// closed, so nothing is ever reused unsigned.
+pub fn trust_key() -> Vec<u8> needs { std.sys.Fs, std.sys.Env } {
+    let path = trust_key_path()
+    if path.is_empty() { return [] }
+    let k = parse_key_text(read_text_or_empty(path))
+    if k.len() == 32u64 { return k }
+    create_key(path)
+    parse_key_text(read_text_or_empty(path))
+}
+
+pub fn trust_mac(key: [u8], data: [u8]) -> str {
+    if key.len() == 0u64 { return "" }
+    std.enc.hex_32(std.crypto.hmac_sha256(key, data))
+}
+
+// Constant-time check of a hex tag; an empty key or a malformed tag never verifies.
+pub fn trust_ok(key: [u8], data: [u8], mac_hex: str) -> bool {
+    if key.len() == 0u64 || mac_hex.len() != 64u64 || !std.enc.is_lower_hex(mac_hex) { return false }
+    let tag = try { std.enc.hex_decode_vec(mac_hex)? } catch { std.Malformed { .. } => { return false } }
+    std.crypto.hmac_sha256_verify(key, data, tag)
+}
+
+// Every regular file under `rel` (a file or a directory), as repo-relative paths.
+priv fn collect_files(root: str, rel: str, mut out: Vec<str>) -> bool needs { std.sys.Fs } {
+    let full = std.path.join(root, rel)
+    let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => { return false } }
+    if st.kind != .Dir {
+        out.push(rel.clone())
+        return true
+    }
+    let entries = try { std.sys.Fs.list(full)? } catch { std.sys.IoError { .. } => { return false } }
+    for e in entries {
+        if !collect_files(root, std.path.join(rel, e.name), mut out) { return false }
+    }
+    true
+}
+
+// SHA-256 over the declared outputs (paths, then contents); "" when one is missing or unreadable.
+pub fn outputs_digest(root: str, outputs: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    if outputs.len() == 0u64 { return "-" }
+    let files: Vec<str> = []
+    for o in outputs {
+        let rel = if o.ends_with("/") { o[0u64..(o.len() - 1u64)].clone() } else { o.clone() }
+        if !collect_files(root, rel, mut files) { return "" }
+    }
+    let entries = hash_files_parallel(root, files, 4u64)
+    if entries.len() != files.len() { return "" }
+    digest_hashed_entries("outputs", entries)
+}
+
+@derive(Eq, Show)
+pub struct Receipt {
+    pub at_s: u64
+    pub tests: u64
+    pub outputs: str
+}
+
+priv const RECEIPT_V2: str = "bloodgate-receipt-v2"
+
+// The signed bytes bind the receipt key itself, so a receipt copied under another key's name never verifies.
+priv fn receipt_body(rkey: str, r: Receipt) -> str {
+    "$RECEIPT_V2\nkey=$rkey\nat=${r.at_s}\ntests=${r.tests}\noutputs=${r.outputs}\n"
+}
+
+pub fn encode_receipt(tk: [u8], rkey: str, r: Receipt) -> str {
+    let body = receipt_body(rkey, r)
+    "${body}mac=${trust_mac(tk, std.bytes.of_str(body))}\n"
+}
+
+priv fn field(lines: [str], i: u64, name: str) -> str {
+    if i >= lines.len() || !lines[i].starts_with("$name=") { return "" }
+    lines[i][(name.len() + 1u64)..lines[i].len()].clone()
+}
+
+priv fn num_or_zero(s: str) -> u64 {
+    try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+// A receipt that parses and carries a valid tag for `rkey`; anything else (v1 text, edits, copies) is none.
+pub fn decode_receipt(tk: [u8], rkey: str, text: str) -> Option<Receipt> {
+    let lines = text.lines()
+    if lines.len() < 6u64 || lines[0] != RECEIPT_V2 || field(lines, 1u64, "key") != rkey { return .None }
+    let r = Receipt { at_s: num_or_zero(field(lines, 2u64, "at")), tests: num_or_zero(field(lines, 3u64, "tests")), outputs: field(lines, 4u64, "outputs") }
+    if r.at_s == 0u64 || r.outputs.is_empty() { return .None }
+    if !trust_ok(tk, std.bytes.of_str(receipt_body(rkey, r)), field(lines, 5u64, "mac")) { return .None }
+    .Some(r)
+}

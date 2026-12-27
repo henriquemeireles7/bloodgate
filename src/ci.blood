@@ -16,6 +16,9 @@ pub struct CiResult {
     pub failed_steps: Vec<str> = []
     // "ci" when the watcher or `ci run` tested the commit, "land" when `bloodgate land` gated the exact commit it pushed.
     pub source: str = "ci"
+    // HMAC-SHA-256 of this line with `mac` empty, under the machine key (trust.blood). Lines without a valid
+    // tag are ignored, so a hand-appended "pass" never turns main green or unlocks a release.
+    pub mac: str = ""
 }
 
 pub fn ci_ledger_path(state_dir: str) -> str { std.path.join(state_dir, "ci.jsonl") }
@@ -37,9 +40,24 @@ pub fn ci_notify(root: str, hook: str, r: CiResult) needs { std.sys.Process } {
     let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-// One CI verdict: a ledger line, then the hook.
-pub fn record_ci_result(root: str, state_dir: str, hook: str, r: CiResult) needs { std.sys.Fs, std.sys.Process } {
-    append_line(ci_ledger_path(state_dir), std.json.encode(r))
+priv fn ci_signed_bytes(r: CiResult) -> str {
+    let bare = r.clone()
+    bare.mac = ""
+    "bloodgate-ci-v1\n${std.json.encode(bare)}"
+}
+
+pub fn ci_result_ok(tk: [u8], r: CiResult) -> bool { trust_ok(tk, std.bytes.of_str(ci_signed_bytes(r)), r.mac) }
+
+// Sign and append one verdict to the ledger.
+pub fn append_ci_result(state_dir: str, r: CiResult) needs { std.sys.Fs, std.sys.Env } {
+    let signed = r.clone()
+    signed.mac = trust_mac(trust_key(), std.bytes.of_str(ci_signed_bytes(r)))
+    append_line(ci_ledger_path(state_dir), std.json.encode(signed))
+}
+
+// One CI verdict: a signed ledger line, then the hook.
+pub fn record_ci_result(root: str, state_dir: str, hook: str, r: CiResult) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    append_ci_result(state_dir, r)
     ci_notify(root, hook, r)
 }
 
@@ -100,7 +118,8 @@ pub fn self_binary_stamp() -> i64 needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
-pub fn load_ci_results(state_dir: str) -> Vec<CiResult> needs { std.sys.Fs } {
+pub fn load_ci_results(state_dir: str) -> Vec<CiResult> needs { std.sys.Fs, std.sys.Env } {
+    let tk = trust_key()
     let out: Vec<CiResult> = []
     let text = try {
         std.sys.Fs.read_text(ci_ledger_path(state_dir))?
@@ -110,7 +129,7 @@ pub fn load_ci_results(state_dir: str) -> Vec<CiResult> needs { std.sys.Fs } {
     for ln in move text.lines() {
         if ln.trim().is_empty() { continue }
         let rec: Option<CiResult> = try { Option.Some(std.json.decode<CiResult>(ln)?) } catch { std.json.Bad { .. } => Option.None }
-        if rec is .Some(r) { out.push(move r) }
+        if rec is .Some(r) && ci_result_ok(tk, r) { out.push(move r) }
     }
     out
 }
@@ -124,7 +143,7 @@ pub fn ci_status_in(results: [CiResult], sha: str) -> str {
     st
 }
 
-pub fn ci_status_of(state_dir: str, sha: str) -> str needs { std.sys.Fs } {
+pub fn ci_status_of(state_dir: str, sha: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if sha.is_empty() { return "" }
     ci_status_in(load_ci_results(state_dir), sha)
 }

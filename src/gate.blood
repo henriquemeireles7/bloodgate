@@ -1,10 +1,12 @@
 namespace bloodgate
 
 // `bloodgate gate`: the steps declared in bloodgate.json, run in dependency waves with a parallel cap.
-// A step that passed on the same git content of its inputs (tree and blob ids from `git ls-tree`, so git
-// does the hashing) is not run again: its receipt lives in the git common dir and is shared by every
-// worktree of the clone. A dirty tree never reads or writes receipts. The same command runs on a laptop,
-// in `bloodgate land` and in `bloodgate ci`, so the gate an agent passes is the gate main is held to.
+// A step that passed on the same content of its inputs (SHA-256 of every tracked input file) is not run
+// again: its receipt, HMAC-signed under the machine key (trust.blood), lives in the git common dir and is
+// shared by every worktree of the clone. A cached step also needs outputs that hash to what the receipt
+// signed. A dirty tree never reads or writes receipts.
+// The same command runs on a laptop, in `bloodgate land` and in `bloodgate ci`, so the gate an agent
+// passes is the gate main is held to.
 
 @derive(std.Json, Eq, Show)
 pub struct StepResult {
@@ -40,6 +42,8 @@ pub struct GateOptions {
     pub filter_changed: bool = false
     pub dry_run: bool = false
     pub ttl_s: u64 = 86400
+    // Percent of receipt hits re-run anyway, to catch a receipt that no longer reproduces.
+    pub audit_pct: u64 = 0
 }
 
 priv struct StepRun {
@@ -75,21 +79,26 @@ priv fn trim_trailing_slash(p: str) -> str {
     if p.len() > 1u64 && p.ends_with("/") { p[0..(p.len() - 1u64)].clone() } else { p.clone() }
 }
 
-// The git object ids of a step's inputs at HEAD: the whole tree when it names none.
-pub fn step_input_fingerprint(root: str, inputs: [str]) -> Option<str> needs { std.sys.Process, std.sys.Env } {
-    if inputs.len() == 0u64 {
-        let tree = git_rev(root, "HEAD^{tree}")
-        return if tree.is_empty() { .None } else { .Some(tree) }
-    }
-    let args: Vec<str> = ["ls-tree", "HEAD", "--"]
+// SHA-256 over the content of a step's tracked inputs (the whole tree when it names none). Receipts are
+// only used on a clean tree, so the working files are exactly HEAD's; hashing them ourselves keeps the
+// cache key off git's SHA-1 object ids.
+pub fn step_input_fingerprint(root: str, inputs: [str]) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let args: Vec<str> = ["ls-files", "-z", "--"]
     for p in inputs { args.push(trim_trailing_slash(p)) }
     let (ok, listing) = run_git_ok(root, move args)
-    if ok { .Some("${std.text.join(inputs.to_vec(), ",")}\n${listing}") } else { .None }
+    if !ok { return .None }
+    let files: Vec<str> = []
+    for f in move std.text.split(listing, "\0") {
+        if !f.is_empty() { files.push(f.clone()) }
+    }
+    let entries = hash_files_parallel(root, files, 8u64)
+    if entries.len() != files.len() { return .None }
+    .Some("v2\n${std.text.join(inputs.to_vec(), ",")}\n${digest_hashed_entries("inputs", entries)}")
 }
 
 pub fn step_receipt_key(step: StepConfig, fingerprint: str) -> str {
     let b = std.bytes.Bytes.with_capacity(fingerprint.len() + 256u64)
-    b.push_str("bloodgate-step-v1\n")
+    b.push_str("bloodgate-step-v2\n")
     b.push_str(step.id)
     b.push_byte(0u8)
     b.push_str(step.cmd)
@@ -108,33 +117,26 @@ priv fn receipt_path(state_dir: str, key: str) -> str {
     std.path.join(std.path.join(state_dir, "receipts"), key)
 }
 
-pub fn receipt_fresh(state_dir: str, key: str, now_s: u64, ttl_s: u64) -> bool needs { std.sys.Fs } {
-    let text = try {
-        std.sys.Fs.read_text(receipt_path(state_dir, key))?
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => { return false }
-    }
-    let nl = std.bytes.find_byte(text, 0u64, text.len(), 10u8)
-    let first = std.text.trim(text[0u64..nl])
-    let at = try { std.num.parse_u64(first)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
-    at > 0u64 && (ttl_s == 0u64 || now_s < at + ttl_s)
+// A receipt counts only when its tag verifies under the machine key and it is younger than the TTL.
+// Its `tests` line is what a cached step adds toward a test floor, so it is signed like the rest.
+pub fn load_receipt(tk: [u8], state_dir: str, key: str, now_s: u64, ttl_s: u64) -> Option<Receipt> needs { std.sys.Fs } {
+    let .Some(r) = decode_receipt(tk, key, read_text_or_empty(receipt_path(state_dir, key))) else { return .None }
+    if ttl_s > 0u64 && now_s >= r.at_s + ttl_s { return .None }
+    .Some(r)
 }
 
-// Second line: tests counted in that run, so a cached step still counts toward a test floor.
-pub fn receipt_tests(state_dir: str, key: str) -> u64 needs { std.sys.Fs } {
-    let lines = read_text_or_empty(receipt_path(state_dir, key)).lines()
-    if lines.len() < 2u64 { return 0u64 }
-    try { std.num.parse_u64(std.text.trim(lines[1]))? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
-}
-
-priv fn write_receipt(state_dir: str, key: str, now_s: u64, tests: u64) needs { std.sys.Fs } {
+priv fn write_receipt(tk: [u8], state_dir: str, key: str, r: Receipt) needs { std.sys.Fs } {
     let _ = try {
         std.sys.Fs.make_dir_all(std.path.join(state_dir, "receipts"))?
-        std.sys.write_text(receipt_path(state_dir, key), "$now_s\n$tests\n")?
+        std.sys.Fs.write_atomic(receipt_path(state_dir, key), std.bytes.of_str(encode_receipt(tk, key, r)))?
         true
     } catch {
         std.sys.IoError { .. } => false
     }
+}
+
+priv fn drop_receipt(state_dir: str, key: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(receipt_path(state_dir, key))?; true } catch { std.sys.IoError { .. } => false }
 }
 
 pub fn append_line(path: str, line: str) needs { std.sys.Fs } {
@@ -148,14 +150,6 @@ pub fn append_line(path: str, line: str) needs { std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => false
     }
-}
-
-priv fn outputs_present(root: str, outputs: [str]) -> bool needs { std.sys.Fs } {
-    for o in outputs {
-        let ok = try { std.sys.Fs.exists(std.path.join(root, o))? } catch { std.sys.IoError { .. } => false }
-        if !ok { return false }
-    }
-    true
 }
 
 pub fn tail_lines(text: str, n: u64) -> str {
@@ -204,33 +198,44 @@ priv fn step_result(id: str, status: str, detail: str) -> StepResult {
     StepResult { id: id.clone(), status: status.clone(), elapsed_ms: 0.0, tests: 0, detail: detail.clone(), tail: "" }
 }
 
-priv fn finish_step(root: str, state_dir: str, step: StepConfig, run: StepRun, key: str, now_s: u64) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+// An audited step failing again means a signed receipt vouched for something that does not hold: the
+// receipt and its cached outputs go, and the event is kept in audit.jsonl.
+priv fn audit_failed(state_dir: str, step: StepConfig, key: str, now_s: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    drop_receipt(state_dir, key)
+    sc_drop(state_dir, key)
+    append_line(std.path.join(state_dir, "audit.jsonl"), "{\"at_s\":$now_s,\"step\":${std.json.encode(step.id)},\"key\":\"$key\",\"verdict\":\"receipt-did-not-reproduce\"}")
+}
+
+priv fn finish_step(root: str, state_dir: str, tk: [u8], step: StepConfig, run: StepRun, key: str, now_s: u64, audited: bool) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let tests = parse_test_count(run.output)
     let floor_breached = run.ok && step.min_tests > 0u64 && tests < step.min_tests
-    let missing_outputs = run.ok && !outputs_present(root, step.outputs)
+    let outdig = if run.ok { outputs_digest(root, step.outputs) } else { "" }
+    let missing_outputs = run.ok && outdig.is_empty()
     let passed = run.ok && !floor_breached && !missing_outputs
     let detail = if floor_breached {
         "test-count floor breached: ran $tests < floor ${step.min_tests}"
     } else if missing_outputs {
         "exited 0 but a declared output is missing"
     } else if passed {
-        "passed"
+        if audited { "audit re-run matched its signed receipt" } else { "passed" }
     } else {
         "exited non-zero"
     }
     let log_dir = std.path.join(state_dir, "logs")
     let _ = try { std.sys.Fs.make_dir_all(log_dir)?; std.sys.write_text(std.path.join(log_dir, "${step.id}.log"), run.output)?; true } catch { std.sys.IoError { .. } => false }
     if passed && !key.is_empty() {
-        write_receipt(state_dir, key, now_s, tests)
+        write_receipt(tk, state_dir, key, Receipt { at_s: now_s, tests, outputs: outdig.clone() })
         sc_save(root, state_dir, key, step.outputs, run.output)
     }
+    if audited && !passed { audit_failed(state_dir, step, key, now_s) }
     StepResult {
-        id: step.id.clone(), status: if passed { "pass" } else { "fail" }, elapsed_ms: run.ms, tests, detail,
+        id: step.id.clone(), status: if passed { "pass" } else { "fail" }, elapsed_ms: run.ms, tests,
+        detail: if audited && !passed { "audit: a signed receipt said this passed, but it fails now; ${detail}" } else { detail },
         tail: if passed { "" } else { tail_lines(run.output, 25u64) }
     }
 }
 
-priv fn receipt_key_for(root: str, step: StepConfig, use_receipts: bool) -> str needs { std.sys.Process, std.sys.Env } {
+priv fn receipt_key_for(root: str, step: StepConfig, use_receipts: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     if !use_receipts { return "" }
     match step_input_fingerprint(root, step.inputs) {
         .Some(fp) => step_receipt_key(step, fp)
@@ -238,31 +243,59 @@ priv fn receipt_key_for(root: str, step: StepConfig, use_receipts: bool) -> str 
     }
 }
 
-priv fn run_ready(root: str, state_dir: str, ready: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+// A cached step is trusted only with outputs that hash to what its receipt signed: present files are checked
+// in place (a stale or swapped binary re-runs), missing ones come back from the digest-checked cache.
+priv fn cached_result(root: str, state_dir: str, s: StepConfig, key: str, r: Receipt) -> Option<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let detail = if outputs_digest(root, s.outputs) == r.outputs {
+        "signed receipt for the same input content"
+    } else if s.outputs.len() > 0u64 && sc_restore_digest(root, state_dir, key, s.outputs) == r.outputs {
+        "signed receipt for the same input content; outputs restored from the verified cache"
+    } else {
+        return .None
+    }
+    let res = step_result(s.id, "cached", detail)
+    res.tests = r.tests
+    .Some(res)
+}
+
+// Spot checks: each step a receipt would skip is re-run with probability pct/100.
+priv fn audit_pick(pct: u64) -> bool needs { std.sys.Fs } {
+    if pct == 0u64 { return false }
+    if pct >= 100u64 { return true }
+    let r = os_random(2u64)
+    r.len() == 2u64 && ((r[0].to_u64() * 256u64 + r[1].to_u64()) % 100u64) < pct
+}
+
+priv fn run_ready(root: str, state_dir: str, tk: [u8], ready: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
     let out: Vec<StepResult> = []
     let to_run: Vec<StepConfig> = []
     let keys: Vec<str> = []
+    let audits: Vec<bool> = []
     for s in ready {
         let key = receipt_key_for(root, s, use_receipts)
-        if !key.is_empty() && receipt_fresh(state_dir, key, now_s, opts.ttl_s) {
-            let present = outputs_present(root, s.outputs)
-            if present || sc_restore(root, state_dir, key, s.outputs) {
-                let r = step_result(s.id, "cached", if present { "receipt for the same input content" } else { "receipt for the same input content; outputs restored from cache" })
-                r.tests = receipt_tests(state_dir, key)
-                out.push(move r)
+        let audited = if key.is_empty() { false } else if load_receipt(tk, state_dir, key, now_s, opts.ttl_s) is .Some(r) {
+            if audit_pick(opts.audit_pct) {
+                true
+            } else if cached_result(root, state_dir, s, key, r) is .Some(c) {
+                out.push(c)
                 continue
+            } else {
+                false
             }
+        } else {
+            false
         }
         if opts.dry_run {
-            out.push(step_result(s.id, "would-run", "inputs changed or no receipt"))
+            out.push(step_result(s.id, "would-run", if audited { "audit sample" } else { "inputs changed or no valid receipt" }))
             continue
         }
         to_run.push(s.clone())
         keys.push(move key)
+        audits.push(audited)
     }
     let runs = exec_parallel(root, to_run, opts.jobs)
     for i in 0..to_run.len() {
-        out.push(finish_step(root, state_dir, to_run[i], runs[i], keys[i], now_s))
+        out.push(finish_step(root, state_dir, tk, to_run[i], runs[i], keys[i], now_s, audits[i]))
     }
     out
 }
@@ -325,7 +358,7 @@ priv fn order_results(steps: [StepConfig], results: [StepResult]) -> Vec<StepRes
     out
 }
 
-priv fn schedule_waves(root: str, state_dir: str, selected: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+priv fn schedule_waves(root: str, state_dir: str, tk: [u8], selected: [StepConfig], use_receipts: bool, opts: GateOptions, now_s: u64) -> Vec<StepResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
     let ids: Set<str> = Set.new()
     for s in selected { let _ = ids.insert(s.id.clone()) }
     let done: Map<str, str> = Map.new()
@@ -348,7 +381,7 @@ priv fn schedule_waves(root: str, state_dir: str, selected: [StepConfig], use_re
             if blocked_any { continue }
             break
         }
-        for r in move run_ready(root, state_dir, ready, use_receipts, opts, now_s) {
+        for r in move run_ready(root, state_dir, tk, ready, use_receipts, opts, now_s) {
             done.insert(r.id.clone(), r.status.clone())
             results.push(move r)
         }
@@ -362,7 +395,8 @@ priv fn schedule_waves(root: str, state_dir: str, selected: [StepConfig], use_re
 pub fn run_gate(root: str, steps: [StepConfig], opts: GateOptions) -> GateReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
     let clean = git_tree_clean(root)
-    let use_receipts = opts.use_receipts && clean
+    let tk: Vec<u8> = if opts.use_receipts && clean { trust_key() } else { [] }
+    let use_receipts = opts.use_receipts && clean && tk.len() == 32u64
     let state_dir = resolve_state_dir(root)
     let selected: Vec<StepConfig> = []
     let results: Vec<StepResult> = []
@@ -370,7 +404,7 @@ pub fn run_gate(root: str, steps: [StepConfig], opts: GateOptions) -> GateReport
         if !step_selected(s, opts) { continue }
         if step_affected(s, opts) { selected.push(s.clone()) } else { results.push(step_result(s.id, "skipped", "no changed file under its inputs")) }
     }
-    for r in move schedule_waves(root, state_dir, selected, use_receipts, opts, now_epoch_s()) { results.push(move r) }
+    for r in move schedule_waves(root, state_dir, tk, selected, use_receipts, opts, now_epoch_s()) { results.push(move r) }
     let ordered = order_results(steps, results)
     let ran: u64 = 0
     let cached: u64 = 0

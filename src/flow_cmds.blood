@@ -21,7 +21,7 @@ priv fn steps_or_emit(p: ParsedArgs, cfg: Config) -> bool needs { std.sys.Stdio 
 pub fn gate_options_from(p: ParsedArgs, cfg: Config) -> GateOptions needs { std.sys.Process, std.sys.Env } {
     let opts = GateOptions {
         use_receipts: !p.no_receipts, jobs: p.workers_override ?? 4u64, only: split_csv(p.only_steps),
-        dry_run: p.dry_run, ttl_s: cfg.receipt_ttl_h * 3600u64
+        dry_run: p.dry_run, ttl_s: cfg.receipt_ttl_h * 3600u64, audit_pct: p.audit_override ?? cfg.audit_pct
     }
     if !p.changed_ref.is_empty() {
         opts.changed = try { discover_all_changed_paths(p.root, p.changed_ref)? } catch { std.sys.IoError { .. } => [] }
