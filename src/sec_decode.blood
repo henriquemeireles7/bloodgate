@@ -19,14 +19,8 @@ priv fn sec_printable(d: [u8]) -> bool {
 
 // Base64 of ASCII text starts every 4-char group with A-Z or a-f (the byte's top bit is 0):
 // a cheap test that turns away nearly every identifier and path before any decode.
+// The group test runs first: it reads a quarter of the bytes and rejects most runs.
 priv fn sec_b64_plausible(run: [u8]) -> bool {
-    let up = false
-    let low = false
-    for c in run {
-        if c >= 65u8 && c <= 90u8 { up = true }
-        if c >= 97u8 && c <= 122u8 { low = true }
-    }
-    if !up || !low { return false }
     let i = 0u64
     while i < run.len() {
         let c = run[i]
@@ -34,7 +28,13 @@ priv fn sec_b64_plausible(run: [u8]) -> bool {
         if !(c >= 65u8 && c <= 90u8 || c >= 97u8 && c <= 102u8) { return false }
         i = i + 4u64
     }
-    true
+    let up = false
+    let low = false
+    for c in run {
+        if c >= 65u8 && c <= 90u8 { up = true }
+        if c >= 97u8 && c <= 122u8 { low = true }
+    }
+    up && low
 }
 
 priv fn sec_all_hex(run: [u8]) -> bool {
@@ -143,25 +143,37 @@ priv fn sec_run_back(tv: [u8], b: [u8], from: u64, p: u64) -> u64 {
     s
 }
 
+// Nibble tables for run-or-`=` bytes (both 16-byte halves alike): high nibble 2..7 gets
+// its own bit in `hi`, and `lo[l]` holds the bits of the high nibbles h with byte h:l in the
+// set (`+-/`, digits, `=`, letters, `_`). A byte is in the set when the two lookups share a bit.
+priv fn sec_wide_lo() -> simd<u8, 32> {
+    let h: [u8; 16] = [42u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 60u8, 21u8, 20u8, 23u8, 20u8, 29u8]
+    let t: Vec<u8> = [h[i % 16u64] for i in 0u64..32u64]
+    std.simd.u8x32.load(t.view_of(), 0u64)
+}
+
+priv fn sec_wide_hi() -> simd<u8, 32> {
+    let h: [u8; 16] = [0u8, 0u8, 1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let t: Vec<u8> = [h[i % 16u64] for i in 0u64..32u64]
+    std.simd.u8x32.load(t.view_of(), 0u64)
+}
+
 // Bit i of the 32 bytes at `at`: a base64/hex byte or `=` (bytes past the end are not).
-priv fn sec_wide_mask(b: [u8], at: u64) -> u64 {
+priv fn sec_wide_mask(tl: simd<u8, 32>, th: simd<u8, 32>, b: [u8], at: u64) -> u64 {
     if at >= b.len() { return 0u64 }
     let v = if at + 32u64 <= b.len() { std.simd.u8x32.load(b, at) } else { std.simd.u8x32.load_tail(b, at, 0u8) }
-    let l = v | std.simd.u8x32.splat(32u8)
-    let m = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(l, 97u8, 122u8)) | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 48u8, 57u8))
-        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(43u8)) | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(47u8))
-        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(95u8)) | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(45u8))
-        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(61u8))
-    m.to_u64()
+    let nib = std.simd.u8x32.splat(15u8)
+    let c = std.simd.u8x32.swizzle(tl, v & nib) & std.simd.u8x32.swizzle(th, (v >> std.simd.u8x32.splat(4u8)) & nib)
+    (std.simd.boolx32.bitmask(c == std.simd.u8x32.splat(0u8)) ^ 4294967295u32).to_u64()
 }
 
 // The first offset at or after `from` that starts 16 run-or-`=` bytes, else `b.len()`: 32
 // bytes per step, with bit i of the shifted-and mask set when bits i..i+15 all are.
-priv fn sec_wide_at(b: [u8], from: u64) -> u64 {
+priv fn sec_wide_at(tl: simd<u8, 32>, th: simd<u8, 32>, b: [u8], from: u64) -> u64 {
     let at = from
-    let prev = sec_wide_mask(b, at)
+    let prev = sec_wide_mask(tl, th, b, at)
     while at < b.len() {
-        let cur = sec_wide_mask(b, at + 32u64)
+        let cur = sec_wide_mask(tl, th, b, at + 32u64)
         let x = prev | (cur << 32u64)
         x = x & (x >> 1u64)
         x = x & (x >> 2u64)
@@ -193,11 +205,11 @@ priv fn sec_run_in(tv: [u8], b: [u8], from: u64, q: u64, e: u64) -> u64 {
 // Start of the next decodable run at or after the line start `from`, else `b.len()`. A run
 // of 16+ bytes (with its `=` padding) sits inside 16 run-or-`=` bytes in a row, which a vector
 // pass finds; only those stretches are walked byte by byte.
-priv fn sec_run_next(tv: [u8], b: [u8], from: u64) -> u64 {
+priv fn sec_run_next(tv: [u8], tl: simd<u8, 32>, th: simd<u8, 32>, b: [u8], from: u64) -> u64 {
     let n = b.len()
     let p = from
     while p < n {
-        let q = sec_wide_at(b, p)
+        let q = sec_wide_at(tl, th, b, p)
         if q >= n { return n }
         let e = q
         while e < n && sec_wide_byte(tv, b[e]) { e = e + 1u64 }
@@ -224,10 +236,12 @@ pub fn sec_decode_once(text: str) -> str {
     let line = 0u64
     let put = 0u64
     let pos = 0u64
-    let rn = sec_run_next(tv, b, 0u64)
+    let tl = sec_wide_lo()
+    let th = sec_wide_hi()
+    let rn = sec_run_next(tv, tl, th, b, 0u64)
     let pn = sec_pct_next(b, 0u64)
     while pos < b.len() {
-        if rn < pos { rn = sec_run_next(tv, b, pos) }
+        if rn < pos { rn = sec_run_next(tv, tl, th, b, pos) }
         if pn < pos { pn = sec_pct_next(b, pos) }
         let c = if rn < pn { rn } else { pn }
         if c >= b.len() { break }
