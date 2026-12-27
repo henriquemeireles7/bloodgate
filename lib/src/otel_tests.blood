@@ -1,0 +1,142 @@
+namespace clot.lib.otel_tests
+
+priv fn glue(a: str, b: str) -> str { "$a$b" }
+
+test "otel schema and deterministic trace/span ids" {
+    assert clot.lib.otel_schema() == "freewill.otel.v1"
+    let t1 = clot.lib.deterministic_trace_id("req-1")
+    let t2 = clot.lib.deterministic_trace_id("req-1")
+    let t3 = clot.lib.deterministic_trace_id("req-2")
+    assert t1 == t2 && t1 != t3 && t1.len() == 32u64
+    let s1 = clot.lib.deterministic_span_id("op-1")
+    let s2 = clot.lib.deterministic_span_id("op-1")
+    assert s1 == s2 && s1.len() == 16u64
+}
+
+test "w3c traceparent parse and format" {
+    let hdr = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let parsed = clot.lib.parse_traceparent(hdr)
+    assert parsed is .Some(_)
+    if parsed is .Some(tp) {
+        assert tp.version == "00"
+        assert tp.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert tp.span_id == "00f067aa0ba902b7"
+        assert tp.flags == "01"
+        assert clot.lib.format_traceparent(tp) == hdr
+    }
+    assert clot.lib.parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01") is .None
+    assert clot.lib.parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01") is .None
+    assert clot.lib.parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert clot.lib.parse_traceparent("bad-header") is .None
+}
+
+test "format_span_jsonl matches freewill.otel.v1 and redacts secrets + PII" {
+    let tok = glue("ghp", "_Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56Qr78")
+    let card = glue("4532-0151-", "1283-0366")
+    let span = clot.lib.OtelSpan {
+        id: "00f067aa0ba902b7"
+        project_id: "proj_demo"
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736"
+        parent_span_id: ""
+        service: "api"
+        name: "POST /checkout"
+        status: "OK"
+        start_ms: 1700000000000i64
+        duration_ms: 12.5
+        attrs_json: "{\"user\":\"alice@example.com\",\"tok\":\"$tok\",\"card\":\"$card\"}"
+        ts_ms: 1700000000000i64
+    }
+    let line = clot.lib.format_span_jsonl(span)
+    assert std.text.contains(line, "\"schema\":\"freewill.otel.v1\"")
+    assert std.text.contains(line, "\"kind\":\"span\"")
+    assert std.text.contains(line, "\"project_id\":\"proj_demo\"")
+    assert std.text.contains(line, "\"service\":\"api\"")
+    assert std.text.contains(line, "\"status\":\"ok\"")
+    assert !std.text.contains(line, tok)
+    assert !std.text.contains(line, "alice@example.com")
+    assert !std.text.contains(line, card)
+    assert std.text.contains(line, "[REDACTED:email]")
+    assert std.text.contains(line, "[REDACTED:github-token]")
+    assert std.text.contains(line, "[REDACTED:card]")
+    assert !clot.lib.otel_has_sensitive(line)
+}
+
+test "format_metric_jsonl sanitizes NaN and Infinity to 0.0" {
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let ninf = -1.0 / 0.0
+    let m1 = clot.lib.OtelMetric { project_id: "p1", service: "svc", name: "http.latency", value: nan, unit: "ms", ts_ms: 100i64 }
+    let m2 = clot.lib.OtelMetric { project_id: "p1", service: "svc", name: "http.latency", value: inf, unit: "ms", ts_ms: 100i64 }
+    let m3 = clot.lib.OtelMetric { project_id: "p1", service: "svc", name: "http.latency", value: ninf, unit: "ms", ts_ms: 100i64 }
+    for l in [clot.lib.format_metric_jsonl(m1), clot.lib.format_metric_jsonl(m2), clot.lib.format_metric_jsonl(m3)] {
+        assert std.text.contains(l, "\"value\":0")
+        assert !std.text.contains(l, "NaN") && !std.text.contains(l, "Inf")
+    }
+}
+
+test "format_error_jsonl redacts bearer, ssn and escapes newlines" {
+    let ssn = glue("123-45-", "6789")
+    let err = clot.lib.OtelError {
+        project_id: "p1"
+        service: "worker"
+        error_type: "AuthError"
+        message: "Bearer abc123def456ghi failed for $ssn"
+        stack: "line1\nline2\t\"quoted\""
+        ts_ms: 1700000001000i64
+    }
+    let line = clot.lib.format_error_jsonl(err)
+    assert std.text.contains(line, "\"kind\":\"error\"")
+    assert std.text.contains(line, "\"error_type\":\"AuthError\"")
+    assert !std.text.contains(line, "abc123def456ghi")
+    assert !std.text.contains(line, ssn)
+    assert std.text.contains(line, "[REDACTED:auth-credential]")
+    assert std.text.contains(line, "[REDACTED:ssn]")
+    assert !std.text.contains(line, "\n")
+    assert std.text.contains(line, "\\n")
+}
+
+test "format_otlp_spans_json and format_otlp_metrics_json emit valid OTLP/JSON" {
+    let sp = clot.lib.OtelSpan {
+        id: "00f067aa0ba902b7"
+        project_id: "proj_a"
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736"
+        service: "billing"
+        name: "charge"
+        status: "error"
+        start_ms: 1000i64
+        duration_ms: 25.0
+        ts_ms: 1000i64
+    }
+    let otlp_s = clot.lib.format_otlp_spans_json([sp])
+    assert std.text.contains(otlp_s, "\"resourceSpans\":[")
+    assert std.text.contains(otlp_s, "\"service.name\"")
+    assert std.text.contains(otlp_s, "\"project.id\"")
+    assert std.text.contains(otlp_s, "\"startTimeUnixNano\":\"1000000000\"")
+    assert std.text.contains(otlp_s, "\"endTimeUnixNano\":\"1025000000\"")
+    assert std.text.contains(otlp_s, "\"status\":{\"code\":2}")
+    let c1 = std.json.Cursor.new(otlp_s)
+    assert (try { c1.raw()?.len() == otlp_s.len() } catch { _ => false })
+
+    let mt = clot.lib.OtelMetric {
+        project_id: "proj_a"
+        service: "billing"
+        name: "queue.depth"
+        value: 42.5
+        unit: "1"
+        ts_ms: 2000i64
+    }
+    let otlp_m = clot.lib.format_otlp_metrics_json([mt])
+    assert std.text.contains(otlp_m, "\"resourceMetrics\":[")
+    assert std.text.contains(otlp_m, "\"asDouble\":42.5")
+    let c2 = std.json.Cursor.new(otlp_m)
+    assert (try { c2.raw()?.len() == otlp_m.len() } catch { _ => false })
+}
+
+test "otel redaction is idempotent and does not flag unix nano timestamps as cards" {
+    let raw = "{\"api_key\":\"my_super_secret_val\",\"ts\":\"1798388391000000000\",\"email\":\"u@x.io\"}"
+    let once = clot.lib.otel_redact_text(raw)
+    let twice = clot.lib.otel_redact_text(once)
+    assert once == twice
+    assert std.text.contains(once, "1798388391000000000")
+    assert !clot.lib.otel_has_sensitive(once)
+}

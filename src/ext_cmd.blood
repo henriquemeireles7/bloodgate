@@ -10,7 +10,7 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" || b == "doctor" }
     if a == "queue" { return b == "approve" || b == "train" || b == "pause" || b == "resume" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" || b == "checkpoint" || b == "restore" || b == "lease" || b == "sync" || wt_admin_sub(b) }
-    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "layer-wall" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "lineage" || a == "arch" || a == "pulse" || a == "tools" || a == "coverage" || a == "gen" || is_ws_command(a)
+    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "layer-wall" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "lineage" || a == "arch" || a == "pulse" || a == "tools" || a == "coverage" || a == "gen" || a == "otel" || is_ws_command(a)
 }
 
 pub fn ext_bool_flags() -> Vec<str> {
@@ -27,7 +27,7 @@ pub fn ext_wants_help(args: [str]) -> bool {
 }
 
 priv fn ext_sub_start(first: str) -> u64 {
-    if first == "hooks" || first == "queue" || first == "wt" || first == "stack" || first == "issue" { 2u64 } else { 1u64 }
+    if first == "hooks" || first == "queue" || first == "wt" || first == "stack" || first == "issue" || first == "otel" { 2u64 } else { 1u64 }
 }
 
 // The repository to work on: --root, else the first word naming a directory (`secrets ../app`),
@@ -534,6 +534,7 @@ priv fn cmd_ext_tools(first: str, sub: str, a: ExtArgs, root: str, ext: ExtConfi
     if first == "test" { return cmd_test(a, root) }
     if first == "stack" { return cmd_stack(a, sub, root) }
     if first == "arch" { return cmd_arch(a, root, ext) }
+    if first == "otel" { return cmd_otel(a, sub, root) }
     emit_cli_error(ext_format(a), "unknown command '$first $sub'", "This command is not available.", "Run `clot --help`.")
     2u8
 }

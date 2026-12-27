@@ -1,0 +1,478 @@
+namespace clot
+
+// Static `clot otel check` auditor: scans .blood, .ts, .tsx, .js source files and local .jsonl
+// telemetry fixtures in parallel with byte-level prefiltering for sub-20ms repo scans.
+// Capabilities: strictly `.Fs`, `.Clock`, `.Tasks` (ZERO `.Net`, ZERO `.Process`).
+
+@derive(std.Json, Eq, Show)
+pub struct OtelCheckReport {
+    pub ok: bool = true
+    pub root: str = ""
+    pub files_scanned: u64 = 0u64
+    pub jsonl_scanned: u64 = 0u64
+    pub errors: u64 = 0u64
+    pub warnings: u64 = 0u64
+    pub elapsed_ms: f64 = 0.0
+    pub findings: Vec<UFinding> = []
+}
+
+priv struct FileScanPlan {
+    secret_lits: Vec<str>
+    metric_lits: Vec<str>
+    may_exporter: bool
+    may_struct: bool
+    may_handler: bool
+    has_ok_escape: bool
+}
+
+const SECRET_KEYS: [str; 11] = [
+    "api_key", "apikey", "secret", "token", "password", "passwd",
+    "authorization", "cookie", "private_key", "card_number", "ssn"
+]
+
+const TELEMETRY_CALLS: [str; 19] = [
+    "emit_span", "emit_metric", "emit_error", "ingest_span", "ingest_error",
+    "format_span_jsonl", "format_metric_jsonl", "format_error_jsonl", "otel_emit_",
+    "startSpan", "setAttribute", "recordException", "addEvent",
+    "attrs_json", "labels_json", "console.log(", "console.error(", "logger.info(", "logger.error("
+]
+
+const METRIC_CALLS: [str; 9] = [
+    "emit_metric(", "ingest_metric(", "otel_emit_metric(", "recordMetric(",
+    "incrementMetric(", "record_metric(", "histogram(", "counter(", "gauge("
+]
+
+const DYNAMIC_VARS: [str; 11] = [
+    "user_id", "request_id", "req_id", "trace_id", "session_id",
+    "url", "path", "timestamp", "ts_ms", "uuid", "email"
+]
+
+const INSTRUMENT_MARKERS: [str; 11] = [
+    "OtelSpan", "OtelMetric", "OtelError", "emit_span", "ingest_span",
+    "format_span_jsonl", "opentelemetry", "handle_request", "serve_http", "/api/", "mcp_dispatch"
+]
+
+const HANDLER_PREFIXES: [str; 13] = [
+    "pub fn handle_", "priv fn handle_", "fn handle_", "pub fn serve_", "priv fn serve_", "fn serve_",
+    "pub fn dispatch_", "priv fn dispatch_", "fn dispatch_",
+    "export async function handle", "export function handle", "async function handle", "function handle"
+]
+
+const SPAN_EMIT_MARKERS: [str; 14] = [
+    "emit_span", "ingest_span", "format_span", "otel_emit", "startSpan", "with_span",
+    "record_span", "emit_error", "ingest_error", "recordException", "trace_id", "traceparent", "OtelSpan", "OtelError"
+]
+
+priv fn otel_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == ".cache" || name == "build"
+        || name == "node_modules" || name == "dist" || name == "target"
+        || name == "vendor" || name == ".next" || name == ".turbo"
+}
+
+priv fn otel_is_source_file(rel: str) -> bool {
+    rel.ends_with(".blood") || rel.ends_with(".ts") || rel.ends_with(".tsx") || rel.ends_with(".js")
+}
+
+priv fn otel_is_test_path(rel: str) -> bool {
+    rel.ends_with("_tests.blood") || rel.ends_with("_test.blood") || rel.ends_with(".test.ts")
+        || rel.ends_with(".spec.ts") || rel.ends_with(".test.tsx") || rel.ends_with(".test.js")
+        || std.text.contains(rel, "/tests/") || std.text.contains(rel, "/__tests__/")
+}
+
+priv fn otel_walk_dir(root_dir: str, rel_dir: str, mut srcs: Vec<str>, mut jsonls: Vec<str>) needs { std.sys.Fs } {
+    let dir_path = if rel_dir.is_empty() { root_dir.clone() } else { std.path.join(root_dir, rel_dir) }
+    let Ok(entries) = try std.sys.Fs.list(dir_path) else { return }
+    for ent in entries {
+        let rel = if rel_dir.is_empty() { ent.name.clone() } else { "${rel_dir}/${ent.name}" }
+        match ent.kind {
+            .Dir => if !otel_skip_dir(ent.name) { otel_walk_dir(root_dir, rel, mut srcs, mut jsonls) }
+            .File => {
+                if otel_is_source_file(rel) && !otel_is_test_path(rel) { srcs.push(move rel) }
+                else if rel.ends_with(".jsonl") { jsonls.push(move rel) }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn otel_discover(root: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    let srcs: Vec<str> = []
+    let jsonls: Vec<str> = []
+    let top = try { std.sys.Fs.list(root_slash)? } catch { std.sys.IoError { .. } => return (srcs, jsonls) }
+    let subdirs: Vec<str> = []
+    for ent in top {
+        if ent.kind == .Dir && !otel_skip_dir(ent.name) { subdirs.push(ent.name.clone()) }
+        else if ent.kind == .File {
+            if otel_is_source_file(ent.name) && !otel_is_test_path(ent.name) { srcs.push(ent.name.clone()) }
+            else if ent.name.ends_with(".jsonl") { jsonls.push(ent.name.clone()) }
+        }
+    }
+    if subdirs.len() <= 1u64 {
+        for sd in subdirs { otel_walk_dir(root_slash, sd, mut srcs, mut jsonls) }
+        return (srcs, jsonls)
+    }
+    scope {
+        let tasks: Vec<std.tasks.Task<(Vec<str>, Vec<str>), std.tasks.NoError>> = []
+        for i in 0u64..subdirs.len() {
+            tasks.push(fork {
+                let ls: Vec<str> = []
+                let lj: Vec<str> = []
+                otel_walk_dir(root_slash, subdirs[i], mut ls, mut lj)
+                (ls, lj)
+            })
+        }
+        for t in move tasks {
+            let (ls, lj) = std.tasks.Task.join_ok(move t)
+            for f in move ls { srcs.push(move f) }
+            for j in move lj { jsonls.push(move j) }
+        }
+    }
+    (srcs, jsonls)
+}
+
+priv fn otel_finding(rule: str, file: str, line: u64, severity: str, message: str) -> UFinding {
+    UFinding {
+        tool: "clot-otel", rule: rule.clone(), file: file.clone(), line, col: 0u64,
+        severity: severity.clone(), message: message.clone(), fingerprint: "$file:$rule:$line"
+    }
+}
+
+priv fn has_bytes_lit(hay: [u8], needle: [u8]) -> bool {
+    std.bytes.find(hay, 0u64, hay.len(), needle) < hay.len()
+}
+
+priv fn contains_any_lit(text: str, lits: [str]) -> bool {
+    let hay: [u8] = text
+    let n = hay.len()
+    for l in lits {
+        let nb: [u8] = l
+        if std.bytes.find(hay, 0u64, n, nb) < n { return true }
+    }
+    false
+}
+
+priv fn matching_lits(hay: [u8], lits: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = hay.len()
+    for l in lits {
+        let nb: [u8] = l
+        if std.bytes.find(hay, 0u64, n, nb) < n { out.push(l.clone()) }
+    }
+    out
+}
+
+priv fn first_non_ws(b: [u8]) -> u64 {
+    let i: u64 = 0u64
+    let n = b.len()
+    while i < n && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 13u8) { i = i + 1u64 }
+    i
+}
+
+priv fn is_comment_or_escaped(b: [u8], ws: u64, file_has_ok: bool) -> bool {
+    let n = b.len()
+    if ws >= n { return true }
+    let c = b[ws]
+    if c == 35u8 || c == 42u8 { return true }
+    if c == 47u8 && ws + 1u64 < n && (b[ws + 1u64] == 47u8 || b[ws + 1u64] == 42u8) { return true }
+    if !file_has_ok { return false }
+    has_escape(b) || has_bytes_lit(b, b"clot-ok")
+}
+
+priv fn contains_word_in_lower(lb: [u8], word: str) -> bool {
+    let w: [u8] = word
+    let n = lb.len()
+    let wn = w.len()
+    let pos = std.bytes.find(lb, 0u64, n, w)
+    while pos < n {
+        let left_ok = pos == 0u64 || !is_word_byte(lb[pos - 1u64])
+        let right_ok = pos + wn >= n || !is_word_byte(lb[pos + wn])
+        if left_ok && right_ok { return true }
+        pos = std.bytes.find(lb, pos + 1u64, n, w)
+    }
+    false
+}
+
+priv fn is_decl_line(t: str) -> bool {
+    t.starts_with("pub fn ") || t.starts_with("priv fn ") || t.starts_with("fn ")
+        || t.starts_with("pub struct ") || t.starts_with("priv struct ") || t.starts_with("struct ")
+        || t.starts_with("pub const ") || t.starts_with("const ")
+}
+
+priv fn find_sensitive_key_lower(low: str) -> str {
+    let lb: [u8] = low
+    for k in SECRET_KEYS {
+        if contains_word_in_lower(lb, k) { return k.clone() }
+    }
+    ""
+}
+
+// Rule 1: `otel/unredacted-secret`
+priv fn check_unredacted_secret(rel: str, line_no: u64, line: str, t: str, active: [str], mut out: Vec<UFinding>) {
+    if !contains_any_lit(line, active) || is_decl_line(t) { return }
+    let low = std.text.ascii_lower_str(line.clone())
+    if contains_any_lit(low, ["redact", "mask", "sanitize", "[redacted"]) { return }
+    let key = find_sensitive_key_lower(low)
+    if !key.is_empty() {
+        out.push(otel_finding("otel/unredacted-secret", rel, line_no, "error", "telemetry/log call references sensitive key '$key' without redaction"))
+        return
+    }
+    if clot.lib.otel_has_sensitive(line) {
+        out.push(otel_finding("otel/unredacted-secret", rel, line_no, "error", "telemetry/log call contains unredacted secret or PII literal"))
+    }
+}
+
+priv fn has_dynamic_metric_concat(line: str, b: [u8]) -> bool {
+    if !has_bytes_lit(b, b"\" + ") && !has_bytes_lit(b, b"' + ") && !has_bytes_lit(b, b"+ \"") { return false }
+    contains_any_lit(line, DYNAMIC_VARS)
+}
+
+// Rule 2: `otel/high-cardinality`
+priv fn check_high_cardinality(rel: str, line_no: u64, line: str, b: [u8], active: [str], mut out: Vec<UFinding>) {
+    if !contains_any_lit(line, active) { return }
+    if std.text.contains(line, "$${") || has_dynamic_metric_concat(line, b) {
+        out.push(otel_finding("otel/high-cardinality", rel, line_no, "error", "metric name interpolates dynamic high-cardinality value; move dynamic values to labels"))
+    }
+}
+
+priv fn has_exporter_bytes(b: [u8]) -> bool {
+    let has_http = has_bytes_lit(b, b"http://") || has_bytes_lit(b, b"https://")
+    let has_v1_http = has_http && (has_bytes_lit(b, b"/v1/traces") || has_bytes_lit(b, b"/v1/metrics"))
+    has_v1_http
+        || has_bytes_lit(b, b"OTLPTraceExporter")
+        || has_bytes_lit(b, b"OTLPMetricExporter")
+        || has_bytes_lit(b, b"@opentelemetry/exporter-")
+        || has_bytes_lit(b, b"OTEL_EXPORTER_OTLP_ENDPOINT")
+        || has_bytes_lit(b, b"otlp.nr-data.net")
+        || has_bytes_lit(b, b"api.honeycomb.io")
+        || has_bytes_lit(b, b"ingest.sentry.io")
+        || has_bytes_lit(b, b".i.posthog.com")
+}
+
+// Rule 5: `otel/network-exporter-violation`
+priv fn check_network_exporter(rel: str, line_no: u64, b: [u8], mut out: Vec<UFinding>) {
+    if has_bytes_lit(b, b"has_bytes_lit(") { return }
+    if has_exporter_bytes(b) {
+        out.push(otel_finding("otel/network-exporter-violation", rel, line_no, "error", "hardcoded network OTel exporter violates zero-network local JSONL policy"))
+    }
+}
+
+// Rule 3: `otel/missing-service-context` for OtelSpan/OtelMetric/OtelError struct literals
+priv fn find_unquoted_lit(b: [u8], needle: [u8]) -> bool {
+    let pos = std.bytes.find(b, 0u64, b.len(), needle)
+    if pos >= b.len() { return false }
+    pos == 0u64 || (b[pos - 1u64] != 34u8 && b[pos - 1u64] != 39u8)
+}
+
+priv fn find_struct_lit_name(t: str) -> str {
+    let b: [u8] = t
+    if !has_bytes_lit(b, b"Otel") { return "" }
+    if t.starts_with("pub struct ") || t.starts_with("priv struct ") || t.starts_with("struct ") { return "" }
+    if find_unquoted_lit(b, b"OtelSpan {") { return "OtelSpan {" }
+    if find_unquoted_lit(b, b"OtelMetric {") { return "OtelMetric {" }
+    if find_unquoted_lit(b, b"OtelError {") { return "OtelError {" }
+    ""
+}
+
+priv fn block_has_nonempty_field(block: str, field: str) -> bool {
+    let needle = "$field:"
+    let pos = std.text.find_from(block, needle, 0u64) ?? return false
+    let rest = std.text.trim_start(block[(pos + needle.len())..block.len()])
+    !rest.starts_with("\"\"")
+}
+
+priv fn collect_braced_from(text: str, start_pos: u64, max_lines: u64) -> (str, u64) {
+    let b: [u8] = text
+    let n = b.len()
+    let pos = start_pos
+    let depth: i64 = 0i64
+    let opened = false
+    let count: u64 = 0u64
+    while pos < n && count < max_lines {
+        let nl = std.bytes.find_byte(b, pos, n, 10u8)
+        for k in pos..nl {
+            if b[k] == 123u8 { depth = depth + 1i64; opened = true }
+            else if b[k] == 125u8 { depth = depth - 1i64 }
+        }
+        count = count + 1u64
+        pos = if nl < n { nl + 1u64 } else { n }
+        if opened && depth <= 0i64 { break }
+    }
+    (text[start_pos..pos].clone(), count)
+}
+
+priv fn check_struct_context(rel: str, text: str, line_pos: u64, line_no: u64, t: str, mut out: Vec<UFinding>) {
+    let name = find_struct_lit_name(t)
+    if name.is_empty() { return }
+    let block = collect_braced_from(text, line_pos, 24u64).0
+    if name == "OtelMetric {" && std.text.contains(block, "name:") && std.text.contains(block, "$${") {
+        out.push(otel_finding("otel/high-cardinality", rel, line_no, "error", "OtelMetric literal interpolates dynamic value in 'name'"))
+    }
+    if name == "OtelError {" && !std.text.contains(block, "error_type:") && !std.text.contains(block, "trace_id:") && !std.text.contains(block, "project_id:") {
+        return
+    }
+    let has_proj = block_has_nonempty_field(block, "project_id")
+    let has_svc = block_has_nonempty_field(block, "service")
+    if !has_proj || !has_svc {
+        let missing = if !has_proj && !has_svc { "project_id and service" } else if !has_proj { "project_id" } else { "service" }
+        out.push(otel_finding("otel/missing-service-context", rel, line_no, "error", "OTel struct literal missing non-empty $missing"))
+    }
+}
+
+// Rule 4: `otel/uninstrumented-handler`
+priv fn handler_fn_name(t: str) -> str {
+    let b: [u8] = t
+    if b.len() < 10u64 { return "" }
+    let c = b[0]
+    // O(1) first-byte reject: only `p` (pub/priv), `f` (fn/function), `e` (export), `a` (async).
+    if c != 112u8 && c != 102u8 && c != 101u8 && c != 97u8 { return "" }
+    for pre in HANDLER_PREFIXES {
+        if t.starts_with(pre) {
+            let start = pre.len()
+            let paren = std.text.find_from(t, "(", start) ?? t.len()
+            return t[start..paren].clone()
+        }
+    }
+    ""
+}
+
+priv fn check_handler_line(rel: str, text: str, line_pos: u64, line_no: u64, t: str, mut out: Vec<UFinding>) {
+    let hname = handler_fn_name(t)
+    if hname.is_empty() { return }
+    let body = collect_braced_from(text, line_pos, 120u64)
+    if body.1 >= 4u64 && !contains_any_lit(body.0, SPAN_EMIT_MARKERS) {
+        out.push(otel_finding("otel/uninstrumented-handler", rel, line_no, "warn", "handler '$hname' has no OTel span, trace, or error emission"))
+    }
+}
+
+priv fn plan_file(text: str) -> FileScanPlan {
+    let b: [u8] = text
+    let secret_lits = matching_lits(b, TELEMETRY_CALLS)
+    let metric_lits = matching_lits(b, METRIC_CALLS)
+    let may_exporter = has_exporter_bytes(b)
+    let may_struct = has_bytes_lit(b, b"OtelSpan {") || has_bytes_lit(b, b"OtelMetric {") || has_bytes_lit(b, b"OtelError {")
+    let may_handler = contains_any_lit(text, INSTRUMENT_MARKERS) && contains_any_lit(text, ["handle_", "serve_", "dispatch_", "function handle"])
+    let has_ok_escape = has_bytes_lit(b, b"-ok")
+    FileScanPlan { secret_lits, metric_lits, may_exporter, may_struct, may_handler, has_ok_escape }
+}
+
+priv fn plan_is_empty(p: FileScanPlan) -> bool {
+    p.secret_lits.is_empty() && p.metric_lits.is_empty() && !p.may_exporter && !p.may_struct && !p.may_handler
+}
+
+pub fn otel_scan_source(rel: str, text: str) -> Vec<UFinding> {
+    let out: Vec<UFinding> = []
+    if otel_is_test_path(rel) { return out }
+    let plan = plan_file(text)
+    if plan_is_empty(plan) { return out }
+    let b: [u8] = text
+    let n = b.len()
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+    let has_secret = !plan.secret_lits.is_empty()
+    let has_metric = !plan.metric_lits.is_empty()
+    while pos < n {
+        line_no = line_no + 1u64
+        let nl = std.bytes.find_byte(b, pos, n, 10u8)
+        let lb = b[pos..nl]
+        let ws = first_non_ws(lb)
+        if !is_comment_or_escaped(lb, ws, plan.has_ok_escape) {
+            let ln = text[pos..nl]
+            let trimmed = text[(pos + ws)..nl]
+            if has_secret { check_unredacted_secret(rel, line_no, ln, trimmed, plan.secret_lits, mut out) }
+            if has_metric { check_high_cardinality(rel, line_no, ln, lb, plan.metric_lits, mut out) }
+            if plan.may_exporter { check_network_exporter(rel, line_no, lb, mut out) }
+            if plan.may_struct { check_struct_context(rel, text, pos, line_no, trimmed, mut out) }
+            if plan.may_handler { check_handler_line(rel, text, pos, line_no, trimmed, mut out) }
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+    }
+    out
+}
+
+priv fn is_otel_jsonl_fixture(rel: str, text: str) -> bool {
+    let b: [u8] = text
+    std.text.contains(rel, "otel") || std.text.contains(rel, "telemetry")
+        || has_bytes_lit(b, b"freewill.otel.v1")
+        || has_bytes_lit(b, b"resourceSpans")
+        || has_bytes_lit(b, b"resourceMetrics")
+}
+
+priv fn scan_jsonl_fixture(root: str, rel: str) -> (bool, Vec<UFinding>) needs { std.sys.Fs } {
+    let abs = std.path.join(root, rel)
+    let text = try { std.sys.Fs.read_text(abs)? } catch { _ => return (false, []) }
+    if !is_otel_jsonl_fixture(rel, text) { return (false, []) }
+    let vrep = otel_validate_text(rel, text)
+    let out: Vec<UFinding> = []
+    for iss in vrep.issues {
+        out.push(otel_finding(iss.rule, rel, iss.line, "error", iss.message))
+    }
+    (true, out)
+}
+
+priv fn scan_worker(root: str, files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<UFinding> needs { std.sys.Fs } {
+    let out: Vec<UFinding> = []
+    let n = files.len()
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= n { break }
+        let rel = files[i]
+        let text = try { std.sys.Fs.read_text(std.path.join(root, rel))? } catch { _ => continue }
+        for f in move otel_scan_source(rel, text) { out.push(move f) }
+    }
+    out
+}
+
+priv fn scan_sources_parallel(root: str, files: [str], workers: u64) -> Vec<UFinding> needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = files.len()
+    if n == 0u64 { return [] }
+    let w = std.num.min(if workers == 0u64 { 1u64 } else { workers }, n)
+    let next_idx = std.sync.Atomic.new(0u64)
+    if w <= 1u64 || n < 6u64 { return scan_worker(root, files, next_idx) }
+    let out: Vec<UFinding> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<UFinding>, std.tasks.NoError>> = []
+        for _ in 0u64..w {
+            tasks.push(fork { scan_worker(root, files, next_idx) })
+        }
+        for t in move tasks {
+            let part = std.tasks.Task.join_ok(move t)
+            for f in move part { out.push(move f) }
+        }
+    }
+    out
+}
+
+priv fn cmp_otel_finding(a: UFinding, b: UFinding) -> std.Ordering {
+    if a.file < b.file { return .Less }
+    if a.file > b.file { return .Greater }
+    if a.line < b.line { return .Less }
+    if a.line > b.line { return .Greater }
+    if a.rule < b.rule { return .Less }
+    if a.rule > b.rule { return .Greater }
+    .Equal
+}
+
+pub fn run_otel_check(root: str, strict: bool, workers: u64) -> OtelCheckReport needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let (srcs, jsonls) = otel_discover(root)
+    let findings = scan_sources_parallel(root, srcs, workers)
+    let j_count: u64 = 0u64
+    for j in jsonls {
+        let (checked, jfs) = scan_jsonl_fixture(root, j)
+        if checked { j_count = j_count + 1u64 }
+        for f in move jfs { findings.push(move f) }
+    }
+    findings.sort_by(cmp_otel_finding)
+    let errs: u64 = 0u64
+    let warns: u64 = 0u64
+    for f in findings {
+        if f.severity == "error" { errs = errs + 1u64 } else { warns = warns + 1u64 }
+    }
+    let ok = errs == 0u64 && (!strict || warns == 0u64)
+    let elapsed_ms = ms_since(t0).to_f64()
+    OtelCheckReport {
+        ok, root: root.clone(), files_scanned: srcs.len(), jsonl_scanned: j_count,
+        errors: errs, warnings: warns, elapsed_ms, findings
+    }
+}

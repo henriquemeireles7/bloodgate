@@ -1,0 +1,330 @@
+namespace clot
+
+// Local file-sink OTel emitter and JSONL/OTLP validator.
+// Capabilities: strictly `.Fs` + `.Clock` ONLY (ZERO `.Net`, ZERO `.Process`).
+
+pub const OTEL_DEFAULT_REL_PATH: str = ".clot/otel/telemetry.jsonl"
+pub const OTEL_MAX_LINE_BYTES: u64 = 1048576u64
+
+@derive(std.Json, Eq, Show)
+pub struct OtelEmitResult {
+    pub ok: bool = true
+    pub path: str = ""
+    pub kind: str = ""
+    pub format: str = "jsonl"
+    pub bytes: u64 = 0u64
+    pub rotated: bool = false
+    pub payload: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OtelValidateIssue {
+    pub line: u64 = 0u64
+    pub rule: str = ""
+    pub message: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OtelValidateReport {
+    pub ok: bool = true
+    pub path: str = ""
+    pub lines_checked: u64 = 0u64
+    pub valid_lines: u64 = 0u64
+    pub spans: u64 = 0u64
+    pub metrics: u64 = 0u64
+    pub errors: u64 = 0u64
+    pub otlp_lines: u64 = 0u64
+    pub issues: Vec<OtelValidateIssue> = []
+}
+
+pub fn otel_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000i64
+}
+
+pub fn otel_default_path(root: str) -> str {
+    std.path.join(root, OTEL_DEFAULT_REL_PATH)
+}
+
+priv fn sanitize_single_line_bytes(line: str) -> std.bytes.Bytes {
+    let clean = clot.lib.otel_redact_text(line)
+    let raw: [u8] = clean
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 10u8 || b == 13u8 { out.push_byte(32u8) } else { out.push_byte(b) }
+    }
+    out.push_byte(10u8)
+    out
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+}
+
+priv fn maybe_rotate_locked(path: str, max_bytes: u64) -> bool needs { std.sys.Fs } {
+    if max_bytes == 0u64 { return false }
+    let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    if size < max_bytes { return false }
+    let backup = "${path}.1"
+    try { std.sys.Fs.rename(path, backup)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn append_raw_locked(path: str, data: [u8], max_bytes: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rotated = maybe_rotate_locked(path, max_bytes)
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    let w = try std.sys.Fs.write_all(fd, data)
+    let c = try std.sys.Fs.close(move fd)
+    match w {
+        .Err(e) => fail e
+        .Ok(_) => match c {
+            .Err(ce) => fail ce
+            .Ok(_) => rotated
+        }
+    }
+}
+
+// Safely creates parent dirs, locks `${path}.lock`, optionally rotates at `max_bytes`, and appends one line.
+pub fn otel_append_line_locked(path: str, line: str, max_bytes: u64) -> (u64, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    ensure_parent_dir(path)?
+    let payload = sanitize_single_line_bytes(line)
+    let n = payload.len()
+    let lock_path = "${path}.lock"
+    let res = std.sys.Fs.with_lock(lock_path, .Exclusive, { => try append_raw_locked(path, payload.view_of(), max_bytes) })?
+    let rotated = match res {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+    (n, rotated)
+}
+
+pub fn otel_emit_span_file(path: str, span: clot.lib.OtelSpan, format: str, max_bytes: u64) -> OtelEmitResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let s = span.clone()
+    let now = otel_now_ms()
+    if s.ts_ms <= 0i64 { s.ts_ms = now }
+    if s.start_ms <= 0i64 { s.start_ms = s.ts_ms }
+    let is_otlp = std.text.ascii_lower_str(format.clone()) == "otlp"
+    let line = if is_otlp { clot.lib.format_otlp_spans_json([s]) } else { clot.lib.format_span_jsonl(s) }
+    let (bytes, rotated) = otel_append_line_locked(path, line, max_bytes)?
+    OtelEmitResult {
+        ok: true, path: path.clone(), kind: "span", format: if is_otlp { "otlp" } else { "jsonl" },
+        bytes, rotated, payload: line
+    }
+}
+
+pub fn otel_emit_metric_file(path: str, metric: clot.lib.OtelMetric, format: str, max_bytes: u64) -> OtelEmitResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let m = metric.clone()
+    if m.ts_ms <= 0i64 { m.ts_ms = otel_now_ms() }
+    let is_otlp = std.text.ascii_lower_str(format.clone()) == "otlp"
+    let line = if is_otlp { clot.lib.format_otlp_metrics_json([m]) } else { clot.lib.format_metric_jsonl(m) }
+    let (bytes, rotated) = otel_append_line_locked(path, line, max_bytes)?
+    OtelEmitResult {
+        ok: true, path: path.clone(), kind: "metric", format: if is_otlp { "otlp" } else { "jsonl" },
+        bytes, rotated, payload: line
+    }
+}
+
+pub fn otel_emit_error_file(path: str, err: clot.lib.OtelError, max_bytes: u64) -> OtelEmitResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let e = err.clone()
+    if e.ts_ms <= 0i64 { e.ts_ms = otel_now_ms() }
+    let line = clot.lib.format_error_jsonl(e)
+    let (bytes, rotated) = otel_append_line_locked(path, line, max_bytes)?
+    OtelEmitResult { ok: true, path: path.clone(), kind: "error", format: "jsonl", bytes, rotated, payload: line }
+}
+
+// --- JSONL / OTLP local telemetry validator ---
+
+priv fn cur_opt_str(c: std.json.Cursor, key: str) -> str {
+    try { c.field(key)?.as_str()? } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn cur_has_field(c: std.json.Cursor, key: str) -> bool {
+    try { let _ = c.field(key)?; true } catch { std.json.Bad { .. } => false }
+}
+
+priv fn cur_valid_number(c: std.json.Cursor, key: str, allow_neg: bool) -> bool {
+    let v: Option<f64> = try { .Some(c.field(key)?.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    match v {
+        .None => false
+        .Some(x) => std.f64.is_finite(x) && (allow_neg || x >= 0.0)
+    }
+}
+
+priv fn cur_is_whole_object(line: str) -> bool {
+    let b: [u8] = line
+    if b.len() < 2u64 || b[0] != 123u8 { return false }
+    try {
+        let c = std.json.Cursor.new(b)
+        if !(c.kind()? is .Object) { return false }
+        let raw = c.raw()?
+        if raw.len() != b.len() { return false }
+        validate_json_deep(c, 0u64)?
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn validate_json_deep(c: std.json.Cursor, depth: u64) -> bool fails { std.json.Bad } {
+    if depth > 32u64 { return false }
+    let k = c.kind()?
+    if k is .Number {
+        return std.f64.is_finite(c.as_f64()?)
+    }
+    if k is .Array {
+        let cur = c
+        loop {
+            let next = cur.next_elem()?
+            if next is .Some(el) {
+                if !validate_json_deep(el, depth + 1u64)? { return false }
+            } else { break }
+        }
+        return true
+    }
+    if k is .Object {
+        let cur = c
+        loop {
+            let next = cur.next_field()?
+            if next is .Some(f) {
+                if !validate_json_deep(f.value, depth + 1u64)? { return false }
+            } else { break }
+        }
+    }
+    true
+}
+
+priv fn push_val_issue(mut rep: OtelValidateReport, line: u64, rule: str, msg: str) {
+    rep.ok = false
+    rep.issues.push(OtelValidateIssue { line, rule: rule.clone(), message: msg.clone() })
+}
+
+priv fn validate_otlp_line(c: std.json.Cursor, line_no: u64, mut rep: OtelValidateReport) -> bool {
+    let key = if cur_has_field(c, "resourceSpans") { "resourceSpans" } else { "resourceMetrics" }
+    let arr_ok = try { c.field(key)?.kind()? is .Array } catch { std.json.Bad { .. } => false }
+    if !arr_ok {
+        push_val_issue(mut rep, line_no, "otel/invalid-otlp", "$key must be a JSON array")
+        return false
+    }
+    rep.otlp_lines = rep.otlp_lines + 1u64
+    true
+}
+
+priv fn validate_jsonl_fields(c: std.json.Cursor, line_no: u64, mut rep: OtelValidateReport) -> bool {
+    let ok = true
+    let proj = std.text.trim(cur_opt_str(c, "project_id"))
+    if proj.is_empty() { push_val_issue(mut rep, line_no, "otel/missing-field", "missing required non-empty 'project_id'"); ok = false }
+    let svc = std.text.trim(cur_opt_str(c, "service"))
+    let svc_alt = std.text.trim(cur_opt_str(c, "service_name"))
+    if svc.is_empty() && svc_alt.is_empty() { push_val_issue(mut rep, line_no, "otel/missing-field", "missing required non-empty 'service'"); ok = false }
+    let kind = std.text.ascii_lower_str(std.text.trim(cur_opt_str(c, "kind")))
+    if kind.is_empty() { kind = std.text.ascii_lower_str(std.text.trim(cur_opt_str(c, "type"))) }
+    if kind == "span" { return validate_span_line(c, line_no, ok, mut rep) }
+    if kind == "metric" { return validate_metric_line(c, line_no, ok, mut rep) }
+    if kind == "error" { return validate_error_line(c, line_no, ok, mut rep) }
+    push_val_issue(mut rep, line_no, "otel/invalid-kind", "expected kind 'span', 'metric', or 'error'")
+    false
+}
+
+priv fn validate_span_line(c: std.json.Cursor, line_no: u64, base_ok: bool, mut rep: OtelValidateReport) -> bool {
+    let ok = base_ok
+    let name = std.text.trim(cur_opt_str(c, "name"))
+    let op = std.text.trim(cur_opt_str(c, "operation"))
+    if name.is_empty() && op.is_empty() { push_val_issue(mut rep, line_no, "otel/missing-field", "span missing required 'name'"); ok = false }
+    if cur_has_field(c, "duration_ms") && !cur_valid_number(c, "duration_ms", false) {
+        push_val_issue(mut rep, line_no, "otel/invalid-number", "span 'duration_ms' must be a finite non-negative number")
+        ok = false
+    }
+    if ok { rep.spans = rep.spans + 1u64 }
+    ok
+}
+
+priv fn validate_metric_line(c: std.json.Cursor, line_no: u64, base_ok: bool, mut rep: OtelValidateReport) -> bool {
+    let ok = base_ok
+    if std.text.trim(cur_opt_str(c, "name")).is_empty() {
+        push_val_issue(mut rep, line_no, "otel/missing-field", "metric missing required 'name'")
+        ok = false
+    }
+    if !cur_valid_number(c, "value", true) {
+        push_val_issue(mut rep, line_no, "otel/invalid-number", "metric 'value' must be a finite number")
+        ok = false
+    }
+    if ok { rep.metrics = rep.metrics + 1u64 }
+    ok
+}
+
+priv fn validate_error_line(c: std.json.Cursor, line_no: u64, base_ok: bool, mut rep: OtelValidateReport) -> bool {
+    let ok = base_ok
+    let et = std.text.trim(cur_opt_str(c, "error_type"))
+    let ek = std.text.trim(cur_opt_str(c, "error_kind"))
+    if et.is_empty() && ek.is_empty() {
+        push_val_issue(mut rep, line_no, "otel/missing-field", "error record missing required 'error_type'")
+        ok = false
+    }
+    if ok { rep.errors = rep.errors + 1u64 }
+    ok
+}
+
+priv fn validate_one_line(line: str, line_no: u64, mut rep: OtelValidateReport) {
+    if line.len() > OTEL_MAX_LINE_BYTES {
+        push_val_issue(mut rep, line_no, "otel/line-too-large", "telemetry line exceeds 1 MiB safety cap")
+        return
+    }
+    if !cur_is_whole_object(line) {
+        push_val_issue(mut rep, line_no, "otel/malformed-json", "line is not a valid JSON object (or contains non-finite numbers)")
+        return
+    }
+    let c = std.json.Cursor.new(line)
+    let schema_ok = if cur_has_field(c, "resourceSpans") || cur_has_field(c, "resourceMetrics") {
+        validate_otlp_line(c, line_no, mut rep)
+    } else {
+        validate_jsonl_fields(c, line_no, mut rep)
+    }
+    let secret_ok = !clot.lib.otel_has_sensitive(line)
+    if !secret_ok {
+        push_val_issue(mut rep, line_no, "otel/unredacted-secret", "unredacted secret or PII found in telemetry payload")
+    }
+    if schema_ok && secret_ok { rep.valid_lines = rep.valid_lines + 1u64 }
+}
+
+// Validates every non-empty line in a JSONL or OTLP/JSON telemetry document.
+pub fn otel_validate_text(path: str, text: str) -> OtelValidateReport {
+    let rep = OtelValidateReport { ok: true, path: path.clone() }
+    let b: [u8] = text
+    let n = b.len()
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+    while pos < n {
+        line_no = line_no + 1u64
+        let nl = std.bytes.find_byte(b, pos, n, 10u8)
+        let end = if nl > pos && b[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let trimmed = std.text.trim(text[pos..end])
+        if !trimmed.is_empty() {
+            rep.lines_checked = rep.lines_checked + 1u64
+            validate_one_line(trimmed, line_no, mut rep)
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+    }
+    rep
+}
+
+pub fn otel_validate_file(path: str) -> OtelValidateReport needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let rep = OtelValidateReport { ok: false, path: path.clone() }
+            push_val_issue(mut rep, 0u64, "otel/read-error", "could not read telemetry file '$path'")
+            return rep
+        }
+        std.Malformed { .. } => {
+            let rep = OtelValidateReport { ok: false, path: path.clone() }
+            push_val_issue(mut rep, 0u64, "otel/invalid-utf8", "telemetry file '$path' is not valid UTF-8")
+            return rep
+        }
+    }
+    otel_validate_text(path, text)
+}

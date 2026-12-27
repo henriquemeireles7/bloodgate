@@ -1,0 +1,143 @@
+namespace clot
+
+priv fn otel_glue(a: str, b: str) -> str { "$a$b" }
+
+test "otel file sink emits redacted JSONL, OTLP, rotates, and validates cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-otel-sdk-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let path = std.path.join(dir, "nested/telemetry.jsonl")
+        let secret = otel_glue("sk-ant", "-api03-abcdefghijklmnopqrstuvwxyz012345")
+        let sp = clot.lib.OtelSpan {
+            project_id: "proj_1", service: "api", name: "GET /health",
+            duration_ms: 4.25, attrs_json: "{\"key\":\"$secret\",\"mail\":\"bob@acme.io\"}"
+        }
+        let r1 = otel_emit_span_file(path, sp, "jsonl", 0u64)?
+        assert r1.ok && r1.bytes > 0u64 && !r1.rotated
+        assert !std.text.contains(r1.payload, secret)
+        assert !std.text.contains(r1.payload, "bob@acme.io")
+
+        let mt = clot.lib.OtelMetric { project_id: "proj_1", service: "api", name: "req.count", value: 0.0 / 0.0, unit: "1" }
+        let r2 = otel_emit_metric_file(path, mt, "jsonl", 0u64)?
+        assert r2.ok && !std.text.contains(r2.payload, "NaN")
+
+        let er = clot.lib.OtelError { project_id: "proj_1", service: "api", error_type: "TimeoutError", message: "timed out" }
+        let r3 = otel_emit_error_file(path, er, 0u64)?
+        assert r3.ok
+
+        let otlp_r = otel_emit_span_file(path, sp, "otlp", 0u64)?
+        assert otlp_r.ok && otlp_r.format == "otlp"
+
+        let rep = otel_validate_file(path)
+        assert rep.ok && rep.lines_checked == 4u64 && rep.valid_lines == 4u64
+        assert rep.spans == 1u64 && rep.metrics == 1u64 && rep.errors == 1u64 && rep.otlp_lines == 1u64
+
+        // Rotation when file exceeds max_bytes
+        let rot = otel_emit_span_file(path, sp, "jsonl", 64u64)?
+        assert rot.ok && rot.rotated
+        assert (std.sys.Fs.exists("${path}.1") ?? false)
+    }
+}
+
+test "otel_validate_text catches malformed JSON, missing fields, NaN, and leaked secrets" {
+    let tok = otel_glue("ghp", "_Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56Qr78")
+    let doc = std.text.join([
+        "{\"schema\":\"freewill.otel.v1\",\"kind\":\"span\",\"project_id\":\"p1\",\"service\":\"s1\",\"name\":\"op\",\"duration_ms\":1.5}",
+        "{not-json",
+        "{\"kind\":\"metric\",\"project_id\":\"\",\"service\":\"s1\",\"name\":\"m\",\"value\":1.0}",
+        "{\"kind\":\"metric\",\"project_id\":\"p1\",\"service\":\"s1\",\"name\":\"m\",\"value\":NaN}",
+        "{\"kind\":\"error\",\"project_id\":\"p1\",\"service\":\"s1\",\"error_type\":\"E\",\"message\":\"leaked $tok\"}",
+        "{\"kind\":\"span\",\"project_id\":\"p1\",\"service\":\"s1\",\"name\":\"op\",\"attrs_json\":\"user@corp.com\"}"
+    ], "\n")
+    let rep = otel_validate_text("sample.jsonl", doc)
+    assert !rep.ok
+    assert rep.lines_checked == 6u64
+    assert rep.valid_lines == 1u64
+    assert rep.issues.len() >= 5u64
+}
+
+test "otel static check flags all 5 rules and ignores clean code" {
+    let exp_ctor = otel_glue("OTLP", "TraceExporter({})")
+    let bad = std.text.join([
+        "fn send(api_key: str, user_id: str) {",
+        "    emit_span(proj, svc, \"op\", attrs_json: api_key)",
+        "    emit_metric(proj, svc, \"req.$${user_id}\", 1.0)",
+        "    let s = OtelSpan {",
+        "        name: \"broken\"",
+        "    }",
+        "    let exp = $exp_ctor",
+        "}",
+        "pub fn handle_checkout(req: str) -> str {",
+        "    let a = 1",
+        "    let b = 2",
+        "    let c = a + b",
+        "    req",
+        "}"
+    ], "\n")
+    let fs = otel_scan_source("src/app.blood", bad)
+    let rules = [f.rule.clone() for f in fs]
+    assert list_has(rules, "otel/unredacted-secret")
+    assert list_has(rules, "otel/high-cardinality")
+    assert list_has(rules, "otel/missing-service-context")
+    assert list_has(rules, "otel/network-exporter-violation")
+    assert list_has(rules, "otel/uninstrumented-handler")
+
+    let clean = std.text.join([
+        "pub fn handle_ok(req: str) -> str {",
+        "    let clean = redact(req)",
+        "    let sp = OtelSpan {",
+        "        project_id: \"p1\",",
+        "        service: \"api\",",
+        "        name: \"handle_ok\",",
+        "        attrs_json: clean",
+        "    }",
+        "    format_span_jsonl(sp)",
+        "}"
+    ], "\n")
+    let clean_fs = otel_scan_source("src/clean.blood", clean)
+    assert clean_fs.is_empty()
+}
+
+test "run_otel_check strict flag promotes warnings and validates local jsonl fixtures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-otel-chk-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all(std.path.join(dir, "src"))?
+        let handler_src = std.text.join([
+            "// uses OtelSpan elsewhere",
+            "pub fn handle_ping(x: str) -> str {",
+            "    let a = 1",
+            "    let b = 2",
+            "    let c = a + b",
+            "    x",
+            "}"
+        ], "\n")
+        std.sys.write_text(std.path.join(dir, "src/api.blood"), handler_src)?
+        let r_warn = run_otel_check(dir, false, 2u64)
+        assert r_warn.ok && r_warn.warnings == 1u64 && r_warn.errors == 0u64
+        let r_strict = run_otel_check(dir, true, 2u64)
+        assert !r_strict.ok && r_strict.warnings == 1u64
+
+        // Bad telemetry fixture fails check even without --strict
+        std.sys.write_text(std.path.join(dir, "telemetry.jsonl"), "{\"schema\":\"freewill.otel.v1\",\"kind\":\"metric\",\"project_id\":\"\",\"service\":\"s\",\"name\":\"m\",\"value\":1.0}\n")?
+        let r_bad_j = run_otel_check(dir, false, 2u64)
+        assert !r_bad_j.ok && r_bad_j.jsonl_scanned == 1u64 && r_bad_j.errors >= 1u64
+    }
+}
+
+test "otel validator rejects trailing garbage, deep JSON bombs, and negative duration" {
+    let deep_open = std.text.Builder.new()
+    let deep_close = std.text.Builder.new()
+    for _ in 0u64..40u64 {
+        deep_open.push_str("{\"a\":")
+        deep_close.push_str("}")
+    }
+    let bomb = "${deep_open.finish()}1${deep_close.finish()}"
+    let trailing = "{\"kind\":\"span\",\"project_id\":\"p1\",\"service\":\"s1\",\"name\":\"op\",\"duration_ms\":1.0} extra"
+    let neg_dur = "{\"kind\":\"span\",\"project_id\":\"p1\",\"service\":\"s1\",\"name\":\"op\",\"duration_ms\":-5.0}"
+    let doc = std.text.join([bomb, trailing, neg_dur], "\n")
+    let rep = otel_validate_text("hardening.jsonl", doc)
+    assert !rep.ok && rep.lines_checked == 3u64 && rep.valid_lines == 0u64 && rep.issues.len() == 3u64
+}

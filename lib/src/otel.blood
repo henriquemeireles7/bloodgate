@@ -1,0 +1,513 @@
+namespace clot.lib
+
+// Pure zero-capability OTel payload types, secret+PII redaction, `freewill.otel.v1` JSONL
+// serializers, OTLP/JSON serializers, deterministic IDs, and W3C `traceparent` helpers.
+// Lives in `clot.lib` (`caps: []`) so the compiler proves zero network, zero disk, zero process.
+
+@derive(std.Json, Eq, Show)
+pub struct OtelSpan {
+    pub id: str = ""
+    pub project_id: str
+    pub trace_id: str = ""
+    pub parent_span_id: str = ""
+    pub service: str
+    pub name: str
+    pub status: str = "ok"
+    pub start_ms: i64 = 0i64
+    pub duration_ms: f64 = 0.0
+    pub attrs_json: str = "{}"
+    pub ts_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OtelMetric {
+    pub id: str = ""
+    pub project_id: str
+    pub service: str
+    pub name: str
+    pub value: f64 = 0.0
+    pub unit: str = ""
+    pub labels_json: str = "{}"
+    pub ts_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OtelError {
+    pub trace_id: str = ""
+    pub project_id: str
+    pub service: str
+    pub error_type: str
+    pub message: str
+    pub stack: str = ""
+    pub ts_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TraceParent {
+    pub version: str = "00"
+    pub trace_id: str
+    pub span_id: str
+    pub flags: str = "01"
+}
+
+// Sanitizes non-finite IEEE-754 floats (NaN, +Inf, -Inf) and -0.0 to 0.0.
+pub fn otel_sanitize_f64(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v == 0.0 { 0.0 } else { v }
+}
+
+priv fn otel_nonneg_f64(v: f64) -> f64 {
+    let s = otel_sanitize_f64(v)
+    if s < 0.0 { 0.0 } else { s }
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn is_lower_hex(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+}
+
+priv fn is_all_hex_lower(s: str, want_len: u64) -> bool {
+    let b: [u8] = s
+    if b.len() != want_len { return false }
+    for i in 0u64..want_len {
+        if !is_lower_hex(b[i]) { return false }
+    }
+    true
+}
+
+priv fn is_all_zero_hex(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        if b[i] != 48u8 { return false }
+    }
+    true
+}
+
+// Deterministic W3C 32-hex trace ID derived from SHA-256(seed); guaranteed non-zero.
+pub fn deterministic_trace_id(seed: str) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("clot-trace:$seed")))
+    let id = hex[0u64..32u64].clone()
+    if is_all_zero_hex(id) { "00000000000000000000000000000001" } else { id }
+}
+
+// Deterministic W3C 16-hex span ID derived from SHA-256(seed); guaranteed non-zero.
+pub fn deterministic_span_id(seed: str) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("clot-span:$seed")))
+    let id = hex[0u64..16u64].clone()
+    if is_all_zero_hex(id) { "0000000000000001" } else { id }
+}
+
+// Parses a W3C traceparent header (`00-<32hex>-<16hex>-<2hex>`).
+pub fn parse_traceparent(header: str) -> Option<TraceParent> {
+    let clean = std.text.ascii_lower_str(std.text.trim(header))
+    let parts = clean.split("-")
+    if parts.len() != 4u64 { return .None }
+    let ver = parts[0]
+    let tid = parts[1]
+    let sid = parts[2]
+    let flg = parts[3]
+    if !is_all_hex_lower(ver, 2u64) || ver == "ff" { return .None }
+    if !is_all_hex_lower(tid, 32u64) || is_all_zero_hex(tid) { return .None }
+    if !is_all_hex_lower(sid, 16u64) || is_all_zero_hex(sid) { return .None }
+    if !is_all_hex_lower(flg, 2u64) { return .None }
+    .Some(TraceParent { version: ver.clone(), trace_id: tid.clone(), span_id: sid.clone(), flags: flg.clone() })
+}
+
+// Formats a TraceParent as W3C `00-<32hex>-<16hex>-<2hex>`.
+pub fn format_traceparent(tp: TraceParent) -> str {
+    let ver = if is_all_hex_lower(tp.version, 2u64) && tp.version != "ff" { tp.version.clone() } else { "00" }
+    let tid = if is_all_hex_lower(tp.trace_id, 32u64) && !is_all_zero_hex(tp.trace_id) { tp.trace_id.clone() } else { deterministic_trace_id(tp.trace_id) }
+    let sid = if is_all_hex_lower(tp.span_id, 16u64) && !is_all_zero_hex(tp.span_id) { tp.span_id.clone() } else { deterministic_span_id(tp.span_id) }
+    let flg = if is_all_hex_lower(tp.flags, 2u64) { tp.flags.clone() } else { "01" }
+    "${ver}-${tid}-${sid}-${flg}"
+}
+
+// --- Secret + PII redaction (reuses `clot.lib.redact` + email, Luhn card, and SSN) ---
+
+priv fn is_email_local(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == 46u8 || c == 95u8 || c == 45u8 || c == 43u8
+}
+
+priv fn is_email_host(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == 46u8 || c == 45u8
+}
+
+priv fn email_span_at(b: [u8], at: u64) -> Option<(u64, u64)> {
+    let lo = at
+    while lo > 0u64 && is_email_local(b[lo - 1u64]) { lo = lo - 1u64 }
+    if lo == at || !std.text.is_ascii_alnum(b[lo]) { return .None }
+    let hi = at + 1u64
+    let last_dot: u64 = 0u64
+    while hi < b.len() && is_email_host(b[hi]) {
+        if b[hi] == 46u8 { last_dot = hi }
+        hi = hi + 1u64
+    }
+    while hi > at + 1u64 && b[hi - 1u64] == 46u8 { hi = hi - 1u64 }
+    if last_dot <= at + 1u64 || last_dot + 2u64 >= hi { return .None }
+    .Some((lo, hi))
+}
+
+priv fn luhn_valid(digits: [u8]) -> bool {
+    let n = digits.len()
+    if n < 13u64 || n > 19u64 { return false }
+    let sum: u64 = 0u64
+    let dbl = false
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        let d = (digits[i] - 48u8).to_u64()
+        let v = if dbl { let x = d * 2u64; if x > 9u64 { x - 9u64 } else { x } } else { d }
+        sum = sum + v
+        dbl = !dbl
+    }
+    (sum % 10u64) == 0u64
+}
+
+priv fn is_card_boundary(b: [u8], idx: u64, is_end: bool) -> bool {
+    if is_end { idx >= b.len() || !std.text.is_ascii_alnum(b[idx]) }
+    else { idx == 0u64 || !std.text.is_ascii_alnum(b[idx - 1u64]) }
+}
+
+priv fn is_payment_card_iin(d: [u8]) -> bool {
+    let n = d.len()
+    if n < 13u64 || n > 16u64 { return false }
+    let d0 = d[0]
+    let d1 = d[1]
+    if d0 == 52u8 { return n == 13u64 || n == 16u64 } // Visa 4...
+    if d0 == 51u8 && (d1 == 52u8 || d1 == 55u8) { return n == 15u64 } // Amex 34/37
+    if d0 == 53u8 && d1 >= 49u8 && d1 <= 53u8 { return n == 16u64 } // MC 51-55
+    if d0 == 50u8 && d1 >= 50u8 && d1 <= 55u8 { return n == 16u64 } // MC 22-27
+    d0 == 54u8 && n == 16u64 // Discover/UnionPay 6...
+}
+
+priv fn card_end_at(b: [u8], start: u64) -> u64 {
+    if !is_card_boundary(b, start, false) || !std.text.is_ascii_digit(b[start]) { return 0u64 }
+    let digits: Vec<u8> = []
+    let i = start
+    let last_digit = start
+    let seps: u64 = 0u64
+    while i < b.len() && digits.len() < 18u64 {
+        let c = b[i]
+        if std.text.is_ascii_digit(c) {
+            digits.push(c)
+            last_digit = i + 1u64
+            seps = 0u64
+        } else if (c == 45u8 || c == 32u8) && seps == 0u64 {
+            seps = 1u64
+        } else {
+            break
+        }
+        i = i + 1u64
+    }
+    if !is_payment_card_iin(digits) { return 0u64 }
+    if !is_card_boundary(b, last_digit, true) { return 0u64 }
+    if luhn_valid(digits) { last_digit } else { 0u64 }
+}
+
+priv fn is_ssn_at(b: [u8], i: u64) -> bool {
+    if i + 11u64 > b.len() || !is_card_boundary(b, i, false) || !is_card_boundary(b, i + 11u64, true) { return false }
+    if b[i + 3u64] != 45u8 || b[i + 6u64] != 45u8 { return false }
+    for k in [0u64, 1u64, 2u64, 4u64, 5u64, 7u64, 8u64, 9u64, 10u64] {
+        if !std.text.is_ascii_digit(b[i + k]) { return false }
+    }
+    !(b[i] == 48u8 && b[i + 1u64] == 48u8 && b[i + 2u64] == 48u8)
+}
+
+priv fn push_pii_hit(mut hits: Vec<clot.lib.redact.Hit>, from: u64, to: u64, kind: str) {
+    if to <= from { return }
+    let n = hits.len()
+    if n > 0u64 && hits[n - 1u64].to > from { return }
+    hits.push(clot.lib.redact.Hit { from, to, kind: kind.clone() })
+}
+
+priv fn find_pii_hits(text: str) -> Vec<clot.lib.redact.Hit> {
+    let b: [u8] = text
+    let hits: Vec<clot.lib.redact.Hit> = []
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 64u8 {
+            if email_span_at(b, i) is .Some(sp) {
+                push_pii_hit(mut hits, sp.0, sp.1, "email")
+                i = sp.1
+                continue
+            }
+        } else if std.text.is_ascii_digit(c) {
+            if is_ssn_at(b, i) {
+                push_pii_hit(mut hits, i, i + 11u64, "ssn")
+                i = i + 11u64
+                continue
+            }
+            let cend = card_end_at(b, i)
+            if cend > i {
+                push_pii_hit(mut hits, i, cend, "card")
+                i = cend
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    hits
+}
+
+priv fn is_already_redacted_hit(text: str, h: clot.lib.redact.Hit) -> bool {
+    if h.from >= h.to || h.to > text.len() { return false }
+    let slice = text[h.from..h.to]
+    slice.starts_with("[REDACTED:") || slice.starts_with("[redacted:")
+}
+
+priv fn active_secret_hits(text: str) -> Vec<clot.lib.redact.Hit> {
+    let out: Vec<clot.lib.redact.Hit> = []
+    for h in clot.lib.redact.find(text) {
+        if !is_already_redacted_hit(text, h) { out.push(h.clone()) }
+    }
+    out
+}
+
+priv fn apply_redaction_hits(text: str, hits: [clot.lib.redact.Hit]) -> str {
+    if hits.is_empty() { return text.clone() }
+    let out = std.text.Builder.with_capacity(text.len())
+    let at: u64 = 0u64
+    for h in hits {
+        if h.from < at { continue }
+        out.push_str(text[at..h.from])
+        out.push_str("[REDACTED:${h.kind}]")
+        at = h.to
+    }
+    out.push_str(text[at..text.len()])
+    out.finish()
+}
+
+// Redacts secrets (API keys, JWTs, PEMs, bearer tokens, keyed values, high-entropy) + PII (email, card, SSN).
+pub fn otel_redact_text(text: str) -> str {
+    if text.is_empty() { return "" }
+    let masked = apply_redaction_hits(text, active_secret_hits(text))
+    apply_redaction_hits(masked, find_pii_hits(masked))
+}
+
+// True when `text` contains any unredacted secret or PII (email, Luhn card, SSN).
+pub fn otel_has_sensitive(text: str) -> bool {
+    if text.is_empty() { return false }
+    !active_secret_hits(text).is_empty() || !find_pii_hits(text).is_empty()
+}
+
+// --- JSON string & field encoders (allocation-light) ---
+
+priv fn push_ctrl_escape(mut out: std.bytes.Bytes, b: u8) {
+    if b == 8u8 { out.push_str("\\b") }
+    else if b == 9u8 { out.push_str("\\t") }
+    else if b == 10u8 { out.push_str("\\n") }
+    else if b == 12u8 { out.push_str("\\f") }
+    else if b == 13u8 { out.push_str("\\r") }
+    else {
+        out.push_str("\\u00")
+        out.push_byte(hex_nibble((b >> 4u8) & 15u8))
+        out.push_byte(hex_nibble(b & 15u8))
+    }
+}
+
+pub fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b < 32u8 { push_ctrl_escape(mut out, b) }
+        else { out.push_byte(b) }
+    }
+}
+
+priv fn push_str_field(mut out: std.bytes.Bytes, key: str, val: str, redact: bool) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":\"")
+    let s = if redact { otel_redact_text(val) } else { val.clone() }
+    push_json_escaped(mut out, s)
+    out.push_byte(34u8)
+}
+
+priv fn push_i64_field(mut out: std.bytes.Bytes, key: str, val: i64) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str("$val")
+}
+
+priv fn push_f64_field(mut out: std.bytes.Bytes, key: str, val: f64) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(std.json.encode(otel_sanitize_f64(val)))
+}
+
+priv fn norm_json_obj(raw: str) -> str {
+    let t = std.text.trim(raw)
+    if t.is_empty() { "{}" } else { otel_redact_text(t) }
+}
+
+priv fn norm_status(raw: str) -> str {
+    let t = std.text.ascii_lower_str(std.text.trim(raw))
+    if t.is_empty() { "ok" } else { t }
+}
+
+priv fn bytes_to_str(move buf: std.bytes.Bytes) -> str {
+    try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "" }
+}
+
+// --- `freewill.otel.v1` JSONL serializers ---
+
+pub fn format_span_jsonl(span: OtelSpan) -> str {
+    let tid = if span.trace_id.is_empty() { deterministic_trace_id("${span.project_id}:${span.service}:${span.name}:${span.ts_ms}") } else { span.trace_id.clone() }
+    let sid = if span.id.is_empty() { deterministic_span_id("${tid}:${span.name}:${span.start_ms}") } else { span.id.clone() }
+    let ts = if span.ts_ms > 0i64 { span.ts_ms } else { span.start_ms }
+    let start = if span.start_ms > 0i64 { span.start_ms } else { ts }
+    let out = std.bytes.Bytes.with_capacity(256u64 + span.name.len() + span.attrs_json.len())
+    out.push_str("{\"schema\":\"freewill.otel.v1\",\"kind\":\"span\"")
+    push_str_field(mut out, "id", sid, true)
+    push_str_field(mut out, "project_id", span.project_id, true)
+    push_str_field(mut out, "trace_id", tid, true)
+    push_str_field(mut out, "parent_span_id", span.parent_span_id, true)
+    push_str_field(mut out, "service", span.service, true)
+    push_str_field(mut out, "name", span.name, true)
+    push_str_field(mut out, "status", norm_status(span.status), true)
+    push_i64_field(mut out, "start_ms", start)
+    push_f64_field(mut out, "duration_ms", otel_nonneg_f64(span.duration_ms))
+    push_str_field(mut out, "attrs_json", norm_json_obj(span.attrs_json), false)
+    push_i64_field(mut out, "ts_ms", ts)
+    out.push_byte(125u8)
+    bytes_to_str(move out)
+}
+
+pub fn format_metric_jsonl(metric: OtelMetric) -> str {
+    let mid = if metric.id.is_empty() { deterministic_span_id("${metric.project_id}:${metric.service}:${metric.name}:${metric.ts_ms}") } else { metric.id.clone() }
+    let out = std.bytes.Bytes.with_capacity(224u64 + metric.name.len() + metric.labels_json.len())
+    out.push_str("{\"schema\":\"freewill.otel.v1\",\"kind\":\"metric\"")
+    push_str_field(mut out, "id", mid, true)
+    push_str_field(mut out, "project_id", metric.project_id, true)
+    push_str_field(mut out, "service", metric.service, true)
+    push_str_field(mut out, "name", metric.name, true)
+    push_f64_field(mut out, "value", otel_sanitize_f64(metric.value))
+    push_str_field(mut out, "unit", metric.unit, true)
+    push_str_field(mut out, "labels_json", norm_json_obj(metric.labels_json), false)
+    push_i64_field(mut out, "ts_ms", metric.ts_ms)
+    out.push_byte(125u8)
+    bytes_to_str(move out)
+}
+
+pub fn format_error_jsonl(err: OtelError) -> str {
+    let tid = if err.trace_id.is_empty() { deterministic_trace_id("${err.project_id}:${err.service}:${err.error_type}:${err.ts_ms}") } else { err.trace_id.clone() }
+    let out = std.bytes.Bytes.with_capacity(256u64 + err.message.len() + err.stack.len())
+    out.push_str("{\"schema\":\"freewill.otel.v1\",\"kind\":\"error\"")
+    push_str_field(mut out, "trace_id", tid, true)
+    push_str_field(mut out, "project_id", err.project_id, true)
+    push_str_field(mut out, "service", err.service, true)
+    push_str_field(mut out, "error_type", err.error_type, true)
+    push_str_field(mut out, "message", err.message, true)
+    push_str_field(mut out, "stack", err.stack, true)
+    push_i64_field(mut out, "ts_ms", err.ts_ms)
+    out.push_byte(125u8)
+    bytes_to_str(move out)
+}
+
+// --- OpenTelemetry OTLP/JSON serializers (`resourceSpans` / `resourceMetrics`) ---
+
+priv fn push_otlp_kv(mut out: std.bytes.Bytes, key: str, val: str, first: bool) {
+    if !first { out.push_byte(44u8) }
+    out.push_str("{\"key\":\"")
+    push_json_escaped(mut out, key)
+    out.push_str("\",\"value\":{\"stringValue\":\"")
+    push_json_escaped(mut out, otel_redact_text(val))
+    out.push_str("\"}}")
+}
+
+priv fn push_otlp_resource(mut out: std.bytes.Bytes, service: str, project_id: str) {
+    out.push_str("\"resource\":{\"attributes\":[")
+    push_otlp_kv(mut out, "service.name", service, true)
+    push_otlp_kv(mut out, "project.id", project_id, false)
+    out.push_str("]}")
+}
+
+priv fn otlp_status_code(status: str) -> i64 {
+    let s = norm_status(status)
+    if s == "error" || s == "err" { 2i64 } else if s == "ok" { 1i64 } else { 0i64 }
+}
+
+priv fn ms_to_unix_nano_str(ms: i64) -> str {
+    let clamped = if ms < 0i64 { 0i64 } else { ms }
+    "${clamped}000000"
+}
+
+priv fn push_otlp_span_item(mut out: std.bytes.Bytes, s: OtelSpan) {
+    let tid = if s.trace_id.is_empty() { deterministic_trace_id("${s.project_id}:${s.service}:${s.name}:${s.ts_ms}") } else { s.trace_id.clone() }
+    let sid = if s.id.is_empty() { deterministic_span_id("${tid}:${s.name}:${s.start_ms}") } else { s.id.clone() }
+    let start_ms = if s.start_ms > 0i64 { s.start_ms } else { s.ts_ms }
+    let dur_ms = otel_nonneg_f64(s.duration_ms)
+    let end_ms = start_ms + std.f64.round(dur_ms).to_i64()
+    out.push_str("{\"traceId\":\"")
+    push_json_escaped(mut out, otel_redact_text(tid))
+    out.push_str("\",\"spanId\":\"")
+    push_json_escaped(mut out, otel_redact_text(sid))
+    if !s.parent_span_id.is_empty() {
+        out.push_str("\",\"parentSpanId\":\"")
+        push_json_escaped(mut out, otel_redact_text(s.parent_span_id))
+    }
+    out.push_str("\",\"name\":\"")
+    push_json_escaped(mut out, otel_redact_text(s.name))
+    out.push_str("\",\"kind\":1,\"startTimeUnixNano\":\"")
+    out.push_str(ms_to_unix_nano_str(start_ms))
+    out.push_str("\",\"endTimeUnixNano\":\"")
+    out.push_str(ms_to_unix_nano_str(end_ms))
+    out.push_str("\",\"attributes\":[")
+    push_otlp_kv(mut out, "clot.attrs_json", norm_json_obj(s.attrs_json), true)
+    out.push_str("],\"status\":{\"code\":")
+    out.push_str("${otlp_status_code(s.status)}")
+    out.push_str("}}")
+}
+
+pub fn format_otlp_spans_json(spans: [OtelSpan]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + spans.len() * 256u64)
+    out.push_str("{\"resourceSpans\":[")
+    for i in 0u64..spans.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let s = spans[i]
+        out.push_byte(123u8)
+        push_otlp_resource(mut out, s.service, s.project_id)
+        out.push_str(",\"scopeSpans\":[{\"scope\":{\"name\":\"clot-otel\",\"version\":\"0.9.0\"},\"spans\":[")
+        push_otlp_span_item(mut out, s)
+        out.push_str("]}]}")
+    }
+    out.push_str("]}")
+    bytes_to_str(move out)
+}
+
+priv fn push_otlp_metric_item(mut out: std.bytes.Bytes, m: OtelMetric) {
+    out.push_str("{\"name\":\"")
+    push_json_escaped(mut out, otel_redact_text(m.name))
+    out.push_str("\",\"unit\":\"")
+    push_json_escaped(mut out, otel_redact_text(m.unit))
+    out.push_str("\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"")
+    out.push_str(ms_to_unix_nano_str(m.ts_ms))
+    out.push_str("\",\"asDouble\":")
+    out.push_str(std.json.encode(otel_sanitize_f64(m.value)))
+    out.push_str(",\"attributes\":[")
+    push_otlp_kv(mut out, "clot.labels_json", norm_json_obj(m.labels_json), true)
+    out.push_str("]}]}}")
+}
+
+pub fn format_otlp_metrics_json(metrics: [OtelMetric]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + metrics.len() * 224u64)
+    out.push_str("{\"resourceMetrics\":[")
+    for i in 0u64..metrics.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let m = metrics[i]
+        out.push_byte(123u8)
+        push_otlp_resource(mut out, m.service, m.project_id)
+        out.push_str(",\"scopeMetrics\":[{\"scope\":{\"name\":\"clot-otel\",\"version\":\"0.9.0\"},\"metrics\":[")
+        push_otlp_metric_item(mut out, m)
+        out.push_str("]}]}")
+    }
+    out.push_str("]}")
+    bytes_to_str(move out)
+}

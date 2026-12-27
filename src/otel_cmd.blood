@@ -1,0 +1,166 @@
+namespace clot
+
+// CLI command router for `clot otel`:
+//   clot otel check [DIR] [--strict] [--json] [--sarif]
+//   clot otel emit-span --project P --service S --name N [--duration-ms D] [--status ok|error] [--trace-id T] [--attrs JSON] [--out FILE] [--format jsonl|otlp]
+//   clot otel emit-metric --project P --service S --name N --value V [--unit U] [--labels JSON] [--out FILE] [--format jsonl|otlp]
+//   clot otel emit-error --project P --service S --type T --message M [--stack S] [--trace-id T] [--out FILE]
+//   clot otel validate <FILE> [--json]
+
+priv fn otel_parse_f64(raw: str, fallback: f64) -> Option<f64> {
+    if raw.is_empty() { return .Some(fallback) }
+    try { .Some(std.num.parse_f64(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn otel_out_path(a: ExtArgs, root: str) -> str {
+    let out = a.get("out")
+    if out.is_empty() { otel_default_path(root) } else { out }
+}
+
+priv fn otel_emit_io_err(a: ExtArgs, path: str, msg: str) -> u8 needs { std.sys.Stdio } {
+    emit_cli_error(ext_format(a), "otel write failed: $path", msg, "Check the target path and permissions.")
+    1u8
+}
+
+priv fn otel_emit_format(a: ExtArgs) -> Option<str> {
+    let raw = std.text.ascii_lower_str(std.text.trim(a.get("format")))
+    if raw.is_empty() || raw == "jsonl" { return .Some("jsonl") }
+    if raw == "otlp" { return .Some("otlp") }
+    .None
+}
+
+priv fn cmd_otel_emit_span(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let proj = a.get("project")
+    let svc = a.get("service")
+    let name = a.get("name")
+    if proj.is_empty() || svc.is_empty() || name.is_empty() {
+        emit_cli_error(ext_format(a), "missing required flag(s)", "`emit-span` requires --project, --service, and --name.", "Run `clot otel emit-span --project P --service S --name N`.")
+        return 2u8
+    }
+    let .Some(fmt) = otel_emit_format(a) else {
+        emit_cli_error(ext_format(a), "invalid --format '${a.get("format")}'", "Expected 'jsonl' or 'otlp'.", "Pass `--format jsonl` or `--format otlp`.")
+        return 2u8
+    }
+    let dur_opt = otel_parse_f64(a.get("duration-ms"), 0.0)
+    let .Some(dur) = dur_opt else {
+        emit_cli_error(ext_format(a), "invalid --duration-ms", "Expected a numeric millisecond value.", "Pass e.g. `--duration-ms 12.5`.")
+        return 2u8
+    }
+    let span = clot.lib.OtelSpan {
+        project_id: proj, service: svc, name,
+        trace_id: a.get("trace-id"), parent_span_id: a.get("parent-span-id"),
+        status: if a.get("status").is_empty() { "ok" } else { a.get("status") },
+        duration_ms: dur,
+        attrs_json: if a.get("attrs").is_empty() { "{}" } else { a.get("attrs") }
+    }
+    let path = otel_out_path(a, root)
+    let res = try { otel_emit_span_file(path, span, fmt, a.num("max-bytes", 0u64))? } catch { std.sys.IoError { .. } => return otel_emit_io_err(a, path, "Could not append span.") }
+    ext_emit(a, std.json.encode(res), "otel emit-span: wrote ${res.bytes} bytes (${res.format}) -> ${res.path}\n")
+    0u8
+}
+
+priv fn cmd_otel_emit_metric(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let proj = a.get("project")
+    let svc = a.get("service")
+    let name = a.get("name")
+    let raw_val = a.get("value")
+    if proj.is_empty() || svc.is_empty() || name.is_empty() || raw_val.is_empty() {
+        emit_cli_error(ext_format(a), "missing required flag(s)", "`emit-metric` requires --project, --service, --name, and --value.", "Run `clot otel emit-metric --project P --service S --name N --value V`.")
+        return 2u8
+    }
+    let .Some(fmt) = otel_emit_format(a) else {
+        emit_cli_error(ext_format(a), "invalid --format '${a.get("format")}'", "Expected 'jsonl' or 'otlp'.", "Pass `--format jsonl` or `--format otlp`.")
+        return 2u8
+    }
+    let .Some(val) = otel_parse_f64(raw_val, 0.0) else {
+        emit_cli_error(ext_format(a), "invalid --value", "Expected a numeric value.", "Pass e.g. `--value 42.5`.")
+        return 2u8
+    }
+    let metric = clot.lib.OtelMetric {
+        project_id: proj, service: svc, name, value: val,
+        unit: a.get("unit"),
+        labels_json: if a.get("labels").is_empty() { "{}" } else { a.get("labels") }
+    }
+    let path = otel_out_path(a, root)
+    let res = try { otel_emit_metric_file(path, metric, fmt, a.num("max-bytes", 0u64))? } catch { std.sys.IoError { .. } => return otel_emit_io_err(a, path, "Could not append metric.") }
+    ext_emit(a, std.json.encode(res), "otel emit-metric: wrote ${res.bytes} bytes (${res.format}) -> ${res.path}\n")
+    0u8
+}
+
+priv fn cmd_otel_emit_error(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let proj = a.get("project")
+    let svc = a.get("service")
+    let etype = a.get("type")
+    let msg = a.get("message")
+    if proj.is_empty() || svc.is_empty() || etype.is_empty() || msg.is_empty() {
+        emit_cli_error(ext_format(a), "missing required flag(s)", "`emit-error` requires --project, --service, --type, and --message.", "Run `clot otel emit-error --project P --service S --type T --message M`.")
+        return 2u8
+    }
+    let err = clot.lib.OtelError {
+        project_id: proj, service: svc, error_type: etype, message: msg,
+        stack: a.get("stack"), trace_id: a.get("trace-id")
+    }
+    let path = otel_out_path(a, root)
+    let res = try { otel_emit_error_file(path, err, a.num("max-bytes", 0u64))? } catch { std.sys.IoError { .. } => return otel_emit_io_err(a, path, "Could not append error.") }
+    ext_emit(a, std.json.encode(res), "otel emit-error: wrote ${res.bytes} bytes (${res.format}) -> ${res.path}\n")
+    0u8
+}
+
+priv fn format_validate_text(rep: OtelValidateReport) -> str {
+    let out = std.text.Builder.new()
+    for iss in rep.issues {
+        out.push_line("${rep.path}:${iss.line}  error  ${iss.rule}  ${iss.message}")
+    }
+    let status = if rep.ok { "ok" } else { "FAILED" }
+    out.push_line("otel validate ($status): ${rep.valid_lines}/${rep.lines_checked} valid line(s) (${rep.spans} span, ${rep.metrics} metric, ${rep.errors} error, ${rep.otlp_lines} otlp), ${rep.issues.len()} issue(s)")
+    out.finish()
+}
+
+priv fn cmd_otel_validate(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let file = a.word(0u64, "")
+    if file.is_empty() {
+        emit_cli_error(ext_format(a), "validate requires a file path", "No telemetry file specified.", "Run `clot otel validate .clot/otel/telemetry.jsonl`.")
+        return 2u8
+    }
+    let rep = otel_validate_file(file)
+    ext_emit(a, std.json.encode(rep), format_validate_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn format_otel_check_text(rep: OtelCheckReport) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(format_findings_text(rep.findings))
+    let status = if rep.ok { "ok" } else { "FAILED" }
+    out.push_line("otel check ($status): ${rep.files_scanned} source file(s), ${rep.jsonl_scanned} jsonl fixture(s), ${rep.errors} error(s), ${rep.warnings} warning(s), ${rep.elapsed_ms} ms")
+    out.finish()
+}
+
+priv fn otel_check_target(a: ExtArgs, root: str) -> str {
+    let w = a.word(0u64, ".")
+    if w.is_empty() || w == "." || w == "./" { root.clone() }
+    else if w.starts_with("/") { w }
+    else { std.path.join(root, w) }
+}
+
+priv fn cmd_otel_check(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let target = otel_check_target(a, root)
+    let workers = a.num("jobs", std.tasks.Tasks.width())
+    let rep = run_otel_check(target, a.has("strict"), workers)
+    let kind = ext_output_kind(a)
+    if kind == "sarif" {
+        write_stdout("${sarif_encode(rep.findings, [])}\n")
+    } else {
+        ext_emit(a, std.json.encode(rep), format_otel_check_text(rep))
+    }
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_otel(a: ExtArgs, sub: str, root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if sub == "check" { return cmd_otel_check(a, root) }
+    if sub == "emit-span" { return cmd_otel_emit_span(a, root) }
+    if sub == "emit-metric" { return cmd_otel_emit_metric(a, root) }
+    if sub == "emit-error" { return cmd_otel_emit_error(a, root) }
+    if sub == "validate" { return cmd_otel_validate(a) }
+    emit_cli_error(ext_format(a), "unknown otel subcommand '$sub'", "Expected check, emit-span, emit-metric, emit-error, or validate.", "Run `clot otel check [DIR]` or `clot otel emit-span ...`.")
+    2u8
+}
