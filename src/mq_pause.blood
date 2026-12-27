@@ -1,0 +1,86 @@
+namespace clot
+
+// `clot queue pause [--reason R] [--for 2h] [--allow-high]` / `clot queue resume`: a merge freeze.
+// While paused the watcher takes nothing off the submit queue (with --allow-high, only the hotfix
+// lane) and `train` refuses to run unless told --ignore-pause. A pause with --for ends on its own.
+// The red-main revert train ignores a pause: undoing a red commit is never frozen.
+
+@derive(std.Json, Eq, Show)
+pub struct QueuePause {
+    pub paused: bool = false
+    pub reason: str = ""
+    pub by: str = ""
+    pub at_s: u64 = 0
+    // 0: until `clot queue resume`.
+    pub until_s: u64 = 0
+    pub allow_high: bool = false
+}
+
+pub fn queue_pause_path(state_dir: str) -> str { std.path.join(state_dir, "queue-pause.json") }
+
+pub fn load_queue_pause(state_dir: str) -> QueuePause needs { std.sys.Fs } {
+    let raw = read_text_or_empty(queue_pause_path(state_dir))
+    if raw.is_empty() { return QueuePause {} }
+    try { std.json.decode<QueuePause>(raw)? } catch { std.json.Bad { .. } => QueuePause {} }
+}
+
+pub fn queue_pause_active(p: QueuePause, now: u64) -> bool { p.paused && (p.until_s == 0u64 || now < p.until_s) }
+
+// "90", "90s", "15m", "2h", "1d" as seconds; .None when it is not a duration.
+pub fn parse_duration_s(raw: str) -> Option<u64> {
+    let b: [u8] = raw
+    if b.len() == 0u64 { return .None }
+    let last = b[b.len() - 1u64]
+    let unit = if last == 115u8 { 1u64 } else if last == 109u8 { 60u64 } else if last == 104u8 { 3600u64 } else if last == 100u8 { 86400u64 } else { 0u64 }
+    let digits = if unit == 0u64 { b.len() } else { b.len() - 1u64 }
+    // Nine digits is over 30 years of seconds and keeps n * 86400 far from overflowing.
+    if digits == 0u64 || digits > 9u64 { return .None }
+    let n = 0u64
+    for i in 0u64..digits {
+        if b[i] < 48u8 || b[i] > 57u8 { return .None }
+        n = n * 10u64 + (b[i] - 48u8).to_u64()
+    }
+    .Some(n * if unit == 0u64 { 1u64 } else { unit })
+}
+
+pub fn format_queue_pause(p: QueuePause, now: u64) -> str {
+    if !queue_pause_active(p, now) { return "merge queue: running\n" }
+    let why = if p.reason.is_empty() { "" } else { ": ${p.reason}" }
+    let until = if p.until_s == 0u64 { " until `clot queue resume`" } else { " for ${p.until_s - now}s more" }
+    let high = if p.allow_high { " (the high lane still lands)" } else { "" }
+    "merge queue: PAUSED by ${p.by}$why$until$high\n"
+}
+
+priv fn save_queue_pause(state_dir: str, p: QueuePause) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        write_pretty_json_atomic(queue_pause_path(state_dir), std.json.encode(p))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn cmd_queue_pause(a: ExtArgs, root: str, on: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let state_dir = resolve_state_dir(root)
+    let now = now_epoch_s()
+    if a.has("status") || (a.words.len() > 0u64 && a.words[0] == "status") {
+        let p = load_queue_pause(state_dir)
+        ext_emit(a, std.json.encode(p), format_queue_pause(p, now))
+        return 0u8
+    }
+    let raw_for = a.get("for")
+    let dur: Option<u64> = if raw_for.is_empty() { .Some(0u64) } else { parse_duration_s(raw_for) }
+    let .Some(secs) = dur else {
+        emit_cli_error(ext_format(a), "bad --for '$raw_for'", "--for takes a duration like 90s, 15m, 2h or 1d.", "Run `clot queue pause --for 2h --reason release`.")
+        return 2u8
+    }
+    let who = if a.get("by").is_empty() { git_config_name(root) } else { a.get("by") }
+    let p = if on { QueuePause { paused: true, reason: a.get("reason"), by: who, at_s: now, until_s: if secs == 0u64 { 0u64 } else { now + secs }, allow_high: a.has("allow-high") } } else { QueuePause {} }
+    if !save_queue_pause(state_dir, p) {
+        emit_cli_error(ext_format(a), "could not write ${queue_pause_path(state_dir)}", "The state dir is not writable.", "Check the git common dir.")
+        return 2u8
+    }
+    ext_emit(a, std.json.encode(p), format_queue_pause(p, now))
+    0u8
+}

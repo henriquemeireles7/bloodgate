@@ -60,6 +60,29 @@ pub struct BranchPolicyCfg {
     pub require_review_paths: Vec<str> = []
     // Also hold when a changed path has an owner in CODEOWNERS.
     pub require_codeowners: bool = false
+    // How cars land on this branch: rebase (default), squash or merge. "" keeps merge_queue.merge_method.
+    pub merge_method: str = ""
+}
+
+// Merge queue tuning, read from the target branch's clot.json like queue_policies (mq_engine.blood).
+@derive(std.Json, Eq, Show)
+pub struct MergeQueueCfg {
+    // Groups gated at once, each on top of the ones ahead of it (speculative). 1 = one at a time.
+    pub parallel: u64 = 1
+    // A train waits for this many queued branches (or batch_wait_s), and groups hold at least this many.
+    pub batch_min: u64 = 1
+    // Largest group; 0 = no cap.
+    pub batch_max: u64 = 0
+    pub batch_wait_s: u64 = 0
+    // "affected": branches touching disjoint workspace packages ride separate chains.
+    pub partition: str = ""
+    // Extra gate runs for a lone red branch before it is ejected.
+    pub retry_red: u64 = 0
+    // One more run when a failed step has flaked before (flaky ledger).
+    pub retry_flaky: bool = true
+    // A red group is cleared when one of the next N groups, which contains it, passes.
+    pub pending_failure_depth: u64 = 0
+    pub merge_method: str = "rebase"
 }
 
 @derive(std.Json, Eq, Show)
@@ -76,6 +99,7 @@ pub struct ExtConfig {
     pub lint_presets: bool = true
     pub secrets_ignore_file: str = ".gitleaksignore"
     pub queue_policies: Vec<BranchPolicyCfg> = []
+    pub merge_queue: MergeQueueCfg = MergeQueueCfg {}
     pub wt_port_base: u64 = 20000
     pub wt_port_span: u64 = 100
     pub wt_copy_env: Vec<str> = [".env", ".env.local", ".env.development.local"]

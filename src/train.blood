@@ -1,10 +1,11 @@
 namespace clot
 
-// `clot train <branch>...`: a local merge train. Every car is replayed onto the fetched tip of
-// the target branch in one private worktree, the gate runs on the combined result, and a green batch
-// is pushed fast-forward. A red batch is split in half and each half retried, so one bad branch is
-// found in log2(n) gate runs and the good ones still land. Policies come from the target branch's own
-// clot.json, never from the branch under test, so a car cannot relax the rules it is held to.
+// `clot train <branch>...`: a local merge queue run. Cars are replayed onto the fetched tip of the target
+// branch in private worktrees, the gate runs on each combined tip, and a green tip is pushed fast-forward
+// (mq_engine.blood: speculative windows, batch sizing, partitions, retries, merge methods). A red group is
+// split in half, so one bad branch is found in log2(n) gate runs and the good ones still land. Policies and
+// `merge_queue` settings come from the target branch's own clot.json, never from the branch under test, so a
+// car cannot relax the rules it is held to.
 
 @derive(std.Json, Eq, Show)
 pub struct TrainCar {
@@ -16,6 +17,8 @@ pub struct TrainCar {
     pub landed_sha: str = ""
     // Queued cars this one is predicted to conflict with (git merge-tree).
     pub conflicts_with: Vec<str> = []
+    // rebase | squash | merge, resolved from the car, the train, the target's policy and `merge_queue`.
+    pub method: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -28,6 +31,9 @@ pub struct TrainReport {
     pub dry_run: bool = false
     pub batch: u64 = 0
     pub gate_runs: u64 = 0
+    pub pushes: u64 = 0
+    pub parallel: u64 = 1
+    pub partitions: u64 = 1
     pub elapsed_ms: f64 = 0.0
     pub detail: str = ""
     pub cars: Vec<TrainCar> = []
@@ -44,20 +50,15 @@ pub struct TrainOptions {
     pub gate: GateOptions = GateOptions {}
     // The repo's `ci_on_result` hook, run when a full-gate train records the tip it pushed as CI.
     pub ci_hook: str = ""
-    // Optional shell command run in the train worktree after a full-gate train push lands.
+    // Optional shell command run in a worktree at the landed tip after a full-gate train push lands.
     pub post_land_cmd: str = ""
-}
-
-priv struct TrainCtx {
-    root: str
-    wt: str
-    base: str
-    stop: bool = false
-    gate_runs: u64 = 0
-    policy: BranchPolicyCfg = BranchPolicyCfg {}
-    opts: TrainOptions
-    // Original heads of cars already landed in this train: a stacked car skips their commits.
-    landed: Vec<str> = []
+    // Speculative groups gated at once; 0 takes `merge_queue.parallel` from the target branch.
+    pub parallel: u64 = 0
+    // Merge method for every car ("" = the target's setting), and one per branch (from `submit`).
+    pub merge_method: str = ""
+    pub methods: Vec<str> = []
+    // Run even while `clot queue pause` holds the queue (the red-main revert, the drain's own hotfix lane).
+    pub ignore_pause: bool = false
 }
 
 priv fn tr_fetch(root: str, opts: TrainOptions) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
@@ -68,16 +69,25 @@ priv fn tr_fetch(root: str, opts: TrainOptions) -> Result<str, str> needs { std.
     if base.is_empty() { .Err("no ${opts.remote}/${opts.target} after fetch") } else { .Ok(base) }
 }
 
-// The policy for `target` as written on the target branch itself (last matching entry wins).
-pub fn tr_policy_at(root: str, rev: str, target: str) -> BranchPolicyCfg needs { std.sys.Process, std.sys.Env } {
+// The parity config as written on `rev` (the target branch), defaults when it has none.
+pub fn tr_ext_at(root: str, rev: str) -> ExtConfig needs { std.sys.Process, std.sys.Env } {
     let (ok, raw) = git_show_config(root, rev)
-    if !ok { return BranchPolicyCfg {} }
-    let ext = try { std.json.decode<ExtConfig>(raw)? } catch { std.json.Bad { .. } => ExtConfig {} }
+    if !ok { return ExtConfig {} }
+    try { std.json.decode<ExtConfig>(raw)? } catch { std.json.Bad { .. } => ExtConfig {} }
+}
+
+// The policy for `target` (last matching entry wins).
+pub fn tr_policy_of(ext: ExtConfig, target: str) -> BranchPolicyCfg {
     let out = BranchPolicyCfg {}
     for p in ext.queue_policies {
         if glob.matches(p.branch, target) { out = p.clone() }
     }
     out
+}
+
+// The policy for `target` as written on the target branch itself.
+pub fn tr_policy_at(root: str, rev: str, target: str) -> BranchPolicyCfg needs { std.sys.Process, std.sys.Env } {
+    tr_policy_of(tr_ext_at(root, rev), target)
 }
 
 // CODEOWNERS patterns are gitignore-like: "/x" is anchored, "x/" is a directory anywhere.
@@ -166,122 +176,6 @@ pub fn tr_policy_breach(pol: BranchPolicyCfg, rep: GateReport) -> str {
     ""
 }
 
-priv fn tr_prepare_wt(ctx: TrainCtx) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let exists = std.sys.Fs.exists(std.path.join(ctx.wt, ".git")) ?? false
-    if !exists {
-        let _ = run_git_ok(ctx.root, ["worktree", "prune"])
-        let (ok, _) = run_git_ok(ctx.root, ["worktree", "add", "--detach", "--force", ctx.wt.clone(), ctx.base.clone()])
-        return ok
-    }
-    let _ = run_git_ok(ctx.wt, ["cherry-pick", "--abort"])
-    let (ok, _) = run_git_ok(ctx.wt, ["reset", "--hard", "--quiet", ctx.base.clone()])
-    if !ok { return false }
-    let (cok, _) = run_git_ok(ctx.wt, ["clean", "-ffdq", "-e", "build/", "-e", "node_modules/"])
-    cok
-}
-
-// Replays the car's own commits (base..head, no merges, none reachable from `prior` cars) onto the
-// train worktree.
-priv fn tr_apply(ctx: TrainCtx, car: TrainCar, prior: [str]) -> str needs { std.sys.Process, std.sys.Env } {
-    let ra: Vec<str> = ["rev-list", "--reverse", "--no-merges", "${ctx.base}..${car.head}"]
-    for p in prior { ra.push("^$p") }
-    let (ok, list) = run_git_ok(ctx.root, move ra)
-    if !ok { return "could not list commits: $list" }
-    let shas: Vec<str> = []
-    for l in std.text.lines(list) {
-        if !l.is_empty() { shas.push(l.clone()) }
-    }
-    if shas.len() == 0u64 { return "" }
-    let args: Vec<str> = ["cherry-pick", "--allow-empty", "--keep-redundant-commits"]
-    for s in shas { args.push(s.clone()) }
-    let (pok, msg) = run_git_ok(ctx.wt, move args)
-    if pok { return "" }
-    let (_, files) = run_git_ok(ctx.wt, ["diff", "--name-only", "-z", "--diff-filter=U"])
-    let _ = run_git_ok(ctx.wt, ["cherry-pick", "--abort"])
-    if files.is_empty() { tail_lines(msg, 3u64) } else { "conflicts with the train tip: ${std.text.join(px_nul_paths(files), ", ")}" }
-}
-
-priv fn tr_gate(mut ctx: TrainCtx) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
-    let steps = load_steps_at(ctx.wt)
-    if steps.len() == 0u64 { return (false, "no gate steps declared in clot.json on the train tip") }
-    ctx.gate_runs = ctx.gate_runs + 1u64
-    let rep = run_gate(ctx.wt, steps, ctx.opts.gate)
-    if !rep.ok { return (false, "gate failed: ${std.text.join(failed_ids(rep), ", ")}") }
-    let breach = tr_policy_breach(ctx.policy, rep)
-    (breach.is_empty(), breach)
-}
-
-priv fn tr_push(mut ctx: TrainCtx) -> str needs { std.sys.Process, std.sys.Env } {
-    if ctx.opts.dry_run { return "" }
-    // Pushed from the repo root, where a relative remote URL resolves; the worktree shares its objects.
-    // --no-verify: a pre-push hook would check the root's working tree, not the tip pushed here, which this
-    // train has just gated itself.
-    let (ok, msg) = run_git_ok(ctx.root, ["push", "--no-verify", "--porcelain", "--quiet", ctx.opts.remote.clone(), "${git_rev(ctx.wt, "HEAD")}:refs/heads/${ctx.opts.target}"])
-    if ok { return "" }
-    ctx.stop = true
-    tail_lines(msg, 3u64)
-}
-
-priv fn tr_mark(mut cars: Vec<TrainCar>, idx: [u64], status: str, detail: str) {
-    for i in idx {
-        cars[i].status = status.clone()
-        cars[i].detail = detail.clone()
-    }
-}
-
-// Applies the group; returns the indices that applied, recording each car's sha on the tip.
-priv fn tr_apply_group(ctx: TrainCtx, mut cars: Vec<TrainCar>, idx: [u64]) -> Vec<u64> needs { std.sys.Process, std.sys.Env } {
-    let applied: Vec<u64> = []
-    let prior = ctx.landed.clone()
-    for i in idx {
-        let err = tr_apply(ctx, cars[i], prior)
-        if err.is_empty() {
-            cars[i].landed_sha = git_rev(ctx.wt, "HEAD")
-            prior.push(cars[i].head.clone())
-            applied.push(i)
-        } else {
-            cars[i].status = "conflict"
-            cars[i].detail = err
-        }
-    }
-    applied
-}
-
-priv fn tr_land_group(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, idx: [u64]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
-    if ctx.stop || idx.len() == 0u64 { return }
-    if !tr_prepare_wt(ctx) {
-        tr_mark(mut cars, idx, "failed", "could not prepare the train worktree")
-        ctx.stop = true
-        return
-    }
-    let applied = tr_apply_group(ctx, mut cars, idx)
-    if applied.len() == 0u64 { return }
-    let (ok, why) = tr_gate(mut ctx)
-    if ok {
-        let push_err = tr_push(mut ctx)
-        if !push_err.is_empty() {
-            tr_mark(mut cars, applied, "raced", "push rejected, the target moved: $push_err")
-            return
-        }
-        tr_mark(mut cars, applied, if ctx.opts.dry_run { "would-land" } else { "landed" }, "gated together with ${applied.len()} car(s)")
-        ctx.base = git_rev(ctx.wt, "HEAD")
-        for i in applied { ctx.landed.push(cars[i].head.clone()) }
-        return
-    }
-    if applied.len() == 1u64 {
-        tr_mark(mut cars, applied, "failed", why)
-        return
-    }
-    let mid = applied.len() / 2u64
-    let left: Vec<u64> = []
-    let right: Vec<u64> = []
-    for k in 0u64..applied.len() {
-        if k < mid { left.push(applied[k]) } else { right.push(applied[k]) }
-    }
-    tr_land_group(mut ctx, mut cars, left)
-    tr_land_group(mut ctx, mut cars, right)
-}
-
 priv fn tr_load_cars(root: str, state_dir: str, pol: BranchPolicyCfg, base: str, branches: [str]) -> Vec<TrainCar> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let cars: Vec<TrainCar> = []
     for b in branches {
@@ -306,7 +200,33 @@ priv fn tr_load_cars(root: str, state_dir: str, pol: BranchPolicyCfg, base: str,
     cars
 }
 
+// Each queued car's merge method; a car asking for one the target does not allow is refused.
+priv fn tr_set_methods(mut cars: Vec<TrainCar>, opts: TrainOptions, pol: BranchPolicyCfg, cfg: MergeQueueCfg) {
+    for i in 0u64..cars.len() {
+        let own = if i < opts.methods.len() { opts.methods[i].clone() } else { "" }
+        let (m, why) = mq_method(own, opts.merge_method, pol.merge_method, cfg.merge_method)
+        cars[i].method = m
+        if !why.is_empty() && cars[i].status == "queued" {
+            cars[i].status = "refused"
+            cars[i].detail = why
+        }
+    }
+}
+
+priv fn tr_paused(state_dir: str, opts: TrainOptions) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if opts.ignore_pause { return "" }
+    let p = load_queue_pause(state_dir)
+    if !queue_pause_active(p, now_epoch_s()) { return "" }
+    "the merge queue is paused${if p.reason.is_empty() { "" } else { " (${p.reason})" }}: `clot queue resume`, or --ignore-pause"
+}
+
 priv fn tr_run_locked(root: str, state_dir: str, branches: [str], opts: TrainOptions, mut rep: TrainReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let paused = tr_paused(state_dir, opts)
+    if !paused.is_empty() {
+        rep.ok = false
+        rep.detail = paused
+        return
+    }
     let base = match tr_fetch(root, opts) {
         .Ok(b) => b
         .Err(m) => {
@@ -316,9 +236,10 @@ priv fn tr_run_locked(root: str, state_dir: str, branches: [str], opts: TrainOpt
         }
     }
     rep.base = base.clone()
-    let pol = tr_policy_at(root, base, opts.target)
+    let ext = tr_ext_at(root, base)
+    let pol = tr_policy_of(ext, opts.target)
     let cars = tr_load_cars(root, state_dir, pol, base, branches)
-    let ctx = TrainCtx { root: root.clone(), wt: std.path.join(state_dir, "train-wt"), base: base.clone(), policy: pol, opts: opts.clone() }
+    tr_set_methods(mut cars, opts, pol, ext.merge_queue)
     let order = tr_predict(root, mut cars, opts.reorder)
     if opts.predict {
         for i in order { cars[i].status = "predicted" }
@@ -326,18 +247,14 @@ priv fn tr_run_locked(root: str, state_dir: str, branches: [str], opts: TrainOpt
         rep.cars = cars
         return
     }
-    let size = if opts.batch == 0u64 { cars.len() } else { opts.batch }
-    let group: Vec<u64> = []
-    for i in order {
-        group.push(i)
-        if group.len() >= size {
-            tr_land_group(mut ctx, mut cars, group)
-            group = []
-        }
-    }
-    tr_land_group(mut ctx, mut cars, group)
+    let parallel = if opts.parallel > 0u64 { opts.parallel } else if ext.merge_queue.parallel > 0u64 { ext.merge_queue.parallel } else { 1u64 }
+    let ctx = TrainCtx { root: root.clone(), state_dir: state_dir.clone(), base: base.clone(), policy: pol, cfg: ext.merge_queue.clone(), max_chars: ext.commit_rules.max_chars, opts: opts.clone(), parallel }
+    mq_run(mut ctx, mut cars, order)
     rep.tip = ctx.base.clone()
     rep.gate_runs = ctx.gate_runs
+    rep.pushes = ctx.pushes
+    rep.parallel = parallel
+    rep.partitions = ctx.chains
     rep.cars = cars
 }
 
@@ -368,13 +285,18 @@ pub fn run_train(root: str, branches: [str], opts: TrainOptions) -> TrainReport 
         record_ci_result(root, state_dir, opts.ci_hook, CiResult {
             sha: rep.tip.clone(), status: "pass", seconds: rep.elapsed_ms / 1000.0, at_s: now_epoch_s(), ran: 0, cached: 0, source: "train"
         })
-        maybe_train_post_land(std.path.join(state_dir, "train-wt"), opts.post_land_cmd, mut rep)
+        maybe_train_post_land(root, mq_wt_path(state_dir, 0u64), opts.post_land_cmd, mut rep)
     }
     rep
 }
 
-priv fn maybe_train_post_land(cwd: str, cmd: str, mut rep: TrainReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+// The last push may come from another window slot's worktree, so the command runs on train-wt moved to that tip.
+priv fn maybe_train_post_land(root: str, cwd: str, cmd: str, mut rep: TrainReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     if cmd.is_empty() { return }
+    if git_rev(cwd, "HEAD") != rep.tip && !mq_prepare_wt(root, cwd, rep.tip) {
+        rep.detail = "${rep.detail}${if rep.detail.is_empty() { "" } else { "; " }}post_land_cmd skipped: could not move $cwd to the landed tip"
+        return
+    }
     let res = px_run(PxJob { id: "post_land", cwd: cwd.clone(), script: cmd.clone(), timeout_ms: 120000u64 })
     if res.ok { return }
     let out = if res.err.is_empty() { res.out.clone() } else { res.err.clone() }
@@ -386,7 +308,7 @@ priv fn maybe_train_post_land(cwd: str, cmd: str, mut rep: TrainReport) needs { 
 pub fn format_train_text(rep: TrainReport) -> str {
     let out = std.text.Builder.new()
     let mode = if rep.dry_run { " (dry run)" } else { "" }
-    out.push_line("clot train -> ${rep.remote}/${rep.target}$mode: ${rep.cars.len()} car(s), ${rep.gate_runs} gate run(s), ${rep.elapsed_ms.round()} ms")
+    out.push_line("clot train -> ${rep.remote}/${rep.target}$mode: ${rep.cars.len()} car(s), ${rep.gate_runs} gate run(s), ${rep.pushes} push(es)${if rep.parallel > 1u64 { ", ${rep.parallel} in parallel" } else { "" }}${if rep.partitions > 1u64 { ", ${rep.partitions} partitions" } else { "" }}, ${rep.elapsed_ms.round()} ms")
     if !rep.detail.is_empty() { out.push_line("  ${rep.detail}") }
     for c in rep.cars {
         let sha = if c.landed_sha.is_empty() || (c.status != "landed" && c.status != "would-land") { "" } else { " ${c.landed_sha[0..12]}" }

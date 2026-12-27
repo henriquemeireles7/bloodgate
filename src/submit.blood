@@ -23,6 +23,8 @@ pub struct SubmitItem {
     pub started_s: u64 = 0
     // Seconds until it should land, filled in by `--status` from recent train times; 0 when unknown.
     pub eta_s: u64 = 0
+    // rebase | squash | merge; "" takes the target branch's setting.
+    pub method: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -54,32 +56,27 @@ priv fn save_submits(state_dir: str, q: SubmitQueue) needs { std.sys.Fs } {
     try { write_pretty_json_atomic(submit_queue_path(state_dir), std.json.encode(q))? } catch { std.sys.IoError { .. } => () }
 }
 
-pub fn submit_pending(state_dir: str) -> bool needs { std.sys.Fs } {
-    for it in load_submits(state_dir).items {
-        if it.status == "queued" { return true }
-    }
-    false
-}
-
-priv fn enqueue_locked(state_dir: str, branch: str, head: str, priority: str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn enqueue_locked(state_dir: str, branch: str, head: str, priority: str, method: str) needs { std.sys.Fs, std.sys.Clock } {
     let q = load_submits(state_dir)
     let found = false
     for i in 0u64..q.items.len() {
         if q.items[i].branch == branch && q.items[i].status == "queued" {
             q.items[i].head = head.clone()
             q.items[i].priority = priority.clone()
+            q.items[i].method = method.clone()
             found = true
         }
     }
-    if !found { q.items.push(SubmitItem { branch: branch.clone(), head: head.clone(), at_s: now_epoch_s(), priority: priority.clone() }) }
+    if !found { q.items.push(SubmitItem { branch: branch.clone(), head: head.clone(), at_s: now_epoch_s(), priority: priority.clone(), method: method.clone() }) }
     save_submits(state_dir, q)
 }
 
-// Queue `branch` at `head` in lane `priority` (normal | high); a branch already queued only moves to the new head.
-pub fn enqueue_submit(state_dir: str, branch: str, head: str, priority: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+// Queue `branch` at `head` in lane `priority` (normal | high) with merge `method` ("" = the target's setting);
+// a branch already queued only moves to the new head.
+pub fn enqueue_submit_with(state_dir: str, branch: str, head: str, priority: str, method: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     try {
         std.sys.Fs.make_dir_all(state_dir)?
-        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => enqueue_locked(state_dir, branch, head, priority) })?
+        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => enqueue_locked(state_dir, branch, head, priority, method) })?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -100,15 +97,43 @@ pub fn submit_lane(items: [SubmitItem]) -> str {
     if has_normal && has_low { "normal" } else { "" }
 }
 
+priv fn in_lane(it: SubmitItem, lane: str) -> bool { is_waiting(it) && (lane.is_empty() || it.priority == lane) }
+
+// The lane the watcher should take now, or .None while it waits: for a pause to end (the high lane still goes
+// with --allow-high), or for `merge_queue.batch_min` branches to gather, at most `batch_wait_s` (300 s when
+// only batch_min is set). A hotfix and a branch cut off by a crash never wait.
+pub fn submit_ready_lane(items: [SubmitItem], cfg: MergeQueueCfg, pause: QueuePause, now: u64) -> Option<str> {
+    let lane = submit_lane(items)
+    let n = 0u64
+    let oldest = now
+    let crashed = false
+    for it in items {
+        if it.status == "running" { crashed = true }
+        if !in_lane(it, lane) { continue }
+        n = n + 1u64
+        if it.at_s < oldest { oldest = it.at_s }
+    }
+    if n == 0u64 { return .None }
+    if queue_pause_active(pause, now) { return if pause.allow_high && lane == "high" { .Some(lane) } else { .None } }
+    if crashed || lane == "high" || n >= cfg.batch_min { return .Some(lane) }
+    let wait = if cfg.batch_wait_s > 0u64 { cfg.batch_wait_s } else { 300u64 }
+    if now - oldest >= wait { .Some(lane) } else { .None }
+}
+
+// True when the watcher has work to take now (see submit_ready_lane).
+pub fn submit_due(state_dir: str, cfg: MergeQueueCfg) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    submit_ready_lane(load_submits(state_dir).items, cfg, load_queue_pause(state_dir), now_epoch_s()).is_some()
+}
+
 // Only one watcher drains, so an item still "running" when a drain starts was cut off by a crash: it runs again.
 // High-priority branches go first, on a train of their own; the rest wait for the next tick.
-priv fn take_queued_locked(state_dir: str) -> Vec<SubmitItem> needs { std.sys.Fs, std.sys.Clock } {
+priv fn take_queued_locked(state_dir: str, cfg: MergeQueueCfg) -> Vec<SubmitItem> needs { std.sys.Fs, std.sys.Clock } {
     let q = load_submits(state_dir)
-    let lane = submit_lane(q.items)
     let now = now_epoch_s()
     let out: Vec<SubmitItem> = []
+    let .Some(lane) = submit_ready_lane(q.items, cfg, load_queue_pause(state_dir), now) else { return out }
     for i in 0u64..q.items.len() {
-        if !is_waiting(q.items[i]) || (!lane.is_empty() && q.items[i].priority != lane) { continue }
+        if !in_lane(q.items[i], lane) { continue }
         q.items[i].status = "running"
         q.items[i].started_s = now
         out.push(q.items[i].clone())
@@ -142,14 +167,19 @@ priv fn car_name(root: str, it: SubmitItem) -> str needs { std.sys.Process, std.
 
 // One watcher tick of the merge queue: every queued branch rides one train. Returns how many landed.
 pub fn drain_submits(root: str, state_dir: str, opts: TrainOptions) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let cfg = tr_ext_at(root, "refs/remotes/${opts.remote}/${opts.target}").merge_queue
     let items: Vec<SubmitItem> = try {
-        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => take_queued_locked(state_dir) })?
+        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => take_queued_locked(state_dir, cfg) })?
     } catch {
         std.sys.IoError { .. } => []
     }
     if items.len() == 0u64 { return 0u64 }
     let names: Vec<str> = [car_name(root, it) for it in items]
-    let rep = run_train(root, names, opts)
+    // The pause was checked when the items were taken (a paused queue lets only an --allow-high hotfix through).
+    let o = opts.clone()
+    o.ignore_pause = true
+    o.methods = [it.method.clone() for it in items]
+    let rep = run_train(root, names, o)
     let landed = 0u64
     let now = now_epoch_s()
     for i in 0u64..items.len() {
@@ -268,7 +298,9 @@ priv fn cmd_submit_cancel(a: ExtArgs, root: str, state_dir: str) -> u8 needs { s
 
 priv fn submit_status(a: ExtArgs, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let q = submit_with_eta(load_submits(state_dir), submit_train_secs(load_ci_results(state_dir)), now_epoch_s())
-    ext_emit(a, std.json.encode(q), format_submit_queue(q))
+    let p = load_queue_pause(state_dir)
+    let paused = if queue_pause_active(p, now_epoch_s()) { format_queue_pause(p, now_epoch_s()) } else { "" }
+    ext_emit(a, std.json.encode(q), "$paused${format_submit_queue(q)}")
     0u8
 }
 
@@ -333,6 +365,12 @@ pub fn cmd_submit(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
         emit_cli_error(ext_format(a), "unknown priority '$raw_prio'", "--priority takes 0|1|2 or high|normal|low.", "Use `clot submit --priority 0` (or high) for a hotfix.")
         return 2u8
     }
+    let method = a.get("merge-method")
+    let (_, bad_method) = mq_method(method, "", "", "")
+    if !bad_method.is_empty() {
+        emit_cli_error(ext_format(a), bad_method, "--merge-method takes rebase, squash or merge.", "Use `clot submit --merge-method squash`.")
+        return 2u8
+    }
     let .Some(cfg) = ext_config_or_emit(a, root) else { return 2u8 }
     let named = a.word(0u64, git_branch_name(root))
     // A detached worktree (what `clot wt open` makes) rides the queue as detached-<sha>: the pin ref below
@@ -347,7 +385,7 @@ pub fn cmd_submit(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
         return 1u8
     }
     let (pinned, _) = run_git_ok(root, ["update-ref", pin_ref(branch), head.clone()])
-    if !pinned || !enqueue_submit(state_dir, branch, head, prio) {
+    if !pinned || !enqueue_submit_with(state_dir, branch, head, prio, method) {
         emit_cli_error(ext_format(a), "could not queue $branch", "The submit queue in $state_dir is not writable.", "Check the git common dir.")
         return 2u8
     }

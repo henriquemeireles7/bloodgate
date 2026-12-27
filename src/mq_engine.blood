@@ -1,0 +1,669 @@
+namespace clot
+
+// The landing engine behind `train` and `submit`. Cars are cut into groups (sized by `merge_queue`
+// batch_min / batch_max over `parallel` slots), and a window of up to `parallel` groups is built at once:
+// group k is replayed on top of group k-1 in its own worktree, so every tip in the window is exactly
+// what main would be after it, and all of them are gated in parallel. The highest green tip whose reds
+// were all cleared is pushed in one fast-forward. A red tip is cleared when a green tip at most
+// `pending_failure_depth` groups later contains it; the first red that is not cleared is split in half on
+// the new tip (or, for a lone car, retried) and the groups after it go back to the queue.
+// With "partition": "affected", cars whose affected packages do not overlap ride independent chains, so
+// a red frontend car never holds a backend car. With the defaults (parallel 1, no partition) this is the
+// classic train: one group, one gate, halve on red.
+
+priv const MQ_MAX_CHAINS: u64 = 4u64
+
+priv struct TrainCtx {
+    root: str
+    state_dir: str
+    base: str
+    stop: bool = false
+    gate_runs: u64 = 0
+    pushes: u64 = 0
+    chains: u64 = 1
+    parallel: u64 = 1
+    policy: BranchPolicyCfg = BranchPolicyCfg {}
+    cfg: MergeQueueCfg = MergeQueueCfg {}
+    max_chars: u64 = 0
+    opts: TrainOptions
+    // Original heads of cars already landed in this train: a stacked car skips their commits.
+    landed: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct MqGroup {
+    pub cars: Vec<u64> = []
+    pub chain: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct MqGate {
+    pub ok: bool = false
+    pub why: str = ""
+    pub failed: Vec<str> = []
+}
+
+@derive(Eq, Show)
+priv struct MqSlot {
+    group: MqGroup
+    wt: str
+    start: str
+    tip: str = ""
+    applied: Vec<u64> = []
+    gate: MqGate = MqGate {}
+}
+
+// Cars per group: --batch wins; else the queue spread over `parallel` slots, clamped to [batch_min, batch_max].
+pub fn mq_group_size(n: u64, parallel: u64, batch: u64, lo: u64, hi: u64) -> u64 {
+    if batch > 0u64 { return batch }
+    let p = if parallel == 0u64 { 1u64 } else { parallel }
+    let s = (n + p - 1u64) / p
+    if s < lo { s = lo }
+    if hi > 0u64 && s > hi { s = hi }
+    if s == 0u64 { 1u64 } else { s }
+}
+
+priv fn mq_cleared(ok: [bool], real: [bool], i: u64, depth: u64) -> bool {
+    let end = if i + depth + 1u64 < ok.len() { i + depth + 1u64 } else { ok.len() }
+    for j in (i + 1u64)..end {
+        if ok[j] && real[j] { return true }
+    }
+    false
+}
+
+// One chain's window verdict: (groups to land, index of the first red that is not cleared, or n).
+// `real[i]` is false for a group whose every car conflicted: it neither lands nor clears a red.
+pub fn mq_resolve(ok: [bool], real: [bool], depth: u64) -> (u64, u64) {
+    let land = 0u64
+    for i in 0u64..ok.len() {
+        if ok[i] {
+            if real[i] { land = i + 1u64 }
+            continue
+        }
+        if !mq_cleared(ok, real, i, depth) { return (land, i) }
+    }
+    (land, ok.len())
+}
+
+// The next window off the pending list: up to `parallel` groups from each of the first MQ_MAX_CHAINS chains.
+pub fn mq_take_window(pending: [MqGroup], parallel: u64) -> (Vec<MqGroup>, Vec<MqGroup>) {
+    let p = if parallel == 0u64 { 1u64 } else { parallel }
+    let win: Vec<MqGroup> = []
+    let rest: Vec<MqGroup> = []
+    let chains: Vec<u64> = []
+    let counts: Vec<u64> = []
+    for g in pending {
+        let ci = mq_index_of(chains, g.chain)
+        if ci == chains.len() && chains.len() < MQ_MAX_CHAINS {
+            chains.push(g.chain)
+            counts.push(0u64)
+        }
+        if ci < counts.len() && counts[ci] < p {
+            counts[ci] = counts[ci] + 1u64
+            win.push(g.clone())
+        } else {
+            rest.push(g.clone())
+        }
+    }
+    (win, rest)
+}
+
+priv fn mq_index_of(xs: [u64], x: u64) -> u64 {
+    for i in 0u64..xs.len() {
+        if xs[i] == x { return i }
+    }
+    xs.len()
+}
+
+priv fn mq_find(parent: [u64], x: u64) -> u64 {
+    let r = x
+    while parent[r] != r { r = parent[r] }
+    r
+}
+
+priv fn mq_union(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra = mq_find(parent, a)
+    let rb = mq_find(parent, b)
+    if ra != rb { parent[ra] = rb }
+}
+
+// Chain per car: cars whose package sets overlap share a chain. A set holding `npkg` touches every package;
+// an empty set (a car that changes no package) rides a chain of its own.
+pub fn mq_partition(sets: [Vec<u64>], npkg: u64) -> Vec<u64> {
+    let parent: Vec<u64> = [i for i in 0u64..(npkg + 1u64)]
+    for s in sets {
+        if s.contains(npkg) {
+            for p in 0u64..npkg { mq_union(mut parent, p, npkg) }
+        }
+        for p in s { mq_union(mut parent, p, s[0]) }
+    }
+    let roots: Vec<u64> = []
+    let out: Vec<u64> = []
+    for s in sets {
+        let r = if s.len() == 0u64 { npkg + 1u64 + out.len() } else { mq_find(parent, s[0]) }
+        let ci = mq_index_of(roots, r)
+        if ci == roots.len() { roots.push(r) }
+        out.push(ci)
+    }
+    out
+}
+
+priv fn mq_is_trailer(l: str) -> bool {
+    let parts = std.text.split(l, ": ")
+    if parts.len() < 2u64 || parts[0].is_empty() { return false }
+    let b: [u8] = parts[0]
+    for c in b {
+        let alnum = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if !alnum && c != 45u8 { return false }
+    }
+    true
+}
+
+// A commit message's text and its trailer block (the last paragraph, when every line is `Key: value`).
+pub fn mq_split_trailers(msg: str) -> (str, Vec<str>) {
+    let ls = std.text.lines(std.text.trim(msg))
+    let blank = ls.len()
+    for i in 0u64..ls.len() {
+        if std.text.trim(ls[i]).is_empty() { blank = i }
+    }
+    if blank == ls.len() { return (std.text.trim(msg), []) }
+    let tail: Vec<str> = [ls[i].clone() for i in (blank + 1u64)..ls.len()]
+    for t in tail {
+        if !mq_is_trailer(t) { return (std.text.trim(msg), []) }
+    }
+    let head: Vec<str> = [ls[i].clone() for i in 0u64..blank]
+    (std.text.trim(std.text.join(head, "\n")), tail)
+}
+
+priv fn mq_push_new(mut xs: Vec<str>, x: str) {
+    if !xs.contains(x) { xs.push(x.clone()) }
+}
+
+// Co-authored-by for everyone in the squash: each message's own co-authors, then every author but `skip`.
+pub fn mq_coauthors(msgs: [str], authors: [str], skip: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in msgs {
+        let (_, tr) = mq_split_trailers(m)
+        for t in tr {
+            if t.starts_with("Co-authored-by: ") { mq_push_new(mut out, t) }
+        }
+    }
+    for a in authors {
+        if a != skip { mq_push_new(mut out, "Co-authored-by: $a") }
+    }
+    out
+}
+
+priv fn mq_subject(m: str) -> str {
+    let ls = std.text.lines(std.text.trim(m))
+    if ls.len() == 0u64 { "" } else { ls[0].clone() }
+}
+
+// The one commit a squash lands: the first commit's message, a list of every squashed subject before its
+// trailers, and the trailers with every co-author. Over `max_chars` the list is left out.
+pub fn mq_squash_message(msgs: [str], authors: [str], max_chars: u64) -> str {
+    if msgs.len() == 0u64 { return "" }
+    let (head, trailers) = mq_split_trailers(msgs[0])
+    let tr: Vec<str> = []
+    for t in trailers {
+        if !t.starts_with("Co-authored-by: ") { tr.push(t.clone()) }
+    }
+    for c in mq_coauthors(msgs, authors, if authors.len() > 0u64 { authors[0].clone() } else { "" }) { tr.push(c.clone()) }
+    let tail = if tr.len() == 0u64 { "" } else { "\n\n${std.text.join(tr, "\n")}" }
+    if msgs.len() == 1u64 { return "$head$tail\n" }
+    let subjects: Vec<str> = ["- ${mq_subject(m)}" for m in msgs]
+    let full = "$head\n\nSquashed ${msgs.len()} commits:\n${std.text.join(subjects, "\n")}$tail\n"
+    if max_chars > 0u64 && full.len() > max_chars { "$head$tail\n" } else { full }
+}
+
+// "Merge branch 'x'" and every author of the merged commits as a co-author.
+pub fn mq_merge_message(label: str, msgs: [str], authors: [str]) -> str {
+    let co = mq_coauthors(msgs, authors, "")
+    let tail = if co.len() == 0u64 { "" } else { "\n\n${std.text.join(co, "\n")}" }
+    "Merge branch '$label'$tail\n"
+}
+
+// (method, refusal). A merge method set by the target branch's policy is enforced; a car cannot pick another.
+pub fn mq_method(car_m: str, opt_m: str, pol_m: str, cfg_m: str) -> (str, str) {
+    let asked = if car_m.is_empty() { opt_m.clone() } else { car_m.clone() }
+    let m = if !pol_m.is_empty() { pol_m.clone() } else if !asked.is_empty() { asked.clone() } else if !cfg_m.is_empty() { cfg_m.clone() } else { "rebase" }
+    if m != "rebase" && m != "squash" && m != "merge" { return (m.clone(), "unknown merge method '$m' (rebase | squash | merge)") }
+    if !pol_m.is_empty() && !asked.is_empty() && asked != pol_m { return (m, "the target branch requires merge method $pol_m, not $asked") }
+    (m, "")
+}
+
+priv fn mq_wt_path(state_dir: str, k: u64) -> str {
+    std.path.join(state_dir, if k == 0u64 { "train-wt" } else { "train-wt-$k" })
+}
+
+priv fn mq_prepare_wt(root: str, wt: str, rev: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let exists = std.sys.Fs.exists(std.path.join(wt, ".git")) ?? false
+    if !exists {
+        let _ = run_git_ok(root, ["worktree", "prune"])
+        let (ok, _) = run_git_ok(root, ["worktree", "add", "--detach", "--force", wt.clone(), rev.clone()])
+        return ok
+    }
+    let _ = run_git_ok(wt, ["cherry-pick", "--abort"])
+    let (ok, _) = run_git_ok(wt, ["reset", "--hard", "--quiet", rev.clone()])
+    if !ok { return false }
+    let (cok, _) = run_git_ok(wt, ["clean", "-ffdq", "-e", "build/", "-e", "node_modules/"])
+    cok
+}
+
+// The car's own commits: base..head, no merges, none reachable from `prior` cars.
+priv fn mq_car_commits(ctx: TrainCtx, car: TrainCar, prior: [str]) -> Result<Vec<str>, str> needs { std.sys.Process, std.sys.Env } {
+    let ra: Vec<str> = ["rev-list", "--reverse", "--no-merges", "${ctx.base}..${car.head}"]
+    for p in prior { ra.push("^$p") }
+    let (ok, list) = run_git_ok(ctx.root, move ra)
+    if !ok { return .Err(list) }
+    let shas: Vec<str> = []
+    for l in std.text.lines(list) {
+        if !l.is_empty() { shas.push(l.clone()) }
+    }
+    .Ok(shas)
+}
+
+// After a failed pick or merge: abort it, put the worktree back, and say what clashed.
+priv fn mq_undo(wt: str, msg: str, op: str, pre: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let (_, files) = run_git_ok(wt, ["diff", "--name-only", "-z", "--diff-filter=U"])
+    let _ = run_git_ok(wt, [op.clone(), "--abort"])
+    let _ = run_git_ok(wt, ["reset", "--hard", "--quiet", pre.clone()])
+    if files.is_empty() { tail_lines(msg, 3u64) } else { "conflicts with the train tip: ${std.text.join(px_nul_paths(files), ", ")}" }
+}
+
+priv fn mq_apply_rebase(wt: str, shas: [str], pre: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = ["cherry-pick", "--allow-empty", "--keep-redundant-commits"]
+    for s in shas { args.push(s.clone()) }
+    let (ok, msg) = run_git_ok(wt, move args)
+    if ok { "" } else { mq_undo(wt, msg, "cherry-pick", pre) }
+}
+
+// Each commit's (author, author date, message), oldest first.
+priv fn mq_commit_meta(root: str, shas: [str]) -> Vec<(str, str, str)> needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = ["log", "--no-walk=unsorted", "--format=%an <%ae>%x00%aI%x00%B%x00"]
+    for s in shas { args.push(s.clone()) }
+    let (ok, raw) = run_git_ok(root, move args)
+    let out: Vec<(str, str, str)> = []
+    if !ok { return out }
+    let f = std.text.split(raw, "\0")
+    let i = 0u64
+    while i + 2u64 < f.len() {
+        out.push((std.text.trim(f[i]), std.text.trim(f[i + 1u64]), std.text.trim(f[i + 2u64])))
+        i = i + 3u64
+    }
+    out
+}
+
+priv fn mq_commit(wt: str, author: str, date: str, msg: str, pre: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = ["-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "--no-verify", "--cleanup=verbatim", "-m", msg.clone()]
+    if !author.is_empty() {
+        args.push("--author")
+        args.push(author.clone())
+        args.push("--date")
+        args.push(date.clone())
+    }
+    let (ok, out) = run_git_ok(wt, move args)
+    if ok { return "" }
+    let _ = run_git_ok(wt, ["reset", "--hard", "--quiet", pre.clone()])
+    "could not commit: ${tail_lines(out, 2u64)}"
+}
+
+// One commit for the whole car, authored by its first commit's author.
+priv fn mq_apply_squash(ctx: TrainCtx, wt: str, shas: [str], pre: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = ["cherry-pick", "--no-commit"]
+    for s in shas { args.push(s.clone()) }
+    let (ok, msg) = run_git_ok(wt, move args)
+    if !ok { return mq_undo(wt, msg, "cherry-pick", pre) }
+    let meta = mq_commit_meta(ctx.root, shas)
+    if meta.len() == 0u64 { return mq_undo(wt, "could not read the car's commit messages", "cherry-pick", pre) }
+    let text = mq_squash_message([m.2.clone() for m in meta], [m.0.clone() for m in meta], ctx.max_chars)
+    mq_commit(wt, meta[0].0, meta[0].1, text, pre)
+}
+
+priv fn mq_label(branch: str) -> str {
+    if branch.starts_with("refs/bloodgate/submit/") { glob.drop_bytes(branch, 22u64) } else { branch.clone() }
+}
+
+// A merge commit of the car's head onto the tip (first parent: the tip).
+priv fn mq_apply_merge(ctx: TrainCtx, wt: str, car: TrainCar, shas: [str], pre: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let meta = mq_commit_meta(ctx.root, shas)
+    let text = mq_merge_message(mq_label(car.branch), [m.2.clone() for m in meta], [m.0.clone() for m in meta])
+    let (ok, msg) = run_git_ok(wt, ["-c", "core.hooksPath=/dev/null", "merge", "--no-ff", "--no-verify", "-q", "-m", text, car.head.clone()])
+    if ok { "" } else { mq_undo(wt, msg, "merge", pre) }
+}
+
+priv fn mq_apply(ctx: TrainCtx, wt: str, car: TrainCar, prior: [str]) -> str needs { std.sys.Process, std.sys.Env } {
+    let shas = match mq_car_commits(ctx, car, prior) {
+        .Ok(s) => s
+        .Err(m) => { return "could not list commits: $m" }
+    }
+    if shas.len() == 0u64 { return "" }
+    let pre = git_rev(wt, "HEAD")
+    if car.method == "squash" { return mq_apply_squash(ctx, wt, shas, pre) }
+    if car.method == "merge" { return mq_apply_merge(ctx, wt, car, shas, pre) }
+    mq_apply_rebase(wt, shas, pre)
+}
+
+priv fn tr_mark(mut cars: Vec<TrainCar>, idx: [u64], status: str, detail: str) {
+    for i in idx {
+        cars[i].status = status.clone()
+        cars[i].detail = detail.clone()
+    }
+}
+
+// Applies the cars in order; returns the indices that applied, recording each car's sha on the tip.
+priv fn mq_apply_group(ctx: TrainCtx, wt: str, mut cars: Vec<TrainCar>, idx: [u64], prior0: [str]) -> Vec<u64> needs { std.sys.Process, std.sys.Env } {
+    let applied: Vec<u64> = []
+    let prior = prior0.to_vec()
+    for i in idx {
+        let err = mq_apply(ctx, wt, cars[i], prior)
+        if err.is_empty() {
+            cars[i].landed_sha = git_rev(wt, "HEAD")
+            prior.push(cars[i].head.clone())
+            applied.push(i)
+        } else {
+            cars[i].status = "conflict"
+            cars[i].detail = err
+        }
+    }
+    applied
+}
+
+priv fn mq_verdict(rep: GateReport, pol: BranchPolicyCfg) -> MqGate {
+    if !rep.ok {
+        let ids = failed_ids(rep)
+        return MqGate { why: "gate failed: ${std.text.join(ids, ", ")}", failed: ids }
+    }
+    let breach = tr_policy_breach(pol, rep)
+    MqGate { ok: breach.is_empty(), why: breach }
+}
+
+pub fn mq_gate_at(wt: str, pol: BranchPolicyCfg, gate: GateOptions) -> MqGate needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let steps = load_steps_at(wt)
+    if steps.len() == 0u64 { return MqGate { why: "no gate steps declared in clot.json on the train tip" } }
+    mq_verdict(run_gate(wt, steps, gate), pol)
+}
+
+// The binary that gates window slots side by side, one process per tip: $CLOT_GATE_BIN, else this clot.
+// "" inside a test build or a renamed copy, where the slots are gated one after another instead.
+priv fn mq_gate_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("CLOT_GATE_BIN") is .Some(b) { return b }
+    let exe = self_exe()
+    if exe.ends_with("/clot") || exe.ends_with("/bloodgate") { exe } else { "" }
+}
+
+priv fn mq_gate_script(bin: str, gate: GateOptions) -> str {
+    let only = if gate.only.len() == 0u64 { "" } else { " --only ${sh_quote(std.text.join(gate.only, ","))}" }
+    "${sh_quote(bin)} gate . --json --workers ${gate.jobs}${if gate.use_receipts { "" } else { " --no-receipts" }}$only"
+}
+
+priv fn mq_gate_child(r: PxResult, pol: BranchPolicyCfg) -> MqGate {
+    let rep: Option<GateReport> = try { .Some(std.json.decode<GateReport>(std.text.trim(r.out))?) } catch { std.json.Bad { .. } => .None }
+    match rep {
+        .Some(g) => if g.steps.len() == 0u64 { MqGate { why: "no gate steps declared in clot.json on the train tip" } } else { mq_verdict(g, pol) }
+        .None => MqGate { why: "the gate did not run: ${tail_lines(if r.err.is_empty() { r.out } else { r.err }, 3u64)}" }
+    }
+}
+
+// Gates every slot that has cars: side by side in child processes when there are several, else in process.
+priv fn mq_gate_all(mut ctx: TrainCtx, mut slots: Vec<MqSlot>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let todo: Vec<u64> = []
+    for k in 0u64..slots.len() {
+        if slots[k].applied.len() > 0u64 { todo.push(k) } else { slots[k].gate = MqGate { ok: true } }
+    }
+    ctx.gate_runs = ctx.gate_runs + todo.len()
+    let bin = if todo.len() > 1u64 { mq_gate_bin() } else { "" }
+    if bin.is_empty() {
+        for k in todo { slots[k].gate = mq_gate_at(slots[k].wt, ctx.policy, ctx.opts.gate) }
+        return
+    }
+    let script = mq_gate_script(bin, ctx.opts.gate)
+    let jobs: Vec<PxJob> = [PxJob { id: slots[k].wt.clone(), cwd: slots[k].wt.clone(), script: script.clone() } for k in todo]
+    let res = px_run_all(jobs, jobs.len())
+    for i in 0u64..todo.len() { slots[todo[i]].gate = mq_gate_child(res[i], ctx.policy) }
+}
+
+// The tip a new group of `chain` builds on, and the heads it must skip: the chain's last slot, else the train tip.
+priv fn mq_chain_start(ctx: TrainCtx, cars: [TrainCar], slots: [MqSlot], chain: u64) -> (str, Vec<str>) {
+    let start = ctx.base.clone()
+    let prior = ctx.landed.clone()
+    for s in slots {
+        if s.group.chain != chain { continue }
+        start = s.tip.clone()
+        for i in s.applied { prior.push(cars[i].head.clone()) }
+    }
+    (start, prior)
+}
+
+priv fn mq_build(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, win: [MqGroup]) -> Vec<MqSlot> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let slots: Vec<MqSlot> = []
+    for k in 0u64..win.len() {
+        let (start, prior) = mq_chain_start(ctx, cars, slots, win[k].chain)
+        let slot = MqSlot { group: win[k].clone(), wt: mq_wt_path(ctx.state_dir, k), start: start.clone(), tip: start.clone() }
+        if !mq_prepare_wt(ctx.root, slot.wt, start) {
+            tr_mark(mut cars, win[k].cars, "failed", "could not prepare the train worktree ${slot.wt}")
+            ctx.stop = true
+            return slots
+        }
+        slot.applied = mq_apply_group(ctx, slot.wt, mut cars, win[k].cars, prior)
+        if slot.applied.len() > 0u64 { slot.tip = git_rev(slot.wt, "HEAD") }
+        slots.push(move slot)
+    }
+    slots
+}
+
+priv fn mq_push(mut ctx: TrainCtx, sha: str) -> str needs { std.sys.Process, std.sys.Env } {
+    if ctx.opts.dry_run { return "" }
+    // Pushed from the repo root, where a relative remote URL resolves; the worktrees share its objects.
+    // --no-verify: a pre-push hook would check the root's working tree, not the tip gated here.
+    let (ok, msg) = run_git_ok(ctx.root, ["push", "--no-verify", "--porcelain", "--quiet", ctx.opts.remote.clone(), "$sha:refs/heads/${ctx.opts.target}"])
+    if ok { return "" }
+    ctx.stop = true
+    tail_lines(msg, 3u64)
+}
+
+// Pushes `tip` and marks `ids` landed on it. False when the push was refused.
+priv fn mq_land(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, tip: str, ids: [u64]) -> bool needs { std.sys.Process, std.sys.Env } {
+    let err = mq_push(mut ctx, tip)
+    if !err.is_empty() {
+        tr_mark(mut cars, ids, "raced", "push rejected, the target moved: $err")
+        return false
+    }
+    tr_mark(mut cars, ids, if ctx.opts.dry_run { "would-land" } else { "landed" }, "gated together with ${ids.len()} car(s)")
+    ctx.pushes = ctx.pushes + 1u64
+    ctx.base = tip.clone()
+    for i in ids { ctx.landed.push(cars[i].head.clone()) }
+    true
+}
+
+priv fn mq_reset(mut cars: Vec<TrainCar>, idx: [u64]) {
+    for i in idx {
+        cars[i].status = "queued"
+        cars[i].detail = ""
+        cars[i].landed_sha = ""
+    }
+}
+
+priv fn mq_requeue(mut cars: Vec<TrainCar>, g: MqGroup, mut back: Vec<MqGroup>) {
+    mq_reset(mut cars, g.cars)
+    back.push(g.clone())
+}
+
+// Another chain moved the tip this round: replay this chain's landing cars on it and gate that exact tree.
+priv fn mq_replay(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, wt: str, g: MqGroup, mut back: Vec<MqGroup>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    if !mq_prepare_wt(ctx.root, wt, ctx.base) {
+        mq_requeue(mut cars, g, mut back)
+        return
+    }
+    let applied = mq_apply_group(ctx, wt, mut cars, g.cars, ctx.landed)
+    ctx.gate_runs = ctx.gate_runs + 1u64
+    let gate = if applied.len() == g.cars.len() { mq_gate_at(wt, ctx.policy, ctx.opts.gate) } else { MqGate {} }
+    if !gate.ok {
+        mq_requeue(mut cars, g, mut back)
+        return
+    }
+    let _ = mq_land(mut ctx, mut cars, git_rev(wt, "HEAD"), applied)
+}
+
+// Lands the first `land` slots of a chain: their tip as gated, or replayed when another chain moved first.
+priv fn mq_land_chain(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, slots: [MqSlot], seq: [u64], land: u64, mut back: Vec<MqGroup>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let ids: Vec<u64> = []
+    for j in 0u64..land {
+        for i in slots[seq[j]].applied { ids.push(i) }
+    }
+    let first = slots[seq[0]]
+    if ctx.base == first.start {
+        if !mq_land(mut ctx, mut cars, slots[seq[land - 1u64]].tip, ids) { return }
+    } else {
+        mq_replay(mut ctx, mut cars, first.wt, MqGroup { cars: ids, chain: first.group.chain }, mut back)
+    }
+    for j in 0u64..land {
+        let s = slots[seq[j]]
+        if s.gate.ok { continue }
+        for i in s.applied {
+            if cars[i].status == "landed" || cars[i].status == "would-land" {
+                cars[i].detail = "${cars[i].detail}; its own tip was red (${s.gate.why}) but a later green tip that contains it cleared it"
+            }
+        }
+    }
+}
+
+priv fn mq_flaky_hit(state_dir: str, failed: [str]) -> bool needs { std.sys.Fs } {
+    if failed.len() == 0u64 { return false }
+    let raw = read_text_or_empty(flaky_ledger(state_dir))
+    if raw.is_empty() { return false }
+    for st in flaky_stats(std.text.lines(raw), 50u64) {
+        if st.flakes > 0u64 && list_has(failed, st.step) { return true }
+    }
+    false
+}
+
+// A lone red car is gated again `retry_red` times, plus once when a failed step has flaked before.
+priv fn mq_retry(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, slot: MqSlot, mut back: Vec<MqGroup>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let tries = ctx.cfg.retry_red + if ctx.cfg.retry_flaky && mq_flaky_hit(ctx.state_dir, slot.gate.failed) { 1u64 } else { 0u64 }
+    for t in 1u64..(tries + 1u64) {
+        ctx.gate_runs = ctx.gate_runs + 1u64
+        if !mq_gate_at(slot.wt, ctx.policy, ctx.opts.gate).ok { continue }
+        if slot.start != ctx.base {
+            mq_requeue(mut cars, slot.group, mut back)
+            return true
+        }
+        if mq_land(mut ctx, mut cars, slot.tip, slot.applied) {
+            let i = slot.applied[0]
+            cars[i].detail = "landed on queue retry $t (first gate: ${slot.gate.why})"
+        }
+        return true
+    }
+    false
+}
+
+// The first red slot that was not cleared: a group is halved for the next window; a lone car is retried, then failed.
+priv fn mq_red(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, slot: MqSlot, mut back: Vec<MqGroup>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let n = slot.applied.len()
+    if n == 0u64 { return }
+    if n == 1u64 {
+        if !mq_retry(mut ctx, mut cars, slot, mut back) { tr_mark(mut cars, slot.applied, "failed", slot.gate.why) }
+        return
+    }
+    let mid = n / 2u64
+    mq_requeue(mut cars, MqGroup { cars: [slot.applied[k] for k in 0u64..mid], chain: slot.group.chain }, mut back)
+    mq_requeue(mut cars, MqGroup { cars: [slot.applied[k] for k in mid..n], chain: slot.group.chain }, mut back)
+}
+
+priv fn mq_chain_ids(slots: [MqSlot]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in slots {
+        if !out.contains(s.group.chain) { out.push(s.group.chain) }
+    }
+    out
+}
+
+// Settles one gated window; returns the groups that go back to the front of the queue.
+priv fn mq_settle(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, slots: [MqSlot]) -> Vec<MqGroup> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let back: Vec<MqGroup> = []
+    for c in mq_chain_ids(slots) {
+        let seq: Vec<u64> = []
+        for k in 0u64..slots.len() {
+            if slots[k].group.chain == c { seq.push(k) }
+        }
+        let (land, red) = mq_resolve([slots[k].gate.ok for k in seq], [slots[k].applied.len() > 0u64 for k in seq], ctx.cfg.pending_failure_depth)
+        if land > 0u64 && !ctx.stop { mq_land_chain(mut ctx, mut cars, slots, seq, land, mut back) }
+        if red == seq.len() || ctx.stop { continue }
+        mq_red(mut ctx, mut cars, slots[seq[red]], mut back)
+        for j in (red + 1u64)..seq.len() { mq_requeue(mut cars, slots[seq[j]].group, mut back) }
+    }
+    back
+}
+
+// Changed files of a car as a package set on the workspace graph at the base; `npkg` means "everything".
+priv fn mq_car_set(root: str, base: str, pkgs: [WsPackage], dirs: Map<str, u64>, head: str) -> Vec<u64> needs { std.sys.Process, std.sys.Env } {
+    let npkg = pkgs.len()
+    let (ok, raw) = run_git_ok(root, ["diff", "--name-only", "-z", "$base...$head"])
+    if !ok { return [npkg] }
+    let files = px_nul_paths(raw)
+    for f in files {
+        if is_global_input(f) || owner_in(dirs, f).is_none() { return [npkg] }
+    }
+    let marks = affected_marks(pkgs, files)
+    let out: Vec<u64> = []
+    for i in 0u64..marks.len() {
+        if marks[i] != 0u8 { out.push(i) }
+    }
+    out
+}
+
+// Chain id per car (0 for every car unless "partition": "affected" splits them).
+priv fn mq_chains(mut ctx: TrainCtx, cars: [TrainCar], order: [u64]) -> Vec<u64> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out: Vec<u64> = [0u64 for _c in cars]
+    if ctx.cfg.partition != "affected" || order.len() < 2u64 { return out }
+    let wt = mq_wt_path(ctx.state_dir, 0u64)
+    if !mq_prepare_wt(ctx.root, wt, ctx.base) { return out }
+    let g = ws_load_graph(wt)
+    if g.packages.len() == 0u64 { return out }
+    let dirs = owner_dirs(g.packages)
+    let sets: Vec<Vec<u64>> = [mq_car_set(ctx.root, ctx.base, g.packages, dirs, cars[i].head) for i in order]
+    let ids = mq_partition(sets, g.packages.len())
+    for k in 0u64..order.len() { out[order[k]] = ids[k] }
+    ctx.chains = 1u64
+    for x in ids {
+        if x + 1u64 > ctx.chains { ctx.chains = x + 1u64 }
+    }
+    out
+}
+
+priv fn mq_initial_groups(mut ctx: TrainCtx, cars: [TrainCar], order: [u64]) -> Vec<MqGroup> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let chain_of = mq_chains(mut ctx, cars, order)
+    let out: Vec<MqGroup> = []
+    for c in 0u64..ctx.chains {
+        let members: Vec<u64> = []
+        for i in order {
+            if chain_of[i] == c { members.push(i) }
+        }
+        let size = mq_group_size(members.len(), ctx.parallel, ctx.opts.batch, ctx.cfg.batch_min, ctx.cfg.batch_max)
+        let g = MqGroup { chain: c }
+        for i in members {
+            g.cars.push(i)
+            if g.cars.len() >= size {
+                out.push(g.clone())
+                g = MqGroup { chain: c }
+            }
+        }
+        if g.cars.len() > 0u64 { out.push(move g) }
+    }
+    out
+}
+
+// Lands `order` (indexes of queued cars) in windows until the queue is empty or a push was refused.
+priv fn mq_run(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, order: [u64]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let pending = mq_initial_groups(mut ctx, cars, order)
+    // Every round decides or halves a group, so this bound is never reached by a sound queue.
+    let rounds = 0u64
+    while pending.len() > 0u64 && !ctx.stop && rounds < 4u64 * cars.len() + 8u64 {
+        rounds = rounds + 1u64
+        let (win, rest) = mq_take_window(pending, ctx.parallel)
+        let slots = mq_build(mut ctx, mut cars, win)
+        mq_gate_all(mut ctx, mut slots)
+        pending = mq_settle(mut ctx, mut cars, slots)
+        for g in rest { pending.push(g.clone()) }
+    }
+}

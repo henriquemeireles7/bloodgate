@@ -8,13 +8,13 @@ pub fn is_ext_command(args: [str]) -> bool {
     let a = args[0]
     let b = if args.len() > 1u64 { args[1].clone() } else { "" }
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" || b == "doctor" }
-    if a == "queue" { return b == "approve" || b == "train" }
+    if a == "queue" { return b == "approve" || b == "train" || b == "pause" || b == "resume" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" || b == "checkpoint" || b == "restore" || b == "lease" || b == "sync" }
     a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "arch" || a == "pulse" || is_ws_command(a)
 }
 
 pub fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch", "skip-tests", "by-dir", "line-blocks", "stdin", "gate-only", "text", "fallback", "only", "fail-fast", "summarize", "watch", "graph", "mermaid", "docker", "heal"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch", "skip-tests", "by-dir", "line-blocks", "stdin", "gate-only", "text", "fallback", "only", "fail-fast", "summarize", "watch", "graph", "mermaid", "docker", "heal", "ignore-pause", "allow-high"]
 }
 
 priv fn ext_sub_start(first: str) -> u64 {
@@ -102,6 +102,7 @@ pub fn train_opts(a: ExtArgs, cfg: Config) -> TrainOptions {
         remote: if remote.is_empty() { cfg.land_remote.clone() } else { remote },
         target: if target.is_empty() { cfg.land_branch.clone() } else { target },
         batch: a.num("batch", 0u64), dry_run: a.has("dry-run"), reorder: !a.has("no-reorder"), predict: a.has("predict"),
+        parallel: a.num("parallel", 0u64), merge_method: a.get("merge-method"), ignore_pause: a.has("ignore-pause"),
         gate: GateOptions { jobs: a.num("jobs", 4u64), use_receipts: !a.has("no-cache"), ttl_s: cfg.receipt_ttl_h * 3600u64 },
         ci_hook: cfg.ci_on_result.clone(), post_land_cmd: cfg.post_land_cmd.clone()
     }
@@ -422,6 +423,7 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     if is_ws_command(first) { return cmd_ws(first, a, root, ext) }
     if first == "train" || (first == "queue" && sub == "train") { return cmd_train(a, root) }
     if first == "queue" && sub == "approve" { return cmd_queue_approve(a, root) }
+    if first == "queue" && (sub == "pause" || sub == "resume") { return cmd_queue_pause(a, root, sub == "pause") }
     if is_workflow_cmd(first) { return cmd_workflow(first, a, root) }
     cmd_ext_tools(first, sub, a, root, ext)
 }

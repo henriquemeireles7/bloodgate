@@ -1,0 +1,261 @@
+namespace clot
+
+// The merge queue engine: group sizing, red resolution with a pending-failure depth, windows, partitions,
+// squash and merge messages, merge-method policy, pause, batch gathering, and each on a throwaway repo.
+
+priv fn mq_fx(base: str, rules: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let ok = sh_ok(base, "git init -q --bare -b main origin.git && git init -q -b main alice && cd alice && git remote add origin ../origin.git && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && printf '%s\\n' '$rules' > clot.json && git add -A && git commit -qm 'feat: seed' -m 'Task: j_000001' && git push -q origin HEAD:main")
+    if ok { std.path.join(base, "alice") } else { "" }
+}
+
+// Branch `name` off main with one commit writing `rel`.
+priv fn mq_car(dir: str, name: str, rel: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    sh_ok(dir, "git checkout -q -b $name main && mkdir -p \"$$(dirname '$rel')\" && printf '$name\\n' > '$rel' && git add -A && git commit -qm 'feat: $name' -m 'Task: j_abcdef' && git checkout -q main")
+}
+
+priv fn mq_origin(tmp: str, rev: str) -> str needs { std.sys.Process, std.sys.Env } {
+    git_rev(std.path.join(tmp, "origin.git"), rev)
+}
+
+priv fn mq_git_out(dir: str, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } {
+    let (_, out) = run_git_ok(dir, move args)
+    std.text.trim(out)
+}
+
+// A step that fails the first time it runs and passes after, counted in a file outside the repo.
+priv fn mq_flaky_rules(tmp: str, mq: str) -> str needs { std.sys.Fs } {
+    let cnt = std.path.join(tmp, "count")
+    let script = std.path.join(tmp, "flaky.sh")
+    let _ = try { std.sys.write_text(script, "n=$$(cat '$cnt' 2>/dev/null || echo 0)\necho $$((n+1)) > '$cnt'\ntest \"$$n\" -ne 0\n")?; true } catch { std.sys.IoError { .. } => false }
+    "{\"steps\":[{\"id\":\"f\",\"cmd\":\"sh $script\"}],\"merge_queue\":{$mq}}"
+}
+
+priv const MQ_RED: str = "{\"steps\":[{\"id\":\"t\",\"cmd\":\"test ! -f bad.txt\"}],\"merge_queue\":{\"parallel\":2}}"
+
+test "group size spreads the queue over parallel slots within batch_min and batch_max" {
+    assert mq_group_size(8u64, 1u64, 0u64, 1u64, 0u64) == 8u64
+    assert mq_group_size(8u64, 4u64, 0u64, 1u64, 0u64) == 2u64
+    assert mq_group_size(7u64, 2u64, 0u64, 1u64, 0u64) == 4u64
+    assert mq_group_size(8u64, 4u64, 3u64, 1u64, 0u64) == 3u64
+    assert mq_group_size(8u64, 8u64, 0u64, 2u64, 0u64) == 2u64
+    assert mq_group_size(8u64, 1u64, 0u64, 1u64, 5u64) == 5u64
+    assert mq_group_size(0u64, 0u64, 0u64, 0u64, 0u64) == 1u64
+}
+
+test "resolve lands the green prefix and lets a later green tip clear a red within the depth" {
+    assert mq_resolve([true, true, false, false], [true, true, true, true], 0u64) == (2u64, 2u64)
+    assert mq_resolve([false, true], [true, true], 0u64) == (0u64, 0u64)
+    assert mq_resolve([false, true], [true, true], 1u64) == (2u64, 2u64)
+    assert mq_resolve([false, false, true], [true, true, true], 1u64) == (0u64, 0u64)
+    assert mq_resolve([false, false, true], [true, true, true], 2u64) == (3u64, 3u64)
+    // A group whose every car conflicted neither lands nor clears a red.
+    assert mq_resolve([false, true], [true, false], 1u64) == (0u64, 0u64)
+    assert mq_resolve([true, true], [true, false], 0u64) == (1u64, 2u64)
+    assert mq_resolve([], [], 3u64) == (0u64, 0u64)
+}
+
+test "a window takes up to parallel groups from each of the first four chains" {
+    let pending: Vec<MqGroup> = [MqGroup { cars: [0u64], chain: 0u64 }, MqGroup { cars: [1u64], chain: 0u64 }, MqGroup { cars: [2u64], chain: 1u64 }, MqGroup { cars: [3u64], chain: 0u64 }]
+    let (win, rest) = mq_take_window(pending, 2u64)
+    assert win.len() == 3u64 && rest.len() == 1u64 && rest[0].cars[0] == 3u64
+    let (one, later) = mq_take_window(pending, 0u64)
+    assert one.len() == 2u64 && one[0].cars[0] == 0u64 && one[1].chain == 1u64 && later.len() == 2u64
+    let many: Vec<MqGroup> = [MqGroup { cars: [i], chain: i } for i in 0u64..6u64]
+    let (w6, r6) = mq_take_window(many, 1u64)
+    assert w6.len() == 4u64 && r6.len() == 2u64
+}
+
+test "partition joins cars whose packages overlap and sends a global change everywhere" {
+    let sets: Vec<Vec<u64>> = [[0u64], [1u64], [0u64, 2u64], [2u64]]
+    assert mq_partition(sets, 3u64) == [0u64, 1u64, 0u64, 0u64]
+    let glob: Vec<Vec<u64>> = [[0u64], [1u64], [3u64]]
+    assert mq_partition(glob, 3u64) == [0u64, 0u64, 0u64]
+    let none: Vec<Vec<u64>> = [[], [0u64], []]
+    assert mq_partition(none, 2u64) == [0u64, 1u64, 2u64]
+}
+
+test "squash keeps the first message, lists every subject and gathers every co-author" {
+    let (head, tr) = mq_split_trailers("feat: a\n\nbody\n\nTask: j_1\nCo-authored-by: B <b@x>\n")
+    assert head == "feat: a\n\nbody" && tr == ["Task: j_1", "Co-authored-by: B <b@x>"]
+    let (plain, none) = mq_split_trailers("feat: a\n\nnot a trailer line\n")
+    assert plain == "feat: a\n\nnot a trailer line" && none.len() == 0u64
+    let msgs = ["feat: a\n\nTask: j_1\n", "fix: b\n\nCo-authored-by: C <c@x>\n"]
+    let m = mq_squash_message(msgs, ["A <a@x>", "B <b@x>"], 0u64)
+    assert m == "feat: a\n\nSquashed 2 commits:\n- feat: a\n- fix: b\n\nTask: j_1\nCo-authored-by: C <c@x>\nCo-authored-by: B <b@x>\n"
+    assert mq_squash_message(msgs, ["A <a@x>", "B <b@x>"], 20u64) == "feat: a\n\nTask: j_1\nCo-authored-by: C <c@x>\nCo-authored-by: B <b@x>\n"
+    assert mq_squash_message(["feat: a\n"], ["A <a@x>"], 0u64) == "feat: a\n"
+    assert mq_squash_message([], [], 0u64) == ""
+    assert mq_merge_message("x", msgs, ["A <a@x>"]) == "Merge branch 'x'\n\nCo-authored-by: C <c@x>\nCo-authored-by: A <a@x>\n"
+}
+
+test "merge method: car, then train, then config, and a branch policy is enforced" {
+    assert mq_method("", "", "", "") == ("rebase", "")
+    assert mq_method("", "", "", "squash") == ("squash", "")
+    assert mq_method("", "merge", "", "squash") == ("merge", "")
+    assert mq_method("squash", "merge", "", "") == ("squash", "")
+    assert mq_method("", "", "squash", "merge") == ("squash", "")
+    let (m, why) = mq_method("merge", "", "squash", "")
+    assert m == "squash" && why.contains("requires merge method squash")
+    let (_, bad) = mq_method("ff", "", "", "")
+    assert bad.contains("unknown merge method 'ff'")
+}
+
+test "pause durations parse, end on their own, and reject junk" {
+    assert parse_duration_s("90") == .Some(90u64) && parse_duration_s("90s") == .Some(90u64)
+    assert parse_duration_s("15m") == .Some(900u64) && parse_duration_s("2h") == .Some(7200u64) && parse_duration_s("1d") == .Some(86400u64)
+    assert parse_duration_s("").is_none() && parse_duration_s("h").is_none() && parse_duration_s("1.5h").is_none() && parse_duration_s("-1").is_none()
+    assert parse_duration_s("99999999999999999999d").is_none()
+    let p = QueuePause { paused: true, until_s: 100u64 }
+    assert queue_pause_active(p, 99u64) && !queue_pause_active(p, 100u64)
+    assert queue_pause_active(QueuePause { paused: true }, 1u64 << 40u64) && !queue_pause_active(QueuePause {}, 0u64)
+    assert format_queue_pause(QueuePause { paused: true, by: "t", reason: "release", until_s: 160u64 }, 100u64) == "merge queue: PAUSED by t: release for 60s more\n"
+}
+
+test "the watcher waits for batch_min branches, at most batch_wait_s, and only the high lane while paused" {
+    let cfg = MergeQueueCfg { batch_min: 3u64, batch_wait_s: 60u64 }
+    let two: Vec<SubmitItem> = [SubmitItem { branch: "a", head: "1", at_s: 1000u64 }, SubmitItem { branch: "b", head: "2", at_s: 1010u64 }]
+    assert submit_ready_lane(two, cfg, QueuePause {}, 1030u64).is_none()
+    assert submit_ready_lane(two, cfg, QueuePause {}, 1060u64) == .Some("")
+    assert submit_ready_lane(two, MergeQueueCfg {}, QueuePause {}, 1000u64) == .Some("")
+    assert submit_ready_lane(two, MergeQueueCfg { batch_min: 3u64 }, QueuePause {}, 1299u64).is_none()
+    let three = two.clone()
+    three.push(SubmitItem { branch: "c", head: "3", at_s: 1020u64 })
+    assert submit_ready_lane(three, cfg, QueuePause {}, 1020u64) == .Some("")
+    let hot = two.clone()
+    hot.push(SubmitItem { branch: "h", head: "4", at_s: 1020u64, priority: "high" })
+    assert submit_ready_lane(hot, cfg, QueuePause {}, 1020u64) == .Some("high")
+    let frozen = QueuePause { paused: true }
+    assert submit_ready_lane(three, cfg, frozen, 5000u64).is_none() && submit_ready_lane(hot, cfg, frozen, 5000u64).is_none()
+    assert submit_ready_lane(hot, cfg, QueuePause { paused: true, allow_high: true }, 5000u64) == .Some("high")
+    assert submit_ready_lane([], cfg, QueuePause {}, 0u64).is_none()
+}
+
+test "parallel windows land the same cars as one serial train and find the red one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-mqpar-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t = std.test.TempDir.path(tmp)
+        let alice = mq_fx(t, MQ_RED)
+        assert !alice.is_empty()
+        assert mq_car(alice, "c1", "f1.txt") && mq_car(alice, "c2", "f2.txt") && mq_car(alice, "c3", "bad.txt") && mq_car(alice, "c4", "f4.txt")
+        let tr = run_train(alice, ["c1", "c2", "c3", "c4"], TrainOptions {})
+        assert tr.parallel == 2u64
+        assert tr.cars[0].status == "landed" && tr.cars[1].status == "landed" && tr.cars[2].status == "failed" && tr.cars[3].status == "landed"
+        assert tr.cars[3].landed_sha == mq_origin(t, "refs/heads/main")
+        assert mq_git_out(std.path.join(t, "origin.git"), ["rev-list", "--count", "main"]) == "4"
+        assert !std.sys.Fs.exists(std.path.join(alice, "bad.txt"))?
+    }
+}
+
+test "a later green tip clears a flaky red within pending_failure_depth, and retry_red re-gates a lone car" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-mqdepth-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t = std.test.TempDir.path(tmp)
+        let alice = mq_fx(t, mq_flaky_rules(t, "\"parallel\":2,\"pending_failure_depth\":1"))
+        assert !alice.is_empty()
+        assert mq_car(alice, "c1", "f1.txt") && mq_car(alice, "c2", "f2.txt")
+        let tr = run_train(alice, ["c1", "c2"], TrainOptions {})
+        assert tr.ok && tr.pushes == 1u64 && tr.gate_runs == 2u64
+        assert tr.cars[0].status == "landed" && tr.cars[0].detail.contains("cleared it") && tr.cars[1].status == "landed"
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-mqretry-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t = std.test.TempDir.path(tmp)
+        let alice = mq_fx(t, mq_flaky_rules(t, "\"retry_red\":1"))
+        assert !alice.is_empty()
+        assert mq_car(alice, "c1", "f1.txt")
+        let tr = run_train(alice, ["c1"], TrainOptions {})
+        assert tr.ok && tr.gate_runs == 2u64 && tr.cars[0].status == "landed" && tr.cars[0].detail.contains("landed on queue retry 1")
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-mqnodepth-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t = std.test.TempDir.path(tmp)
+        let alice = mq_fx(t, mq_flaky_rules(t, "\"parallel\":2"))
+        assert !alice.is_empty()
+        assert mq_car(alice, "c1", "f1.txt") && mq_car(alice, "c2", "f2.txt")
+        let tr = run_train(alice, ["c1", "c2"], TrainOptions {})
+        assert tr.cars[0].status == "failed" && tr.cars[1].status == "landed"
+    }
+}
+
+test "affected partitions keep a red package from holding up another package" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-mqpart-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t = std.test.TempDir.path(tmp)
+        let rules = "{\"steps\":[{\"id\":\"t\",\"cmd\":\"test ! -f packages/a/bad.txt\"}],\"merge_queue\":{\"partition\":\"affected\"}}"
+        let alice = mq_fx(t, rules)
+        assert !alice.is_empty()
+        assert sh_ok(alice, "mkdir -p packages/a packages/b && printf '{\"workspaces\":[\"packages/*\"]}\\n' > package.json && printf '{\"name\":\"a\"}\\n' > packages/a/package.json && printf '{\"name\":\"b\"}\\n' > packages/b/package.json && git add -A && git commit -qm 'feat: ws' -m 'Task: j_000001' && git push -q origin HEAD:main")
+        assert mq_car(alice, "ared", "packages/a/bad.txt") && mq_car(alice, "b1", "packages/b/y.txt")
+        let tr = run_train(alice, ["ared", "b1"], TrainOptions {})
+        assert tr.partitions == 2u64 && tr.gate_runs == 2u64
+        assert tr.cars[0].status == "failed" && tr.cars[1].status == "landed"
+    }
+}
+
+test "squash lands one commit with every co-author and merge lands a merge commit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-mqmeth-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t = std.test.TempDir.path(tmp)
+        let alice = mq_fx(t, MQ_RED)
+        assert !alice.is_empty()
+        assert mq_car(alice, "sq", "s1.txt")
+        assert sh_ok(alice, "git checkout -q sq && printf 'x\\n' > s2.txt && git add -A && git -c user.name=Bob -c user.email=bob@example.invalid commit -qm 'fix: second' -m 'Task: j_abcdef' && git checkout -q main")
+        let tr = run_train(alice, ["sq"], TrainOptions { merge_method: "squash" })
+        assert tr.ok && tr.cars[0].method == "squash"
+        let origin = std.path.join(t, "origin.git")
+        assert mq_git_out(origin, ["rev-list", "--count", "main"]) == "2"
+        let body = mq_git_out(origin, ["log", "-1", "--format=%B", "main"])
+        assert body.contains("Squashed 2 commits:") && body.contains("Co-authored-by: Bob <bob@example.invalid>") && body.contains("Task: j_abcdef")
+        assert mq_git_out(origin, ["ls-tree", "--name-only", "main"]).contains("s2.txt")
+        assert mq_car(alice, "mg", "m1.txt")
+        let mt = run_train(alice, ["mg"], TrainOptions { methods: ["merge"] })
+        assert mt.ok && mt.cars[0].method == "merge"
+        assert std.text.split(mq_git_out(origin, ["rev-list", "--parents", "-n", "1", "main"]), " ").len() == 3u64
+        assert mq_git_out(origin, ["log", "-1", "--format=%s", "main"]) == "Merge branch 'mg'"
+    }
+}
+
+test "a branch policy's merge method refuses a car asking for another" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-mqpol-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t = std.test.TempDir.path(tmp)
+        let alice = mq_fx(t, "{\"steps\":[{\"id\":\"t\",\"cmd\":\"true\"}],\"queue_policies\":[{\"branch\":\"main\",\"merge_method\":\"squash\"}]}")
+        assert !alice.is_empty()
+        assert mq_car(alice, "c1", "f1.txt") && mq_car(alice, "c2", "f2.txt")
+        let tr = run_train(alice, ["c1", "c2"], TrainOptions { methods: ["merge", ""] })
+        assert tr.cars[0].status == "refused" && tr.cars[0].detail.contains("requires merge method squash")
+        assert tr.cars[1].status == "landed" && tr.cars[1].method == "squash"
+    }
+}
+
+test "a paused queue holds train and the drain; --ignore-pause and resume let it go" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-mqpause-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t = std.test.TempDir.path(tmp)
+        let alice = mq_fx(t, MQ_RED)
+        assert !alice.is_empty()
+        assert mq_car(alice, "c1", "f1.txt") && mq_car(alice, "c2", "f2.txt")
+        let state = resolve_state_dir(alice)
+        let before = mq_origin(t, "refs/heads/main")
+        assert save_queue_pause(state, QueuePause { paused: true, reason: "release", by: "t" })
+        let held = run_train(alice, ["c1"], TrainOptions {})
+        assert !held.ok && held.gate_runs == 0u64 && held.detail.contains("paused (release)")
+        assert enqueue_submit(state, "c2", git_rev(alice, "refs/heads/c2"), "normal")
+        assert !submit_due(state, MergeQueueCfg {})
+        assert drain_submits(alice, state, TrainOptions {}) == 0u64
+        assert load_submits(state).items[0].status == "queued" && mq_origin(t, "refs/heads/main") == before
+        let forced = run_train(alice, ["c1"], TrainOptions { ignore_pause: true })
+        assert forced.ok && forced.cars[0].status == "landed"
+        assert save_queue_pause(state, QueuePause {})
+        assert drain_submits(alice, state, TrainOptions {}) == 1u64
+        assert load_submits(state).items[0].status == "landed"
+    }
+}

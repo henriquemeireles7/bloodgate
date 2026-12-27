@@ -483,6 +483,13 @@ clot gate --stats
 clot submit --priority high
 clot submit --cancel
 clot submit --status                  # position and ETA from recent train times
+
+# Merge queue: speculative windows, partitions, merge methods, a freeze
+clot train feat/a feat/b feat/c feat/d --parallel 4   # four stacked tips gated side by side
+clot train feat/a --merge-method squash                # rebase (default) | squash | merge
+clot submit --merge-method merge
+clot queue pause --reason release --for 2h            # --allow-high keeps the hotfix lane open
+clot queue resume
 ```
 
 - **`act --input`** fills `inputs.*` and `github.event.inputs.*` (defaults come from the workflow's `workflow_dispatch` inputs) and switches the event to `workflow_dispatch`. **`--eventpath`** loads a JSON payload into `github.event.*` and `$GITHUB_EVENT_PATH`. **`--secret-file`** reads `NAME=value` lines and is then the only source of `secrets.*`: every secret value, and anything a step prints with `::add-mask::`, shows as `***` in logs, tails and the JSON report (values of 2+ characters). Without it, act keeps mapping your environment to `secrets.*`, unmasked.
@@ -516,6 +523,14 @@ clot submit --status                  # position and ETA from recent train times
 - **`task --filter`** takes Turborepo's selectors: a name or `@scope/*`, a dir (`./apps/*` or `{./apps/*}`), `web...` (with its dependencies), `...web` (with its dependents), `^` to leave the package itself out, `[ref]` or `[a...b]` for packages a git range changed, and `!` to exclude. Selectors combine (`...{./apps/*}[main]`); a plain name that matches no package is an error, not an empty run. `pkg#task` runs one package's task, in `depends_on` too, and `//#task` is a root package.json script. `env` and `pass_env` take `NEXT_PUBLIC_*` wildcards and `!NAME`; `inputs` takes `$default` (all package files) and `!` globs. `task_global_inputs` and `task_global_env` in `clot.json` go into every task's key. A package can replace a task for itself with `"clot": { "tasks": [...] }` in its package.json. Tasks get `CLOT_TASK_HASH`. `--force` skips cache reads (results are still saved); `--continue never|dependencies-successful|always` (default: dependencies-successful, `--fail-fast` = never).
 - **`prune`** copies the named packages, every workspace package they depend on and the files at the repo root, and cuts `workspace.blood` members down to them. `--docker` splits it into `json/` (manifests and lockfiles, for the install layer) and `full/`. Lockfiles are copied whole, not pruned. **`boundaries`** reads every JS/TS file in a workspace package and reports relative imports that reach into another package and imports of a workspace package that its package.json does not list. Neither has tags yet.
 - **`gate --explain`** prints why each step ran: the files that changed since its last pass, a new command, no earlier pass, an audit sample, or receipts being off on a dirty tree. **`gate --stats`** reads the last 100 runs: p50/p95 per step and overall, cache-hit rate and failures. Step logs stored in the cache have known-format secrets replaced by `***`.
+- **Merge queue settings** come from `merge_queue` in the target branch's `clot.json`:
+  - **`parallel`** (default 1) splits the queue into that many groups and gates them as stacked speculative tips at once (group 2 is built on group 1's tip), each in its own worktree and its own `clot gate` process. A green prefix lands in one push. After a red group, the groups behind it are requeued, and the red group is halved as before.
+  - **`batch_min`, `batch_max`, `batch_wait_s`** size the groups. The watcher waits for `batch_min` submitted branches, at most `batch_wait_s` (300 s when it is 0); a high-priority branch never waits.
+  - **`partition: "affected"`** gives each set of cars whose workspace packages overlap a queue of its own, so a red package does not hold up another. A change to a root manifest or a file outside every package joins all queues. When another queue landed first, a car is replayed on the new tip and gated again before its push, so what is pushed is always what was gated.
+  - **`pending_failure_depth`** (default 0) lets a red tip be cleared by a green tip up to that many groups later that contains it, as with a flaky step: the green tip is what lands.
+  - **`retry_red`** gates a lone red car again that many times before it fails. With **`retry_flaky`** (default true) a failed step that `flaky.jsonl` shows has flaked before adds one more try.
+  - **`merge_method`**: `rebase` replays each commit, `squash` lands one commit (the first message, a list of every subject, and a `Co-authored-by` for each other author), and `merge` lands `Merge branch 'x'` with two parents. `--merge-method` on `train` or `submit` picks one per run or branch. A `queue_policies` entry with `merge_method` is enforced: a car that asks for another is refused.
+- **`queue pause`** freezes the queue (`--for 90s|15m|2h|1d` ends it on its own, `--status` shows it). While paused the watcher takes nothing and `train` refuses unless `--ignore-pause`; with `--allow-high` the hotfix lane still lands. The red-main revert train always runs.
 - **`submit --priority high`** puts a branch ahead of the normal lane; **`--cancel`** removes your queued branch; **`--status`** shows each queued branch's position and an ETA from the last train times.
 - **`wt checkpoint`** saves staged, unstaged and untracked work as a commit under `refs/clot/checkpoints/<branch>/` through a throwaway index: HEAD, the index and the stash are not touched. **`wt restore`** (latest, a name, or a commit) writes the files back without moving HEAD, and checkpoints a dirty tree first, so nothing is lost. **`wt lease`** records advisory path leases in the shared git dir (TTL `--ttl-h`, default 24); taking a path someone else holds is refused unless `--force`, and `wt conflicts` and the pre-commit hook print a warning when a change touches one. Leases never block. **`wt sync`** fetches once and rebases each clean linked worktree that is behind; dirty, detached and mid-rebase worktrees are skipped, a conflicting rebase is aborted so the branch stays as it was, and the main worktree is never touched.
 - **`wt conflicts`** compares each worktree's changes against its merge base with main, plus untracked files, and exits 1 when another worktree changed the same lines as this one (`--all` for any pair). Two worktrees that end with the same bytes in a file are only a same-file note, since identical changes merge cleanly. **`wt env --isolate-db`** (or `wt_isolate_db: true`) rewrites the database URLs in untracked env files: postgres/mysql get `_wtN`, redis gets its own index, sqlite files get `.wtN`. It does not create the database; run your migrations per worktree. **`wt gc --max-disk`** never removes the main worktree, a dirty one, or one used in the last hour (`--min-idle-h`).
@@ -530,8 +545,9 @@ clot submit --status                  # position and ETA from recent train times
     { "id": "shellcheck", "cmd": "shellcheck -f gcc {files}", "glob": ["**/*.sh"], "parser": "gnu" }
   ],
   "queue_policies": [
-    { "branch": "main", "required": ["test"], "min_tests": 400, "require_review_paths": ["payments/**"] }
+    { "branch": "main", "required": ["test"], "min_tests": 400, "require_review_paths": ["payments/**"], "merge_method": "squash" }
   ],
+  "merge_queue": { "parallel": 4, "batch_max": 8, "partition": "affected", "pending_failure_depth": 1, "retry_red": 1 },
   "tasks": [
     { "name": "build", "cmd": "bun run build", "depends_on": ["^build"], "inputs": ["src/**"], "outputs": ["dist/"], "env_mode": "strict", "pass_env": ["NPM_TOKEN"] }
   ],

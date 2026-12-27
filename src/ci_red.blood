@@ -95,7 +95,7 @@ pub fn revert_red(root: str, state_dir: str, res: BisectResult, opts: TrainOptio
 pub fn handle_red_tip(root: str, state_dir: str, tip: str, opts: LandOptions) -> BisectResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let res = ci_bisect(root, state_dir, tip, opts.gate.jobs, opts.ci_hook)
     if res.confirmed && opts.revert_red {
-        let topts = TrainOptions { remote: opts.remote.clone(), target: opts.branch.clone(), gate: opts.gate.clone(), ci_hook: opts.ci_hook.clone() }
+        let topts = TrainOptions { remote: opts.remote.clone(), target: opts.branch.clone(), gate: opts.gate.clone(), ci_hook: opts.ci_hook.clone(), ignore_pause: true }
         res.outcome = revert_red(root, state_dir, res, topts)
     }
     append_line(bisect_ledger_path(state_dir), std.json.encode(res))

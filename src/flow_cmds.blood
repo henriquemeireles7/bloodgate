@@ -105,17 +105,18 @@ priv fn ci_watch_loop(p: ParsedArgs, opts: LandOptions, state_dir: str) -> u8 ne
         for l in ci_schedule_tick(p.root) { write_stdout("$l\n") }
         healed_s = pulse_watch_tick(p.root, healed_s)
         if p.once { break }
-        idle_until_work(state_dir, interval)
+        idle_until_work(state_dir, interval, tr_ext_at(p.root, "refs/remotes/${opts.remote}/${opts.branch}").merge_queue)
         if self_binary_stamp() != stamp { write_stdout("clot ci: binary changed, handing over to the new one\n"); break }
     }
     code
 }
 
-// Sleep `interval` seconds, waking within 0.1 s of a submit (a 0.1 s tick reads one small file).
-priv fn idle_until_work(state_dir: str, interval: u64) needs { std.sys.Fs, std.sys.Clock } {
+// Sleep `interval` seconds, waking within 0.1 s of a submit the queue would take now (a 0.1 s tick reads two
+// small files): not while a pause holds it or a batch is still gathering, so a waiting queue does not spin.
+priv fn idle_until_work(state_dir: str, interval: u64, cfg: MergeQueueCfg) needs { std.sys.Fs, std.sys.Clock } {
     let ticks = 0u64
     while ticks < interval * 10u64 {
-        if submit_pending(state_dir) { return }
+        if submit_due(state_dir, cfg) { return }
         std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
         ticks = ticks + 1u64
     }
