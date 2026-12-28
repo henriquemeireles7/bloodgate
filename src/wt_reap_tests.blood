@@ -1,0 +1,187 @@
+namespace clot
+
+// Real-git tests for `wt_reap_merged`, `wt_reap_watch_tick`, and CWD + open-FD process detection.
+
+priv fn reap_init_repo(tmp: std.test.TempDir) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let bare = std.test.TempDir.join(tmp, "origin.git")?
+    let dir = std.test.TempDir.join(tmp, "repo")?
+    let pool = std.test.TempDir.join(tmp, "pool")?
+    std.sys.Fs.make_dir_all(bare)?
+    std.sys.Fs.make_dir_all(dir)?
+    let env_old = "GIT_AUTHOR_DATE='2020-01-01T00:00:00Z' GIT_COMMITTER_DATE='2020-01-01T00:00:00Z'"
+    let ok = sh_ok(bare, "git init -q --bare -b main .")
+        && sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && git remote add origin ${sh_quote(bare)} && echo base > a.txt && git add a.txt && $env_old git commit -qm base && git push -q -u origin main")
+    assert ok
+    (dir, pool)
+}
+
+priv fn reap_age_wt(wt: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let gd = git_dir_native(wt)
+    let ok1 = sh_ok(wt, "touch -t 202001010000 ${sh_quote(wt)}")
+    let ok2 = gd.is_empty() || sh_ok(wt, "touch -t 202001010000 ${sh_quote(gd)}")
+    ok1 && ok2
+}
+
+priv fn reap_find_item(rep: WtReapReport, wt: str) -> Option<WtReapItem> needs { std.sys.Fs } {
+    let want = canonical_or_self(wt)
+    for it in rep.items {
+        if canonical_or_self(it.path) == want { return .Some(it.clone()) }
+    }
+    .None
+}
+
+priv fn reap_kill_pidfile(pidfile: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let pid = std.text.trim(read_text_or_empty(pidfile))
+    if !pid.is_empty() && is_all_digits(pid) {
+        let _ = sh_ok("/tmp", "kill -9 $pid 2>/dev/null || true")
+    }
+}
+
+priv fn reap_wait_active(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..30u64 {
+        if wt_pids_under(wt_proc_open_paths(), dir).len() > 0u64 { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20000000i64 })
+    }
+    false
+}
+
+test "wt reap: internal path matcher recognizes clot checkout and state dirs" {
+    assert wt_is_internal_path("/repo/.git/clot/ci-checkout", "/repo/.git/clot")
+    assert wt_is_internal_path("/repo/.git/clot/train-wt", "")
+    assert wt_is_internal_path("/repo/.git/bloodgate/train-wt-1", "")
+    assert wt_is_internal_path("/tmp/state/bisect-wt", "/tmp/state")
+    assert !wt_is_internal_path("/cache/wt-feat-abc", "/repo/.git/clot")
+}
+
+test "wt reap: idle clean merged worktree reaped, pool.json cleaned, fresh worktree kept" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-reap-ok-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (dir, pool) = reap_init_repo(tmp)?
+        let old = wt_open_t(dir, pool, "old", WtOpenOpts {})
+        let fresh = wt_open_t(dir, pool, "fresh", WtOpenOpts {})
+        assert old.ok && fresh.ok && reap_age_wt(old.path)
+        // Dry-run reports without removing anything.
+        let dry = wt_reap_merged(dir, "refs/remotes/origin/main", 60u64, true)
+        assert dry.ok && dry.removed == 0u64 && std.sys.Fs.exists(old.path)?
+        assert reap_find_item(dry, old.path) is .Some(d_old) && d_old.action == "would remove"
+        assert reap_find_item(dry, fresh.path) is .Some(d_fr) && d_fr.action == "kept" && d_fr.reason == "active"
+        // Live reap removes only the aged merged worktree and cleans pool.json + git worktree list.
+        let rep = wt_reap_merged(dir, "refs/remotes/origin/main", 60u64, false)
+        assert rep.ok && rep.removed == 1u64
+        assert !(std.sys.Fs.exists(old.path)?) && std.sys.Fs.exists(fresh.path)?
+        assert !list_has([canonical_or_self(p) for p in wt_live_paths(dir)], canonical_or_self(old.path))
+        let store = load_wt_store(std.path.join(pool, "pool.json"), canonical_or_self(dir))
+        assert !list_has([canonical_or_self(s.path) for s in store.slots], canonical_or_self(old.path))
+        assert list_has([canonical_or_self(s.path) for s in store.slots], canonical_or_self(fresh.path))
+    }
+}
+
+test "wt reap: dirty, unmerged, locked, and warm pool worktrees are never removed" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-reap-keep-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (dir, pool) = reap_init_repo(tmp)?
+        let w_mod = wt_open_t(dir, pool, "dirty-mod", WtOpenOpts {})
+        let w_unt = wt_open_t(dir, pool, "dirty-unt", WtOpenOpts {})
+        let w_det = wt_open_t(dir, pool, "unmerged-det", WtOpenOpts {})
+        let w_br = wt_open_t(dir, pool, "unmerged-br", WtOpenOpts { branch: "feat-unmerged" })
+        let w_lock = wt_open_t(dir, pool, "locked", WtOpenOpts {})
+        let w_warm = wt_open_t(dir, pool, "warm", WtOpenOpts {})
+        assert w_mod.ok && w_unt.ok && w_det.ok && w_br.ok && w_lock.ok && w_warm.ok
+        assert sh_ok(w_mod.path, "echo edit >> a.txt")
+        assert sh_ok(w_unt.path, "echo new > untracked.txt")
+        assert sh_ok(w_det.path, "echo d > d.txt && git add d.txt && git commit -qm det")
+        assert sh_ok(w_br.path, "echo b > b.txt && git add b.txt && git commit -qm br && git push -q origin feat-unmerged")
+        assert wt_lock(dir, w_lock.path, "hold").ok
+        assert wt_finish(w_warm.path, pool, true, false, false) is .Ok(_)
+        let rep = wt_reap_merged(dir, "refs/remotes/origin/main", 0u64, false)
+        assert rep.ok && rep.removed == 0u64
+        assert reap_find_item(rep, w_mod.path) is .Some(i1) && i1.reason == "dirty"
+        assert reap_find_item(rep, w_unt.path) is .Some(i2) && i2.reason == "dirty"
+        assert reap_find_item(rep, w_det.path) is .Some(i3) && i3.reason == "unmerged HEAD"
+        assert reap_find_item(rep, w_br.path) is .Some(i4) && i4.reason == "unmerged HEAD"
+        assert reap_find_item(rep, w_lock.path) is .Some(i5) && i5.reason == "locked"
+        assert reap_find_item(rep, w_warm.path) is .Some(i6) && i6.reason == "warm pool slot"
+        for p in [w_mod.path, w_unt.path, w_det.path, w_br.path, w_lock.path, w_warm.path] {
+            assert std.sys.Fs.exists(p)?
+        }
+    }
+}
+
+test "wt reap: detached commit recorded as landed in submit.json is reaped when old and clean" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-reap-landed-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (dir, pool) = reap_init_repo(tmp)?
+        let w = wt_open_t(dir, pool, "landed", WtOpenOpts {})
+        assert w.ok
+        let env_old = "GIT_AUTHOR_DATE='2020-01-01T00:00:00Z' GIT_COMMITTER_DATE='2020-01-01T00:00:00Z'"
+        assert sh_ok(w.path, "echo landed > l.txt && git add l.txt && $env_old git commit -qm landed")
+        assert reap_age_wt(w.path)
+        let head = git_rev(w.path, "HEAD")
+        // Before submit.json marks it landed, it is unmerged and kept.
+        let before = wt_reap_merged(dir, "refs/remotes/origin/main", 60u64, false)
+        assert before.removed == 0u64 && std.sys.Fs.exists(w.path)?
+        assert reap_find_item(before, w.path) is .Some(b1) && b1.reason == "unmerged HEAD"
+        // Once submit.json records `status == "landed"` for that detached SHA, it is eligible and reaped.
+        let state_dir = resolve_state_dir(dir)
+        std.sys.Fs.make_dir_all(state_dir)?
+        let q = SubmitQueue { items: [SubmitItem { branch: "detached", head: head.clone(), at_s: 100u64, status: "landed", landed_sha: head.clone() }] }
+        write_pretty_json_atomic(submit_queue_path(state_dir), std.json.encode(q))?
+        let after = wt_reap_merged(dir, "refs/remotes/origin/main", 60u64, false)
+        assert after.ok && after.removed == 1u64 && !(std.sys.Fs.exists(w.path)?)
+    }
+}
+
+test "wt reap: active process with open fd or cwd inside worktree blocks reaping" {
+    provide { std.sys.Host } {
+        if !std.os.linux() { return }
+        let tmp = std.test.TempDir.with_prefix("bg-reap-proc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (dir, pool) = reap_init_repo(tmp)?
+        let w_fd = wt_open_t(dir, pool, "open-fd", WtOpenOpts {})
+        let w_cwd = wt_open_t(dir, pool, "open-cwd", WtOpenOpts {})
+        assert w_fd.ok && w_cwd.ok
+        let pid_fd = std.test.TempDir.join(tmp, "fd.pid")?
+        let pid_cwd = std.test.TempDir.join(tmp, "cwd.pid")?
+        defer reap_kill_pidfile(pid_fd)
+        defer reap_kill_pidfile(pid_cwd)
+        let tracked = std.path.join(w_fd.path, "a.txt")
+        // Child 1: CWD is /tmp, holds open FD on tracked file inside w_fd (so worktree stays clean!).
+        assert sh_ok("/tmp", "sleep 30 <${sh_quote(tracked)} >/dev/null 2>&1 & echo $$! > ${sh_quote(pid_fd)}")
+        // Child 2: CWD is inside w_cwd.
+        assert sh_ok(w_cwd.path, "sleep 30 </dev/null >/dev/null 2>&1 & echo $$! > ${sh_quote(pid_cwd)}")
+        assert reap_wait_active(w_fd.path) && reap_wait_active(w_cwd.path)
+        // Prove CWD-only check misses Child 1 while CWD+FD check catches it.
+        assert wt_active_pids_in(w_fd.path).len() == 0u64
+        assert wt_pids_under(wt_proc_open_paths(), w_fd.path).len() > 0u64
+        let rep = wt_reap_merged(dir, "refs/remotes/origin/main", 0u64, false)
+        assert rep.ok && rep.removed == 0u64
+        assert reap_find_item(rep, w_fd.path) is .Some(i_fd) && i_fd.reason.starts_with("active process")
+        assert reap_find_item(rep, w_cwd.path) is .Some(i_cwd) && i_cwd.reason.starts_with("active process")
+        assert std.sys.Fs.exists(w_fd.path)? && std.sys.Fs.exists(w_cwd.path)?
+    }
+}
+
+test "wt reap watch tick: throttles within 600s, respects wt_max_age_min 0 disable, and reaps when enabled" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-reap-tick-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (dir, pool) = reap_init_repo(tmp)?
+        let w = wt_open_t(dir, pool, "tick", WtOpenOpts {})
+        assert w.ok && reap_age_wt(w.path)
+        let now_s = now_epoch_s()
+        // Within 600s of last_s: throttled, returns last_s and leaves worktree alone.
+        let throttled = wt_reap_watch_tick(dir, "origin", "main", now_s)
+        assert throttled == now_s && std.sys.Fs.exists(w.path)?
+        // Explicit wt_max_age_min: 0 in clot.json disables auto-reaping on watch ticks.
+        std.sys.write_text(std.path.join(dir, "clot.json"), "{\"wt_max_age_min\":0}\n")?
+        let disabled = wt_reap_watch_tick(dir, "origin", "main", 0u64)
+        assert disabled >= now_s && std.sys.Fs.exists(w.path)?
+        // Setting wt_max_age_min: 60 enables reaping on first tick (last_s == 0) or after 600s.
+        std.sys.write_text(std.path.join(dir, "clot.json"), "{\"wt_max_age_min\":60}\n")?
+        let ran = wt_reap_watch_tick(dir, "origin", "main", 0u64)
+        assert ran >= now_s && !(std.sys.Fs.exists(w.path)?)
+    }
+}

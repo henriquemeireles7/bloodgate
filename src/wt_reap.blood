@@ -1,0 +1,250 @@
+namespace clot
+
+// Safe auto-reaper for idle, clean, already-merged worktrees inside `clot ci watch`.
+// Never removes the main worktree, internal clot worktrees, warm pool slots, locked
+// worktrees, dirty worktrees, unmerged HEADs, recently active worktrees, or worktrees
+// with any live process holding CWD or an open file descriptor under the directory.
+
+@derive(std.Json, Eq, Show)
+pub struct WtReapItem {
+    pub path: str
+    pub head: str = ""
+    pub branch: str = ""
+    pub action: str = ""
+    pub reason: str = ""
+    pub age_s: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WtReapReport {
+    pub ok: bool = true
+    pub target_ref: str = ""
+    pub dry_run: bool = false
+    pub scanned: u64 = 0
+    pub removed: u64 = 0
+    pub kept: u64 = 0
+    pub items: Vec<WtReapItem> = []
+}
+
+priv const REAP_TICK_INTERVAL_S: u64 = 600u64
+
+// True when `path` belongs to clot's internal CI/merge-train worktrees.
+pub fn wt_is_internal_path(path: str, state_dir: str) -> bool {
+    let p = if path.ends_with("/") && path.len() > 1u64 { path[0u64..(path.len() - 1u64)].clone() } else { path.clone() }
+    if p.ends_with("/ci-checkout") || p.ends_with("/train-wt") { return true }
+    if p.contains("/.git/clot/") || p.contains("/.git/bloodgate/") { return true }
+    !state_dir.is_empty() && (p == state_dir || p.starts_with("$state_dir/"))
+}
+
+priv fn reap_repo_root(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let common = wt_common_dir_fast(root)
+    let base = if common.ends_with("/.git") {
+        std.path.parent(common) ?? root.clone()
+    } else {
+        match git_toplevel(root) { .Ok(t) => t, .Err(_) => root.clone() }
+    }
+    canonical_or_self(base)
+}
+
+priv fn reap_ref_exists(root: str, r: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    if r.is_empty() || !wt_is_safe_git_ref(r) { return false }
+    let (ok, _) = run_git_ok(root, ["rev-parse", "--verify", "-q", "${r}^{commit}"])
+    ok
+}
+
+// Extract `<branch>` from `refs/remotes/<remote>/<branch>`, or "" otherwise.
+priv fn reap_remote_branch(target_ref: str) -> str {
+    if !target_ref.starts_with("refs/remotes/") { return "" }
+    let rest = glob.drop_bytes(target_ref, 13u64)
+    let b: [u8] = rest
+    let slash = std.bytes.find_byte(b, 0u64, b.len(), 47u8)
+    if slash + 1u64 >= b.len() { return "" }
+    std.text.from_utf8_lossy(b[(slash + 1u64)..b.len()])
+}
+
+pub fn wt_reap_resolve_target(root: str, target_ref: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if reap_ref_exists(root, target_ref) { return target_ref.clone() }
+    let br = reap_remote_branch(target_ref)
+    if reap_ref_exists(root, br) { return br }
+    let def = wt_default_base_ref(root)
+    if reap_ref_exists(root, def) { def } else { "" }
+}
+
+priv fn reap_is_ancestor(root: str, head: str, target: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    if head.is_empty() || target.is_empty() || !git_is_oid(head) || !wt_is_safe_git_ref(target) { return false }
+    let (ok, _) = run_git_ok(root, ["merge-base", "--is-ancestor", head.clone(), target.clone()])
+    ok
+}
+
+// Fail-closed dirty check: any status output or git error treats the worktree as dirty.
+priv fn reap_is_dirty(wt_path: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let (ok, out) = run_git_ok(wt_path, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"])
+    !ok || !out.is_empty()
+}
+
+priv fn reap_add_warm_from(store_path: str, repo_root: str, mut warm: Set<str>) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(store_path) ?? false) { return }
+    let store = load_wt_store(store_path, repo_root)
+    for s in store.slots {
+        if s.state == wt_slot_state_str(.Warm) { warm.insert(canonical_or_self(s.path)) }
+    }
+}
+
+priv fn reap_collect_warm_paths(repo_root: str, ws: [WtInfo]) -> Set<str> needs { std.sys.Fs, std.sys.Env } {
+    let warm: Set<str> = Set.new()
+    let seen_dirs: Set<str> = Set.new()
+    let default_pool = resolve_wt_pool_dir(repo_root, "")
+    if seen_dirs.insert(canonical_or_self(default_pool)) {
+        reap_add_warm_from(std.path.join(default_pool, "pool.json"), repo_root, mut warm)
+    }
+    for w in ws {
+        let parent = try { std.path.parent(w.path)? } catch { std.NotFound { .. } => "" }
+        if parent.is_empty() { continue }
+        if seen_dirs.insert(canonical_or_self(parent)) {
+            reap_add_warm_from(std.path.join(parent, "pool.json"), repo_root, mut warm)
+        }
+    }
+    warm
+}
+
+priv fn reap_drop_pool_entry(repo_root: str, wt_path: str, wt_canon: str) needs { std.sys.Fs, std.sys.Env } {
+    let default_pool = resolve_wt_pool_dir(repo_root, "")
+    let default_store = std.path.join(default_pool, "pool.json")
+    if std.sys.Fs.exists(default_store) ?? false {
+        drop_slot_from_store(default_store, std.path.join(default_pool, ".pool.lock"), repo_root, wt_canon)
+    }
+    let parent = try { std.path.parent(wt_path)? } catch { std.NotFound { .. } => "" }
+    if parent.is_empty() || canonical_or_self(parent) == canonical_or_self(default_pool) { return }
+    let alt_store = std.path.join(parent, "pool.json")
+    if std.sys.Fs.exists(alt_store) ?? false {
+        drop_slot_from_store(alt_store, std.path.join(parent, ".pool.lock"), repo_root, wt_canon)
+    }
+}
+
+priv fn reap_static_keep(w: WtInfo, canon: str, repo_root: str, state_dir: str, warm: Set<str>) -> str needs { std.sys.Fs } {
+    if w.main || canon == repo_root { return "main worktree" }
+    if w.action == "prunable" || !(std.sys.Fs.exists(w.path) ?? false) { return "prunable" }
+    if wt_is_internal_path(w.path, state_dir) || wt_is_internal_path(canon, state_dir) { return "internal worktree" }
+    if warm.contains(canon) { return "warm pool slot" }
+    if w.locked || wt_is_locked(w.path) { return "locked" }
+    ""
+}
+
+priv fn reap_max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+// Effective activity timestamp = max(commit_time, meta.created_s, worktree_gitdir_mtime_s, worktree_dir_mtime_s).
+priv fn reap_activity_ts(w: WtInfo, times: Map<str, u64>) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let commit_ts = match times.get_cloned(w.head) {
+        .Some(t) => t
+        .None => {
+            let ct = px_git_out(w.path, ["log", "-1", "--format=%ct"])
+            try { std.num.parse_u64(ct)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        }
+    }
+    let meta_ts = wt_read_meta(w.path).created_s
+    let gd = git_dir_native(w.path)
+    let gd_ts = if gd.is_empty() { 0u64 } else { mtime_s(gd) }
+    let dir_ts = mtime_s(w.path)
+    reap_max_u64(reap_max_u64(commit_ts, meta_ts), reap_max_u64(gd_ts, dir_ts))
+}
+
+priv fn reap_age_s(ts: u64, now_s: u64) -> u64 {
+    if ts == 0u64 || ts > now_s { 0u64 } else { now_s - ts }
+}
+
+priv fn reap_head_merged(repo_root: str, w: WtInfo, target: str, unpushed: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if w.head.is_empty() { return false }
+    if unpushed == 0u64 && reap_is_ancestor(repo_root, w.head, target) { return true }
+    submit_landed_head(repo_root, w.head)
+}
+
+priv fn reap_dynamic_keep(repo_root: str, w: WtInfo, target: str, unpushed: u64, age_s: u64, min_age_s: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if reap_is_dirty(w.path) { return "dirty" }
+    if !reap_head_merged(repo_root, w, target, unpushed) { return "unmerged HEAD" }
+    if age_s < min_age_s { return "active" }
+    ""
+}
+
+priv fn reap_item(w: WtInfo, age_s: u64, action: str, reason: str) -> WtReapItem {
+    WtReapItem {
+        path: w.path.clone(), head: w.head.clone(), branch: w.branch.clone(),
+        action: action.clone(), reason: reason.clone(), age_s
+    }
+}
+
+priv fn reap_remove_one(repo_root: str, w: WtInfo, age_s: u64, procs: [(str, str)], dry_run: bool) -> WtReapItem needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let pids = wt_pids_under(procs, w.path)
+    if pids.len() > 0u64 {
+        return reap_item(w, age_s, "kept", "active process(es): ${std.text.join(pids, ", ")}")
+    }
+    if dry_run { return reap_item(w, age_s, "would remove", "idle merged") }
+    let canon = canonical_or_self(w.path)
+    let (ok_rm, err_rm) = run_git_retry(repo_root, ["worktree", "remove", w.path.clone()])
+    if !ok_rm { return reap_item(w, age_s, "kept", "remove failed: ${wt_first_line(err_rm)}") }
+    reap_drop_pool_entry(repo_root, w.path, canon)
+    let _ = blood_ws_forget(w.path)
+    if canon != w.path { let _ = blood_ws_forget(canon) }
+    reap_item(w, age_s, "removed", "idle merged")
+}
+
+// Reap clean, unlocked, non-warm, idle worktrees whose HEAD is already merged into `target_ref`
+// (or recorded as landed in `submit.json`), and that have no active process using CWD or open FDs.
+pub fn wt_reap_merged(root: str, target_ref: str, max_age_min: u64, dry_run: bool) -> WtReapReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let repo_root = reap_repo_root(root)
+    let state_dir = canonical_or_self(resolve_state_dir(repo_root))
+    let target = wt_reap_resolve_target(repo_root, target_ref)
+    let all = wt_list_all_light(repo_root)
+    let warm = reap_collect_warm_paths(repo_root, all)
+    let rep = WtReapReport { ok: true, target_ref: target.clone(), dry_run, scanned: all.len() }
+    let cands: Vec<u64> = []
+    for i in 0u64..all.len() {
+        let why = reap_static_keep(all[i], canonical_or_self(all[i].path), repo_root, state_dir, warm)
+        if !why.is_empty() {
+            rep.items.push(reap_item(all[i], 0u64, "kept", why))
+            rep.kept = rep.kept + 1u64
+        } else {
+            cands.push(i)
+        }
+    }
+    if cands.len() == 0u64 { return rep }
+    let times = wt_head_times(repo_root, all)
+    let unpushed_all = wt_unpushed_all(repo_root, all)
+    let now_s = now_epoch_s()
+    let min_age_s = max_age_min * 60u64
+    let ready: Vec<(u64, u64)> = []
+    for idx in cands {
+        let age_s = reap_age_s(reap_activity_ts(all[idx], times), now_s)
+        let unpushed = match unpushed_all { .Some(v) => v[idx], .None => wt_unpushed(all[idx].path) }
+        let why = reap_dynamic_keep(repo_root, all[idx], target, unpushed, age_s, min_age_s)
+        if !why.is_empty() {
+            rep.items.push(reap_item(all[idx], age_s, "kept", why))
+            rep.kept = rep.kept + 1u64
+        } else {
+            ready.push((idx, age_s))
+        }
+    }
+    if ready.len() == 0u64 { return rep }
+    let procs = wt_proc_open_paths()
+    for (idx, age_s) in ready {
+        let it = reap_remove_one(repo_root, all[idx], age_s, procs, dry_run)
+        if it.action == "removed" { rep.removed = rep.removed + 1u64 }
+        else if it.action == "kept" { rep.kept = rep.kept + 1u64 }
+        rep.items.push(it)
+    }
+    if !dry_run && rep.removed > 0u64 { let _ = run_git_ok(repo_root, ["worktree", "prune"]) }
+    rep
+}
+
+// Periodic CI watcher tick (every 10 minutes): reaps idle merged worktrees when `wt_max_age_min > 0`.
+pub fn wt_reap_watch_tick(root: str, remote: str, branch: str, last_s: u64) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let now_s = now_epoch_s()
+    if last_s > 0u64 && now_s >= last_s && now_s < last_s + REAP_TICK_INTERVAL_S { return last_s }
+    let max_age_min = match load_watch_config(root, remote, branch) {
+        .Some(cfg) => cfg.wt_max_age_min
+        .None => 60u64
+    }
+    if max_age_min == 0u64 { return now_s }
+    let rep = wt_reap_merged(root, "refs/remotes/$remote/$branch", max_age_min, false)
+    if rep.removed > 0u64 { write_stdout("clot ci: reaped ${rep.removed} idle merged worktree(s)\n") }
+    now_s
+}

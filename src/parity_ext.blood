@@ -153,19 +153,51 @@ pub fn wt_proc_cwds() -> Vec<(str, str)> needs { std.sys.Fs } {
     out
 }
 
+priv fn wt_collect_proc_fds(pid: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let fd_dir = "/proc/$pid/fd"
+    let fds = try { std.sys.Fs.list(fd_dir)? } catch { std.sys.IoError { .. } => { return } }
+    for fd in fds {
+        let target = try { std.sys.Fs.read_link("$fd_dir/${fd.name}")? } catch { std.sys.IoError { .. } => { continue } }
+        // Fast-skip sockets, pipes, anon_inodes (non-'/') and /dev/* descriptors.
+        if !target.starts_with("/") || target.starts_with("/dev/") { continue }
+        out.push((pid.clone(), target))
+    }
+}
+
+// Every live process (excluding self) with its cwd and open filesystem fd targets: one /proc walk for many folders.
+pub fn wt_proc_open_paths() -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    if !std.os.linux() { return out }
+    let me = self_pid_str()
+    let entries = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => { return out } }
+    for ent in entries {
+        let name = ent.name
+        if !is_all_digits(name) || name == me { continue }
+        let cwd = try { std.sys.Fs.read_link("/proc/$name/cwd")? } catch { std.sys.IoError { .. } => { continue } }
+        out.push((name.clone(), cwd))
+        wt_collect_proc_fds(name, mut out)
+    }
+    out
+}
+
+priv fn wt_path_in_dir(path: str, resolved: str, prefix: str) -> bool {
+    path == resolved || path.starts_with(prefix) || path == "$resolved (deleted)"
+}
+
 pub fn wt_pids_under(procs: [(str, str)], dir: str) -> Vec<str> needs { std.sys.Fs } {
     let found: Vec<str> = []
+    let seen: Set<str> = Set.new()
     let resolved = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => dir.clone() }
     let prefix = if resolved.ends_with("/") { resolved.clone() } else { "$resolved/" }
-    for (name, cwd) in procs {
-        if cwd == resolved || cwd.starts_with(prefix) {
-            let comm = std.text.trim(read_text_or_empty("/proc/$name/comm"))
-            // An ssh connection master left by `git push` (ControlPersist) only sits in the folder; it
-            // holds no file in it and outlives the push, so it does not count as using the worktree.
-            if comm == "ssh" && wt_ssh_mux(read_text_or_empty("/proc/$name/cmdline")) { continue }
-            found.push(if comm.is_empty() { name.clone() } else { "$name($comm)" })
-            if found.len() >= 5u64 { break }
-        }
+    for (name, path) in procs {
+        if !wt_path_in_dir(path, resolved, prefix) { continue }
+        if !seen.insert(name.clone()) { continue }
+        let comm = std.text.trim(read_text_or_empty("/proc/$name/comm"))
+        // An ssh connection master left by `git push` (ControlPersist) only sits in the folder; it
+        // holds no file in it and outlives the push, so it does not count as using the worktree.
+        if comm == "ssh" && wt_ssh_mux(read_text_or_empty("/proc/$name/cmdline")) { continue }
+        found.push(if comm.is_empty() { name.clone() } else { "$name($comm)" })
+        if found.len() >= 5u64 { break }
     }
     found
 }
