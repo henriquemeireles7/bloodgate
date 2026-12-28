@@ -1,0 +1,177 @@
+namespace clot
+
+// Unit and live E2E tests for `clot bench ab` and `clot bench mutate`:
+// - Frozen SHA-256 input determinism, directory recursion, and path traversal / symlink rejection
+// - Alternating A/B order (AB, BA, AB, ...), JSON + TSV receipts, atomic write & symlink refusal
+// - 1-output-flip mutation helpers (byte, bit, line, json-bool) producing distinct SHA-256 digests
+// - Live `clot bench mutate` E2E: real parity check (kills mutant), rubber-stamp (true survives),
+//   broken control (false fails control), and path traversal / symlink rejection.
+
+test "bench_hash_inputs is deterministic across order and rejects unsafe paths" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-bench-inputs-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let f_a = std.path.join(root, "alpha.txt")
+        let f_b = std.path.join(root, "beta.txt")
+        let sub = std.path.join(root, "sub")
+        let f_c = std.path.join(sub, "gamma.txt")
+        let link = std.path.join(root, "sym.txt")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text(f_a, "alpha-payload\n")?
+        std.sys.write_text(f_b, "beta-payload\n")?
+        std.sys.write_text(f_c, "gamma-payload\n")?
+        let _ = px_argv(root, "ln", ["-s", f_a.clone(), link.clone()])
+
+        // Deterministic regardless of CSV order
+        let (h1, e1): (str, Vec<BenchInputHash>) = match bench_hash_inputs("${f_a},${f_b},${sub}") { .Ok(p) => p, .Err(_) => ("", []) }
+        let (h2, e2): (str, Vec<BenchInputHash>) = match bench_hash_inputs("${sub},${f_b},${f_a}") { .Ok(p) => p, .Err(_) => ("", []) }
+        assert h1.len() == 64u64 && h1 == h2 && e1.len() == 3u64 && e2.len() == 3u64
+        assert e1[0u64].path == f_a && e1[1u64].path == f_b && e1[2u64].path == f_c
+        assert e1[0u64].bytes == 14u64 && e1[0u64].sha256 == sha256_hex(b"alpha-payload\n")
+
+        // Reject path traversal and symlinks
+        assert bench_hash_inputs("../escape.txt").is_err()
+        assert bench_hash_inputs(link).is_err()
+        assert bench_hash_inputs(std.path.join(root, "missing.txt")).is_err()
+    }
+}
+
+test "bench ab alternates AB/BA order, writes JSON+TSV receipts, and refuses symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-bench-ab-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let inp = std.path.join(root, "input.txt")
+        let out_json = std.path.join(root, "ab.json")
+        let out_tsv = std.path.join(root, "ab.tsv")
+        let link_out = std.path.join(root, "link.json")
+        std.sys.write_text(inp, "frozen-data\n")?
+        let _ = px_argv(root, "ln", ["-s", out_json.clone(), link_out.clone()])
+
+        let a = parse_ext_args([
+            "bench", "ab",
+            "--name", "parity-ab",
+            "--base-cmd", "true",
+            "--cand-cmd", "true",
+            "--runs", "4",
+            "--warmup", "1",
+            "--inputs", inp.clone(),
+            "--max-regression-pct", "500",
+            "--max-rss-regression-pct", "500",
+            "--out-json", out_json.clone(),
+            "--out-tsv", out_tsv.clone(),
+            "--json"
+        ], 1u64, ext_bool_flags())
+        assert cmd_bench(a) == 0u8
+
+        let json_raw = std.sys.Fs.read_text(out_json)?
+        let receipt = std.json.decode<BenchAbReceipt>(json_raw)?
+        assert receipt.ok && receipt.name == "parity-ab" && receipt.runs == 4u64
+        assert receipt.inputs.len() == 1u64 && receipt.inputs_sha256.len() == 64u64
+        assert receipt.pairs.len() == 4u64
+        assert receipt.pairs[0u64].order == "AB" && receipt.pairs[1u64].order == "BA"
+        assert receipt.pairs[2u64].order == "AB" && receipt.pairs[3u64].order == "BA"
+
+        let tsv_raw = std.sys.Fs.read_text(out_tsv)?
+        assert std.text.contains(tsv_raw, "# version=1\tname=parity-ab")
+        assert std.text.contains(tsv_raw, "inputs_sha256=${receipt.inputs_sha256}")
+        assert std.text.contains(tsv_raw, "round\torder\tbase_ms\tcand_ms\tdelta_ms")
+        assert std.text.contains(tsv_raw, "1\tAB\t") && std.text.contains(tsv_raw, "2\tBA\t")
+
+        // Refuse symlink output and path traversal -> exit 2
+        let a_sym = parse_ext_args(["bench", "ab", "--base-cmd", "true", "--cand-cmd", "true", "--out-json", link_out], 1u64, ext_bool_flags())
+        assert cmd_bench(a_sym) == 2u8
+        let a_trav = parse_ext_args(["bench", "ab", "--base-cmd", "true", "--cand-cmd", "true", "--out-tsv", "../bad.tsv"], 1u64, ext_bool_flags())
+        assert cmd_bench(a_trav) == 2u8
+
+        // `clot bench repro` alias works identically to `ab`
+        let a_repro = parse_ext_args(["bench", "repro", "--base-cmd", "true", "--cand-cmd", "true", "--runs", "2", "--warmup", "0", "--max-regression-pct", "500", "--max-rss-regression-pct", "500", "--json"], 1u64, ext_bool_flags())
+        assert cmd_bench(a_repro) == 0u8
+    }
+}
+
+test "bench_flip_one_output flips deterministically across byte, bit, line, and json-bool modes" {
+    let sample = b"{\"ok\": true, \"count\": 42}\nsecond line\n"
+    let base_sha = sha256_hex(sample)
+
+    let m_byte = bench_flip_one_output(sample, "byte", 0u64)
+    assert sha256_hex(m_byte.view_of()) != base_sha && m_byte.len() == sample.len()
+
+    let m_bit = bench_flip_one_output(sample, "bit", 1u64)
+    assert sha256_hex(m_bit.view_of()) != base_sha && m_bit[1u64] == (sample[1u64] ^ 1u8)
+
+    let m_line = bench_flip_one_output(sample, "line", 1u64)
+    let line_str = std.text.from_utf8_lossy(m_line.view_of())
+    assert sha256_hex(m_line.view_of()) != base_sha && std.text.contains(line_str, "tecond line")
+
+    let m_jb = bench_flip_one_output(sample, "json-bool", 0u64)
+    let jb_str = std.text.from_utf8_lossy(m_jb.view_of())
+    assert sha256_hex(m_jb.view_of()) != base_sha && std.text.contains(jb_str, "\"ok\": false")
+
+    // json-bool fallback to digit when no bool present
+    let no_bool = b"{\"count\": 7}\n"
+    let m_num = bench_flip_one_output(no_bool, "json-bool", 0u64)
+    assert std.text.from_utf8_lossy(m_num.view_of()) == "{\"count\": 8}\n"
+
+    // Token substitution replaces {expected} or appends when absent
+    let s1 = bench_substitute_expected(["cmp", "-s", "ref.txt", "{expected}"], "/tmp/x")
+    assert s1 == ["cmp", "-s", "ref.txt", "/tmp/x"]
+    let s2 = bench_substitute_expected(["true"], "/tmp/x")
+    assert s2 == ["true", "/tmp/x"]
+}
+
+test "bench mutate E2E: kills 1-output-flip, flags rubber-stamp, catches broken control, rejects unsafe paths" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-bench-mutate-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let ref_file = std.path.join(root, "expected.json")
+        let orig_text = "{\"ok\": true, \"items\": 3}\n"
+        std.sys.write_text(ref_file, orig_text)?
+
+        // (a) Real parity check (`cmp -s <ref> {expected}`): passes control AND kills 1-output-flip -> exit 0
+        let cmp_cmd = "cmp -s \"$ref_file\" {expected}"
+        let a_kill = parse_ext_args(["bench", "mutate", "--cmd", cmp_cmd.clone(), "--expected", ref_file.clone(), "--mode", "json-bool", "--json"], 1u64, ext_bool_flags())
+        assert cmd_bench(a_kill) == 0u8
+        // Verify original expected file was never mutated
+        assert std.sys.Fs.read_text(ref_file)? == orig_text
+
+        // Direct report check via bench_mutate_exec
+        let argv_cmp: Vec<str> = match bench_split_argv(cmp_cmd) { .Ok(v) => v, .Err(_) => [] }
+        let rep_kill = match bench_mutate_exec(argv_cmp, std.bytes.of_str(orig_text), "byte", 0u64) {
+            .Ok(r) => r
+            .Err(_) => BenchMutateReport {}
+        }
+        assert rep_kill.ok && rep_kill.control_passed && rep_kill.mutation_killed && !rep_kill.mutation_survived
+        assert rep_kill.expected_sha256 != rep_kill.mutated_sha256
+
+        // (b) Rubber-stamp check (`true {expected}`): control passes, mutant SURVIVES -> exit 1
+        let a_surv = parse_ext_args(["bench", "mutate", "--cmd", "true {expected}", "--expected", ref_file.clone(), "--mode", "byte", "--json"], 1u64, ext_bool_flags())
+        assert cmd_bench(a_surv) == 1u8
+        let rep_surv = match bench_mutate_exec(["true", "{expected}"], std.bytes.of_str(orig_text), "byte", 0u64) {
+            .Ok(r) => r
+            .Err(_) => BenchMutateReport {}
+        }
+        assert !rep_surv.ok && rep_surv.control_passed && !rep_surv.mutation_killed && rep_surv.mutation_survived
+
+        // (c) Broken control (`false {expected}`): control fails -> exit 1
+        let a_ctrl = parse_ext_args(["bench", "mutate", "--cmd", "false {expected}", "--expected", ref_file.clone(), "--mode", "byte", "--json"], 1u64, ext_bool_flags())
+        assert cmd_bench(a_ctrl) == 1u8
+        let rep_ctrl = match bench_mutate_exec(["false", "{expected}"], std.bytes.of_str(orig_text), "byte", 0u64) {
+            .Ok(r) => r
+            .Err(_) => BenchMutateReport {}
+        }
+        assert !rep_ctrl.ok && !rep_ctrl.control_passed && !rep_ctrl.mutation_killed
+
+        // (d) Path traversal, symlink, and invalid mode rejection -> exit 2
+        let link = std.path.join(root, "sym.json")
+        let _ = px_argv(root, "ln", ["-s", ref_file.clone(), link.clone()])
+        let a_trav = parse_ext_args(["bench", "mutate", "--cmd", "true", "--expected", "../evil.json"], 1u64, ext_bool_flags())
+        assert cmd_bench(a_trav) == 2u8
+        let a_sym = parse_ext_args(["bench", "mutate", "--cmd", "true", "--expected", link], 1u64, ext_bool_flags())
+        assert cmd_bench(a_sym) == 2u8
+        let a_mode = parse_ext_args(["bench", "mutate", "--cmd", "true", "--expected", ref_file, "--mode", "bogus"], 1u64, ext_bool_flags())
+        assert cmd_bench(a_mode) == 2u8
+    }
+}

@@ -1,11 +1,16 @@
 namespace clot
 
-// `clot bench` — Automated Latency & RSS Regression Ratchet:
+// `clot bench` — Automated Latency & RSS Regression Ratchet, Alternating A/B Repro, and Mutation Parity Gate:
 //   clot bench run --cmd "<cmd>" [--runs N] [--warmup W] [--name LABEL]
 //                  [--baseline FILE] [--max-regression-pct P] [--max-rss-regression-pct R]
 //                  [--save FILE] [--json]
 //   clot bench compare <baseline.json> <candidate.json>
 //                      [--max-regression-pct P] [--max-rss-regression-pct R] [--json]
+//   clot bench ab --base-cmd "<cmdA>" --cand-cmd "<cmdB>" [--runs N] [--warmup W] [--name LABEL]
+//                 [--inputs CSV_PATHS] [--max-regression-pct P] [--max-rss-regression-pct R]
+//                 [--out-json FILE] [--out-tsv FILE] [--json]
+//   clot bench mutate --cmd "<parity_cmd>" --expected FILE [--mode byte|bit|line|json-bool]
+//                     [--flip-offset N] [--json]
 
 @derive(std.Json, Eq, Show)
 pub struct BenchSnapshot {
@@ -184,7 +189,7 @@ pub fn bench_compare_snapshots(base: BenchSnapshot, cand: BenchSnapshot, max_lat
     }
 }
 
-priv fn bench_has_gnu_time() -> bool needs { std.sys.Fs } {
+pub fn bench_has_gnu_time() -> bool needs { std.sys.Fs } {
     if !wt_platform_tag().starts_with("linux") { return false }
     try { std.sys.Fs.stat("/usr/bin/time")?.kind == .File } catch { std.sys.IoError { .. } => false }
 }
@@ -217,7 +222,7 @@ priv fn bench_build_cmd(argv: [str], use_time: bool, rss_file: str, env: Option<
     cmd
 }
 
-priv fn bench_exec_once(argv: [str], use_time: bool, rss_file: str, env: Option<Vec<str>>) -> Result<(f64, u64), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn bench_exec_once(argv: [str], use_time: bool, rss_file: str, env: Option<Vec<str>>) -> Result<(f64, u64), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let cmd = bench_build_cmd(argv, use_time, rss_file, env)
     let t0 = std.sys.Clock.now()
     let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => {
@@ -234,7 +239,7 @@ priv fn bench_exec_once(argv: [str], use_time: bool, rss_file: str, env: Option<
     .Ok((elapsed_ms, rss_kb))
 }
 
-priv fn bench_parse_f64_flag(a: ExtArgs, key: str, fallback: f64) -> Result<f64, str> {
+pub fn bench_parse_f64_flag(a: ExtArgs, key: str, fallback: f64) -> Result<f64, str> {
     let raw = a.get(key)
     if raw.is_empty() { return .Ok(fallback) }
     let v = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => {
@@ -252,7 +257,7 @@ pub fn bench_load_snapshot(path: str) -> Result<BenchSnapshot, str> needs { std.
     try { .Ok(std.json.decode<BenchSnapshot>(raw)?) } catch { std.json.Bad { .. } => .Err("invalid benchmark JSON in '$path'") }
 }
 
-pub fn bench_save_snapshot(path: str, snap: BenchSnapshot) -> Result<bool, str> needs { std.sys.Fs } {
+pub fn bench_write_atomic_text(path: str, content: str) -> Result<bool, str> needs { std.sys.Fs } {
     let _ = bench_validate_write_path(path)?
     let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
     if !parent.is_empty() && parent != "." {
@@ -260,9 +265,13 @@ pub fn bench_save_snapshot(path: str, snap: BenchSnapshot) -> Result<bool, str> 
             return .Err("could not create directory '$parent'")
         } }
     }
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(content))?; .Ok(true) } catch { std.sys.IoError { .. } => .Err("could not write '$path'") }
+}
+
+pub fn bench_save_snapshot(path: str, snap: BenchSnapshot) -> Result<bool, str> needs { std.sys.Fs } {
     let raw = std.json.encode(snap)
     let pretty = try { "${std.json.format_pretty(raw)?}\n" } catch { std.json.Bad { .. } => "$raw\n" }
-    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(pretty))?; .Ok(true) } catch { std.sys.IoError { .. } => .Err("could not write '$path'") }
+    bench_write_atomic_text(path, pretty)
 }
 
 priv fn bench_format_comparison(c: BenchComparison) -> str {
@@ -283,7 +292,7 @@ priv fn bench_format_run(rep: BenchRunReport) -> str {
     b.finish()
 }
 
-priv fn bench_emit_err(a: ExtArgs, msg: str, fix: str, code: u8) -> u8 needs { std.sys.Stdio } {
+pub fn bench_emit_err(a: ExtArgs, msg: str, fix: str, code: u8) -> u8 needs { std.sys.Stdio } {
     if a.is_json() {
         let rep = BenchRunReport { ok: false, error: msg.clone() }
         write_stdout("${std.json.encode(rep)}\n")
@@ -293,7 +302,7 @@ priv fn bench_emit_err(a: ExtArgs, msg: str, fix: str, code: u8) -> u8 needs { s
     code
 }
 
-priv fn bench_rss_dir() -> str needs { std.sys.Fs, std.sys.Env } {
+pub fn bench_rss_dir() -> str needs { std.sys.Fs, std.sys.Env } {
     let shm_ok = try { std.sys.Fs.stat("/dev/shm")?.kind == .Dir } catch { std.sys.IoError { .. } => false }
     if shm_ok { return "/dev/shm" }
     std.sys.Env.var("TMPDIR") ?? "/tmp"
@@ -393,5 +402,7 @@ pub fn cmd_bench(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.
     let sub = a.word(0u64, "")
     if sub == "run" { return cmd_bench_run(a) }
     if sub == "compare" { return cmd_bench_compare(a) }
-    bench_emit_err(a, "unknown bench subcommand '$sub'", "Use `clot bench run --cmd \"...\"` or `clot bench compare <base.json> <cand.json>`.", 2u8)
+    if sub == "ab" || sub == "repro" { return cmd_bench_ab(a) }
+    if sub == "mutate" { return cmd_bench_mutate(a) }
+    bench_emit_err(a, "unknown bench subcommand '$sub'", "Use `clot bench run`, `clot bench compare`, `clot bench ab`, or `clot bench mutate`.", 2u8)
 }
