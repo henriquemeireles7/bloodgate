@@ -84,11 +84,9 @@ pub fn issue_resolve(mut db: bsqlite.Database, ctx: IssueCtx, word: str) -> str 
     if word.is_empty() { return "" }
     if issue_get(mut db, word)?.is_some() { return word.clone() }
     let full = if word.starts_with("cl-") { word.clone() } else { "cl-$word" }
-    if issue_get(mut db, full)?.is_some() { return full }
-    // substr, not LIKE: `_` or `%` in the word must not match every id.
-    let p: Vec<bsqlite.OwnedVal> = [iq_i(full.len().to_i64()), iq_text(full), iq_text(ctx.repo)]
-    let rs = db.query_params("SELECT id FROM issues WHERE substr(id, 1, ?) = ? AND repo = ? LIMIT 2", p.view_of())?
-    if rs.rows.len() == 1u64 { iq_str(rs.rows[0u64], 0u64) } else { "" }
+    if full != word && issue_get(mut db, full)?.is_some() { return full }
+    // PK range (`id >= ? AND id < ?`), not LIKE or substr: wildcards stay literal and the PK B-tree seeks directly.
+    issue_resolve_prefix(mut db, full, .Some(ctx.repo.clone()))?
 }
 
 // The issue a command acts on: its first word, else the one this worktree holds.

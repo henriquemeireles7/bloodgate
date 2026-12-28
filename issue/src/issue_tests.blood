@@ -58,6 +58,26 @@ test "ready lists open work by priority and hides an issue until what it needs c
     }
 }
 
+test "a short id resolves through an exact primary-key range, scoped to the repo, at every byte boundary" {
+    assert issue_prefix_upper("cl-4d3c") == .Some("cl-4d3d") && issue_prefix_upper("cl-~") == .Some("cl-\u{7f}")
+    assert issue_prefix_upper("a\u{7f}") == .Some("a\u{80}") && issue_prefix_upper("a\u{e9}") == .Some("a\u{ea}")
+    assert issue_prefix_upper("a\u{d7ff}") == .Some("a\u{e000}") && issue_prefix_upper("a\u{10ffff}") == .Some("b")
+    assert issue_prefix_upper("\u{10ffff}").is_none() && issue_prefix_upper("").is_none()
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-issue-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let ctx = it_ctx(std.test.TempDir.join(tmp, "issues.db")?, "ann", 1000)
+        let db = issue_open(ctx.db_path)?
+        defer { bsqlite.Database.close(move db) }
+        let _ = db.exec("INSERT INTO issues(id, repo, title) VALUES ('cl-4d3bz','app','below'),('cl-4d3c1','app','hit'),('cl-4d3cz','web','other repo'),('cl-4d3d0','app','above')")?
+        assert issue_resolve(mut db, ctx, "4d3c")? == "cl-4d3c1" && issue_resolve(mut db, ctx, "cl-4d3c")? == "cl-4d3c1"
+        assert issue_resolve(mut db, ctx, "4d3d")? == "cl-4d3d0" && issue_resolve(mut db, ctx, "4d3b")? == "cl-4d3bz"
+        assert issue_resolve(mut db, ctx, "4d3")? == "" && issue_resolve(mut db, ctx, "4d3e")? == ""
+        assert issue_resolve_prefix(mut db, "cl-4d3c", .None)? == "" && issue_resolve_prefix(mut db, "cl-4d3cz", .None)? == "cl-4d3cz"
+        assert issue_resolve_prefix(mut db, "", .None)? == "" && issue_resolve_prefix(mut db, "cl-4d3c", .Some("web"))? == "cl-4d3cz"
+    }
+}
+
 test "only one agent wins a claim, a lease runs out, and the holder renews it" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("clot-issue-")?

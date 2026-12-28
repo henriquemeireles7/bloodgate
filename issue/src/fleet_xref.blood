@@ -46,10 +46,8 @@ priv fn xref_repo_db_path(repo_name: str) -> Option<str> needs { std.sys.Fs, std
 priv fn xref_resolve_in_db(mut db: bsqlite.Database, raw_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     if issue_get(mut db, raw_id)?.is_some() { return raw_id.clone() }
     let full = if raw_id.starts_with("cl-") { raw_id.clone() } else { "cl-$raw_id" }
-    if issue_get(mut db, full)?.is_some() { return full }
-    let p: Vec<bsqlite.OwnedVal> = [iq_i(full.len().to_i64()), iq_text(full)]
-    let rs = db.query_params("SELECT id FROM issues WHERE substr(id, 1, ?) = ? LIMIT 2", p.view_of())?
-    if rs.rows.len() == 1u64 { iq_str(rs.rows[0u64], 0u64) } else { "" }
+    if full != raw_id && issue_get(mut db, full)?.is_some() { return full }
+    issue_resolve_prefix(mut db, full, .None)?
 }
 
 // Validates `<repo>:<raw_id>` against the fleet manifest and upstream repo's read-only `issues.db`.

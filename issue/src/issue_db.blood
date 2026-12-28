@@ -164,9 +164,8 @@ pub fn iq_text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Text(std.bytes.of_
 
 pub fn iq_i(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
 
-pub fn iq_str(row: bsqlite.OutRow, i: u64) -> str {
-    if i >= row.vals.len() { return "" }
-    match row.vals[i] {
+pub fn iq_val_str(v: bsqlite.OwnedVal) -> str {
+    match v {
         .Text(bs) => std.text.from_utf8_lossy(bs.view_of())
         .Blob(bs) => std.text.from_utf8_lossy(bs.view_of())
         .Int(n) => std.text.show(n)
@@ -175,13 +174,94 @@ pub fn iq_str(row: bsqlite.OutRow, i: u64) -> str {
     }
 }
 
-pub fn iq_int(row: bsqlite.OutRow, i: u64) -> i64 {
-    if i >= row.vals.len() { return 0 }
-    match row.vals[i] {
+pub fn iq_val_int(v: bsqlite.OwnedVal) -> i64 {
+    match v {
         .Int(n) => n
         .Real(f) => f.to_i64()
         _ => 0
     }
+}
+
+pub fn iq_str(row: bsqlite.OutRow, i: u64) -> str {
+    if i >= row.vals.len() { return "" }
+    iq_val_str(row.vals[i])
+}
+
+pub fn iq_int(row: bsqlite.OutRow, i: u64) -> i64 {
+    if i >= row.vals.len() { return 0 }
+    iq_val_int(row.vals[i])
+}
+
+// Smallest valid UTF-8 string strictly greater than every string starting with `prefix`,
+// or `.None` when `prefix` is empty or consists solely of U+10FFFF.
+// UTF-8 preserves scalar order under SQLite BINARY comparison, so `id >= prefix AND id < hi`
+// matches `substr(id, 1, len(prefix)) = prefix` exactly via a PK B-tree range seek.
+pub fn issue_prefix_upper(prefix: str) -> Option<str> {
+    let bs: [u8] = prefix
+    if bs.is_empty() { return .None }
+    let last = bs[bs.len() - 1u64]
+    if last < 0x7Fu8 {
+        let out: Vec<u8> = Vec.with_capacity(bs.len())
+        for i in 0u64..(bs.len() - 1u64) { out.push(bs[i]) }
+        out.push(last + 1u8)
+        return .Some(std.text.from_utf8_lossy(out.view_of()))
+    }
+    issue_prefix_upper_utf8(bs)
+}
+
+priv fn issue_prefix_upper_utf8(bs: [u8]) -> Option<str> {
+    let end = bs.len()
+    while end > 0u64 {
+        let start = end - 1u64
+        while start > 0u64 && (bs[start] & 0xC0u8) == 0x80u8 { start = start - 1u64 }
+        let cp = utf8_decode_scalar(bs[start..end])
+        if cp < 0x10FFFFu32 {
+            let next = if cp == 0xD7FFu32 { 0xE000u32 } else { cp + 1u32 }
+            let b = std.text.Builder.new()
+            if start > 0u64 { b.push_str(std.text.from_utf8_lossy(bs[0u64..start])) }
+            let _ = b.push_scalar(next)
+            return .Some(b.finish())
+        }
+        end = start
+    }
+    .None
+}
+
+priv fn utf8_decode_scalar(s: [u8]) -> u32 {
+    if s.len() == 1u64 { return s[0u64].to_u32() }
+    if s.len() == 2u64 { return ((s[0u64] & 0x1Fu8).to_u32() << 6u32) | (s[1u64] & 0x3Fu8).to_u32() }
+    if s.len() == 3u64 {
+        return ((s[0u64] & 0x0Fu8).to_u32() << 12u32) | ((s[1u64] & 0x3Fu8).to_u32() << 6u32) | (s[2u64] & 0x3Fu8).to_u32()
+    }
+    if s.len() == 4u64 {
+        return ((s[0u64] & 0x07u8).to_u32() << 18u32) | ((s[1u64] & 0x3Fu8).to_u32() << 12u32) | ((s[2u64] & 0x3Fu8).to_u32() << 6u32) | (s[3u64] & 0x3Fu8).to_u32()
+    }
+    0x10FFFFu32
+}
+
+// Unique prefix lookup over the primary-key index (`WHERE id >= ? AND id < ?`), optionally scoped to one repo.
+// Unary `+repo` prevents bsqlite from preferring `issues_queue(repo, ...)` over the PK range scan.
+pub fn issue_resolve_prefix(mut db: bsqlite.Database, prefix: str, repo: Option<str>) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if prefix.is_empty() { return "" }
+    let rs = match (issue_prefix_upper(prefix), repo) {
+        (.Some(hi), .Some(r)) => {
+            let p: Vec<bsqlite.OwnedVal> = [iq_text(prefix), iq_text(hi), iq_text(r)]
+            db.query_params("SELECT id FROM issues WHERE id >= ? AND id < ? AND +repo = ? LIMIT 2", p.view_of())?
+        }
+        (.None, .Some(r)) => {
+            let p: Vec<bsqlite.OwnedVal> = [iq_text(prefix), iq_text(r)]
+            db.query_params("SELECT id FROM issues WHERE id >= ? AND +repo = ? LIMIT 2", p.view_of())?
+        }
+        (.Some(hi), .None) => {
+            let p: Vec<bsqlite.OwnedVal> = [iq_text(prefix), iq_text(hi)]
+            db.query_params("SELECT id FROM issues WHERE id >= ? AND id < ? LIMIT 2", p.view_of())?
+        }
+        (.None, .None) => {
+            let p: Vec<bsqlite.OwnedVal> = [iq_text(prefix)]
+            db.query_params("SELECT id FROM issues WHERE id >= ? LIMIT 2", p.view_of())?
+        }
+    }
+    if rs.rows.len() == 1u64 { iq_str(rs.rows[0u64], 0u64) } else { "" }
 }
 
 pub fn iq_meta(mut db: bsqlite.Database, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
