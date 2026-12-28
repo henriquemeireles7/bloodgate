@@ -89,3 +89,50 @@ test "json_merge_3way reports sorted conflicts and rejects malformed or non-obje
     assert !clot.lib.structured.json_merge_3way("{bad", "{}", "{}").ok
     assert !clot.lib.structured.json_merge_3way("{\"a\":1} trailing", "{}", "{}").ok
 }
+
+test "json_merge_3way hardens deeply nested, duplicate-key, escaped-key, large/oversized, and malformed JSON" {
+    // 1. Deeply nested valid JSON (depth 64 <= 128) merges cleanly; excessive depth (140 > 128) rejected safely
+    let d64 = "{\"v\":${std.text.repeat("[", 64u64)}1${std.text.repeat("]", 64u64)}}"
+    let ok64 = clot.lib.structured.json_merge_3way("{}", d64.clone(), "{\"k\":2}")
+    assert ok64.ok && ok64.merged.contains("\"k\":2") && ok64.merged.contains("\"v\":[[")
+
+    let d140 = "{\"v\":${std.text.repeat("[", 140u64)}1${std.text.repeat("]", 140u64)}}"
+    assert !clot.lib.structured.json_merge_3way("{}", d140, "{}").ok
+
+    // 2. Duplicate keys resolve deterministically (last-wins) including escaped/unescaped collision
+    let dup = clot.lib.structured.json_merge_3way("{\"a\":1,\"a\":2}", "{\"a\":2,\"b\":1,\"b\":9}", "{\"a\":3,\"b\":9}")
+    assert dup.ok && dup.merged == "{\"a\":3,\"b\":9}"
+
+    let esc_dup = clot.lib.structured.json_merge_3way("{\"a\":1,\"\\u0061\":2}", "{\"a\":2}", "{\"\\u0061\":5}")
+    assert esc_dup.ok && esc_dup.merged == "{\"a\":5}"
+
+    // 3. Large 120-field object in reverse key order (exercises O(K log K) heapsort path > 32 fields)
+    let bb = std.text.Builder.new()
+    let ob = std.text.Builder.new()
+    let tb = std.text.Builder.new()
+    bb.push_byte(123u8); ob.push_byte(123u8); tb.push_byte(123u8)
+    let k: u64 = 120u64
+    while k > 0u64 {
+        k = k - 1u64
+        if k < 119u64 { bb.push_byte(44u8); ob.push_byte(44u8); tb.push_byte(44u8) }
+        let key = if k < 10u64 { "f00${k}" } else if k < 100u64 { "f0${k}" } else { "f${k}" }
+        bb.push_str("\"${key}\":${k}")
+        ob.push_str("\"${key}\":${if k == 5u64 { 999u64 } else { k }}")
+        tb.push_str("\"${key}\":${if k == 105u64 { 888u64 } else { k }}")
+    }
+    bb.push_byte(125u8); ob.push_byte(125u8); tb.push_byte(125u8)
+    let big_res = clot.lib.structured.json_merge_3way(bb.finish(), ob.finish(), tb.finish())
+    assert big_res.ok && big_res.conflicts.is_empty()
+    assert big_res.merged.contains("\"f005\":999") && big_res.merged.contains("\"f105\":888")
+
+    // 4. Malformed RFC 8259 edge cases (trailing commas, bad numbers, control chars, bad escapes)
+    assert !clot.lib.structured.json_merge_3way("{\"a\":1,}", "{}", "{}").ok
+    assert !clot.lib.structured.json_merge_3way("{\"a\":[1,]}", "{}", "{}").ok
+    assert !clot.lib.structured.json_merge_3way("{\"a\":01}", "{}", "{}").ok
+    assert !clot.lib.structured.json_merge_3way("{\"a\":1.}", "{}", "{}").ok
+    assert !clot.lib.structured.json_merge_3way("{\"a\":1e}", "{}", "{}").ok
+    assert !clot.lib.structured.json_merge_3way("{\"a\":\"hi\nlo\"}", "{}", "{}").ok
+    assert !clot.lib.structured.json_merge_3way("{\"a\":\"hi\0lo\"}", "{}", "{}").ok
+    assert !clot.lib.structured.json_merge_3way("{\"a\":\"\\x41\"}", "{}", "{}").ok
+    assert !clot.lib.structured.json_merge_3way("{\"a\":\"\\u123\"}", "{}", "{}").ok
+}

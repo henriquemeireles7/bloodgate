@@ -234,3 +234,100 @@ test "html_to_markdown handles UTF-8, raw NBSP, unclosed links, and malformed HT
     assert ex.links.len() == 1u64
     assert ex.links[0] == "/utf8"
 }
+
+test "html_to_markdown hardens unclosed script, malformed/nested comments, deep nesting, huge attrs, entity bomb, and NUL bytes" {
+    // 1. Unclosed <script> and </scriptfoo> decoy inside script must never leak script body
+    let unclosed_s = "<p>Before</p><script>var secret = 1; alert(1)"
+    let ex_us = clot.lib.html.html_to_markdown(unclosed_s)
+    assert ex_us.markdown == "Before" && ex_us.script_count == 1u64
+    assert !ex_us.markdown.contains("secret") && !ex_us.markdown.contains("alert")
+
+    let unclosed_open = "<p>Ok</p><script src=\"/x.js\""
+    let ex_uo = clot.lib.html.html_to_markdown(unclosed_open)
+    assert ex_uo.markdown == "Ok" && ex_uo.script_count == 1u64
+
+    let fake_close = "<script>var x = \"</scriptfoo>\"; steal();</script><p>Real content</p>"
+    let ex_fc = clot.lib.html.html_to_markdown(fake_close)
+    assert ex_fc.markdown == "Real content" && !ex_fc.markdown.contains("steal")
+
+    // 2. Abrupt comments (<!-->, <!--->) and nested/unclosed comments
+    let ex_abrupt = clot.lib.html.html_to_markdown("<!--><p>One</p><!---><p>Two</p><!-- unclosed tail")
+    assert ex_abrupt.markdown.contains("One") && ex_abrupt.markdown.contains("Two")
+    assert !ex_abrupt.markdown.contains("unclosed")
+
+    let ex_nested_c = clot.lib.html.html_to_markdown("<!-- outer <!-- inner --> --><p>Safe</p>")
+    assert ex_nested_c.markdown.contains("Safe")
+
+    // 3. Deeply nested HTML (2,000 divs + 200 nested navs) without stack overflow
+    let deep = std.text.Builder.with_capacity(20000u64)
+    for _ in 0u64..2000u64 { deep.push_str("<div>") }
+    deep.push_str("<p>Deep core</p>")
+    for _ in 0u64..2000u64 { deep.push_str("</div>") }
+    for _ in 0u64..200u64 { deep.push_str("<nav>") }
+    deep.push_str("hidden nav")
+    for _ in 0u64..200u64 { deep.push_str("</nav>") }
+    let ex_deep = clot.lib.html.html_to_markdown(deep.finish())
+    assert ex_deep.markdown == "Deep core"
+
+    // 4. Huge attribute string (64 KB) + unclosed attribute quote
+    let huge_attr = "<div class=\"${std.text.repeat("a", 65536u64)}\"><p>After huge attr</p></div>"
+    let ex_ha = clot.lib.html.html_to_markdown(huge_attr)
+    assert ex_ha.markdown == "After huge attr"
+
+    let unclosed_q = "<p>Visible</p><div title=\"${std.text.repeat("x", 4096u64)}"
+    assert clot.lib.html.html_to_markdown(unclosed_q).markdown == "Visible"
+
+    // 5. Entity bomb (no double-decode, O(N) on raw ampersands, NUL char ref rejected)
+    assert clot.lib.html.decode_html_entities("&amp;lt;script&amp;gt;") == "&lt;script&gt;"
+    let amps = std.text.repeat("&", 4000u64)
+    assert clot.lib.html.decode_html_entities(amps.clone()).len() == 4000u64
+    assert clot.lib.html.decode_html_entities("&#0;&#x00;&#x0000000000000041;") == "&#0;&#x00;&#x0000000000000041;"
+
+    // 6. Raw NUL bytes stripped from title, body, pre, and rejected in links/canonical
+    let nul_page = "<head><title>Ti\0tle</title><link rel=\"canonical\" href=\"https://ex.com/\0bad\"></head><body><p>Hel\0lo wor\0ld</p><pre>a\0b</pre></body>"
+    let ex_nul = clot.lib.html.html_to_markdown(nul_page)
+    assert ex_nul.title == "Title"
+    assert ex_nul.canonical_url == ""
+    assert !ex_nul.markdown.contains("\0")
+    assert ex_nul.markdown.contains("Hello world")
+    assert ex_nul.markdown.contains("ab")
+}
+
+test "resolve_url and html_to_markdown reject mixed-case, whitespace-padded, entity-obfuscated, and malformed unsafe URLs" {
+    let base = "https://example.com/a/b"
+    assert clot.lib.html.resolve_url(base, "JaVaScRiPt:alert(1)") == ""
+    assert clot.lib.html.resolve_url(base, "   JaVaScRiPt:alert(1)  ") == ""
+    assert clot.lib.html.resolve_url(base, "\t\n\r  VbScRiPt:msgbox(1) ") == ""
+    assert clot.lib.html.resolve_url(base, "java\0script:alert(1)") == ""
+    assert clot.lib.html.resolve_url(base, "java\nscript:alert(1)") == ""
+    assert clot.lib.html.resolve_url(base, "\u{00A0}javascript:alert(1)") == ""
+    assert clot.lib.html.resolve_url(base, "https:///etc/passwd") == ""
+    assert clot.lib.html.resolve_url(base, "https://?foo") == ""
+    assert clot.lib.html.resolve_url(base, "http:evil.com") == ""
+    assert clot.lib.html.resolve_url(base, "\\\\evil.com\\x") == ""
+    assert clot.lib.html.resolve_url("javascript:alert(1)", "/safe") == ""
+
+    let evil_html = "<head><link rel=\"canonical\" href=\"  JaVaScRiPt:alert(1)\"></head><body><a href=\"  &#106;aVaScRiPt:alert(1)\">JS1</a> <a href=\"\tVbScRiPt:x\">VB</a> <a href=\"http:bad\">H1</a> <a href=\"https:///empty-host\">H2</a> <a href=\"\\\\evil.com\\a\">BS</a> <a href=\"https://good.example/ok\">Good</a></body>"
+    let ex = clot.lib.html.html_to_markdown(evil_html)
+    assert ex.canonical_url == ""
+    assert ex.links.len() == 1u64 && ex.links[0] == "https://good.example/ok"
+    assert !ex.markdown.contains("javascript:") && !ex.markdown.contains("JaVaScRiPt:") && !ex.markdown.contains("VbScRiPt:")
+}
+
+test "parse_robots_txt and robots_allows harden CRLF, bare CR, BOM, multi-star wildcards, and literal mid-pattern $" {
+    let crlf_txt = "\u{FEFF}User-agent: BloodBot\r\nDisallow: /a***b*.pdf$\r\nDisallow: /lit$$mid\r\nAllow: /a/ok.pdf$\r\nCrawl-delay: 99999999\r\n\r\nUser-agent: BloodBot\r\nDisallow: /extra/\r\nSitemap: https://ex.com/sm.xml\r\n"
+    let pol = clot.lib.html.parse_robots_txt(crlf_txt, "bloodbot/2.0")
+    assert pol.crawl_delay_ms == 3600000u64
+    assert pol.sitemaps == ["https://ex.com/sm.xml"]
+    assert !clot.lib.html.robots_allows(pol, "/axxxbyyy.pdf")
+    assert clot.lib.html.robots_allows(pol, "/axxxbyyy.pdf?q=1")
+    assert !clot.lib.html.robots_allows(pol, "/lit$$mid/page")
+    assert !clot.lib.html.robots_allows(pol, "/extra/secret")
+    assert clot.lib.html.robots_allows(pol, "/a/ok.pdf")
+
+    // Bare CR line endings and anchor-only "$" pattern
+    let cr_txt = "User-agent: *\rDisallow: /cr-blocked\rDisallow: $\r"
+    let p_cr = clot.lib.html.parse_robots_txt(cr_txt, "AnyBot")
+    assert !clot.lib.html.robots_allows(p_cr, "/cr-blocked/1")
+    assert clot.lib.html.robots_allows(p_cr, "/")
+}

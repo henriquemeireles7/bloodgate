@@ -207,3 +207,68 @@ test "eval_retrieval, eval_suite_avg, and search_diff compute exact IR metrics a
     assert diff.promoted == ["b"]
     assert diff.demoted == ["a", "c"]
 }
+
+test "cosine_f32_le hardens NaN/Inf in SIMD body and tail, true IEEE-754 subnormals, and unaligned offsets" {
+    // True IEEE-754 f32 subnormals (smallest positive subnormal = 0x00000001 ~= 1.4e-45)
+    let sub_a = std.bytes.Bytes.new()
+    let sub_b = std.bytes.Bytes.new()
+    for i in 0u64..10u64 {
+        sub_a.push_u32_le((i + 1u64).to_u32())
+        sub_b.push_u32_le(((i + 1u64) * 2u64).to_u32())
+    }
+    let sa_v = std.bytes.Bytes.into_vec(move sub_a)
+    let sb_v = std.bytes.Bytes.into_vec(move sub_b)
+    assert clot.lib.search.validate_f32_le(sa_v.view_of(), 10u64)
+    assert near(clot.lib.search.cosine_f32_le(sa_v.view_of(), sb_v.view_of()), 1.0, 1e-6)
+
+    // NaN and +/-Inf inside both the 32-byte SIMD body and the scalar tail, including Inf * 0.0
+    let base: Vec<f64> = []
+    let zeros: Vec<f64> = []
+    for i in 0u64..19u64 {
+        base.push(((i % 5u64) + 1u64).to_f64())
+        zeros.push(0.0)
+    }
+    let ok_v = clot.lib.search.pack_f32_le(base.view_of())
+    let z_v = clot.lib.search.pack_f32_le(zeros.view_of())
+
+    let nan_body = base.clone(); nan_body[2] = std.f64.NAN
+    let nan_tail = base.clone(); nan_tail[18] = std.f64.NAN
+    let inf_body = base.clone(); inf_body[5] = std.f64.INFINITY
+    let ninf_tail = base.clone(); ninf_tail[17] = -std.f64.INFINITY
+    let pb_nb = clot.lib.search.pack_f32_le(nan_body.view_of())
+    let pb_nt = clot.lib.search.pack_f32_le(nan_tail.view_of())
+    let pb_ib = clot.lib.search.pack_f32_le(inf_body.view_of())
+    let pb_it = clot.lib.search.pack_f32_le(ninf_tail.view_of())
+
+    assert clot.lib.search.cosine_f32_le(pb_nb.view_of(), ok_v.view_of()) == 0.0
+    assert clot.lib.search.cosine_f32_le(pb_nt.view_of(), ok_v.view_of()) == 0.0
+    assert clot.lib.search.cosine_f32_le(pb_ib.view_of(), ok_v.view_of()) == 0.0
+    assert clot.lib.search.cosine_f32_le(pb_it.view_of(), ok_v.view_of()) == 0.0
+    assert clot.lib.search.cosine_f32_le(pb_ib.view_of(), z_v.view_of()) == 0.0
+    assert clot.lib.search.cosine_f32_le(ok_v.view_of(), pb_nt.view_of()) == 0.0
+
+    // Unaligned offsets (+1, +2, +3 bytes) and odd/mismatched byte lengths
+    let pad: Vec<u8> = [0x11u8, 0x22u8, 0x33u8]
+    for b in ok_v { pad.push(b) }
+    assert near(clot.lib.search.cosine_f32_le(pad.view_of()[3u64..pad.len()], ok_v.view_of()), 1.0, 1e-6)
+    assert clot.lib.search.cosine_f32_le(pad.view_of()[1u64..(pad.len() - 1u64)], ok_v.view_of()) == 0.0
+    assert clot.lib.search.cosine_f32_le([1u8], [1u8]) == 0.0
+    assert clot.lib.search.cosine_f32_le([1u8, 2u8, 3u8, 4u8, 5u8], [1u8, 2u8, 3u8, 4u8, 5u8]) == 0.0
+}
+
+test "bm25_rank and rrf_fuse handle NUL bytes, duplicate query terms, large rrf_k, and empty inputs" {
+    let docs = [
+        clot.lib.search.SearchDoc { id: "d1", text: "alpha\0beta\0café" },
+        clot.lib.search.SearchDoc { id: "d2", text: "CAFÉ café über123" }
+    ]
+    let hits = clot.lib.search.bm25_rank(docs, "CAFÉ café", 5u64)
+    assert hits.len() == 2u64 && hits[0].id == "d2" && hits[1].id == "d1"
+    assert clot.lib.search.bm25_rank(docs, "   !!!   ", 5u64).is_empty()
+    assert clot.lib.search.bm25_rank([], "alpha", 5u64).is_empty()
+    assert clot.lib.search.bm25_rank(docs, "alpha", 0u64).is_empty()
+
+    // Large rrf_k must not overflow u64 addition
+    let lex = [clot.lib.search.RankedHit { id: "a", score: 1.0, rank: 1u64 }]
+    let fused = clot.lib.search.rrf_fuse(lex, [], 18446744073709551615u64, 5u64)
+    assert fused.len() == 1u64 && std.f64.is_finite(fused[0].score) && fused[0].score >= 0.0
+}

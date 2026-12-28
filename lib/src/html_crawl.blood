@@ -1,7 +1,7 @@
 namespace clot.lib.html
 
-// RFC 9309 robots.txt parser/evaluator, sitemap.xml `<loc>` extractor,
-// and safe relative URL resolver (pure caps: [], zero I/O).
+// HTML/XML entity decoder, RFC 9309 robots.txt parser/evaluator, sitemap.xml `<loc>`
+// extractor, and safe relative URL resolver (pure caps: [], zero I/O).
 
 pub struct RobotsPolicy {
     pub disallow: Vec<str>
@@ -10,37 +10,132 @@ pub struct RobotsPolicy {
     pub crawl_delay_ms: u64
 }
 
-// ---------- RFC 9309 robots.txt Parser & Evaluator ----------
+// ---------- HTML / XML Entity Decoding ----------
 
-priv struct RobotsGroup {
-    agents: Vec<str>
-    allow: Vec<str>
-    disallow: Vec<str>
-    crawl_delay_ms: u64
+priv fn lookup_named_entity_bytes(b: [u8]) -> Option<u32> {
+    let n = b.len()
+    if n == 2u64 {
+        if b == b"lt" { return .Some(60u32) }
+        if b == b"gt" { return .Some(62u32) }
+        return .None
+    }
+    if n == 3u64 {
+        if b == b"amp" { return .Some(38u32) }
+        if b == b"reg" { return .Some(174u32) }
+        return .None
+    }
+    if n == 4u64 {
+        if b == b"quot" { return .Some(34u32) }
+        if b == b"apos" { return .Some(39u32) }
+        if b == b"nbsp" { return .Some(32u32) }
+        if b == b"copy" { return .Some(169u32) }
+        if b == b"euro" { return .Some(8364u32) }
+        if b == b"bull" { return .Some(8226u32) }
+        return .None
+    }
+    lookup_named_entity_long(b)
 }
 
-priv fn empty_robots_group() -> RobotsGroup {
-    RobotsGroup { agents: [], allow: [], disallow: [], crawl_delay_ms: 0u64 }
+priv fn lookup_named_entity_5(b: [u8]) -> Option<u32> {
+    if b == b"mdash" { return .Some(8212u32) }
+    if b == b"ndash" { return .Some(8211u32) }
+    if b == b"lsquo" { return .Some(8216u32) }
+    if b == b"rsquo" { return .Some(8217u32) }
+    if b == b"ldquo" { return .Some(8220u32) }
+    if b == b"rdquo" { return .Some(8221u32) }
+    if b == b"trade" { return .Some(8482u32) }
+    if b == b"laquo" { return .Some(171u32) }
+    if b == b"raquo" { return .Some(187u32) }
+    if b == b"times" { return .Some(215u32) }
+    .None
 }
 
-priv fn strip_robots_comment(line: str) -> str {
-    let trimmed = if line.starts_with("\u{FEFF}") { line[3u64..line.len()].clone() } else { line.clone() }
-    let b: [u8] = trimmed
-    let hash = std.bytes.find_byte(b, 0u64, b.len(), 35u8)
-    std.text.trim(trimmed[0u64..hash].clone())
+priv fn lookup_named_entity_long(b: [u8]) -> Option<u32> {
+    if b.len() == 5u64 { return lookup_named_entity_5(b) }
+    if b.len() == 6u64 {
+        if b == b"hellip" { return .Some(8230u32) }
+        if b == b"middot" { return .Some(183u32) }
+        if b == b"divide" { return .Some(247u32) }
+        if b == b"plusmn" { return .Some(177u32) }
+    }
+    .None
 }
 
-priv fn parse_crawl_delay_ms(raw: str) -> u64 {
-    let s = std.text.trim(raw)
+priv fn digit_value(c: u8, base: u64) -> Option<u64> {
+    if c >= 48u8 && c <= 57u8 { return .Some((c - 48u8).to_u64()) }
+    if base == 16u64 {
+        if c >= 97u8 && c <= 102u8 { return .Some((c - 87u8).to_u64()) }
+        if c >= 65u8 && c <= 70u8 { return .Some((c - 55u8).to_u64()) }
+    }
+    .None
+}
+
+priv fn parse_entity_digits(bytes: [u8], base: u64) -> Option<u32> {
+    if bytes.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for c in bytes {
+        let d = digit_value(c, base) ?? return .None
+        acc = std.num.min(acc * base + d, 0x110000u64)
+    }
+    if acc == 0u64 || acc > 0x10FFFFu64 || (acc >= 0xD800u64 && acc <= 0xDFFFu64) { return .None }
+    .Some(acc.to_u32())
+}
+
+priv fn decode_entity_bytes(b: [u8]) -> Option<u32> {
+    if b.is_empty() { return .None }
+    if b[0] != 35u8 { return lookup_named_entity_bytes(b) }
+    if b.len() >= 2u64 && (b[1] == 120u8 || b[1] == 88u8) {
+        return parse_entity_digits(b[2u64..b.len()], 16u64)
+    }
+    parse_entity_digits(b[1u64..b.len()], 10u64)
+}
+
+// Decodes common HTML/XML named entities plus decimal (`&#NNN;`) and hex (`&#xHHH;`)
+// character references. Malformed or unknown entities are preserved verbatim without panicking.
+pub fn decode_html_entities(s: str) -> str {
     let b: [u8] = s
-    if b.is_empty() { return 0u64 }
+    let n = b.len()
+    let first = std.bytes.find_byte(b, 0u64, n, 38u8)
+    if first >= n { return s.clone() }
+    decode_html_entities_from(s, b, 0u64, n, first)
+}
+
+priv fn decode_html_entities_from(s: str, b: [u8], from: u64, to: u64, first_amp: u64) -> str {
+    let out = std.text.Builder.with_capacity(to - from)
+    let at = from
+    let amp = first_amp
+    while amp < to {
+        if amp > at { out.push_str(s[at..amp]) }
+        let limit = std.num.min(amp + 16u64, to)
+        let semi = std.bytes.find_byte(b, amp + 1u64, limit, 59u8)
+        if semi < limit {
+            if decode_entity_bytes(b[(amp + 1u64)..semi]) is .Some(cp) {
+                let _ = out.push_scalar(cp)
+                at = semi + 1u64
+                amp = std.bytes.find_byte(b, at, to, 38u8)
+                continue
+            }
+        }
+        out.push_byte(38u8)
+        at = amp + 1u64
+        amp = std.bytes.find_byte(b, at, to, 38u8)
+    }
+    if at < to { out.push_str(s[at..to]) }
+    out.finish()
+}
+
+// ---------- RFC 9309 robots.txt Parser & Evaluator (Zero-Alloc Streaming) ----------
+
+priv fn parse_crawl_delay_bytes(b: [u8], from: u64, to: u64) -> u64 {
+    if from >= to { return 0u64 }
     let whole: u64 = 0u64
     let frac: u64 = 0u64
     let frac_scale: u64 = 100u64
     let in_frac = false
-    for c in b {
+    for i in from..to {
+        let c = b[i]
         if c == 46u8 && !in_frac { in_frac = true; continue }
-        if !std.text.is_ascii_digit(c) { return 0u64 }
+        if c < 48u8 || c > 57u8 { return 0u64 }
         let d = (c - 48u8).to_u64()
         if !in_frac {
             whole = std.num.min(whole * 10u64 + d, 3600u64)
@@ -52,200 +147,244 @@ priv fn parse_crawl_delay_ms(raw: str) -> u64 {
     whole * 1000u64 + frac
 }
 
-priv fn normalize_ua_token(ua: str) -> str {
-    let lower = std.text.ascii_lower_str(std.text.trim(ua))
-    let b: [u8] = lower
-    let slash = std.bytes.find_byte(b, 0u64, b.len(), 47u8)
-    std.text.trim(lower[0u64..slash].clone())
+priv fn ua_token_span(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let slash = std.bytes.find_byte(b, from, to, 47u8)
+    trim_ascii_span(b, from, slash)
 }
 
-priv fn group_has_agent(g: RobotsGroup, target: str) -> bool {
-    for a in g.agents.view_of() {
-        if a == target { return true }
+priv fn ascii_eq_ci_both(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if clot.lib.ascii_lower_byte(a[i]) != clot.lib.ascii_lower_byte(b[i]) { return false }
     }
-    false
+    true
 }
 
-priv fn merge_group_into(mut policy: RobotsPolicy, g: RobotsGroup) {
-    for a in g.allow.view_of() { policy.allow.push(a.clone()) }
-    for d in g.disallow.view_of() { policy.disallow.push(d.clone()) }
-    if g.crawl_delay_ms > 0u64 { policy.crawl_delay_ms = g.crawl_delay_ms }
+priv struct RobotsAccum {
+    spec_allow: Vec<str>
+    spec_disallow: Vec<str>
+    spec_delay: u64
+    wild_allow: Vec<str>
+    wild_disallow: Vec<str>
+    wild_delay: u64
+    sitemaps: Vec<str>
+    matched_specific: bool
+    cur_has_agent: bool
+    cur_has_rules: bool
+    cur_spec: bool
+    cur_wild: bool
+}
+
+priv fn new_robots_accum() -> RobotsAccum {
+    RobotsAccum {
+        spec_allow: [], spec_disallow: [], spec_delay: 0u64
+        wild_allow: [], wild_disallow: [], wild_delay: 0u64
+        sitemaps: []
+        matched_specific: false, cur_has_agent: false, cur_has_rules: false
+        cur_spec: false, cur_wild: false
+    }
+}
+
+priv fn push_unique_sitemap(mut list: Vec<str>, sm: str) {
+    for existing in list.view_of() {
+        if existing == sm { return }
+    }
+    list.push(sm.clone())
+}
+
+priv fn push_robots_rule(mut allow: Vec<str>, mut disallow: Vec<str>, cur_delay: u64, kind: u8, robots: str, b: [u8], va: u64, ve: u64) -> u64 {
+    if kind == 1u8 { if va < ve { allow.push(robots[va..ve].clone()) }; return cur_delay }
+    if kind == 2u8 { if va < ve { disallow.push(robots[va..ve].clone()) }; return cur_delay }
+    let d = parse_crawl_delay_bytes(b, va, ve)
+    if d > 0u64 { d } else { cur_delay }
+}
+
+priv fn classify_robots_rule(kb: [u8]) -> u8 {
+    let n = kb.len()
+    if n == 5u64 && clot.lib.ascii_eq_ci_bytes(kb, b"allow") { return 1u8 }
+    if n == 8u64 && clot.lib.ascii_eq_ci_bytes(kb, b"disallow") { return 2u8 }
+    if n == 11u64 && clot.lib.ascii_eq_ci_bytes(kb, b"crawl-delay") { return 3u8 }
+    0u8
+}
+
+priv fn apply_robots_rule_span(mut acc: RobotsAccum, robots: str, b: [u8], kb: [u8], va: u64, ve: u64) {
+    let kind = classify_robots_rule(kb)
+    if kind == 0u8 { return }
+    acc.cur_has_rules = true
+    if acc.cur_spec {
+        acc.spec_delay = push_robots_rule(mut acc.spec_allow, mut acc.spec_disallow, acc.spec_delay, kind, robots, b, va, ve)
+    } else if acc.cur_wild && !acc.matched_specific {
+        acc.wild_delay = push_robots_rule(mut acc.wild_allow, mut acc.wild_disallow, acc.wild_delay, kind, robots, b, va, ve)
+    }
+}
+
+priv fn handle_robots_ua(mut acc: RobotsAccum, b: [u8], va: u64, ve: u64, target_b: [u8], has_target: bool) {
+    if acc.cur_has_rules && acc.cur_has_agent {
+        acc.cur_has_agent = false; acc.cur_has_rules = false; acc.cur_spec = false; acc.cur_wild = false
+    }
+    let (ta, te) = ua_token_span(b, va, ve)
+    if ta >= te { return }
+    acc.cur_has_agent = true
+    let tok = b[ta..te]
+    if has_target && ascii_eq_ci_both(tok, target_b) {
+        acc.cur_spec = true
+        acc.matched_specific = true
+    } else if tok.len() == 1u64 && tok[0] == 42u8 {
+        acc.cur_wild = true
+    }
+}
+
+priv fn process_robots_line(mut acc: RobotsAccum, robots: str, b: [u8], ls: u64, eol: u64, target_b: [u8], has_target: bool) {
+    let start = if ls + 2u64 < eol && b[ls] == 0xEFu8 && b[ls + 1u64] == 0xBBu8 && b[ls + 2u64] == 0xBFu8 { ls + 3u64 } else { ls }
+    let hash = std.bytes.find_byte(b, start, eol, 35u8)
+    let (la, le) = trim_ascii_span(b, start, hash)
+    if la >= le { return }
+    let colon = std.bytes.find_byte(b, la, le, 58u8)
+    if colon >= le { return }
+    let (ka, ke) = trim_ascii_span(b, la, colon)
+    let (va, ve) = trim_ascii_span(b, colon + 1u64, le)
+    let kb = b[ka..ke]
+    if kb.len() == 7u64 && clot.lib.ascii_eq_ci_bytes(kb, b"sitemap") {
+        if va < ve { push_unique_sitemap(mut acc.sitemaps, robots[va..ve].clone()) }
+        return
+    }
+    if kb.len() == 10u64 && clot.lib.ascii_eq_ci_bytes(kb, b"user-agent") {
+        handle_robots_ua(mut acc, b, va, ve, target_b, has_target)
+        return
+    }
+    if acc.cur_has_agent { apply_robots_rule_span(mut acc, robots, b, kb, va, ve) }
 }
 
 // Parses a `robots.txt` document for `user_agent` per RFC 9309: exact product-token groups
-// take precedence over `*`, and global `Sitemap:` directives are always collected.
+// take precedence over `*`, handles LF/CRLF/CR + UTF-8 BOM, and collects global `Sitemap:` URLs.
 pub fn parse_robots_txt(robots: str, user_agent: str) -> RobotsPolicy {
-    let groups: Vec<RobotsGroup> = []
-    let sitemaps: Vec<str> = []
-    let seen_sitemaps: Map<str, u8> = Map.new()
-    let cur = empty_robots_group()
-    let has_rules = false
-    for raw_line in std.text.lines(robots) {
-        let clean = strip_robots_comment(raw_line)
-        if clean.is_empty() { continue }
-        let cb: [u8] = clean
-        let colon = std.bytes.find_byte(cb, 0u64, cb.len(), 58u8)
-        if colon >= cb.len() { continue }
-        let key = std.text.ascii_lower_str(std.text.trim(clean[0u64..colon].clone()))
-        let val = std.text.trim(clean[(colon + 1u64)..cb.len()].clone())
-        if key == "sitemap" {
-            if !val.is_empty() && seen_sitemaps.lookup_str(val) is .None {
-                seen_sitemaps.insert(val.clone(), 1u8)
-                sitemaps.push(val)
-            }
-            continue
-        }
-        if key == "user-agent" {
-            if has_rules && !cur.agents.is_empty() {
-                groups.push(cur)
-                cur = empty_robots_group()
-                has_rules = false
-            }
-            let tok = normalize_ua_token(val)
-            if !tok.is_empty() { cur.agents.push(tok) }
-            continue
-        }
-        if cur.agents.is_empty() { continue }
-        has_rules = apply_robots_rule(mut cur, key, val) || has_rules
+    let b: [u8] = robots; let n = b.len()
+    let uab: [u8] = user_agent
+    let (ua_a, ua_e) = ua_token_span(uab, 0u64, uab.len())
+    let target_b = uab[ua_a..ua_e]
+    let has_target = !target_b.is_empty() && !(target_b.len() == 1u64 && target_b[0] == 42u8)
+    let acc = new_robots_accum()
+    let pos: u64 = 0u64
+    while pos < n {
+        let eol = std.bytes.find_byte2(b, pos, n, 10u8, 13u8)
+        process_robots_line(mut acc, robots, b, pos, eol, target_b, has_target)
+        if eol >= n { break }
+        pos = if b[eol] == 13u8 && eol + 1u64 < n && b[eol + 1u64] == 10u8 { eol + 2u64 } else { eol + 1u64 }
     }
-    if !cur.agents.is_empty() { groups.push(cur) }
-    select_robots_policy(groups, sitemaps, normalize_ua_token(user_agent))
-}
-
-priv fn apply_robots_rule(mut g: RobotsGroup, key: str, val: str) -> bool {
-    if key == "allow" {
-        if !val.is_empty() { g.allow.push(val.clone()) }
-        return true
+    if acc.matched_specific {
+        return RobotsPolicy { disallow: acc.spec_disallow, allow: acc.spec_allow, sitemaps: acc.sitemaps, crawl_delay_ms: acc.spec_delay }
     }
-    if key == "disallow" {
-        if !val.is_empty() { g.disallow.push(val.clone()) }
-        return true
-    }
-    if key == "crawl-delay" {
-        g.crawl_delay_ms = parse_crawl_delay_ms(val)
-        return true
-    }
-    false
-}
-
-priv fn select_robots_policy(groups: Vec<RobotsGroup>, sitemaps: Vec<str>, target: str) -> RobotsPolicy {
-    let policy = RobotsPolicy { disallow: [], allow: [], sitemaps: sitemaps.clone(), crawl_delay_ms: 0u64 }
-    let matched_specific = false
-    if !target.is_empty() && target != "*" {
-        for g in groups.view_of() {
-            if group_has_agent(g, target) {
-                merge_group_into(mut policy, g)
-                matched_specific = true
-            }
-        }
-    }
-    if !matched_specific {
-        for g in groups.view_of() {
-            if group_has_agent(g, "*") { merge_group_into(mut policy, g) }
-        }
-    }
-    policy
+    RobotsPolicy { disallow: acc.wild_disallow, allow: acc.wild_allow, sitemaps: acc.sitemaps, crawl_delay_ms: acc.wild_delay }
 }
 
 priv fn robots_pattern_matches(pattern: str, path: str) -> bool {
-    if pattern.is_empty() { return false }
-    let anchored = pattern.ends_with("$")
-    let pat = if anchored { pattern[0u64..(pattern.len() - 1u64)].clone() } else { pattern.clone() }
-    let pb: [u8] = pat
-    let tb: [u8] = path
-    let pi: u64 = 0u64
-    let ti: u64 = 0u64
-    let star_p: Option<u64> = .None
-    let star_t: u64 = 0u64
-    while ti < tb.len() {
-        if pi < pb.len() && pb[pi] == 42u8 {
-            star_p = .Some(pi)
-            star_t = ti
-            pi = pi + 1u64
-        } else if pi < pb.len() && pb[pi] == tb[ti] {
-            pi = pi + 1u64
-            ti = ti + 1u64
-        } else if !anchored && pi >= pb.len() {
+    let pb: [u8] = pattern
+    if pb.is_empty() { return false }
+    let anchored = pb[pb.len() - 1u64] == 36u8
+    let plen = if anchored { pb.len() - 1u64 } else { pb.len() }
+    let tb: [u8] = path; let tlen = tb.len()
+    let pi: u64 = 0u64; let ti: u64 = 0u64
+    let has_star = false; let star_p: u64 = 0u64; let star_t: u64 = 0u64
+    while ti < tlen {
+        if pi < plen && pb[pi] == 42u8 {
+            has_star = true; star_p = pi; star_t = ti; pi = pi + 1u64
+        } else if pi < plen && pb[pi] == tb[ti] {
+            pi = pi + 1u64; ti = ti + 1u64
+        } else if !anchored && pi >= plen {
             return true
-        } else if star_p is .Some(sp) {
-            star_t = star_t + 1u64
-            ti = star_t
-            pi = sp + 1u64
+        } else if has_star {
+            star_t = star_t + 1u64; ti = star_t; pi = star_p + 1u64
         } else {
             return false
         }
     }
-    while pi < pb.len() && pb[pi] == 42u8 { pi = pi + 1u64 }
-    pi >= pb.len()
+    while pi < plen && pb[pi] == 42u8 { pi = pi + 1u64 }
+    pi >= plen
 }
 
 // Evaluates whether `path` is allowed under `policy` using RFC 9309 longest-match precedence
 // (longest matching rule wins; Allow wins ties with Disallow).
 pub fn robots_allows(policy: RobotsPolicy, path: str) -> bool {
     let target = if path.is_empty() { "/" } else { path }
-    let has_allow = false
-    let best_allow: u64 = 0u64
+    let has_allow = false; let best_allow: u64 = 0u64
     for pat in policy.allow.view_of() {
         if robots_pattern_matches(pat, target) && (!has_allow || pat.len() > best_allow) {
-            has_allow = true
-            best_allow = pat.len()
+            has_allow = true; best_allow = pat.len()
         }
     }
-    let has_disallow = false
-    let best_disallow: u64 = 0u64
+    let has_disallow = false; let best_disallow: u64 = 0u64
     for pat in policy.disallow.view_of() {
         if robots_pattern_matches(pat, target) && (!has_disallow || pat.len() > best_disallow) {
-            has_disallow = true
-            best_disallow = pat.len()
+            has_disallow = true; best_disallow = pat.len()
         }
     }
     if !has_disallow { return true }
     has_allow && best_allow >= best_disallow
 }
 
-// ---------- sitemap.xml Parser ----------
+// ---------- sitemap.xml Parser (Zero-Alloc Tag Scanner) ----------
 
-priv fn is_loc_tag(name: str) -> bool {
-    name == "loc" || name.ends_with(":loc")
+priv fn is_loc_tag_bytes(nb: [u8]) -> bool {
+    let n = nb.len()
+    if n == 3u64 { return clot.lib.ascii_eq_ci_bytes(nb, b"loc") }
+    n > 4u64 && clot.lib.ascii_ends_ci_bytes(nb, b":loc")
 }
 
-priv fn unwrap_cdata(s: str) -> str {
-    let t = std.text.trim(s)
-    if t.starts_with("<![CDATA[") && t.ends_with("]]>") && t.len() >= 12u64 {
-        return std.text.trim(t[9u64..(t.len() - 3u64)].clone())
+priv fn unwrap_cdata_span(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let (a, e) = trim_ascii_span(b, from, to)
+    if e - a >= 12u64 && b[a..(a + 9u64)] == b"<![CDATA[" && b[(e - 3u64)..e] == b"]]>" {
+        return trim_ascii_span(b, a + 9u64, e - 3u64)
     }
-    t
+    (a, e)
+}
+
+priv fn find_close_tag_bytes(b: [u8], from: u64, target_name: [u8]) -> Option<(u64, u64)> {
+    let n = b.len(); let tlen = target_name.len(); let at = from
+    while at < n {
+        let lt = std.bytes.find_byte(b, at, n, 60u8)
+        if lt + 2u64 + tlen > n { return .None }
+        if b[lt + 1u64] == 47u8 && clot.lib.ascii_eq_ci_bytes(b[(lt + 2u64)..(lt + 2u64 + tlen)], target_name) {
+            let after = lt + 2u64 + tlen
+            if after < n && (b[after] == 62u8 || is_ascii_ws(b[after])) {
+                let gt = std.bytes.find_byte(b, after, n, 62u8)
+                return .Some((lt, std.num.min(gt + 1u64, n)))
+            }
+        }
+        at = lt + 1u64
+    }
+    .None
 }
 
 // Extracts deduplicated `<loc>...</loc>` URLs from both `<urlset>` and `<sitemapindex>` XML.
 pub fn parse_sitemap_xml(xml: str) -> Vec<str> {
-    let b: [u8] = xml
+    let b: [u8] = xml; let n = b.len()
     let out: Vec<str> = []
     let seen: Map<str, u8> = Map.new()
     let at: u64 = 0u64
-    while at < b.len() {
-        let lt = std.text.find_byte_in(xml, at, b.len(), 60u8)
-        if lt >= b.len() { break }
-        if std.text.matches_at(xml, lt, "<!--") {
-            at = skip_until_marker(xml, lt + 4u64, "-->")
+    while at < n {
+        let lt = std.bytes.find_byte(b, at, n, 60u8)
+        if lt >= n { break }
+        if lt + 3u64 < n && b[lt + 1u64] == 33u8 && b[lt + 2u64] == 45u8 && b[lt + 3u64] == 45u8 {
+            at = skip_comment(b, lt); continue
+        }
+        let next = if lt + 1u64 < n { b[lt + 1u64] } else { 0u8 }
+        if !std.text.is_ascii_alpha(next) { at = std.num.min(std.bytes.find_byte(b, lt + 1u64, n, 62u8) + 1u64, n); continue }
+        let name_end = scan_ident_end_bound(b, lt + 1u64, n, false)
+        let nb = b[(lt + 1u64)..name_end]
+        if !is_loc_tag_bytes(nb) {
+            at = std.num.min(std.bytes.find_byte(b, name_end, n, 62u8) + 1u64, n)
             continue
         }
-        let next = if lt + 1u64 < b.len() { b[lt + 1u64] } else { 0u8 }
-        if !std.text.is_ascii_alpha(next) { at = lt + 1u64; continue }
-        let tag = parse_tag(xml, lt)
-        if tag.closing || tag.self_closing || !is_loc_tag(tag.name) {
-            at = tag.end
-            continue
-        }
-        let close_marker = "</${tag.name}"
-        let close = std.text.find_fold_from(xml, close_marker, tag.end) ?? break
-        let raw_val = unwrap_cdata(xml[tag.end..close].clone())
-        let url = std.text.trim(decode_html_entities(raw_val))
+        let sp = scan_tag_span(b, lt)
+        if sp.self_closing { at = sp.end; continue }
+        let .Some((close_lt, close_end)) = find_close_tag_bytes(b, sp.end, nb) else { break }
+        let (va, ve) = unwrap_cdata_span(b, sp.end, close_lt)
+        let amp = std.bytes.find_byte(b, va, ve, 38u8)
+        let url = if amp >= ve { xml[va..ve].clone() } else { std.text.trim(decode_html_entities_from(xml, b, va, ve, amp)) }
         if !url.is_empty() && seen.lookup_str(url) is .None {
-            seen.insert(url.clone(), 1u8)
-            out.push(url)
+            seen.insert(url.clone(), 1u8); out.push(url)
         }
-        at = skip_until_marker(xml, close, ">")
+        at = close_end
     }
     out
 }
@@ -337,7 +476,7 @@ priv fn base_dir_of(path: str) -> str {
 
 // Resolves `href` against `base_url` (`/foo`, `bar/baz`, `../up`, `//cdn/x`, `http(s)://...`).
 // Returns `""` for unsafe schemes (`javascript:`, `data:`, `vbscript:`, `mailto:`, `tel:`, etc.)
-// or invalid base URLs.
+// or invalid/malformed URLs.
 pub fn resolve_url(base_url: str, href: str) -> str {
     let h = std.text.trim(href)
     if h.is_empty() || contains_ctl_char(h) { return "" }
@@ -346,12 +485,15 @@ pub fn resolve_url(base_url: str, href: str) -> str {
         if scheme != "http" && scheme != "https" { return "" }
         let after = h[scheme.len()..h.len()].clone()
         if !after.starts_with("://") || after.len() <= 3u64 { return "" }
+        let ab: [u8] = after
+        if ab[3] == 47u8 || ab[3] == 63u8 || ab[3] == 35u8 || ab[3] == 92u8 { return "" }
         return "${scheme}${after}"
     }
     let base = parse_base_url(base_url) ?? return ""
+    let hb: [u8] = h
+    if hb.len() >= 2u64 && (hb[0] == 92u8 && hb[1] == 92u8) { return "" }
     if h.starts_with("//") {
-        let hb: [u8] = h
-        if hb.len() <= 2u64 || hb[2] == 47u8 || hb[2] == 63u8 || hb[2] == 35u8 { return "" }
+        if hb.len() <= 2u64 || hb[2] == 47u8 || hb[2] == 63u8 || hb[2] == 35u8 || hb[2] == 92u8 { return "" }
         return "${base.scheme}:${h}"
     }
     if h.starts_with("/") {
