@@ -145,7 +145,9 @@ pub fn issue_create(mut db: bsqlite.Database, ctx: IssueCtx, n: NewIssue) -> str
 }
 
 priv fn issue_create_in(mut db: bsqlite.Database, ctx: IssueCtx, n: NewIssue) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    for (_, other) in n.links { issue_must_exist(mut db, other)? }
+    for (_, other) in n.links {
+        if !issue_is_xref(other) { issue_must_exist(mut db, other)? }
+    }
     if !n.parent.is_empty() { issue_must_exist(mut db, n.parent)? }
     let seed = "${ctx.repo}\n${n.title}\n${ctx.actor}\n${ctx.now_ms}"
     let digits = 4u64
@@ -184,7 +186,7 @@ pub fn issue_export_rows(mut db: bsqlite.Database, ctx: IssueCtx, all: bool) -> 
 // whose agent died is taken again). Page 1 reads full rows so healthy boards cost 1 query; once enough
 // blocked cards are encountered, one bulk query loads the blocked-ID set and deeper pages project only
 // `(id, kind, parent)` before fetching the winning `<= limit` full rows by primary key.
-pub fn issue_ready(mut db: bsqlite.Database, ctx: IssueCtx, limit: u64) -> Vec<Issue> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn issue_ready(mut db: bsqlite.Database, ctx: IssueCtx, limit: u64) -> Vec<Issue> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     if limit == 0u64 { return [] }
     let blocked_hits = 0u64
     let blocked_loaded = false
@@ -194,7 +196,7 @@ pub fn issue_ready(mut db: bsqlite.Database, ctx: IssueCtx, limit: u64) -> Vec<I
     issue_merge_queue(open, lapsed, limit)
 }
 
-priv fn issue_free_paged(mut db: bsqlite.Database, ctx: IssueCtx, sql: str, below: i64, limit: u64, mut blocked_hits: u64, mut blocked_loaded: bool, mut blocked: Set<str>) -> Vec<Issue> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn issue_free_paged(mut db: bsqlite.Database, ctx: IssueCtx, sql: str, below: i64, limit: u64, mut blocked_hits: u64, mut blocked_loaded: bool, mut blocked: Set<str>) -> Vec<Issue> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let out: Vec<Issue> = []
     let page = std.num.max(limit * 4u64, 16u64)
     let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo)]
@@ -209,7 +211,7 @@ priv fn issue_free_paged(mut db: bsqlite.Database, ctx: IssueCtx, sql: str, belo
     out
 }
 
-priv fn issue_free_deep(mut db: bsqlite.Database, ctx: IssueCtx, below: i64, limit: u64, start_offset: u64, mut blocked_loaded: bool, mut blocked: Set<str>, mut out: Vec<Issue>) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn issue_free_deep(mut db: bsqlite.Database, ctx: IssueCtx, below: i64, limit: u64, start_offset: u64, mut blocked_loaded: bool, mut blocked: Set<str>, mut out: Vec<Issue>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     if !blocked_loaded {
         blocked = issue_blocked_set(mut db)?
         blocked_loaded = true
@@ -245,15 +247,30 @@ priv fn issue_free_deep(mut db: bsqlite.Database, ctx: IssueCtx, below: i64, lim
     }
 }
 
-priv fn issue_blocked_set(mut db: bsqlite.Database) -> Set<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn issue_blocked_set(mut db: bsqlite.Database) -> Set<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let rs = db.query("SELECT d.issue FROM deps d JOIN issues b ON b.id = d.on_id WHERE d.kind = 'blocks' AND b.status != 'closed'")?
     let out: Set<str> = Set.new()
     for r in rs.rows { out.insert(iq_str(r, 0u64)) }
+    // Cross-repo `repo:cl-xxxx` blockers live outside this store: each distinct ref is read once.
+    let open_x: Map<str, bool> = Map.new()
+    for r in db.query("SELECT issue, on_id FROM deps WHERE kind = 'blocks' AND instr(on_id, ':') > 0")?.rows {
+        let on_id = iq_str(r, 1u64)
+        if !issue_is_xref(on_id) { continue }
+        let open = match open_x.get_cloned(on_id) {
+            .Some(v) => v
+            .None => {
+                let v = issue_xref_status(on_id).0 != "closed"
+                open_x.insert(on_id.clone(), v)
+                v
+            }
+        }
+        if open { out.insert(iq_str(r, 0u64)) }
+    }
     out
 }
 
 // Not an epic, and neither it nor its parent waits on anything open.
-priv fn issue_free_cached(mut db: bsqlite.Database, id: str, kind: str, parent: str, mut blocked_hits: u64, mut blocked_loaded: bool, mut blocked: Set<str>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn issue_free_cached(mut db: bsqlite.Database, id: str, kind: str, parent: str, mut blocked_hits: u64, mut blocked_loaded: bool, mut blocked: Set<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     if kind == "epic" { return false }
     if blocked_loaded {
         return !blocked.contains(id) && (parent.is_empty() || !blocked.contains(parent))
@@ -269,11 +286,19 @@ priv fn issue_free_cached(mut db: bsqlite.Database, id: str, kind: str, parent: 
     !waits
 }
 
-// One exact lookup on the deps key.
-priv fn issue_waits(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+// One exact lookup on the deps key (local blockers first, then cross-repo `repo:cl-xxxx` refs).
+priv fn issue_waits(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     if id.is_empty() { return false }
     let p: Vec<bsqlite.OwnedVal> = [iq_text(id)]
-    !db.query_params("SELECT 1 FROM deps d JOIN issues b ON b.id = d.on_id WHERE d.issue = ? AND d.kind = 'blocks' AND b.status != 'closed' LIMIT 1", p.view_of())?.rows.is_empty()
+    if !db.query_params("SELECT 1 FROM deps d JOIN issues b ON b.id = d.on_id WHERE d.issue = ? AND d.kind = 'blocks' AND b.status != 'closed' LIMIT 1", p.view_of())?.rows.is_empty() {
+        return true
+    }
+    let xrows = db.query_params("SELECT on_id FROM deps WHERE issue = ? AND kind = 'blocks' AND instr(on_id, ':') > 0", p.view_of())?.rows
+    for r in xrows {
+        let on_id = iq_str(r, 0u64)
+        if issue_is_xref(on_id) && issue_xref_status(on_id).0 != "closed" { return true }
+    }
+    false
 }
 
 priv fn issue_before(a: Issue, b: Issue) -> bool { a.priority < b.priority || (a.priority == b.priority && a.created_ms <= b.created_ms) }
@@ -328,12 +353,19 @@ priv fn issue_in_status(mut db: bsqlite.Database, ctx: IssueCtx, status: str, li
 
 // Both directions: what `id` waits on or is linked to, and what waits on `id`.
 // Two indexed queries (deps PK on `issue`, deps_on on `on_id`) instead of an OR table scan.
-pub fn issue_deps_of(mut db: bsqlite.Database, id: str) -> Vec<IssueDep> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn issue_deps_of(mut db: bsqlite.Database, id: str) -> Vec<IssueDep> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let p1: Vec<bsqlite.OwnedVal> = [iq_text(id)]
     let r1 = db.query_params("SELECT d.issue, d.on_id, d.kind, coalesce(o.status, ''), coalesce(o.title, ''), d.created_ms FROM deps d LEFT JOIN issues o ON o.id = d.on_id WHERE d.issue = ? ORDER BY d.created_ms", p1.view_of())?
     let p2: Vec<bsqlite.OwnedVal> = [iq_text(id), iq_text(id)]
     let r2 = db.query_params("SELECT d.issue, d.on_id, d.kind, coalesce(s.status, ''), coalesce(s.title, ''), d.created_ms FROM deps d LEFT JOIN issues s ON s.id = d.issue WHERE d.on_id = ? AND d.issue != ? ORDER BY d.created_ms", p2.view_of())?
-    issue_merge_deps(r1.rows.view_of(), r2.rows.view_of())
+    let out = issue_merge_deps(r1.rows.view_of(), r2.rows.view_of())
+    for i in 0u64..out.len() {
+        if out[i].issue != id || !issue_is_xref(out[i].on) { continue }
+        let (xs, xt) = issue_xref_status(out[i].on)
+        out[i].on_status = xs
+        out[i].on_title = xt
+    }
+    out
 }
 
 priv fn issue_dep_row(r: bsqlite.OutRow) -> IssueDep {
@@ -373,7 +405,7 @@ pub struct ClaimResult {
 
 // Takes `id` for `ctx.actor` in `ctx.worktree` until now + lease. Wins only when the issue is open, its lease
 // ran out, or the actor already holds it (which renews it); refuses work that still waits on something.
-pub fn issue_claim(mut db: bsqlite.Database, ctx: IssueCtx, id: str, lease: i64) -> ClaimResult needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn issue_claim(mut db: bsqlite.Database, ctx: IssueCtx, id: str, lease: i64) -> ClaimResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let .Some(it) = issue_get(mut db, id)? else { return ClaimResult { ok: false, id: id.clone(), why: "no issue $id" } }
     let off = issue_unclaimable(it)
     if !off.is_empty() { return ClaimResult { ok: false, id: id.clone(), title: it.title, why: off } }
@@ -396,7 +428,7 @@ priv fn issue_unclaimable(it: Issue) -> str {
 }
 
 // The most urgent ready issue nobody holds, claimed. Losing a race moves on to the next one.
-pub fn issue_claim_next(mut db: bsqlite.Database, ctx: IssueCtx, lease: i64) -> ClaimResult needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn issue_claim_next(mut db: bsqlite.Database, ctx: IssueCtx, lease: i64) -> ClaimResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     for it in issue_ready(mut db, ctx, 20u64)? {
         let r = issue_claim(mut db, ctx, it.id, lease)?
         if r.ok { return r }
@@ -404,14 +436,29 @@ pub fn issue_claim_next(mut db: bsqlite.Database, ctx: IssueCtx, lease: i64) -> 
     ClaimResult { ok: false, why: "nothing is ready" }
 }
 
-pub fn issue_waiting_on(mut db: bsqlite.Database, id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn issue_append_xref_waits(mut db: bsqlite.Database, id: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    if id.is_empty() { return }
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(id)]
+    let xrows = db.query_params("SELECT on_id FROM deps WHERE issue = ? AND kind = 'blocks' AND instr(on_id, ':') > 0", p.view_of())?.rows
+    for r in xrows {
+        let on_id = iq_str(r, 0u64)
+        if issue_is_xref(on_id) && !out.contains(on_id) && issue_xref_status(on_id).0 != "closed" {
+            out.push(on_id)
+        }
+    }
+}
+
+pub fn issue_waiting_on(mut db: bsqlite.Database, id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     // Two exact lookups on the deps key; an OR over both made bsqlite scan every dep (40 us vs 1.5 ms).
     let one: Vec<bsqlite.OwnedVal> = [iq_text(id)]
     let up = db.query_params("SELECT parent FROM issues WHERE id = ?", one.view_of())?
     let parent = if up.rows.is_empty() { "" } else { iq_str(up.rows[0u64], 0u64) }
     let p: Vec<bsqlite.OwnedVal> = [iq_text(id), iq_text(parent)]
     let rs = db.query_params("SELECT d.on_id FROM deps d JOIN issues b ON b.id = d.on_id WHERE d.issue = ? AND d.kind = 'blocks' AND b.status != 'closed' UNION SELECT d.on_id FROM deps d JOIN issues b ON b.id = d.on_id WHERE d.issue = ? AND d.kind = 'blocks' AND b.status != 'closed'", p.view_of())?
-    [iq_str(r, 0u64) for r in rs.rows]
+    let out: Vec<str> = [iq_str(r, 0u64) for r in rs.rows]
+    issue_append_xref_waits(mut db, id, mut out)?
+    issue_append_xref_waits(mut db, parent, mut out)?
+    out
 }
 
 pub fn issue_unclaim(mut db: bsqlite.Database, ctx: IssueCtx, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -431,7 +478,7 @@ pub fn issue_held_in(mut db: bsqlite.Database, worktree: str) -> str needs { std
 // --- changes ---
 
 // Closes `id` and returns the issues that became ready because of it.
-pub fn issue_close(mut db: bsqlite.Database, ctx: IssueCtx, id: str, reason: str, proof: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn issue_close(mut db: bsqlite.Database, ctx: IssueCtx, id: str, reason: str, proof: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let waiting = issue_waiters(mut db, id)?
     let p: Vec<bsqlite.OwnedVal> = [iq_i(ctx.now_ms), iq_i(ctx.now_ms), iq_text(reason), iq_text(proof), iq_text(id)]
     let n = db.exec_params("UPDATE issues SET status = 'closed', closed_ms = ?, updated_ms = ?, reason = ?, proof = ?, lease_ms = 0, worktree = '', wait_on = '' WHERE id = ? AND status != 'closed'", p.view_of())?
@@ -488,9 +535,11 @@ pub fn issue_dep_put(mut db: bsqlite.Database, ctx: IssueCtx, id: str, on: str, 
 // Adds `id` needs/relates `on`, refusing a `blocks` edge that would close a loop.
 pub fn issue_dep_add(mut db: bsqlite.Database, ctx: IssueCtx, id: str, on: str, kind: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     if issue_get(mut db, id)?.is_none() { return "no issue $id" }
-    if issue_get(mut db, on)?.is_none() { return "no issue $on" }
     if id == on { return "an issue cannot depend on itself" }
-    if kind == "blocks" && issue_reaches(mut db, on, id)? { return "$on already waits on $id, so this would be a loop" }
+    if !issue_is_xref(on) {
+        if issue_get(mut db, on)?.is_none() { return "no issue $on" }
+        if kind == "blocks" && issue_reaches(mut db, on, id)? { return "$on already waits on $id, so this would be a loop" }
+    }
     issue_dep_put(mut db, ctx, id, on, kind)?
     ""
 }

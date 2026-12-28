@@ -1,0 +1,611 @@
+namespace clot
+
+// `clot fleet deps`: strictly offline cross-repo dependency pin freshness, layer-wall audit,
+// and `bloodspine/packages/*` <-> `getzeny/packages/*` sync drift detection.
+
+@derive(std.Json, Eq, Show)
+pub struct FleetPinAudit {
+    pub consumer: str = ""
+    pub consumer_layer: u64 = 0
+    pub dep_name: str = ""
+    pub dep_url: str = ""
+    pub dep_ref: str = ""
+    pub dep_path: str = ""
+    pub upstream: str = ""
+    pub upstream_layer: u64 = 0
+    pub pinned_commit: str = ""
+    pub upstream_sha: str = ""
+    pub stale: bool = false
+    pub commits_behind: i64 = 0
+    pub source: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetLayerViolation {
+    pub consumer: str = ""
+    pub consumer_layer: u64 = 0
+    pub dep_name: str = ""
+    pub upstream: str = ""
+    pub upstream_layer: u64 = 0
+    pub manifest: str = ""
+    pub detail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetPackageDrift {
+    pub package: str = ""
+    pub missing_in_getzeny: Vec<str> = []
+    pub extra_in_getzeny: Vec<str> = []
+    pub modified_files: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetSpineSync {
+    pub checked: bool = false
+    pub bloodspine_path: str = ""
+    pub getzeny_path: str = ""
+    pub synced_packages: Vec<str> = []
+    pub only_in_bloodspine: Vec<str> = []
+    pub only_in_getzeny: Vec<str> = []
+    pub drifted_packages: Vec<FleetPackageDrift> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetDepsTotals {
+    pub repos: u64 = 0
+    pub pins_checked: u64 = 0
+    pub stale_pins: u64 = 0
+    pub layer_violations: u64 = 0
+    pub spine_packages_synced: u64 = 0
+    pub spine_packages_drifted: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetDepsReport {
+    pub version: u64 = 1
+    pub generated_at_s: u64 = 0
+    pub manifest_path: str = ""
+    pub elapsed_ms: f64 = 0.0
+    pub ok: bool = true
+    pub totals: FleetDepsTotals = FleetDepsTotals {}
+    pub pins: Vec<FleetPinAudit> = []
+    pub layer_violations: Vec<FleetLayerViolation> = []
+    pub spine_sync: FleetSpineSync = FleetSpineSync {}
+}
+
+priv struct FdLockDep {
+    name: str = ""
+    url: str = ""
+    dep_ref: str = ""
+    commit: str = ""
+    path: str = ""
+}
+
+priv struct FdManifestDep {
+    name: str = ""
+    source_kind: str = ""
+    url: str = ""
+    dep_ref: str = ""
+    rev: str = ""
+    path: str = ""
+    manifest: str = ""
+}
+
+// --- Blood manifest & lockfile parsing (zero-network, comment-aware) ---
+
+priv fn fd_is_word(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+priv fn fd_is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn fd_skip_ws(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && fd_is_ws(b[i]) { i = i + 1u64 }
+    i
+}
+
+priv fn fd_skip_quoted(b: [u8], open: u64) -> u64 {
+    let i = open + 1u64
+    while i < b.len() {
+        if b[i] == 92u8 && i + 1u64 < b.len() { i = i + 2u64; continue }
+        if b[i] == 34u8 { return i + 1u64 }
+        i = i + 1u64
+    }
+    b.len()
+}
+
+priv fn fd_read_quoted(b: [u8], open: u64) -> str {
+    if open >= b.len() || b[open] != 34u8 { return "" }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i = open + 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 && i + 1u64 < b.len() {
+            out.push_byte(b[i + 1u64])
+            i = i + 2u64
+            continue
+        }
+        if c == 34u8 { return std.text.from_utf8_lossy(out.view_of()) }
+        out.push_byte(c)
+        i = i + 1u64
+    }
+    ""
+}
+
+priv fn fd_match_word(b: [u8], at: u64, word: [u8]) -> bool {
+    if at + word.len() > b.len() { return false }
+    if at > 0u64 && fd_is_word(b[at - 1u64]) { return false }
+    if at + word.len() < b.len() && fd_is_word(b[at + word.len()]) { return false }
+    for j in 0u64..word.len() {
+        if b[at + j] != word[j] { return false }
+    }
+    true
+}
+
+priv fn fd_brace_close(b: [u8], open: u64) -> u64 {
+    let i = open + 1u64
+    let depth = 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 { i = fd_skip_quoted(b, i); continue }
+        if c == 123u8 { depth = depth + 1u64 }
+        else if c == 125u8 {
+            depth = depth - 1u64
+            if depth == 0u64 { return i }
+        }
+        i = i + 1u64
+    }
+    b.len()
+}
+
+// Extracts every `<tag> { ... }` body from comment-stripped Blood manifest text.
+priv fn fd_scan_blocks(clean: str, tag: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = clean
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 34u8 { i = fd_skip_quoted(b, i); continue }
+        if fd_match_word(b, i, tag) {
+            let open = fd_skip_ws(b, i + tag.len())
+            if open < b.len() && b[open] == 123u8 {
+                let close = fd_brace_close(b, open)
+                out.push(clean[(open + 1u64)..close].clone())
+                i = if close < b.len() { close + 1u64 } else { b.len() }
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// Reads a top-level (depth-0) `key: "..."` string value inside a block body.
+priv fn fd_field_str(block: str, key: [u8]) -> str {
+    let b: [u8] = block
+    let i = 0u64
+    let depth = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 { i = fd_skip_quoted(b, i); continue }
+        if c == 123u8 || c == 91u8 { depth = depth + 1u64; i = i + 1u64; continue }
+        if c == 125u8 || c == 93u8 { if depth > 0u64 { depth = depth - 1u64 }; i = i + 1u64; continue }
+        if depth == 0u64 && fd_match_word(b, i, key) {
+            let colon = fd_skip_ws(b, i + key.len())
+            if colon < b.len() && b[colon] == 58u8 {
+                let q = fd_skip_ws(b, colon + 1u64)
+                return fd_read_quoted(b, q)
+            }
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+priv fn fd_parse_lockfile(raw: str) -> Vec<FdLockDep> {
+    if std.text.trim(raw).is_empty() { return [] }
+    let clean = strip_jsonc(raw)
+    let out: Vec<FdLockDep> = []
+    for blk in fd_scan_blocks(clean, b"LockedDep") {
+        let name = fd_field_str(blk, b"name")
+        if name.is_empty() { continue }
+        out.push(FdLockDep {
+            name,
+            url: fd_field_str(blk, b"url"),
+            dep_ref: fd_field_str(blk, b"ref"),
+            commit: fd_field_str(blk, b"commit"),
+            path: fd_field_str(blk, b"path")
+        })
+    }
+    out
+}
+
+priv fn fd_parse_pkg_deps(raw: str, manifest_rel: str) -> Vec<FdManifestDep> {
+    if std.text.trim(raw).is_empty() { return [] }
+    let clean = strip_jsonc(raw)
+    let out: Vec<FdManifestDep> = []
+    for blk in fd_scan_blocks(clean, b"Dep") {
+        let name = fd_field_str(blk, b"name")
+        if name.is_empty() { continue }
+        let gits = fd_scan_blocks(blk, b"Git")
+        if !gits.is_empty() {
+            let g = gits[0u64]
+            let tag = fd_field_str(g, b"tag")
+            let branch = fd_field_str(g, b"branch")
+            let rev = fd_field_str(g, b"rev")
+            let dep_ref = if !tag.is_empty() { "refs/tags/$tag" } else if !branch.is_empty() { "refs/heads/$branch" } else { rev.clone() }
+            out.push(FdManifestDep {
+                name, source_kind: "git", url: fd_field_str(g, b"url"),
+                dep_ref, rev, path: fd_field_str(g, b"path"), manifest: manifest_rel.clone()
+            })
+        } else if blk.contains(".Path") {
+            out.push(FdManifestDep { name, source_kind: "path", manifest: manifest_rel.clone() })
+        } else if blk.contains(".Blood") {
+            out.push(FdManifestDep { name, source_kind: "blood", manifest: manifest_rel.clone() })
+        } else {
+            out.push(FdManifestDep { name, source_kind: "workspace", manifest: manifest_rel.clone() })
+        }
+    }
+    out
+}
+
+priv fn fd_expand_member_dirs(repo_path: str, member: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if !member.ends_with("/*") {
+        if !out.contains(member) { out.push(member.clone()) }
+        return
+    }
+    let parent = member[0u64..(member.len() - 2u64)].clone()
+    let abs = std.path.join(repo_path, parent)
+    let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => { return } }
+    for e in entries {
+        if e.kind != .Dir || fd_skip_sync_dir(e.name) { continue }
+        let rel = "${parent}/${e.name}"
+        if (std.sys.Fs.exists(std.path.join(std.path.join(repo_path, rel), "package.blood")) ?? false) && !out.contains(rel) {
+            out.push(rel)
+        }
+    }
+}
+
+priv fn fd_repo_manifest_deps(repo_path: str) -> (Vec<FdManifestDep>, Set<str>) needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if std.sys.Fs.exists(std.path.join(repo_path, "package.blood")) ?? false { dirs.push(".") }
+    let ws_raw = read_text_or_empty(std.path.join(repo_path, "workspace.blood"))
+    if !ws_raw.is_empty() {
+        for m in ws_blood_members(ws_raw) {
+            if m.starts_with("!") { continue }
+            fd_expand_member_dirs(repo_path, m, mut dirs)
+        }
+    }
+    let out: Vec<FdManifestDep> = []
+    let local_pkgs: Set<str> = Set.new()
+    for d in dirs {
+        let rel = if d == "." { "package.blood" } else { "${d}/package.blood" }
+        let raw = read_text_or_empty(std.path.join(repo_path, rel))
+        let pkg_name = ws_blood_pkg_name_clean(strip_jsonc(raw))
+        if !pkg_name.is_empty() { let _ = local_pkgs.insert(pkg_name) }
+        for dep in fd_parse_pkg_deps(raw, rel) { out.push(dep.clone()) }
+    }
+    (out, local_pkgs)
+}
+
+// --- Upstream mapping & offline git tip resolution ---
+
+priv fn fd_url_repo_slug(url: str) -> str {
+    let t = std.text.trim(url)
+    while t.ends_with("/") { t = t[0u64..(t.len() - 1u64)].clone() }
+    if t.ends_with(".git") { t = t[0u64..(t.len() - 4u64)].clone() }
+    let parts = std.text.split(t, "/")
+    let tail = if parts.is_empty() { t } else { parts[parts.len() - 1u64].clone() }
+    let colon_parts = std.text.split(tail, ":")
+    let raw = if colon_parts.is_empty() { tail } else { colon_parts[colon_parts.len() - 1u64].clone() }
+    std.text.lower(std.text.trim(raw))
+}
+
+priv fn fd_canonical_alias(slug: str) -> str {
+    if slug == "bloodgate" { return "clot" }
+    if slug == "decisions" { return "decidy" }
+    slug.clone()
+}
+
+priv fn fd_find_repo_by_slug(slug: str, repos: [FleetRepoEntry]) -> Option<FleetRepoEntry> {
+    let norm = fd_canonical_alias(slug)
+    for r in repos {
+        let rname = std.text.lower(r.name)
+        let base = std.text.lower(try { std.path.file_name(r.path)? } catch { std.NotFound { .. } => "" })
+        if rname == norm || base == norm || rname == slug || base == slug {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn fd_resolve_upstream(consumer: str, dep_name: str, dep_url: str, all_repos: [FleetRepoEntry]) -> Option<FleetRepoEntry> {
+    if !dep_url.is_empty() {
+        let slug = fd_url_repo_slug(dep_url)
+        if slug == "blood" { return .None }
+        if fd_find_repo_by_slug(slug, all_repos) is .Some(found) {
+            return if found.name == consumer { .None } else { .Some(found) }
+        }
+    }
+    let low = std.text.lower(dep_name)
+    let prefix = match try { std.text.split_once(low, ".")? } catch { std.NotFound { .. } => { return fd_resolve_exact_name(consumer, low, all_repos) } } {
+        p => p.before
+    }
+    if fd_find_repo_by_slug(prefix, all_repos) is .Some(found) {
+        return if found.name == consumer { .None } else { .Some(found) }
+    }
+    .None
+}
+
+priv fn fd_resolve_exact_name(consumer: str, low_name: str, all_repos: [FleetRepoEntry]) -> Option<FleetRepoEntry> {
+    if fd_find_repo_by_slug(low_name, all_repos) is .Some(found) {
+        return if found.name == consumer { .None } else { .Some(found) }
+    }
+    .None
+}
+
+priv fn fd_read_repo_tip_sha(entry: FleetRepoEntry, genv: Option<Vec<str>>) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !fleet_dir_exists(entry.path) { return "" }
+    let (gd, common) = fleet_repo_git_dirs(entry.path, genv)
+    if gd.is_empty() || common.is_empty() { return "" }
+    let origin = fleet_read_origin_sha(entry.path, common, entry.default_branch, genv)
+    if !origin.is_empty() { return origin }
+    fleet_read_head(entry.path, gd, common, genv).1
+}
+
+priv fn fd_commits_behind(upstream_path: str, pinned: str, tip: str, genv: Option<Vec<str>>, mut cache: Map<str, i64>) -> i64 needs { std.sys.Process } {
+    if pinned.is_empty() || tip.is_empty() { return -1 }
+    if pinned == tip { return 0 }
+    let key = "${upstream_path}\n${pinned}\n${tip}"
+    if cache.lookup(key) is .Some(n) { return n }
+    let (ok, out) = run_git_env(upstream_path, ["rev-list", "--count", "${pinned}..${tip}"], genv)
+    let count = if ok {
+        try { std.num.parse_u64(std.text.trim(out))?.to_i64() } catch { std.Malformed { .. } | std.Overflow { .. } => -1i64 }
+    } else {
+        -1i64
+    }
+    cache.insert(key, count)
+    count
+}
+
+priv fn fd_resolve_ref_sha(repo_path: str, dep_ref: str, genv: Option<Vec<str>>) -> str needs { std.sys.Fs, std.sys.Process } {
+    if dep_ref.is_empty() || !fleet_dir_exists(repo_path) { return "" }
+    let (ok, out) = run_git_env(repo_path, ["rev-parse", "--verify", "--quiet", "${dep_ref}^{commit}"], genv)
+    if ok { std.text.trim(out) } else { "" }
+}
+
+priv fn fd_record_violation(consumer: FleetRepoEntry, upstream: FleetRepoEntry, dep_name: str, manifest: str, mut seen: Set<str>, mut out: Vec<FleetLayerViolation>) {
+    if consumer.layer >= upstream.layer { return }
+    let key = "${consumer.name}|${dep_name}|${upstream.name}"
+    if seen.contains(key) { return }
+    let _ = seen.insert(key)
+    out.push(FleetLayerViolation {
+        consumer: consumer.name.clone(), consumer_layer: consumer.layer,
+        dep_name: dep_name.clone(), upstream: upstream.name.clone(), upstream_layer: upstream.layer,
+        manifest: manifest.clone(),
+        detail: "layer ${consumer.layer} repo '${consumer.name}' imports layer ${upstream.layer} repo '${upstream.name}' via ${dep_name}"
+    })
+}
+
+priv fn fd_audit_repo(
+    consumer: FleetRepoEntry,
+    all_repos: [FleetRepoEntry],
+    tips: Map<str, str>,
+    genv: Option<Vec<str>>,
+    mut behind_cache: Map<str, i64>,
+    mut seen_viol: Set<str>,
+    mut pins: Vec<FleetPinAudit>,
+    mut violations: Vec<FleetLayerViolation>
+) needs { std.sys.Fs, std.sys.Process } {
+    if !fleet_dir_exists(consumer.path) { return }
+    let locked_names: Set<str> = Set.new()
+    let lock_raw = read_text_or_empty(std.path.join(consumer.path, "package.lock"))
+    for ld in fd_parse_lockfile(lock_raw) {
+        let .Some(up) = fd_resolve_upstream(consumer.name, ld.name, ld.url, all_repos) else { continue }
+        let _ = locked_names.insert(ld.name.clone())
+        fd_record_violation(consumer, up, ld.name, "package.lock", mut seen_viol, mut violations)
+        let tip = tips.get_cloned(up.name) ?? ""
+        let stale = !ld.commit.is_empty() && !tip.is_empty() && ld.commit != tip
+        let behind = if !stale { 0i64 } else { fd_commits_behind(up.path, ld.commit, tip, genv, mut behind_cache) }
+        pins.push(FleetPinAudit {
+            consumer: consumer.name.clone(), consumer_layer: consumer.layer,
+            dep_name: ld.name.clone(), dep_url: ld.url.clone(), dep_ref: ld.dep_ref.clone(), dep_path: ld.path.clone(),
+            upstream: up.name.clone(), upstream_layer: up.layer,
+            pinned_commit: ld.commit.clone(), upstream_sha: tip,
+            stale, commits_behind: behind, source: "package.lock"
+        })
+    }
+    let (manifest_deps, local_pkgs) = fd_repo_manifest_deps(consumer.path)
+    for md in manifest_deps {
+        if md.source_kind == "blood" || md.source_kind == "workspace" || local_pkgs.contains(md.name) { continue }
+        let .Some(up) = fd_resolve_upstream(consumer.name, md.name, md.url, all_repos) else { continue }
+        fd_record_violation(consumer, up, md.name, md.manifest, mut seen_viol, mut violations)
+        if md.source_kind != "git" || locked_names.contains(md.name) { continue }
+        let tip = tips.get_cloned(up.name) ?? ""
+        let pinned = if !md.rev.is_empty() { md.rev.clone() } else { fd_resolve_ref_sha(up.path, md.dep_ref, genv) }
+        let stale = !pinned.is_empty() && !tip.is_empty() && pinned != tip
+        let behind = if !stale { 0i64 } else { fd_commits_behind(up.path, pinned, tip, genv, mut behind_cache) }
+        pins.push(FleetPinAudit {
+            consumer: consumer.name.clone(), consumer_layer: consumer.layer,
+            dep_name: md.name.clone(), dep_url: md.url.clone(), dep_ref: md.dep_ref.clone(), dep_path: md.path.clone(),
+            upstream: up.name.clone(), upstream_layer: up.layer,
+            pinned_commit: pinned, upstream_sha: tip,
+            stale, commits_behind: behind, source: md.manifest.clone()
+        })
+    }
+}
+
+// --- `bloodspine/packages/*` <-> `getzeny/packages/*` sync drift audit ---
+
+priv fn fd_skip_sync_dir(name: str) -> bool {
+    name.starts_with(".") || name == "build" || name == "target" || name == "node_modules" || name == "dist"
+}
+
+priv fn fd_hash_tree(root: str, rel: str, depth: u64, mut out: Map<str, str>) needs { std.sys.Fs } {
+    if depth > 24u64 { return }
+    let abs = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => { return } }
+    for e in entries {
+        if e.kind == .Symlink || e.kind == .Other { continue }
+        if fd_skip_sync_dir(e.name) { continue }
+        let next = if rel.is_empty() { e.name.clone() } else { "${rel}/${e.name}" }
+        if e.kind == .Dir {
+            fd_hash_tree(root, next, depth + 1u64, mut out)
+        } else if e.kind == .File {
+            let full = std.path.join(root, next)
+            let digest = try { sha256_hex(std.sys.Fs.read_regular_bounded_nofollow(full, 33554432u64)?.view_of()) } catch { std.sys.IoError { .. } => "?" }
+            out.insert(next, digest)
+        }
+    }
+}
+
+priv fn fd_list_pkg_dirs(pkgs_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(pkgs_root)? } catch { std.sys.IoError { .. } => { return [] } }
+    let out: Vec<str> = []
+    for e in entries {
+        if e.kind == .Dir && !fd_skip_sync_dir(e.name) { out.push(e.name.clone()) }
+    }
+    out.sort_by { (a: str, b: str) -> std.Ordering => std.text.cmp(a, b) }
+    out
+}
+
+priv fn fd_compare_pkg(pkg: str, spine_dir: str, gz_dir: str) -> Option<FleetPackageDrift> needs { std.sys.Fs } {
+    let s_files: Map<str, str> = Map.new()
+    let g_files: Map<str, str> = Map.new()
+    fd_hash_tree(spine_dir, "", 0u64, mut s_files)
+    fd_hash_tree(gz_dir, "", 0u64, mut g_files)
+    let missing: Vec<str> = []
+    let extra: Vec<str> = []
+    let modified: Vec<str> = []
+    for k in s_files.keys() {
+        match g_files.get_cloned(k) {
+            .None => missing.push(k.clone())
+            .Some(gh) => if gh != (s_files.get_cloned(k) ?? "") { modified.push(k.clone()) }
+        }
+    }
+    for k in g_files.keys() {
+        if !s_files.contains(k) { extra.push(k.clone()) }
+    }
+    if missing.is_empty() && extra.is_empty() && modified.is_empty() { return .None }
+    missing.sort_by { (a: str, b: str) -> std.Ordering => std.text.cmp(a, b) }
+    extra.sort_by { (a: str, b: str) -> std.Ordering => std.text.cmp(a, b) }
+    modified.sort_by { (a: str, b: str) -> std.Ordering => std.text.cmp(a, b) }
+    .Some(FleetPackageDrift { package: pkg.clone(), missing_in_getzeny: missing, extra_in_getzeny: extra, modified_files: modified })
+}
+
+priv fn fd_find_entry(name: str, repos: [FleetRepoEntry]) -> Option<FleetRepoEntry> {
+    for r in repos {
+        if r.name == name { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn fd_audit_spine_sync(all_repos: [FleetRepoEntry], selected: [FleetRepoEntry], filtered: bool) -> FleetSpineSync needs { std.sys.Fs } {
+    let res = FleetSpineSync {}
+    if filtered && fd_find_entry("bloodspine", selected).is_none() && fd_find_entry("getzeny", selected).is_none() {
+        return res
+    }
+    let .Some(sp) = fd_find_entry("bloodspine", all_repos) else { return res }
+    let .Some(gz) = fd_find_entry("getzeny", all_repos) else { return res }
+    let sp_pkgs = std.path.join(sp.path, "packages")
+    let gz_pkgs = std.path.join(gz.path, "packages")
+    if !fleet_dir_exists(sp_pkgs) || !fleet_dir_exists(gz_pkgs) { return res }
+    res.checked = true
+    res.bloodspine_path = sp.path.clone()
+    res.getzeny_path = gz.path.clone()
+    let sp_names = fd_list_pkg_dirs(sp_pkgs)
+    let gz_names = fd_list_pkg_dirs(gz_pkgs)
+    for p in sp_names {
+        if !gz_names.contains(p) {
+            res.only_in_bloodspine.push(p.clone())
+        } else {
+            match fd_compare_pkg(p, std.path.join(sp_pkgs, p), std.path.join(gz_pkgs, p)) {
+                .None => res.synced_packages.push(p.clone())
+                .Some(drift) => res.drifted_packages.push(drift)
+            }
+        }
+    }
+    for p in gz_names {
+        if !sp_names.contains(p) { res.only_in_getzeny.push(p.clone()) }
+    }
+    res
+}
+
+// --- Report assembly & formatting ---
+
+priv fn fd_short_sha(s: str) -> str {
+    if s.len() > 8u64 { s[0u64..8u64].clone() } else if s.is_empty() { "-" } else { s.clone() }
+}
+
+pub fn fleet_collect_deps(manifest_path: str, all_repos: [FleetRepoEntry], selected_repos: [FleetRepoEntry], filtered: bool) -> FleetDepsReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let now_s = now_epoch_s()
+    let genv = px_git_env()
+    let tips: Map<str, str> = Map.new()
+    for r in all_repos {
+        tips.insert(r.name.clone(), fd_read_repo_tip_sha(r, genv))
+    }
+    let behind_cache: Map<str, i64> = Map.new()
+    let seen_viol: Set<str> = Set.new()
+    let pins: Vec<FleetPinAudit> = []
+    let violations: Vec<FleetLayerViolation> = []
+    for consumer in selected_repos {
+        fd_audit_repo(consumer, all_repos, tips, genv, mut behind_cache, mut seen_viol, mut pins, mut violations)
+    }
+    let spine_sync = fd_audit_spine_sync(all_repos, selected_repos, filtered)
+    let stale_n = 0u64
+    for p in pins { if p.stale { stale_n = stale_n + 1u64 } }
+    let totals = FleetDepsTotals {
+        repos: selected_repos.len(),
+        pins_checked: pins.len(),
+        stale_pins: stale_n,
+        layer_violations: violations.len(),
+        spine_packages_synced: spine_sync.synced_packages.len(),
+        spine_packages_drifted: spine_sync.drifted_packages.len()
+    }
+    let ok = totals.layer_violations == 0u64 && totals.stale_pins == 0u64 && totals.spine_packages_drifted == 0u64
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    FleetDepsReport {
+        version: 1u64, generated_at_s: now_s, manifest_path: manifest_path.clone(),
+        elapsed_ms, ok, totals, pins, layer_violations: violations, spine_sync
+    }
+}
+
+priv fn fd_format_spine_text(s: FleetSpineSync, mut b: std.text.Builder) {
+    if !s.checked { return }
+    b.push_line("")
+    b.push_line("bloodspine <-> getzeny/packages sync:")
+    b.push_line("  synced (${s.synced_packages.len()}): ${if s.synced_packages.is_empty() { "-" } else { std.text.join(s.synced_packages, ", ") }}")
+    if !s.only_in_bloodspine.is_empty() {
+        b.push_line("  only in bloodspine (${s.only_in_bloodspine.len()}): ${std.text.join(s.only_in_bloodspine, ", ")}")
+    }
+    if !s.only_in_getzeny.is_empty() {
+        b.push_line("  only in getzeny (${s.only_in_getzeny.len()}): ${std.text.join(s.only_in_getzeny, ", ")}")
+    }
+    for d in s.drifted_packages {
+        b.push_line("  DRIFT  ${d.package}  (modified=${d.modified_files.len()}, missing_in_getzeny=${d.missing_in_getzeny.len()}, extra_in_getzeny=${d.extra_in_getzeny.len()})")
+    }
+}
+
+pub fn fleet_format_deps_text(rep: FleetDepsReport) -> str {
+    let b = std.text.Builder.new()
+    if !rep.pins.is_empty() {
+        b.push_line("CONSUMER -> UPSTREAM  DEP  PINNED -> TIP  STATE")
+        for p in rep.pins {
+            let state = if !p.stale { "fresh" } else if p.commits_behind >= 0 { "STALE (-${p.commits_behind})" } else { "STALE (unknown)" }
+            b.push_line("${p.consumer} (L${p.consumer_layer}) -> ${p.upstream} (L${p.upstream_layer})  ${p.dep_name}  ${fd_short_sha(p.pinned_commit)} -> ${fd_short_sha(p.upstream_sha)}  $state")
+        }
+    }
+    if !rep.layer_violations.is_empty() {
+        b.push_line("")
+        for v in rep.layer_violations {
+            b.push_line("LAYER-VIOLATION  ${v.detail} (${v.manifest})")
+        }
+    }
+    fd_format_spine_text(rep.spine_sync, mut b)
+    let t = rep.totals
+    b.push_line("fleet deps: ${t.repos} repos | ${t.pins_checked} pins (${t.stale_pins} stale) | ${t.layer_violations} layer violations | spine sync ${t.spine_packages_synced} synced, ${t.spine_packages_drifted} drifted | ${std.text.fmt_f64_fixed(rep.elapsed_ms, 1u64)} ms")
+    b.finish()
+}

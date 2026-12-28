@@ -36,7 +36,7 @@ pub fn cmd_issue(a: ExtArgs, sub: str, root: str) -> u8 needs { std.sys.Fs, std.
 // Commands that change issues run in one write transaction: a claim checks and takes in one step, so a
 // close in between cannot slip under it, and a refused command (exit code not 0) changes nothing.
 // create and import open their own.
-priv fn issue_run(mut db: bsqlite.Database, ctx: IssueCtx, sub: str, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+priv fn issue_run(mut db: bsqlite.Database, ctx: IssueCtx, sub: str, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let writes = list_has(["claim", "start", "close", "done", "dep", "unclaim", "release", "reopen", "update", "set", "comment", "fail", "wait", "fire", "beat"], sub) || (sub == "watch" && a.has("heal"))
     if !writes { return issue_dispatch(mut db, ctx, sub, a)? }
     issue_tx_begin(mut db)?
@@ -49,7 +49,7 @@ priv fn issue_run(mut db: bsqlite.Database, ctx: IssueCtx, sub: str, a: ExtArgs)
     }
 }
 
-priv fn issue_dispatch(mut db: bsqlite.Database, ctx: IssueCtx, sub: str, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+priv fn issue_dispatch(mut db: bsqlite.Database, ctx: IssueCtx, sub: str, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     if sub == "create" || sub == "new" || sub == "add" { return issue_cmd_create(mut db, ctx, a)? }
     if sub == "list" || sub == "ls" { return issue_cmd_list(mut db, ctx, a)? }
     if sub == "ready" { return issue_cmd_ready(mut db, ctx, a)? }
@@ -60,7 +60,7 @@ priv fn issue_dispatch(mut db: bsqlite.Database, ctx: IssueCtx, sub: str, a: Ext
     issue_dispatch_more(mut db, ctx, sub, a)?
 }
 
-priv fn issue_dispatch_more(mut db: bsqlite.Database, ctx: IssueCtx, sub: str, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+priv fn issue_dispatch_more(mut db: bsqlite.Database, ctx: IssueCtx, sub: str, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     if sub == "unclaim" || sub == "release" { return issue_cmd_flip(mut db, ctx, a, false)? }
     if sub == "reopen" { return issue_cmd_flip(mut db, ctx, a, true)? }
     if sub == "update" || sub == "set" { return issue_cmd_update(mut db, ctx, a)? }
@@ -156,13 +156,25 @@ priv fn issue_lines(items: [Issue], empty: str) -> str {
 
 // --- commands ---
 
-priv fn issue_cmd_create(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+priv fn issue_resolve_link(mut db: bsqlite.Database, ctx: IssueCtx, kind: str, w: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    if issue_is_xref(w) {
+        if kind == "blocks" {
+            return .Err("cross-repo ref '$w' cannot be used with --blocks; add --needs from the downstream repo instead")
+        }
+        return issue_resolve_xref(w)
+    }
+    let id = issue_resolve(mut db, ctx, w)?
+    if id.is_empty() { .Err("no issue '$w' for --$kind") } else { .Ok(id) }
+}
+
+priv fn issue_cmd_create(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let links: Vec<(str, str)> = []
     for k in ["needs", "blocks", "related", "discovered-from"] {
         for w in issue_split_list(a.all(k)) {
-            let id = issue_resolve(mut db, ctx, w)?
-            if id.is_empty() { return issue_refuse(a, "no issue '$w' for --$k", "Run `clot issue list` for ids.") }
-            links.push((k.clone(), id))
+            match issue_resolve_link(mut db, ctx, k, w)? {
+                .Ok(id) => links.push((k.clone(), id))
+                .Err(msg) => { return issue_refuse(a, msg, "Run `clot issue list` or `clot issue fleet` for ids.") }
+            }
         }
     }
     let parent = if a.get("parent").is_empty() { "" } else { issue_resolve(mut db, ctx, a.get("parent"))? }
@@ -189,7 +201,7 @@ priv fn issue_cmd_list(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u
     0u8
 }
 
-priv fn issue_cmd_ready(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+priv fn issue_cmd_ready(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let items = issue_ready(mut db, ctx, a.num("limit", 10u64))?
     ext_emit(a, std.json.encode(items), issue_lines(items, "nothing is ready"))
     0u8
@@ -205,7 +217,7 @@ pub struct IssueView {
     pub commits: Vec<CommitRow> = []
 }
 
-priv fn issue_cmd_show(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+priv fn issue_cmd_show(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let id = issue_target(mut db, ctx, a)?
     let .Some(it) = issue_get(mut db, id)? else { return issue_refuse(a, "no issue '${a.word(0u64, "")}'", "Run `clot issue list` for ids.") }
     let waits = issue_waiting_on(mut db, id)?
@@ -238,7 +250,7 @@ priv fn issue_show_text(v: IssueView) -> str {
     b.finish()
 }
 
-priv fn issue_cmd_claim(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+priv fn issue_cmd_claim(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let lease = issue_duration_ms(a.get("lease"), ISSUE_LEASE_MS)
     let w = a.word(0u64, "")
     let r = if w.is_empty() {
@@ -258,7 +270,7 @@ pub struct CloseResult {
     pub ready_now: Vec<str> = []
 }
 
-priv fn issue_cmd_close(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+priv fn issue_cmd_close(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let id = issue_target(mut db, ctx, a)?
     if id.is_empty() { return issue_refuse(a, "close needs an issue id", "Run `clot issue close ID [--reason TEXT]`, or claim one first.") }
     let reason = if a.get("reason").is_empty() { "done" } else { a.get("reason") }
@@ -320,11 +332,24 @@ priv fn issue_update_nums(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs, i
     (changed, .None)
 }
 
-priv fn issue_cmd_dep(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+priv fn issue_cmd_dep(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let verb = a.word(0u64, "")
     let id = issue_resolve(mut db, ctx, a.word(1u64, ""))?
-    let on = issue_resolve(mut db, ctx, a.word(2u64, ""))?
-    if (verb != "add" && verb != "rm") || id.is_empty() || on.is_empty() {
+    let raw_on = a.word(2u64, "")
+    if (verb != "add" && verb != "rm") || id.is_empty() || raw_on.is_empty() {
+        return issue_refuse(a, "dep needs add|rm and two issue ids", "Run `clot issue dep add ID NEEDS-ID [--kind related]`.")
+    }
+    let on = if issue_is_xref(raw_on) {
+        match issue_resolve_xref(raw_on) {
+            .Ok(resolved) => resolved
+            .Err(msg) => {
+                if verb == "rm" { raw_on.clone() } else { return issue_refuse(a, msg, "Run `clot issue fleet` for cross-repo ids.") }
+            }
+        }
+    } else {
+        issue_resolve(mut db, ctx, raw_on)?
+    }
+    if on.is_empty() {
         return issue_refuse(a, "dep needs add|rm and two issue ids", "Run `clot issue dep add ID NEEDS-ID [--kind related]`.")
     }
     let kind = if a.get("kind").is_empty() || a.get("kind") == "needs" { "blocks" } else { a.get("kind") }
@@ -359,7 +384,7 @@ priv fn issue_cmd_log(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8
     0u8
 }
 
-priv fn issue_cmd_export(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+priv fn issue_cmd_export(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let text = issue_export(mut db, ctx, a.has("all"))?
     let file = a.word(0u64, "")
     if file.is_empty() || file == "-" { write_stdout(text); return 0u8 }
@@ -379,7 +404,7 @@ priv fn issue_cmd_import(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) ->
 }
 
 // What an agent needs at the start of a session: the workflow, what it holds, and what is ready.
-priv fn issue_cmd_prime(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+priv fn issue_cmd_prime(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let held = issue_held_in(mut db, ctx.worktree)?
     let ready = issue_ready(mut db, ctx, 5u64)?
     let b = std.text.Builder.new()

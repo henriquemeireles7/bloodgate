@@ -112,7 +112,7 @@ test "a passing CI verdict indexes commits, links their issues and closes what t
 }
 
 // Each helper opens the store and closes it again, as every clot command does.
-priv fn it_file_and_claim(ctx: IssueCtx) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn it_file_and_claim(ctx: IssueCtx) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { bsqlite.Error } {
     let db = issue_open(ctx.db_path)?
     defer { bsqlite.Database.close(move db) }
     let id = issue_create(mut db, ctx, NewIssue { title: "fix it" })?
@@ -191,7 +191,7 @@ test "ready pages past blocked work and merges lapsed claims; a refused command 
 }
 
 // Top two once the lease ran out, after checking the top one before it did; and the held issue.
-priv fn it_ready_two(ctx: IssueCtx, late: IssueCtx, id: str) -> (Vec<Issue>, Issue) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn it_ready_two(ctx: IssueCtx, late: IssueCtx, id: str) -> (Vec<Issue>, Issue) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { bsqlite.Error } {
     let db = issue_open(ctx.db_path)?
     defer { bsqlite.Database.close(move db) }
     let top = issue_ready(mut db, late, 2u64)?
@@ -204,7 +204,7 @@ priv fn it_ready_two(ctx: IssueCtx, late: IssueCtx, id: str) -> (Vec<Issue>, Iss
 }
 
 // 20 urgent issues behind one blocker, then a free one; and a P0 claimed with a 1 s lease.
-priv fn it_queue(ctx: IssueCtx) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn it_queue(ctx: IssueCtx) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { bsqlite.Error } {
     let db = issue_open(ctx.db_path)?
     defer { bsqlite.Database.close(move db) }
     let gate = issue_create(mut db, ctx, NewIssue { title: "gate", priority: 4 })?

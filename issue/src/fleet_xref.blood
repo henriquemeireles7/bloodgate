@@ -1,0 +1,124 @@
+namespace clot
+
+// Cross-repo issue references (`repo:cl-xxxx`) resolved strictly read-only against
+// the fleet manifest (`$CLOT_FLEET_CONFIG` or `~/.config/clot/fleet.json`).
+
+priv fn xref_is_ident_byte(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8
+}
+
+priv fn xref_valid_token(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." || s.starts_with(".") || s.contains("..") { return false }
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        if !xref_is_ident_byte(b[i]) { return false }
+    }
+    true
+}
+
+// Splits a valid `<repo>:<id>` cross-repo issue reference.
+pub fn issue_split_xref(s: str) -> Option<(str, str)> {
+    let p = try { std.text.split_once(s, ":")? } catch { std.NotFound { .. } => { return .None } }
+    if p.after.contains(":") { return .None }
+    if !xref_valid_token(p.before) || !xref_valid_token(p.after) { return .None }
+    .Some((p.before, p.after))
+}
+
+pub fn issue_is_xref(s: str) -> bool {
+    issue_split_xref(s).is_some()
+}
+
+// Resolves a fleet repo's `issues.db` path without spawning subprocesses (native git dir lookup only).
+priv fn xref_repo_db_path(repo_name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Ok((_, manifest)) = fleet_load_manifest("") else { return .None }
+    for r in manifest.repos {
+        if r.name != repo_name { continue }
+        if !fleet_dir_exists(r.path) { return .None }
+        let gd = git_dir_native(r.path)
+        if gd.is_empty() { return .None }
+        let common = git_common_dir_native(gd)
+        if common.is_empty() { return .None }
+        return .Some(std.path.join(fleet_repo_state_dir(common), "issues.db"))
+    }
+    .None
+}
+
+priv fn xref_resolve_in_db(mut db: bsqlite.Database, raw_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if issue_get(mut db, raw_id)?.is_some() { return raw_id.clone() }
+    let full = if raw_id.starts_with("cl-") { raw_id.clone() } else { "cl-$raw_id" }
+    if issue_get(mut db, full)?.is_some() { return full }
+    let p: Vec<bsqlite.OwnedVal> = [iq_i(full.len().to_i64()), iq_text(full)]
+    let rs = db.query_params("SELECT id FROM issues WHERE substr(id, 1, ?) = ? LIMIT 2", p.view_of())?
+    if rs.rows.len() == 1u64 { iq_str(rs.rows[0u64], 0u64) } else { "" }
+}
+
+// Validates `<repo>:<raw_id>` against the fleet manifest and upstream repo's read-only `issues.db`.
+pub fn issue_resolve_xref(word: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some((repo, raw_id)) = issue_split_xref(word) else {
+        return .Err("invalid cross-repo issue '$word'")
+    }
+    let .Some(db_path) = xref_repo_db_path(repo) else {
+        return .Err("no cross-repo issue '$word' (repo '$repo' not found in fleet manifest)")
+    }
+    let .Some(db) = fleet_open_issues_ro(db_path) else {
+        return .Err("no cross-repo issue '$word' (no issues.db for repo '$repo')")
+    }
+    defer { bsqlite.Database.close(move db) }
+    let resolved = try { xref_resolve_in_db(mut db, raw_id)? } catch { _ => "" }
+    if resolved.is_empty() { return .Err("no cross-repo issue '$word' in repo '$repo'") }
+    .Ok("${repo}:${resolved}")
+}
+
+// Queries `(status, title)` for a cross-repo issue strictly read-only.
+// Fails closed with `("missing", "")` when the repo, DB, or issue is unreadable or absent.
+pub fn issue_xref_status(xref: str) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some((repo, id)) = issue_split_xref(xref) else { return ("missing", "") }
+    let .Some(db_path) = xref_repo_db_path(repo) else { return ("missing", "") }
+    let .Some(db) = fleet_open_issues_ro(db_path) else { return ("missing", "") }
+    defer { bsqlite.Database.close(move db) }
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(id)]
+    let rs = try { db.query_params("SELECT status, title FROM issues WHERE id = ? LIMIT 1", p.view_of())? } catch { _ => { return ("missing", "") } }
+    if rs.rows.is_empty() { return ("missing", "") }
+    (iq_str(rs.rows[0u64], 0u64), iq_str(rs.rows[0u64], 1u64))
+}
+
+// Resolves whether a cross-repo ref still blocks downstream work, preferring in-memory fleet data
+// and falling back to read-only upstream DB lookup only for repos outside the scanned set.
+pub fn fleet_xref_is_blocking(xref: str, statuses: Map<str, str>, loaded_repos: Set<str>, mut cache: Map<str, str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if statuses.get_cloned(xref) is .Some(st) { return st != "closed" }
+    if issue_split_xref(xref) is .Some((repo, _)) {
+        if loaded_repos.contains(repo) { return true }
+    }
+    if cache.get_cloned(xref) is .Some(st) { return st != "closed" }
+    let (st, _) = issue_xref_status(xref)
+    cache.insert(xref.clone(), st.clone())
+    st != "closed"
+}
+
+pub fn fleet_map_push(mut m: Map<str, Vec<str>>, key: str, val: str) {
+    let cur = m.get_cloned(key) ?? []
+    if !cur.contains(val) { cur.push(val.clone()) }
+    m.insert(key.clone(), cur)
+}
+
+pub fn fleet_merge_dep_lists(id: str, parent: str, m: Map<str, Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.get_cloned(id) is .Some(xs) {
+        for x in xs { if !out.contains(x) { out.push(x.clone()) } }
+    }
+    if !parent.is_empty() {
+        if m.get_cloned(parent) is .Some(pxs) {
+            for x in pxs { if !out.contains(x) { out.push(x.clone()) } }
+        }
+    }
+    out
+}
+
+pub fn fleet_load_xref_map(mut db: bsqlite.Database) -> Map<str, Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let xmap: Map<str, Vec<str>> = Map.new()
+    for r in db.query("SELECT issue, on_id FROM deps WHERE kind = 'blocks' AND instr(on_id, ':') > 0")?.rows {
+        let on_id = iq_str(r, 1u64)
+        if issue_is_xref(on_id) { fleet_map_push(mut xmap, iq_str(r, 0u64), on_id) }
+    }
+    xmap
+}

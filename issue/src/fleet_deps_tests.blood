@@ -1,0 +1,301 @@
+namespace clot
+
+// Unit and real-git integration tests for `clot fleet deps` (pin staleness, layer wall,
+// bloodspine <-> getzeny/packages/* sync drift) and cross-repo `repo:cl-xxxx` issue deps.
+
+priv fn fdt_sh(cwd: str, script: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("sh", cwd) // clot-ok: test harness runs git commands in temp dir
+    cmd.args = ["-c", script.clone()]
+    try { std.sys.Process.run_status(cmd)?.status is .Code(0) } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fdt_write(path: str, content: str) needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let ok = try { std.sys.write_text(path, content)?; true } catch { std.sys.IoError { .. } => false }
+    assert ok
+}
+
+priv fn fdt_init_repo(parent: str, name: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let repo = std.path.join(parent, name)
+    let ok = fdt_sh(parent, "git init -q -b main '${repo}' && cd '${repo}' && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && echo v0 > f.txt && git add -A && git commit -qm 'chore: init'")
+    assert ok
+    let (_, head) = run_git_env(repo, ["rev-parse", "HEAD"], px_git_env())
+    (repo, std.text.trim(head))
+}
+
+priv fn fdt_commit(repo: str, msg: str, file: str, body: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let ok = fdt_sh(repo, "printf '%s\\n' '${body}' > '${file}' && git add -A && git commit -qm '${msg}'")
+    assert ok
+    let (_, head) = run_git_env(repo, ["rev-parse", "HEAD"], px_git_env())
+    std.text.trim(head)
+}
+
+priv fn fdt_lock_entry(name: str, url: str, dep_ref: str, commit: str, path: str) -> str {
+    "    LockedDep {\n      name: \"${name}\"\n      url: \"${url}\"\n      version: \"0.1.0\"\n      ref: \"${dep_ref}\"\n      commit: \"${commit}\"\n      hash: \"blake3:0000\"\n      path: \"${path}\"\n    }\n"
+}
+
+priv fn fdt_db_path(repo: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (_, common) = fleet_repo_git_dirs(repo, px_git_env())
+    std.path.join(fleet_repo_state_dir(common), "issues.db")
+}
+
+priv fn fdt_env_with_manifest(mpath: str) -> std.sys.EnvMap needs { std.sys.Env } fails { std.Malformed } {
+    let path_val = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let home_val = std.sys.Env.var("HOME") ?? "/tmp"
+    std.sys.EnvMap.from([
+        ("CLOT_FLEET_CONFIG", mpath.clone()),
+        ("PATH", path_val),
+        ("HOME", home_val)
+    ])?
+}
+
+test "fleet deps detects fresh pins, stale pins with commits_behind, layer violations, spine sync drift, and JSON round-trip" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-fdeps-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+
+        let (r_clot, clot_sha0) = fdt_init_repo(dir, "clot")
+        let (r_kit, kit_sha0) = fdt_init_repo(dir, "bloodkit")
+        let _kit_sha1 = fdt_commit(r_kit, "feat: one", "a.txt", "1")
+        let kit_sha2 = fdt_commit(r_kit, "feat: two", "b.txt", "2")
+        let (r_ui, ui_sha0) = fdt_init_repo(dir, "bloodui")
+        let (r_spine, _) = fdt_init_repo(dir, "bloodspine")
+        let (r_gz, _) = fdt_init_repo(dir, "getzeny")
+
+        // bloodkit (L1) illegally depends on bloodui (L2) via package.blood -> layer wall violation.
+        fdt_write(std.path.join(r_kit, "package.blood"), "Package {\n  name: \"bloodkit\"\n  deps: [\n    Dep { name: \"bloodui.core\", source: .Git { url: \"https://github.com/org/bloodui.git\", rev: \"${ui_sha0}\", path: \"packages/core\" } }\n  ]\n}\n")
+
+        // bloodspine (L3) pins clot at fresh SHA0 and bloodkit at stale SHA0 (2 commits behind kit_sha2),
+        // plus an external blood stdlib dep that must be ignored.
+        let lock_body = "Lock {\n  deps: [\n${fdt_lock_entry("clot.lib", "https://github.com/org/clot.git", "refs/tags/v0.10.1", clot_sha0, "lib")}${fdt_lock_entry("bloodkit.http", "https://github.com/org/bloodkit.git", "refs/tags/v0.1.0", kit_sha0, "packages/http")}${fdt_lock_entry("bsqlite", "https://github.com/anomalyco/blood.git", "refs/tags/v0.0.23", "deadbeef", "pkg/bsqlite")}  ]\n}\n"
+        fdt_write(std.path.join(r_spine, "package.lock"), lock_body)
+
+        // bloodspine workspace-internal sibling named `getzeny.web_core` must NOT trigger a false layer violation
+        fdt_write(std.path.join(r_spine, "workspace.blood"), "Workspace {\n  members: [\"packages/web-core\", \"packages/payments\"]\n}\n")
+        fdt_write(std.path.join(r_spine, "packages/web-core/package.blood"), "Package {\n  name: \"getzeny.web_core\"\n}\n")
+        fdt_write(std.path.join(r_spine, "packages/payments/package.blood"), "Package {\n  name: \"getzeny.payments\"\n  deps: [Dep { name: \"getzeny.web_core\" }]\n}\n")
+        fdt_write(std.path.join(r_gz, "packages/web-core/package.blood"), "Package {\n  name: \"getzeny.web_core\"\n}\n")
+        fdt_write(std.path.join(r_gz, "packages/payments/package.blood"), "Package {\n  name: \"getzeny.payments\"\n  deps: [Dep { name: \"getzeny.web_core\" }]\n}\n")
+
+        // Seed bloodspine/packages/* vs getzeny/packages/*:
+        // - `auth`: identical -> synced
+        // - `ui`: modified file + missing file in getzeny + extra file in getzeny -> drifted
+        // - `flows`: only in bloodspine
+        // - `seo`: only in getzeny
+        fdt_write(std.path.join(r_spine, "packages/auth/src/lib.blood"), "namespace auth\n")
+        fdt_write(std.path.join(r_gz, "packages/auth/src/lib.blood"), "namespace auth\n")
+        fdt_write(std.path.join(r_spine, "packages/auth/.blood/cache.bin"), "ignored-cache")
+
+        fdt_write(std.path.join(r_spine, "packages/ui/src/btn.blood"), "namespace ui // v2\n")
+        fdt_write(std.path.join(r_spine, "packages/ui/src/modal.blood"), "namespace ui\n")
+        fdt_write(std.path.join(r_gz, "packages/ui/src/btn.blood"), "namespace ui // v1\n")
+        fdt_write(std.path.join(r_gz, "packages/ui/src/legacy.blood"), "namespace ui\n")
+
+        fdt_write(std.path.join(r_spine, "packages/flows/src/lib.blood"), "namespace flows\n")
+        fdt_write(std.path.join(r_gz, "packages/seo/src/lib.blood"), "namespace seo\n")
+
+        let repos: Vec<FleetRepoEntry> = [
+            FleetRepoEntry { name: "clot", path: r_clot.clone(), layer: 0u64, agent: "clot", default_branch: "main" },
+            FleetRepoEntry { name: "bloodkit", path: r_kit.clone(), layer: 1u64, agent: "bloodkit", default_branch: "main" },
+            FleetRepoEntry { name: "bloodui", path: r_ui.clone(), layer: 2u64, agent: "bloodui", default_branch: "main" },
+            FleetRepoEntry { name: "bloodspine", path: r_spine.clone(), layer: 3u64, agent: "bloodspine", default_branch: "main" },
+            FleetRepoEntry { name: "getzeny", path: r_gz.clone(), layer: 4u64, agent: "getzeny", default_branch: "main" }
+        ]
+        let mpath = std.path.join(dir, "fleet.json")
+        fdt_write(mpath, std.json.encode(FleetManifest { version: 1u64, repos: repos.clone() }))
+
+        let rep = fleet_collect_deps(mpath, repos, repos, false)
+        assert !rep.ok
+        assert rep.totals.repos == 5u64
+        assert rep.totals.pins_checked == 3u64
+        assert rep.totals.stale_pins == 1u64
+        assert rep.totals.layer_violations == 1u64
+        assert rep.totals.spine_packages_synced == 3u64
+        assert rep.totals.spine_packages_drifted == 1u64
+
+        // Verify individual pin audits
+        let saw_fresh = false
+        let saw_stale = false
+        for p in rep.pins {
+            if p.consumer == "bloodspine" && p.dep_name == "clot.lib" {
+                saw_fresh = true
+                assert !p.stale && p.commits_behind == 0 && p.upstream == "clot" && p.upstream_sha == clot_sha0
+            }
+            if p.consumer == "bloodspine" && p.dep_name == "bloodkit.http" {
+                saw_stale = true
+                assert p.stale && p.commits_behind == 2 && p.upstream == "bloodkit" && p.upstream_sha == kit_sha2
+            }
+        }
+        assert saw_fresh && saw_stale
+
+        // Verify layer violation
+        assert rep.layer_violations.len() == 1u64
+        assert rep.layer_violations[0u64].consumer == "bloodkit" && rep.layer_violations[0u64].upstream == "bloodui"
+
+        // Verify bloodspine <-> getzeny sync audit
+        assert rep.spine_sync.checked
+        assert rep.spine_sync.synced_packages == ["auth", "payments", "web-core"]
+        assert rep.spine_sync.only_in_bloodspine == ["flows"]
+        assert rep.spine_sync.only_in_getzeny == ["seo"]
+        assert rep.spine_sync.drifted_packages.len() == 1u64
+        let d = rep.spine_sync.drifted_packages[0u64]
+        assert d.package == "ui"
+        assert d.modified_files == ["src/btn.blood"]
+        assert d.missing_in_getzeny == ["src/modal.blood"]
+        assert d.extra_in_getzeny == ["src/legacy.blood"]
+
+        // JSON encode/decode round-trip + text format
+        let encoded = std.json.encode(rep)
+        let decoded = std.json.decode<FleetDepsReport>(encoded)?
+        assert decoded.totals == rep.totals && decoded.pins == rep.pins && decoded.layer_violations == rep.layer_violations && decoded.spine_sync == rep.spine_sync
+        let txt = fleet_format_deps_text(rep)
+        assert txt.contains("STALE (-2)") && txt.contains("LAYER-VIOLATION") && txt.contains("only in bloodspine") && txt.contains("only in getzeny")
+    }
+}
+
+test "cross-repo repo:cl-xxxx deps block downstream until upstream closes and fail closed when missing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-fxref-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+
+        let (r_up, _) = fdt_init_repo(dir, "upstream")
+        let (r_dn, _) = fdt_init_repo(dir, "downstream")
+        let repos: Vec<FleetRepoEntry> = [
+            FleetRepoEntry { name: "upstream", path: r_up.clone(), layer: 1u64, agent: "up", default_branch: "main" },
+            FleetRepoEntry { name: "downstream", path: r_dn.clone(), layer: 4u64, agent: "dn", default_branch: "main" }
+        ]
+        let mpath = std.path.join(dir, "fleet.json")
+        fdt_write(mpath, std.json.encode(FleetManifest { version: 1u64, repos: repos.clone() }))
+
+        let up_db_path = fdt_db_path(r_up)
+        let dn_db_path = fdt_db_path(r_dn)
+        let now = issue_now_ms()
+        let up_ctx = IssueCtx { db_path: up_db_path.clone(), repo: "upstream", actor: "ann", worktree: r_up.clone(), now_ms: now }
+        let dn_ctx = IssueCtx { db_path: dn_db_path.clone(), repo: "downstream", actor: "bob", worktree: r_dn.clone(), now_ms: now }
+
+        let env = fdt_env_with_manifest(mpath)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let up_db = issue_open(up_db_path)?
+            defer { bsqlite.Database.close(move up_db) }
+            let dn_db = issue_open(dn_db_path)?
+            defer { bsqlite.Database.close(move dn_db) }
+
+            let up_id = issue_create(mut up_db, up_ctx, NewIssue { title: "ship helper", priority: 1 })?
+            let short_up = up_id[3u64..up_id.len()].clone()
+            let xref_res = issue_resolve_xref("upstream:${short_up}")
+            assert xref_res == .Ok("upstream:${up_id}")
+            assert issue_resolve_xref("upstream:cl-dead") is .Err(_)
+            assert issue_resolve_xref("missingrepo:cl-1234") is .Err(_)
+
+            let xref = "upstream:${up_id}"
+            let dn_id = issue_create(mut dn_db, dn_ctx, NewIssue { title: "adopt helper", priority: 1, links: [("needs", xref.clone())] })?
+            let dead_dn = issue_create(mut dn_db, dn_ctx, NewIssue { title: "missing upstream", priority: 1, links: [("needs", "upstream:cl-dead")] })?
+
+            // Upstream is open -> downstream is blocked in issue_ready, issue_claim, issue_deps_of, audit stays clean
+            assert issue_ready(mut dn_db, dn_ctx, 10u64)?.is_empty()
+            let refused = issue_claim(mut dn_db, dn_ctx, dn_id, 60000)?
+            assert !refused.ok && refused.why.contains("waits on ${xref}")
+            let deps_open = issue_deps_of(mut dn_db, dn_id)?
+            assert deps_open.len() == 1u64 && deps_open[0u64].on == xref && deps_open[0u64].on_status == "open" && deps_open[0u64].on_title == "ship helper"
+            assert issue_audit(mut dn_db, dn_ctx)?.is_empty()
+
+            // Fleet issue aggregator and fleet status report downstream blocked
+            let fi1 = fleet_collect_issues(mpath, repos, "", false, [], 50u64)
+            let saw_dn_blocked = false
+            for it in fi1.items {
+                if it.repo == "downstream" && it.id == dn_id {
+                    saw_dn_blocked = true
+                    assert !it.ready && it.waits_on == [xref.clone()]
+                }
+            }
+            assert saw_dn_blocked
+            let fs1 = fleet_collect_status(mpath, repos)
+            assert fs1.repos[1u64].name == "downstream" && fs1.repos[1u64].blocked == 2u64 && fs1.repos[1u64].ready_p0_p1 == 0u64
+
+            // Close upstream card -> downstream unblocks IMMEDIATELY, while cl-dead stays blocked (fail-closed)
+            assert issue_close(mut up_db, up_ctx, up_id, "shipped", "abc123")?.is_some()
+            let ready_after = issue_ready(mut dn_db, dn_ctx, 10u64)?
+            assert ready_after.len() == 1u64 && ready_after[0u64].id == dn_id
+            let deps_closed = issue_deps_of(mut dn_db, dn_id)?
+            assert deps_closed.len() == 1u64 && deps_closed[0u64].on_status == "closed"
+
+            let fi2 = fleet_collect_issues(mpath, repos, "", false, [], 50u64)
+            let saw_dn_ready = false
+            let saw_dead_blocked = false
+            for it in fi2.items {
+                if it.repo == "downstream" && it.id == dn_id {
+                    saw_dn_ready = true
+                    assert it.ready && it.waits_on.is_empty()
+                }
+                if it.repo == "downstream" && it.id == dead_dn {
+                    saw_dead_blocked = true
+                    assert !it.ready && it.waits_on == ["upstream:cl-dead"]
+                }
+            }
+            assert saw_dn_ready && saw_dead_blocked
+
+            let fs2 = fleet_collect_status(mpath, repos)
+            assert fs2.repos[1u64].blocked == 1u64 && fs2.repos[1u64].ready_p0_p1 == 1u64
+
+            // Claim now succeeds on dn_id and still refuses on dead_dn
+            assert issue_claim(mut dn_db, dn_ctx, dn_id, 60000)?.ok
+            let dead_refused = issue_claim(mut dn_db, dn_ctx, dead_dn, 60000)?
+            assert !dead_refused.ok && dead_refused.why.contains("upstream:cl-dead")
+
+            // CLI create --needs / --blocks refusal / dep add & rm with cross-repo ref
+            let up2 = issue_create(mut up_db, up_ctx, NewIssue { title: "second upstream", priority: 2 })?
+            let c_ok = cmd_issue(parse_ext_args(["issue", "create", "cli card", "--needs", "upstream:${up2}"], 2u64, ext_bool_flags()), "create", r_dn)
+            assert c_ok == 0u8
+            let c_bad = cmd_issue(parse_ext_args(["issue", "create", "bad blocks", "--blocks", "upstream:${up2}"], 2u64, ext_bool_flags()), "create", r_dn)
+            assert c_bad == 1u8
+            let d_add = cmd_issue(parse_ext_args(["issue", "dep", "add", dn_id.clone(), "upstream:${up2}"], 2u64, ext_bool_flags()), "dep", r_dn)
+            assert d_add == 0u8
+            let d_rm = cmd_issue(parse_ext_args(["issue", "dep", "rm", dn_id.clone(), "upstream:${up2}"], 2u64, ext_bool_flags()), "dep", r_dn)
+            assert d_rm == 0u8
+        }
+    }
+}
+
+test "cross-repo blockers stay blocking after a busy board switches issue_ready to the bulk blocked set" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-fxbusy-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let (r_up, _) = fdt_init_repo(dir, "upstream")
+        let (r_dn, _) = fdt_init_repo(dir, "downstream")
+        let repos: Vec<FleetRepoEntry> = [
+            FleetRepoEntry { name: "upstream", path: r_up.clone(), layer: 1u64, agent: "up", default_branch: "main" },
+            FleetRepoEntry { name: "downstream", path: r_dn.clone(), layer: 4u64, agent: "dn", default_branch: "main" }
+        ]
+        let mpath = std.path.join(dir, "fleet.json")
+        fdt_write(mpath, std.json.encode(FleetManifest { version: 1u64, repos: repos.clone() }))
+        let now = issue_now_ms()
+        let up_ctx = IssueCtx { db_path: fdt_db_path(r_up), repo: "upstream", actor: "ann", worktree: r_up.clone(), now_ms: now }
+        let dn_ctx = IssueCtx { db_path: fdt_db_path(r_dn), repo: "downstream", actor: "bob", worktree: r_dn.clone(), now_ms: now }
+        let env = fdt_env_with_manifest(mpath)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let up_db = issue_open(up_ctx.db_path)?
+            defer { bsqlite.Database.close(move up_db) }
+            let dn_db = issue_open(dn_ctx.db_path)?
+            defer { bsqlite.Database.close(move dn_db) }
+            let up_id = issue_create(mut up_db, up_ctx, NewIssue { title: "upstream helper", priority: 1 })?
+            let local = issue_create(mut dn_db, dn_ctx, NewIssue { title: "local blocker", priority: 3 })?
+            // Eight locally blocked P0 cards come first in queue order, so the 8th blocked hit loads the bulk set
+            // before the cross-repo card is reached.
+            for i in 0u64..8u64 {
+                let _ = issue_create(mut dn_db, dn_ctx, NewIssue { title: "blocked $i", priority: 0, links: [("needs", local.clone())] })?
+            }
+            let xcard = issue_create(mut dn_db, dn_ctx, NewIssue { title: "waits upstream", priority: 1, links: [("needs", "upstream:${up_id}")] })?
+            let ready = issue_ready(mut dn_db, dn_ctx, 10u64)?
+            assert ready.len() == 1u64 && ready[0u64].id == local
+            assert issue_close(mut up_db, up_ctx, up_id, "shipped", "abc123")?.is_some()
+            let after = issue_ready(mut dn_db, dn_ctx, 10u64)?
+            assert after.len() == 2u64 && after[0u64].id == xcard && after[1u64].id == local
+        }
+    }
+}

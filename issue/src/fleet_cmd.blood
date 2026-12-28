@@ -47,6 +47,7 @@ pub struct FleetIssueItem {
     pub lease_ms: i64 = 0
     pub expired: bool = false
     pub ready: bool = false
+    pub waits_on: Vec<str> = []
     pub labels: Vec<str> = []
     pub created_ms: i64 = 0
 }
@@ -71,6 +72,7 @@ Usage
   clot fleet doctor [--strict] [--config FILE] [--repo NAME] [--json]
   clot fleet watchdogs [--heal] [--config FILE] [--repo NAME] [--json]
   clot fleet wt-gc [--dry-run] [--max-age-min N] [--config FILE] [--repo NAME] [--json]
+  clot fleet deps [--config FILE] [--repo NAME] [--json]
   clot fleet help
 
 Manifest resolution order: --config FILE -> $$CLOT_FLEET_CONFIG -> ~/.config/clot/fleet.json
@@ -115,9 +117,8 @@ pub fn cmd_fleet(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys
     if sub == "doctor" { return fleet_cmd_doctor(a) }
     if sub == "watchdogs" { return fleet_cmd_watchdogs(a) }
     if sub == "wt-gc" { return fleet_cmd_wt_gc(a) }
-    // Wave 2 slots:
-    // if sub == "deps" { return fleet_cmd_deps(a) }
-    emit_cli_error(ext_format(a), "unknown fleet command '$sub'", "Known: status, doctor, watchdogs, wt-gc, help.", "Run `clot fleet --help`.")
+    if sub == "deps" { return fleet_cmd_deps(a) }
+    emit_cli_error(ext_format(a), "unknown fleet command '$sub'", "Known: status, doctor, watchdogs, wt-gc, deps, help.", "Run `clot fleet --help`.")
     2u8
 }
 
@@ -256,6 +257,28 @@ priv fn fleet_cmd_wt_gc(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, s
     0u8
 }
 
+priv fn fleet_cmd_deps(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let (mpath, manifest) = match fleet_load_manifest(a.get("config")) {
+        .Ok(v) => v
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Could not load fleet manifest.", "Create ~/.config/clot/fleet.json or pass --config FILE.")
+            return 2u8
+        }
+    }
+    let filters: Vec<str> = a.all("repo")
+    for extra in a.all("repos") { filters.push(extra.clone()) }
+    let selected = match fleet_filter_repos(manifest.repos, filters) {
+        .Ok(rs) => rs
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Could not filter fleet repos.", "Check --repo names against ~/.config/clot/fleet.json.")
+            return 2u8
+        }
+    }
+    let rep = fleet_collect_deps(mpath, manifest.repos, selected, !filters.is_empty())
+    ext_emit(a, std.json.encode(rep), fleet_format_deps_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
 // --- `clot issue fleet` (read-only multi-repo issue aggregator) ---
 
 priv fn fleet_parse_priorities(raw: [str]) -> Result<Vec<i64>, str> {
@@ -282,16 +305,22 @@ priv fn fleet_issue_repos(a: ExtArgs) -> Result<(str, Vec<FleetRepoEntry>), str>
     fleet_load_selected(a)
 }
 
-priv fn fleet_read_repo_issues_list(entry: FleetRepoEntry, status_filter: str, include_all: bool, prios: [i64], now_ms: i64, genv: Option<Vec<str>>) -> (bool, Vec<FleetIssueItem>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if !fleet_dir_exists(entry.path) { return (false, []) }
+priv struct FleetRawIssue {
+    item: FleetIssueItem
+    local_waits: Vec<str> = []
+    xref_waits: Vec<str> = []
+}
+
+priv fn fleet_read_repo_issues_list(entry: FleetRepoEntry, status_filter: str, include_all: bool, prios: [i64], now_ms: i64, genv: Option<Vec<str>>) -> (bool, Vec<FleetRawIssue>, Vec<(str, str)>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !fleet_dir_exists(entry.path) { return (false, [], []) }
     let (_, common) = fleet_repo_git_dirs(entry.path, genv)
-    if common.is_empty() { return (false, []) }
+    if common.is_empty() { return (false, [], []) }
     let db_path = std.path.join(fleet_repo_state_dir(common), "issues.db")
-    let .Some(db) = fleet_open_issues_ro(db_path) else { return (false, []) }
+    let .Some(db) = fleet_open_issues_ro(db_path) else { return (false, [], []) }
     defer { bsqlite.Database.close(move db) }
     match try fleet_query_repo_issues(mut db, entry, status_filter, include_all, prios, now_ms) {
-        .Ok(items) => (true, items)
-        .Err(_) => (true, [])
+        .Ok((items, statuses)) => (true, items, statuses)
+        .Err(_) => (true, [], [])
     }
 }
 
@@ -300,11 +329,16 @@ priv fn fleet_has_i64(xs: [i64], v: i64) -> bool {
     false
 }
 
-priv fn fleet_query_repo_issues(mut db: bsqlite.Database, entry: FleetRepoEntry, status_filter: str, include_all: bool, prios: [i64], now_ms: i64) -> Vec<FleetIssueItem> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let blocked_ids: Set<str> = Set.new()
-    for r in db.query("SELECT d.issue FROM deps d JOIN issues b ON b.id = d.on_id WHERE d.kind = 'blocks' AND b.status != 'closed'")?.rows {
-        let _ = blocked_ids.insert(iq_str(r, 0u64))
+priv fn fleet_query_repo_issues(mut db: bsqlite.Database, entry: FleetRepoEntry, status_filter: str, include_all: bool, prios: [i64], now_ms: i64) -> (Vec<FleetRawIssue>, Vec<(str, str)>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let statuses: Vec<(str, str)> = []
+    for r in db.query("SELECT id, status FROM issues")?.rows {
+        statuses.push((iq_str(r, 0u64), iq_str(r, 1u64)))
     }
+    let local_blocks: Map<str, Vec<str>> = Map.new()
+    for r in db.query("SELECT d.issue, d.on_id FROM deps d JOIN issues b ON b.id = d.on_id WHERE d.kind = 'blocks' AND b.status != 'closed'")?.rows {
+        fleet_map_push(mut local_blocks, iq_str(r, 0u64), iq_str(r, 1u64))
+    }
+    let xref_blocks = fleet_load_xref_map(mut db)?
     let sql = if status_filter == "all" || (status_filter.is_empty() && include_all) {
         "SELECT id, title, kind, status, priority, assignee, lease_ms, labels, parent, created_ms FROM issues ORDER BY priority, created_ms"
     } else if !status_filter.is_empty() {
@@ -315,7 +349,7 @@ priv fn fleet_query_repo_issues(mut db: bsqlite.Database, entry: FleetRepoEntry,
     let p: Vec<bsqlite.OwnedVal> = []
     if !status_filter.is_empty() && status_filter != "all" { p.push(iq_text(status_filter)) }
     let rs = db.query_params(sql, p.view_of())?
-    let out: Vec<FleetIssueItem> = []
+    let out: Vec<FleetRawIssue> = []
     for r in rs.rows {
         let prio = iq_int(r, 4u64)
         if !prios.is_empty() && !fleet_has_i64(prios, prio) { continue }
@@ -325,15 +359,16 @@ priv fn fleet_query_repo_issues(mut db: bsqlite.Database, entry: FleetRepoEntry,
         let lease_ms = iq_int(r, 6u64)
         let parent = iq_str(r, 8u64)
         let expired = status == "in_progress" && lease_ms < now_ms
-        let is_blocked = blocked_ids.contains(id) || (!parent.is_empty() && blocked_ids.contains(parent))
-        let ready = !is_blocked && kind != "epic" && (status == "open" || expired)
-        out.push(FleetIssueItem {
+        let local_waits = fleet_merge_dep_lists(id, parent, local_blocks)
+        let xref_waits = fleet_merge_dep_lists(id, parent, xref_blocks)
+        let item = FleetIssueItem {
             repo: entry.name.clone(), repo_path: entry.path.clone(), id, title: iq_str(r, 1u64),
-            kind, status, priority: prio, assignee: iq_str(r, 5u64), lease_ms, expired, ready,
+            kind, status, priority: prio, assignee: iq_str(r, 5u64), lease_ms, expired, ready: false,
             labels: issue_labels_of(iq_str(r, 7u64)), created_ms: iq_int(r, 9u64)
-        })
+        }
+        out.push(FleetRawIssue { item, local_waits, xref_waits })
     }
-    out
+    (out, statuses)
 }
 
 priv fn fleet_cmp_issue(a: FleetIssueItem, b: FleetIssueItem) -> std.Ordering {
@@ -351,12 +386,32 @@ pub fn fleet_collect_issues(manifest_path: str, repos: [FleetRepoEntry], status_
     let now_s = now_epoch_s()
     let now_ms = issue_now_ms()
     let genv = px_git_env()
-    let all: Vec<FleetIssueItem> = []
+    let raw_all: Vec<FleetRawIssue> = []
+    let fleet_statuses: Map<str, str> = Map.new()
+    let loaded_repos: Set<str> = Set.new()
     let with_db = 0u64
     for r in repos {
-        let (has_db, items) = fleet_read_repo_issues_list(r, status_filter, include_all, prios, now_ms, genv)
-        if has_db { with_db = with_db + 1u64 }
-        for it in items { all.push(it.clone()) }
+        let (has_db, items, statuses) = fleet_read_repo_issues_list(r, status_filter, include_all, prios, now_ms, genv)
+        if has_db {
+            with_db = with_db + 1u64
+            let _ = loaded_repos.insert(r.name.clone())
+        }
+        for (id, st) in statuses { fleet_statuses.insert("${r.name}:${id}", st.clone()) }
+        for it in items { raw_all.push(it.clone()) }
+    }
+    let cache: Map<str, str> = Map.new()
+    let all: Vec<FleetIssueItem> = []
+    for raw in raw_all {
+        let waits: Vec<str> = raw.local_waits.clone()
+        for x in raw.xref_waits {
+            if !waits.contains(x) && fleet_xref_is_blocking(x, fleet_statuses, loaded_repos, mut cache) {
+                waits.push(x.clone())
+            }
+        }
+        let it = raw.item.clone()
+        it.waits_on = waits
+        it.ready = it.waits_on.is_empty() && it.kind != "epic" && (it.status == "open" || it.expired)
+        all.push(it)
     }
     all.sort_by(fleet_cmp_issue)
     let total = all.len()
@@ -373,8 +428,9 @@ pub fn fleet_format_issues_text(rep: FleetIssueReport) -> str {
     for it in rep.items {
         let who = if it.assignee.is_empty() { "" } else { "  @${it.assignee}" }
         let exp = if it.expired { " (expired)" } else { "" }
+        let waits = if it.waits_on.is_empty() { "" } else { "  waits:${std.text.join(it.waits_on, ",")}" }
         let tags = if it.labels.is_empty() { "" } else { "  [${std.text.join(it.labels, ",")}]" }
-        b.push_line("[${it.repo}]  ${it.id}  P${it.priority} ${it.kind}  ${it.status}$exp  ${it.title}$who$tags")
+        b.push_line("[${it.repo}]  ${it.id}  P${it.priority} ${it.kind}  ${it.status}$exp  ${it.title}$who$waits$tags")
     }
     if rep.items.is_empty() { b.push_line("no matching fleet issues") }
     b.push_line("fleet issues: ${rep.items.len()}/${rep.total} across ${rep.repos_with_db}/${rep.repos_scanned} repos")

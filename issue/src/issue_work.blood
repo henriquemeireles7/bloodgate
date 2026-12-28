@@ -309,7 +309,7 @@ pub fn issue_audit(mut db: bsqlite.Database, ctx: IssueCtx) -> Vec<AuditFinding>
     let none: Vec<bsqlite.OwnedVal> = []
     for d in db.query_params("SELECT issue, on_id FROM deps", none.view_of())?.rows {
         let on = iq_str(d, 1u64)
-        if mine.contains(iq_str(d, 0u64)) && !mine.contains(on) && !others.contains(on) { hits.push(AuditHit { rank: 7u64, id: iq_str(d, 0u64), detail: "it links to $on, which does not exist" }) }
+        if !issue_is_xref(on) && mine.contains(iq_str(d, 0u64)) && !mine.contains(on) && !others.contains(on) { hits.push(AuditHit { rank: 7u64, id: iq_str(d, 0u64), detail: "it links to $on, which does not exist" }) }
     }
     hits.sort_by { (a: AuditHit, b: AuditHit) -> std.Ordering => if a.rank != b.rank { a.rank.cmp(b.rank) } else { std.text.cmp(a.id, b.id) } }
     let rules = audit_rules()
