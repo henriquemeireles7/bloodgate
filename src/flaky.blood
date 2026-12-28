@@ -32,21 +32,24 @@ pub fn flaky_ledger(state_dir: str) -> str { std.path.join(state_dir, "flaky.jso
 // Re-runs a failed step; returns the run to report and how many retries it took (0 = none). Takes the
 // child env already built, so gate workers never reach the host env.
 pub fn flaky_retry(root: str, step: StepConfig, first: StepRun, env: Option<Vec<str>>, offload_cmd: str) -> (StepRun, u64) needs { std.sys.Process } {
-    if first.ok || step.retries == 0u64 { return (first.clone(), 0u64) }
+    // A run that never finished gets one retry even without `retries`: on a loaded host it usually sat
+    // queued for a build slot, and a real hang still fails after the second timeout.
+    let budget = if first.timed_out && step.retries == 0u64 { 1u64 } else { step.retries }
+    if first.ok || budget == 0u64 { return (first.clone(), 0u64) }
     let last = first.clone()
-    for k in 1u64..(step.retries + 1u64) {
+    for k in 1u64..(budget + 1u64) {
         let r = exec_step_with(root, step, env, offload_cmd)
         r.ms = r.ms + last.ms
         if r.ok { return (r, k) }
         last = r
     }
-    (last, step.retries)
+    (last, budget)
 }
 
 pub fn flaky_settle(state_dir: str, step: StepConfig, mut r: StepResult, tries: u64, head: str, now_s: u64) needs { std.sys.Fs } {
     if r.status == "pass" && tries > 0u64 {
         r.status = "flaky"
-        r.detail = "passed on retry $tries of ${step.retries}; the first run failed"
+        r.detail = if step.retries == 0u64 { "passed on a timeout retry; the first run did not finish within timeout_s (often a busy host build slot)" } else { "passed on retry $tries of ${step.retries}; the first run failed" }
     } else if r.status == "fail" && step.quarantine {
         r.status = "quarantined"
         r.detail = "${r.detail}; quarantined, so it does not block (fix it, then drop `quarantine`)"

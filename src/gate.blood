@@ -60,6 +60,9 @@ pub struct StepRun {
     pub ok: bool
     pub output: str
     pub ms: f64
+    // The step never finished: it could not start or ran past timeout_s. Under a busy host that is often
+    // time spent queued for a build slot, not a red test, so the gate retries it once (see flaky_retry).
+    pub timed_out: bool = false
 }
 
 pub fn resolve_state_dir(root: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
@@ -247,7 +250,7 @@ priv fn exec_step_with(root: str, step: StepConfig, env: Option<Vec<str>>, offlo
         let ok = res.status is .Code(0)
         StepRun { ok, output: "${res.stdout}\n${res.stderr}", ms: res.elapsed_ms.to_f64() }
     } catch {
-        std.sys.IoError { .. } => StepRun { ok: false, output: "could not start `${step.cmd}` or it ran past timeout_s", ms: 0.0 }
+        std.sys.IoError { .. } => StepRun { ok: false, output: "could not start `${step.cmd}` or it ran past timeout_s (${step.timeout_s}s, which includes any wait for a host build slot)", ms: 0.0, timed_out: true }
     }
 }
 

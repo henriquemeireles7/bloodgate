@@ -49,6 +49,30 @@ test "flaky: a retried pass is flaky, a quarantined failure does not fail the ga
     }
 }
 
+test "flaky: a step that never finished (slot wait/timeout) is retried once without retries; plain failures are not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-slotwait-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert sh_ok(repo, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && echo x > a.txt && git add a.txt && git commit -qm init")
+        let mark = std.test.TempDir.join(tmp, "queued")?
+        // First run sits past timeout_s (as if queued for a host build slot), the retry passes.
+        let slow_once = StepConfig { id: "build", cmd: "test -f '$mark' && exit 0; touch '$mark'; exec sleep 5", timeout_s: 1u64 }
+        let r = run_gate(repo, [slow_once], GateOptions { use_receipts: false })
+        assert r.ok && r.failed == 0u64 && qn_status(r, "build") == "flaky"
+        assert r.steps[0].detail.contains("timeout retry")
+        // A real hang still fails, after exactly one retry, and says why.
+        let hang = StepConfig { id: "hang", cmd: "exec sleep 5", timeout_s: 1u64 }
+        let r2 = run_gate(repo, [hang], GateOptions { use_receipts: false })
+        assert !r2.ok && qn_status(r2, "hang") == "fail" && r2.steps[0].detail.contains("failed 2 times")
+        // A step that ran and exited non-zero is not retried without `retries`.
+        let red = StepConfig { id: "red", cmd: "exit 1", timeout_s: 30u64 }
+        let r3 = run_gate(repo, [red], GateOptions { use_receipts: false })
+        assert !r3.ok && qn_status(r3, "red") == "fail" && !r3.steps[0].detail.contains("failed 2 times")
+    }
+}
+
 test "train predict: merge-tree finds clashing branches and the clashing car goes last" {
     assert tr_reorder(3u64, [(0u64, 1u64), (0u64, 2u64)]) == [1u64, 2u64, 0u64]
     assert tr_reorder(3u64, []) == [0u64, 1u64, 2u64]
