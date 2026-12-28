@@ -8,6 +8,8 @@ pub struct SecretPack {
     pub rx: Vec<rx.Regex>
     pub cs: SecKeywords
     pub ci: SecKeywords
+    // Precomputed 256-byte lookup table for sec_decode (base64/hex/`%` byte classes).
+    pub dec_tab: Vec<u8> = []
     pub path_rx: Vec<Option<rx.Regex>> = []
     pub allows: Vec<Vec<SecAllowRx>> = []
     pub global: Vec<SecAllowRx> = []
@@ -112,7 +114,12 @@ priv fn sec_pack_rule(rules: [SecretRule], i: u64, mut pack: SecretPack) {
 }
 
 pub fn sec_pack_from(rules: [SecretRule], global: [SecretAllowCfg], decode_depth: u64, archive_depth: u64) -> SecretPack {
-    let pack = SecretPack { rules: [r.clone() for r in rules], rx: [], cs: sec_keywords(rules, false), ci: sec_keywords(rules, true), decode_depth, archive_depth }
+    let pack = SecretPack {
+        rules: [r.clone() for r in rules], rx: [],
+        cs: sec_keywords(rules, false), ci: sec_keywords(rules, true),
+        dec_tab: sec_build_dec_tab(),
+        decode_depth, archive_depth
+    }
     for i in 0u64..rules.len() { sec_pack_rule(rules, i, mut pack) }
     let errs = pack.errors.clone()
     for a in global { pack.global.push(sec_allow_rx(a, "allowlist", mut errs)) }

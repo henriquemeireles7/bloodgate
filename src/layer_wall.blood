@@ -366,9 +366,14 @@ priv struct LwPkgScan {
     files: Vec<str>
 }
 
+priv const LW_MAX_FILE_BYTES: u64 = 4194304u64
+
 priv fn lw_scan_one_file(root: str, task: LwPkgScan, file: str, mut buf: std.bytes.Bytes, mut out: Vec<LayerWallViolation>) needs { std.sys.Fs } {
+    let abs = std.path.join(root, file)
+    let st = try { std.sys.Fs.stat(abs)? } catch { std.sys.IoError { .. } => { return } }
+    if st.kind != .File || st.len == 0u64 || st.len > LW_MAX_FILE_BYTES { return }
     buf.clear()
-    let ok = try { std.sys.Fs.read_into(std.path.join(root, file), mut buf)?; true } catch { std.sys.IoError { .. } => false }
+    let ok = try { std.sys.Fs.read_into(abs, mut buf)?; true } catch { std.sys.IoError { .. } => false }
     if !ok || buf.len() == 0u64 { return }
     let view = buf.view_of()
     for ri in 0u64..task.rules.len() {
@@ -379,11 +384,15 @@ priv fn lw_scan_one_file(root: str, task: LwPkgScan, file: str, mut buf: std.byt
 priv fn lw_scan_worker(root: str, tasks: [LwPkgScan], work: [(u64, str)], next_idx: std.sync.Atomic<u64>) -> Vec<LayerWallViolation> needs { std.sys.Fs } {
     let out: Vec<LayerWallViolation> = []
     let buf = std.bytes.Bytes.with_capacity(32768u64)
+    let n = work.len()
+    let batch: u64 = 32
     loop {
-        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
-        if i >= work.len() { break }
-        let ti = work[i].0
-        lw_scan_one_file(root, tasks[ti], work[i].1, mut buf, mut out)
+        let start = next_idx.fetch_add(batch, std.sync.Ordering.Relaxed)
+        if start >= n { break }
+        let end = std.num.min(start + batch, n)
+        for i in start..end {
+            lw_scan_one_file(root, tasks[work[i].0], work[i].1, mut buf, mut out)
+        }
     }
     out
 }
@@ -393,8 +402,8 @@ priv fn lw_run_pkg_scans(root: str, tasks: [LwPkgScan], mut out: Vec<LayerWallVi
     for ti in 0u64..tasks.len() {
         for f in tasks[ti].files { work.push((ti, f.clone())) }
     }
-    let width = std.num.min(std.tasks.Tasks.width(), 4u64)
-    if width <= 1u64 || work.len() < 1024u64 {
+    let width = std.num.min(std.tasks.Tasks.width(), 8u64)
+    if width <= 1u64 || work.len() < 64u64 {
         let buf = std.bytes.Bytes.with_capacity(32768u64)
         for item in work { lw_scan_one_file(root, tasks[item.0], item.1, mut buf, mut out) }
         return
@@ -431,24 +440,16 @@ priv fn lw_build_pkg_scan(root: str, g: WsGraph, pkg: WsPackage, matching_rules:
     .Some(LwPkgScan { pkg: pkg.clone(), rules: scan_rules, targets: rule_targets, files })
 }
 
-priv fn lw_violation_less(a: LayerWallViolation, b: LayerWallViolation) -> bool {
-    if a.file != b.file { return a.file < b.file }
-    if a.line != b.line { return a.line < b.line }
-    if a.rule_id != b.rule_id { return a.rule_id < b.rule_id }
-    a.to_pkg < b.to_pkg
+priv fn lw_cmp_violation(a: LayerWallViolation, b: LayerWallViolation) -> std.Ordering {
+    if a.file != b.file { return std.bytes.cmp(a.file, b.file) }
+    if a.line < b.line { return .Less }
+    if a.line > b.line { return .Greater }
+    if a.rule_id != b.rule_id { return std.bytes.cmp(a.rule_id, b.rule_id) }
+    std.bytes.cmp(a.to_pkg, b.to_pkg)
 }
 
 priv fn lw_sort_violations(mut vs: Vec<LayerWallViolation>) {
-    let n = vs.len()
-    for i in 1u64..n {
-        let j = i
-        while j > 0u64 && lw_violation_less(vs[j], vs[j - 1u64]) {
-            let tmp = vs[j - 1u64].clone()
-            vs[j - 1u64] = vs[j].clone()
-            vs[j] = tmp
-            j = j - 1u64
-        }
-    }
+    vs.sort_by(lw_cmp_violation)
 }
 
 pub fn check_layer_walls(root: str, g: WsGraph, rules: [LayerWallRule]) -> LayerWallReport needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
@@ -509,7 +510,7 @@ pub fn format_layer_wall_text(rep: LayerWallReport) -> str {
 }
 
 pub fn cmd_layer_wall(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
-    let g = ws_load_graph(root)
+    let g = ws_load_graph_fast(root)
     let rep = check_layer_walls(root, g, ext.layer_walls)
     ext_emit(a, std.json.encode(rep), format_layer_wall_text(rep))
     if rep.ok { 0u8 } else { 1u8 }

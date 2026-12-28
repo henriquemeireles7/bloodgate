@@ -104,21 +104,22 @@ priv fn run_lineage_index_cmd(a: ExtArgs, opts: LineageIndexOpts, t0: i64) -> u8
     let scan = lineage_scan_repo(opts)
     let counts = lineage_count_nodes(scan.nodes, scan.edges)
     let work_board = scan.work_board
-    let db = match move try lineage_open(opts.db_path) {
-        .Ok(d) => move d
-        .Err(e) => { emit_cli_error(ext_format(a), issue_err_text(e), "Could not open ${opts.db_path}.", "Check permissions or pass --db PATH."); return 1u8 }
-    }
-    defer { bsqlite.Database.close(move db) }
     let replace_all = opts.since.is_empty()
-    let wrote = try { lineage_write_scan(mut db, scan, replace_all)?; true } catch { e => { emit_cli_error(ext_format(a), issue_err_text(e), "Failed writing lineage index.", "Retry indexing."); false } }
-    if !wrote { return 1u8 }
-    if opts.write_jsonl {
-        let ok_jsonl = if replace_all {
-            write_lineage_jsonl_text(opts.jsonl_path, lineage_format_jsonl_rows(scan.nodes, scan.edges), a)
-        } else {
-            write_lineage_jsonl_file(mut db, opts.jsonl_path, a)
+    if replace_all {
+        let wrote = try { lineage_write_fresh_atomic(opts.db_path, scan, std.sys.Clock.now().to_i64())?; true } catch { e => { emit_cli_error(ext_format(a), issue_err_text(e), "Failed writing lineage index.", "Retry indexing."); false } }
+        if !wrote { return 1u8 }
+        if opts.write_jsonl {
+            if !write_lineage_jsonl_text(opts.jsonl_path, lineage_format_jsonl_rows(scan.nodes, scan.edges), a) { return 1u8 }
         }
-        if !ok_jsonl { return 1u8 }
+    } else {
+        let db = match move try lineage_open(opts.db_path) {
+            .Ok(d) => move d
+            .Err(e) => { emit_cli_error(ext_format(a), issue_err_text(e), "Could not open ${opts.db_path}.", "Check permissions or pass --db PATH."); return 1u8 }
+        }
+        defer { bsqlite.Database.close(move db) }
+        let wrote = try { lineage_write_scan(mut db, scan, false)?; true } catch { e => { emit_cli_error(ext_format(a), issue_err_text(e), "Failed writing lineage index.", "Retry indexing."); false } }
+        if !wrote { return 1u8 }
+        if opts.write_jsonl && !write_lineage_jsonl_file(mut db, opts.jsonl_path, a) { return 1u8 }
     }
     let rep = LineageIndexReport {
         ok: true, db_path: opts.db_path.clone(), jsonl_path: opts.jsonl_path.clone(),
@@ -190,10 +191,20 @@ priv fn cmd_lineage_export(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process
     0u8
 }
 
+priv const LINEAGE_IMPORT_MAX_BYTES: u64 = 33554432u64
+
 priv fn cmd_lineage_import(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let file = a.word(0u64, "")
     if file.is_empty() || !lineage_is_safe_path_arg(file) {
         emit_cli_error(ext_format(a), "missing or unsafe JSONL file", "Pass a lineage.jsonl file path.", "Run `clot lineage import .clot/lineage.jsonl`.")
+        return 2u8
+    }
+    let st = try { std.sys.Fs.stat(file)? } catch { std.sys.IoError { .. } => {
+        emit_cli_error(ext_format(a), "empty_or_missing_file", "Could not stat $file.", "Check that the file exists.")
+        return 2u8
+    } }
+    if st.kind != .File || st.len == 0u64 || st.len > LINEAGE_IMPORT_MAX_BYTES {
+        emit_cli_error(ext_format(a), "unsafe_or_oversized_file", "Import file must be a non-empty regular file under 32 MB: $file.", "Provide a regular JSONL file.")
         return 2u8
     }
     let text = read_text_or_empty(file)
@@ -233,15 +244,21 @@ pub fn format_lineage_query_text(rep: LineageQueryReport) -> str {
     if rep.matched_ids.is_empty() {
         return "No lineage matches for '${rep.query}'.\n"
     }
-    let by_id: Map<str, LineageNode> = Map.new()
+    let by_id: Map<str, LineageNode> = Map.with_capacity(rep.nodes.len())
     for n in rep.nodes { by_id.insert(n.id.clone(), n.clone()) }
+    let adj_out: Map<str, Vec<u64>> = Map.new()
+    let adj_in: Map<str, Vec<u64>> = Map.new()
+    for i in 0u64..rep.edges.len() {
+        adj_out.push_entry(rep.edges[i].from_id.clone(), i)
+        adj_in.push_entry(rep.edges[i].to_id.clone(), i)
+    }
     let b = std.text.Builder.new()
     b.push_line("Lineage query '${rep.query}' (matches: ${rep.matched_ids.len()}, nodes: ${rep.nodes.len()}, edges: ${rep.edges.len()}, depth: ${rep.depth})")
     for seed in rep.matched_ids {
         let seen: Set<str> = Set.new()
         let _ = seen.insert(seed.clone())
         b.push_line(format_node_label(seed, by_id))
-        render_query_tree(seed, "", 1u64, rep.depth, rep.edges, by_id, mut seen, mut b)
+        render_query_tree(seed, "", 1u64, rep.depth, rep.edges, adj_out, adj_in, by_id, mut seen, mut b)
     }
     b.finish()
 }
@@ -258,18 +275,26 @@ priv fn format_node_label(id: str, by_id: Map<str, LineageNode>) -> str {
 }
 
 priv fn render_query_tree(
-    cur: str, parent_id: str, level: u64, max_depth: u64, edges: [LineageEdge], by_id: Map<str, LineageNode>,
+    cur: str, parent_id: str, level: u64, max_depth: u64, edges: [LineageEdge],
+    adj_out: Map<str, Vec<u64>>, adj_in: Map<str, Vec<u64>>, by_id: Map<str, LineageNode>,
     mut seen: Set<str>, mut b: std.text.Builder
 ) {
     if level > max_depth { return }
     let pad = indent_pad(level)
-    for e in edges {
-        if e.from_id == cur && e.to_id != parent_id {
+    let outs: Vec<u64> = adj_out.lookup_str(cur) ?? []
+    for ei in outs {
+        let e = edges[ei]
+        if e.to_id != parent_id {
             b.push_line("${pad}--${e.relation}--> ${format_node_label(e.to_id, by_id)}")
-            if seen.insert(e.to_id.clone()) { render_query_tree(e.to_id, cur, level + 1u64, max_depth, edges, by_id, mut seen, mut b) }
-        } else if e.to_id == cur && e.from_id != parent_id {
+            if seen.insert(e.to_id.clone()) { render_query_tree(e.to_id, cur, level + 1u64, max_depth, edges, adj_out, adj_in, by_id, mut seen, mut b) }
+        }
+    }
+    let ins: Vec<u64> = adj_in.lookup_str(cur) ?? []
+    for ei in ins {
+        let e = edges[ei]
+        if e.from_id != parent_id {
             b.push_line("${pad}<--${e.relation}-- ${format_node_label(e.from_id, by_id)}")
-            if seen.insert(e.from_id.clone()) { render_query_tree(e.from_id, cur, level + 1u64, max_depth, edges, by_id, mut seen, mut b) }
+            if seen.insert(e.from_id.clone()) { render_query_tree(e.from_id, cur, level + 1u64, max_depth, edges, adj_out, adj_in, by_id, mut seen, mut b) }
         }
     }
 }

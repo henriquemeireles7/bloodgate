@@ -173,6 +173,7 @@ pub fn run_prune(root: str, targets: [str], out: str, docker: bool) -> PruneRepo
     let (keep, errors) = prune_closure(g.packages, targets)
     rep.errors = errors
     if targets.len() == 0u64 { rep.errors.push("prune needs a package name") }
+    if path_is_symlink(out) { rep.errors.push("refusing symlinked --out directory: $out") }
     if prune_out_busy(out) { rep.errors.push("$out is not empty; pass --out to an empty or new directory") }
     if rep.errors.len() > 0u64 { rep.ok = false; return rep }
     let keep_dirs: Vec<str> = [g.packages[i].dir.clone() for i in 0u64..g.packages.len() if keep[i]]
@@ -203,6 +204,10 @@ pub fn format_prune_text(rep: PruneReport) -> str {
 
 pub fn cmd_prune(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let given = a.get("out")
+    if !given.is_empty() && !is_safe_path_no_traversal(given) {
+        emit_cli_error(ext_format(a), "unsafe --out directory '$given'", "Output path cannot contain '..' segments or NUL bytes.", "Pass a safe directory path to --out.")
+        return 2u8
+    }
     let out = if given.is_empty() { std.path.join(root, "out") } else if given.starts_with("/") { given } else { std.path.join(root, given) }
     let rep = run_prune(root, a.words, out, a.has("docker"))
     ext_emit(a, std.json.encode(rep), format_prune_text(rep))

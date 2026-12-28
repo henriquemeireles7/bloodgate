@@ -163,9 +163,9 @@ test "lineage resists SQL injection, LIKE wildcards, control chars, and unsafe g
         // Audit without work board does not emit dangling_task_ref
         let aud = lineage_audit(mut db, db_path)?
         assert !aud.work_board && aud.counts.dangling_task_ref == 0u64 && aud.counts.orphan_commit == 0u64
-        // Security helpers reject flag injection and path traversal
+        // Security helpers reject flag injection and path traversal (both relative and absolute)
         assert !lineage_is_safe_git_ref("--exec=evil") && !lineage_is_safe_git_ref("HEAD;rm") && lineage_is_safe_git_ref("v0.8.0..HEAD")
-        assert !lineage_is_safe_path_arg("../etc/passwd") && !lineage_is_safe_path_arg("a/../../b") && lineage_is_safe_path_arg("docs/briefs") && lineage_is_safe_path_arg("/tmp/lineage.db")
+        assert !lineage_is_safe_path_arg("../etc/passwd") && !lineage_is_safe_path_arg("a/../../b") && !lineage_is_safe_path_arg("/tmp/foo/../../etc/passwd") && !lineage_is_safe_path_arg("/tmp/foo/../bar") && lineage_is_safe_path_arg("docs/briefs") && lineage_is_safe_path_arg("/tmp/lineage.db")
     }
 }
 

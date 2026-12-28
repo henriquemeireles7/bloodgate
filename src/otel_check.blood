@@ -95,6 +95,26 @@ priv fn otel_walk_dir(root_dir: str, rel_dir: str, mut srcs: Vec<str>, mut jsonl
     }
 }
 
+priv fn otel_expand_subdirs(root_slash: str, subdirs: [str], mut srcs: Vec<str>, mut jsonls: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    if subdirs.len() >= 8u64 { return [s.clone() for s in subdirs] }
+    let work: Vec<str> = []
+    for sd in subdirs {
+        let Ok(entries) = try std.sys.Fs.list(std.path.join(root_slash, sd)) else { continue }
+        for ent in entries {
+            let rel = "${sd}/${ent.name}"
+            match ent.kind {
+                .Dir => if !otel_skip_dir(ent.name) { work.push(move rel) }
+                .File => {
+                    if otel_is_source_file(rel) && !otel_is_test_path(rel) { srcs.push(move rel) }
+                    else if rel.ends_with(".jsonl") { jsonls.push(move rel) }
+                }
+                _ => ()
+            }
+        }
+    }
+    work
+}
+
 priv fn otel_discover(root: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } {
     let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
     let srcs: Vec<str> = []
@@ -108,17 +128,18 @@ priv fn otel_discover(root: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std
             else if ent.name.ends_with(".jsonl") { jsonls.push(ent.name.clone()) }
         }
     }
-    if subdirs.len() <= 1u64 {
-        for sd in subdirs { otel_walk_dir(root_slash, sd, mut srcs, mut jsonls) }
+    let work_dirs = otel_expand_subdirs(root_slash, subdirs, mut srcs, mut jsonls)
+    if work_dirs.len() <= 1u64 {
+        for sd in work_dirs { otel_walk_dir(root_slash, sd, mut srcs, mut jsonls) }
         return (srcs, jsonls)
     }
     scope {
         let tasks: Vec<std.tasks.Task<(Vec<str>, Vec<str>), std.tasks.NoError>> = []
-        for i in 0u64..subdirs.len() {
+        for i in 0u64..work_dirs.len() {
             tasks.push(fork {
                 let ls: Vec<str> = []
                 let lj: Vec<str> = []
-                otel_walk_dir(root_slash, subdirs[i], mut ls, mut lj)
+                otel_walk_dir(root_slash, work_dirs[i], mut ls, mut lj)
                 (ls, lj)
             })
         }
@@ -150,16 +171,6 @@ priv fn contains_any_lit(text: str, lits: [str]) -> bool {
         if std.bytes.find(hay, 0u64, n, nb) < n { return true }
     }
     false
-}
-
-priv fn matching_lits(hay: [u8], lits: [str]) -> Vec<str> {
-    let out: Vec<str> = []
-    let n = hay.len()
-    for l in lits {
-        let nb: [u8] = l
-        if std.bytes.find(hay, 0u64, n, nb) < n { out.push(l.clone()) }
-    }
-    out
 }
 
 priv fn first_non_ws(b: [u8]) -> u64 {
@@ -274,11 +285,31 @@ priv fn find_struct_lit_name(t: str) -> str {
     ""
 }
 
-priv fn block_has_nonempty_field(block: str, field: str) -> bool {
-    let needle = "$field:"
-    let pos = std.text.find_from(block, needle, 0u64) ?? return false
-    let rest = std.text.trim_start(block[(pos + needle.len())..block.len()])
-    !rest.starts_with("\"\"")
+// 0 = field absent, 1 = field present & non-empty (incl. Blood shorthand `field,`), 2 = explicitly empty `""`.
+priv fn block_field_state(block: str, field: str) -> u8 {
+    let b: [u8] = block
+    let fb: [u8] = field
+    let n = b.len()
+    let fn_len = fb.len()
+    let pos = std.bytes.find(b, 0u64, n, fb)
+    while pos < n {
+        let left_ok = pos == 0u64 || !is_word_byte(b[pos - 1u64])
+        let after = pos + fn_len
+        let right_ok = after >= n || !is_word_byte(b[after])
+        if left_ok && right_ok {
+            let j = after
+            while j < n && (b[j] == 32u8 || b[j] == 9u8) { j = j + 1u8.to_u64() }
+            if j < n && b[j] == 58u8 {
+                let rest = std.text.trim_start(block[(j + 1u64)..n])
+                return if rest.starts_with("\"\"") { 2u8 } else { 1u8 }
+            }
+            if j < n && (b[j] == 44u8 || b[j] == 125u8 || b[j] == 10u8 || b[j] == 13u8) {
+                return 1u8
+            }
+        }
+        pos = std.bytes.find(b, pos + 1u64, n, fb)
+    }
+    0u8
 }
 
 priv fn collect_braced_from(text: str, start_pos: u64, max_lines: u64) -> (str, u64) {
@@ -311,10 +342,14 @@ priv fn check_struct_context(rel: str, text: str, line_pos: u64, line_no: u64, t
     if name == "OtelError {" && !std.text.contains(block, "error_type:") && !std.text.contains(block, "trace_id:") && !std.text.contains(block, "project_id:") {
         return
     }
-    let has_proj = block_has_nonempty_field(block, "project_id")
-    let has_svc = block_has_nonempty_field(block, "service")
-    if !has_proj || !has_svc {
-        let missing = if !has_proj && !has_svc { "project_id and service" } else if !has_proj { "project_id" } else { "service" }
+    let proj = block_field_state(block, "project_id")
+    let svc = block_field_state(block, "service")
+    // `getzeny.otel` structs carry `project_id` with no `service` field: populated `project_id`
+    // satisfies service context unless `service` is explicitly set to `""`.
+    let bad_proj = proj == 2u8 || (proj == 0u8 && svc == 0u8)
+    let bad_svc = svc == 2u8 || (proj == 0u8 && svc == 0u8)
+    if bad_proj || bad_svc {
+        let missing = if bad_proj && bad_svc { "project_id and service" } else if bad_proj { "project_id" } else { "service" }
         out.push(otel_finding("otel/missing-service-context", rel, line_no, "error", "OTel struct literal missing non-empty $missing"))
     }
 }
@@ -345,14 +380,56 @@ priv fn check_handler_line(rel: str, text: str, line_pos: u64, line_no: u64, t: 
     }
 }
 
-priv fn plan_file(text: str) -> FileScanPlan {
-    let b: [u8] = text
-    let secret_lits = matching_lits(b, TELEMETRY_CALLS)
-    let metric_lits = matching_lits(b, METRIC_CALLS)
-    let may_exporter = has_exporter_bytes(b)
-    let may_struct = has_bytes_lit(b, b"OtelSpan {") || has_bytes_lit(b, b"OtelMetric {") || has_bytes_lit(b, b"OtelError {")
-    let may_handler = contains_any_lit(text, INSTRUMENT_MARKERS) && contains_any_lit(text, ["handle_", "serve_", "dispatch_", "function handle"])
-    let has_ok_escape = has_bytes_lit(b, b"-ok")
+// Single-pass AVX2 MultiLit prefilter built once per `run_otel_check`: replaces ~56 linear
+// full-file `std.bytes.find` scans per file with ONE 32-byte SIMD pass.
+priv struct OtelLits {
+    lits: MultiLit
+    kind: Vec<u8>
+}
+
+priv fn otel_add_lits(mut words: Vec<str>, mut kinds: Vec<u8>, items: [str], tag: u8) {
+    for it in items { words.push(it.clone()); kinds.push(tag) }
+}
+
+priv fn build_otel_lits() -> OtelLits {
+    let words: Vec<str> = []
+    let kinds: Vec<u8> = []
+    // tag 1 = TELEMETRY_CALLS, 2 = METRIC_CALLS, 3 = exporter, 4 = struct lit, 5 = instrument, 6 = handler, 7 = -ok
+    otel_add_lits(mut words, mut kinds, TELEMETRY_CALLS, 1u8)
+    otel_add_lits(mut words, mut kinds, METRIC_CALLS, 2u8)
+    otel_add_lits(mut words, mut kinds, [
+        "/v1/traces", "/v1/metrics", "OTLPTraceExporter", "OTLPMetricExporter",
+        "@opentelemetry/exporter-", "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "otlp.nr-data.net", "api.honeycomb.io", "ingest.sentry.io", ".i.posthog.com"
+    ], 3u8)
+    otel_add_lits(mut words, mut kinds, ["OtelSpan {", "OtelMetric {", "OtelError {"], 4u8)
+    otel_add_lits(mut words, mut kinds, INSTRUMENT_MARKERS, 5u8)
+    otel_add_lits(mut words, mut kinds, ["handle_", "serve_", "dispatch_", "function handle"], 6u8)
+    otel_add_lits(mut words, mut kinds, ["-ok"], 7u8)
+    OtelLits { lits: multi_lit(words), kind: kinds }
+}
+
+priv fn plan_file_with(ol: OtelLits, b: [u8]) -> FileScanPlan {
+    let seen: Vec<bool> = [false for _ in ol.kind]
+    let mask: u8 = 0u8
+    multi_lit_each(ol.lits, b, |e, _p| {
+        seen[e] = true
+        let k = ol.kind[e]
+        mask = mask | (1u8 << (k - 1u8))
+    })
+    let secret_lits: Vec<str> = []
+    let metric_lits: Vec<str> = []
+    if (mask & 3u8) != 0u8 {
+        for e in 0u64..seen.len() {
+            if !seen[e] { continue }
+            if ol.kind[e] == 1u8 { secret_lits.push(ol.lits.needles[e].clone()) }
+            else if ol.kind[e] == 2u8 { metric_lits.push(ol.lits.needles[e].clone()) }
+        }
+    }
+    let may_exporter = (mask & 4u8) != 0u8
+    let may_struct = (mask & 8u8) != 0u8
+    let may_handler = (mask & 16u8) != 0u8 && (mask & 32u8) != 0u8
+    let has_ok_escape = (mask & 64u8) != 0u8
     FileScanPlan { secret_lits, metric_lits, may_exporter, may_struct, may_handler, has_ok_escape }
 }
 
@@ -360,10 +437,8 @@ priv fn plan_is_empty(p: FileScanPlan) -> bool {
     p.secret_lits.is_empty() && p.metric_lits.is_empty() && !p.may_exporter && !p.may_struct && !p.may_handler
 }
 
-pub fn otel_scan_source(rel: str, text: str) -> Vec<UFinding> {
+priv fn otel_scan_with_plan(rel: str, text: str, plan: FileScanPlan) -> Vec<UFinding> {
     let out: Vec<UFinding> = []
-    if otel_is_test_path(rel) { return out }
-    let plan = plan_file(text)
     if plan_is_empty(plan) { return out }
     let b: [u8] = text
     let n = b.len()
@@ -390,6 +465,12 @@ pub fn otel_scan_source(rel: str, text: str) -> Vec<UFinding> {
     out
 }
 
+pub fn otel_scan_source(rel: str, text: str) -> Vec<UFinding> {
+    if otel_is_test_path(rel) { return [] }
+    let ol = build_otel_lits()
+    otel_scan_with_plan(rel, text, plan_file_with(ol, text))
+}
+
 priv fn is_otel_jsonl_fixture(rel: str, text: str) -> bool {
     let b: [u8] = text
     std.text.contains(rel, "otel") || std.text.contains(rel, "telemetry")
@@ -398,10 +479,24 @@ priv fn is_otel_jsonl_fixture(rel: str, text: str) -> bool {
         || has_bytes_lit(b, b"resourceMetrics")
 }
 
+priv const OTEL_MAX_FILE_BYTES: u64 = 4194304u64
+
+priv fn otel_read_capped(abs: str) -> str needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(abs)? } catch { std.sys.IoError { .. } => { return "" } }
+    if st.kind != .File || st.len == 0u64 || st.len > OTEL_MAX_FILE_BYTES { return "" }
+    try { std.sys.Fs.read_text(abs)? } catch { _ => "" }
+}
+
+priv fn otel_read_capped_into(abs: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(abs)? } catch { std.sys.IoError { .. } => { return false } }
+    if st.kind != .File || st.len == 0u64 || st.len > OTEL_MAX_FILE_BYTES { return false }
+    read_into_ok(abs, mut buf)
+}
+
 priv fn scan_jsonl_fixture(root: str, rel: str) -> (bool, Vec<UFinding>) needs { std.sys.Fs } {
     let abs = std.path.join(root, rel)
-    let text = try { std.sys.Fs.read_text(abs)? } catch { _ => return (false, []) }
-    if !is_otel_jsonl_fixture(rel, text) { return (false, []) }
+    let text = otel_read_capped(abs)
+    if text.is_empty() || !is_otel_jsonl_fixture(rel, text) { return (false, []) }
     let vrep = otel_validate_text(rel, text)
     let out: Vec<UFinding> = []
     for iss in vrep.issues {
@@ -410,15 +505,23 @@ priv fn scan_jsonl_fixture(root: str, rel: str) -> (bool, Vec<UFinding>) needs {
     (true, out)
 }
 
-priv fn scan_worker(root: str, files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<UFinding> needs { std.sys.Fs } {
+priv fn scan_worker(ol: OtelLits, root_slash: str, files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<UFinding> needs { std.sys.Fs } {
     let out: Vec<UFinding> = []
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
     let n = files.len()
+    let batch: u64 = 32
     loop {
-        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
-        if i >= n { break }
-        let rel = files[i]
-        let text = try { std.sys.Fs.read_text(std.path.join(root, rel))? } catch { _ => continue }
-        for f in move otel_scan_source(rel, text) { out.push(move f) }
+        let start = next_idx.fetch_add(batch, std.sync.Ordering.Relaxed)
+        if start >= n { break }
+        let end = std.num.min(start + batch, n)
+        for i in start..end {
+            let rel = files[i]
+            if !otel_read_capped_into("${root_slash}${rel}", mut buf) { continue }
+            let plan = plan_file_with(ol, buf.view_of())
+            if plan_is_empty(plan) { continue }
+            let text = std.text.from_utf8_lossy(buf.view_of())
+            for f in move otel_scan_with_plan(rel, text, plan) { out.push(move f) }
+        }
     }
     out
 }
@@ -426,14 +529,20 @@ priv fn scan_worker(root: str, files: [str], next_idx: std.sync.Atomic<u64>) -> 
 priv fn scan_sources_parallel(root: str, files: [str], workers: u64) -> Vec<UFinding> needs { std.sys.Fs, std.tasks.Tasks } {
     let n = files.len()
     if n == 0u64 { return [] }
+    let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    if n == 1u64 {
+        let text = otel_read_capped("${root_slash}${files[0]}")
+        return if text.is_empty() { [] } else { otel_scan_source(files[0], text) }
+    }
+    let ol = build_otel_lits()
     let w = std.num.min(if workers == 0u64 { 1u64 } else { workers }, n)
     let next_idx = std.sync.Atomic.new(0u64)
-    if w <= 1u64 || n < 6u64 { return scan_worker(root, files, next_idx) }
+    if w <= 1u64 || n < 6u64 { return scan_worker(ol, root_slash, files, next_idx) }
     let out: Vec<UFinding> = []
     scope {
         let tasks: Vec<std.tasks.Task<Vec<UFinding>, std.tasks.NoError>> = []
         for _ in 0u64..w {
-            tasks.push(fork { scan_worker(root, files, next_idx) })
+            tasks.push(fork { scan_worker(ol, root_slash, files, next_idx) })
         }
         for t in move tasks {
             let part = std.tasks.Task.join_ok(move t)

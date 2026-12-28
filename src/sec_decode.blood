@@ -79,8 +79,8 @@ priv fn sec_pct_run(lb: [u8], i: u64) -> (str, u64) {
 }
 
 // Byte classes for the decode scan: 1 = base64/hex run byte, 2 = `%`, 0 = anything else. A table
-// lookup per byte is several times cheaper than the comparisons.
-priv fn sec_dec_tab() -> Vec<u8> {
+// lookup per byte is several times cheaper than the comparisons. Built once in SecretPack.
+pub fn sec_build_dec_tab() -> Vec<u8> {
     let t = std.Vec.zeroed_u8(256u64)
     for c in 0u64..256u64 { if sec_b64_byte(c.to_u8()) { t[c] = 1u8 } }
     t[37u64] = 2u8
@@ -146,42 +146,58 @@ priv fn sec_run_back(tv: [u8], b: [u8], from: u64, p: u64) -> u64 {
 // Nibble tables for run-or-`=` bytes (both 16-byte halves alike): high nibble 2..7 gets
 // its own bit in `hi`, and `lo[l]` holds the bits of the high nibbles h with byte h:l in the
 // set (`+-/`, digits, `=`, letters, `_`). A byte is in the set when the two lookups share a bit.
+priv const SEC_WIDE_LO: [u8; 32] = [
+    42u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 60u8, 21u8, 20u8, 23u8, 20u8, 29u8,
+    42u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 60u8, 21u8, 20u8, 23u8, 20u8, 29u8
+]
+
+priv const SEC_WIDE_HI: [u8; 32] = [
+    0u8, 0u8, 1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+]
+
 priv fn sec_wide_lo() -> simd<u8, 32> {
-    let h: [u8; 16] = [42u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 62u8, 60u8, 21u8, 20u8, 23u8, 20u8, 29u8]
-    let t: Vec<u8> = [h[i % 16u64] for i in 0u64..32u64]
-    std.simd.u8x32.load(t.view_of(), 0u64)
+    let t: [u8] = SEC_WIDE_LO
+    std.simd.u8x32.load(t, 0u64)
 }
 
 priv fn sec_wide_hi() -> simd<u8, 32> {
-    let h: [u8; 16] = [0u8, 0u8, 1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
-    let t: Vec<u8> = [h[i % 16u64] for i in 0u64..32u64]
-    std.simd.u8x32.load(t.view_of(), 0u64)
+    let t: [u8] = SEC_WIDE_HI
+    std.simd.u8x32.load(t, 0u64)
 }
 
-// Bit i of the 32 bytes at `at`: a base64/hex byte or `=` (bytes past the end are not).
-priv fn sec_wide_mask(tl: simd<u8, 32>, th: simd<u8, 32>, b: [u8], at: u64) -> u64 {
-    if at >= b.len() { return 0u64 }
+// Returns (run-byte bitmask, has-uppercase-ASCII bool) for the 32 bytes at `at`.
+pub fn sec_wide_mask_up(tl: simd<u8, 32>, th: simd<u8, 32>, nib: simd<u8, 32>, four: simd<u8, 32>, zero: simd<u8, 32>, b: [u8], at: u64) -> (u64, bool) {
+    if at >= b.len() { return (0u64, false) }
     let v = if at + 32u64 <= b.len() { std.simd.u8x32.load(b, at) } else { std.simd.u8x32.load_tail(b, at, 0u8) }
-    let nib = std.simd.u8x32.splat(15u8)
-    let c = std.simd.u8x32.swizzle(tl, v & nib) & std.simd.u8x32.swizzle(th, (v >> std.simd.u8x32.splat(4u8)) & nib)
-    (std.simd.boolx32.bitmask(c == std.simd.u8x32.splat(0u8)) ^ 4294967295u32).to_u64()
+    let c = std.simd.u8x32.swizzle(tl, v & nib) & std.simd.u8x32.swizzle(th, (v >> four) & nib)
+    let m = (std.simd.boolx32.bitmask(c == zero) ^ 4294967295u32).to_u64()
+    let up_b = std.simd.boolx32.bitmask((v >= std.simd.u8x32.splat(65u8)) & (v <= std.simd.u8x32.splat(90u8)))
+    (m, up_b != 0u32)
 }
 
-// The first offset at or after `from` that starts 16 run-or-`=` bytes, else `b.len()`: 32
-// bytes per step, with bit i of the shifted-and mask set when bits i..i+15 all are.
+// The first offset at or after `from` that starts 16 run-or-`=` bytes that could be base64 (has
+// uppercase A-Z or extends past the 64-byte window) or hex (32+ run bytes), else `b.len()`.
 priv fn sec_wide_at(tl: simd<u8, 32>, th: simd<u8, 32>, b: [u8], from: u64) -> u64 {
+    let nib = std.simd.u8x32.splat(15u8)
+    let four = std.simd.u8x32.splat(4u8)
+    let zero = std.simd.u8x32.splat(0u8)
     let at = from
-    let prev = sec_wide_mask(tl, th, b, at)
+    let (prev, prev_up) = sec_wide_mask_up(tl, th, nib, four, zero, b, at)
     while at < b.len() {
-        let cur = sec_wide_mask(tl, th, b, at + 32u64)
+        let (cur, cur_up) = sec_wide_mask_up(tl, th, nib, four, zero, b, at + 32u64)
         let x = prev | (cur << 32u64)
         x = x & (x >> 1u64)
         x = x & (x >> 2u64)
         x = x & (x >> 4u64)
         x = x & (x >> 8u64)
-        x = x & 4294967295u64
-        if x != 0u64 { return at + std.u64.trailing_zeros(x) }
+        let x16 = x & 4294967295u64
+        if x16 != 0u64 {
+            let may_decode = prev_up || cur_up || cur == 4294967295u64 || ((x & (x >> 16u64)) & 4294967295u64) != 0u64
+            if may_decode { return at + std.u64.trailing_zeros(x16) }
+        }
         prev = cur
+        prev_up = cur_up
         at = at + 32u64
     }
     b.len()
@@ -228,17 +244,15 @@ priv fn sec_pct_next(b: [u8], from: u64) -> u64 {
 }
 
 // The next decoded layer: same line numbers, lines that did not change left empty; "" if none did.
-pub fn sec_decode_once(text: str) -> str {
-    let b: [u8] = text
-    let tab = sec_dec_tab()
-    let tv: [u8] = tab.view_of()
+pub fn sec_decode_once_bytes(tv: [u8], b: [u8]) -> str {
+    if b.len() < 3u64 { return "" }
     let out = std.bytes.Bytes.new()
     let line = 0u64
     let put = 0u64
     let pos = 0u64
     let tl = sec_wide_lo()
     let th = sec_wide_hi()
-    let rn = sec_run_next(tv, tl, th, b, 0u64)
+    let rn = if b.len() >= 16u64 { sec_run_next(tv, tl, th, b, 0u64) } else { b.len() }
     let pn = sec_pct_next(b, 0u64)
     while pos < b.len() {
         if rn < pos { rn = sec_run_next(tv, tl, th, b, pos) }
@@ -267,17 +281,23 @@ priv fn sec_seen_hit(out: [SecHit], h: SecHit) -> bool {
 }
 
 // Findings that only appear after decoding, tagged with the layer they came from.
-// `first` is the 1-based line number of `text`'s first line (1 for a whole file).
-pub fn sec_decoded_hits(pack: SecretPack, file: str, text: str, commit: str, first: u64, mut out: Vec<SecHit>) {
-    let cur = sec_decode_once(text)
+// `first` is the 1-based line number of `b`'s first line (1 for a whole file).
+pub fn sec_decoded_hits_bytes(pack: SecretPack, file: str, b: [u8], commit: str, first: u64, mut out: Vec<SecHit>) {
+    let tv: [u8] = pack.dec_tab
+    let cur = sec_decode_once_bytes(tv, b)
     let depth = 1u64
     while !cur.is_empty() && depth <= pack.decode_depth {
         let found: Vec<SecHit> = []
         sec_finish(pack, sec_raws_at(pack, file, cur, commit, first), file, commit, depth, mut found)
         for h in found {
-            if !std.text.contains(text, h.secret) && !sec_seen_hit(out, h) { out.push(h.clone()) }
+            let hb: [u8] = h.secret
+            if std.bytes.find(b, 0u64, b.len(), hb) >= b.len() && !sec_seen_hit(out, h) { out.push(h.clone()) }
         }
-        cur = sec_decode_once(cur)
+        cur = sec_decode_once_bytes(tv, cur)
         depth = depth + 1u64
     }
+}
+
+pub fn sec_decoded_hits(pack: SecretPack, file: str, text: str, commit: str, first: u64, mut out: Vec<SecHit>) {
+    sec_decoded_hits_bytes(pack, file, text, commit, first, mut out)
 }

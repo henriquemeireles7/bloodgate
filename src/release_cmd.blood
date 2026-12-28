@@ -388,11 +388,21 @@ pub fn run_release_package(root: str, tag: str, targets: [str], out_override: st
     let tag_sha = rel_tag_sha(root, tag)
     let sha = if !tag_sha.is_empty() { tag_sha } else { git_rev(root, "HEAD") }
     let (ci_status, _) = rel_ci_summary(root, resolve_state_dir(root), sha)
+    if !out_override.is_empty() && !is_safe_path_no_traversal(out_override) {
+        return ReleasePackageReport {
+            ok: false, dry_run, force, root: root.clone(), tag: tag.clone(), version: ver,
+            package_version: pkg_ver, version_match: ver_match, sha, ci_status,
+            out_dir: out_override.clone(), problems: ["unsafe --out directory '$out_override'"]
+        }
+    }
     let out_dir = if out_override.is_empty() { std.path.join(std.path.join(root, "build/release"), tag) } else if out_override.starts_with("/") { out_override.clone() } else { std.path.join(root, out_override) }
     let assets_dir = std.path.join(out_dir, "assets")
     let sums_path = std.path.join(assets_dir, "SHA256SUMS")
     let plans: Vec<ReleaseTargetPlan> = [rel_target_plan(root, t) for t in targets]
     let problems = rel_check_package_prereqs(targets, dry_run, force, ver_match, ci_status, pkg_ver, tag)
+    if path_is_symlink(out_dir) || path_is_symlink(assets_dir) {
+        problems.push("refusing symlinked release output directory: $out_dir")
+    }
     let rep = ReleasePackageReport {
         ok: problems.len() == 0u64,
         dry_run,
@@ -494,8 +504,8 @@ priv fn cmd_release_status(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process
 
 priv fn cmd_release_notes(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let range = a.word(0u64, "")
-    if range.starts_with("-") {
-        emit_cli_error(ext_format(a), "invalid git range '$range'", "Range must not start with '-'.", "Pass e.g. `clot release notes v0.8.0..HEAD`.")
+    if !range.is_empty() && !is_safe_git_ref_arg(range) {
+        emit_cli_error(ext_format(a), "invalid git range '$range'", "Range must not start with '-' or contain unsafe characters.", "Pass e.g. `clot release notes v0.8.0..HEAD`.")
         return 2u8
     }
     let root = ext_root_plain(a)
@@ -510,6 +520,11 @@ priv fn cmd_release_package(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Proces
         emit_cli_error(ext_format(a), "invalid or missing tag '$tag'", "Release tag must match vX.Y.Z (optional -prerelease).", "Run `clot release package v0.9.0 --dry-run`.")
         return 2u8
     }
+    let out_arg = a.get("out")
+    if !out_arg.is_empty() && !is_safe_path_no_traversal(out_arg) {
+        emit_cli_error(ext_format(a), "unsafe --out directory '$out_arg'", "Output directory cannot contain '..' segments or NUL bytes.", "Pass a safe path to --out.")
+        return 2u8
+    }
     let raw_targets = a.get("targets")
     let targets: Vec<str> = if raw_targets.is_empty() { ["linux-x86_64", "macos-arm64"] } else { parse_csv_list(raw_targets) }
     let bad_t = release_valid_targets(targets)
@@ -518,7 +533,7 @@ priv fn cmd_release_package(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Proces
         return 2u8
     }
     let root = ext_root_plain(a)
-    let rep = run_release_package(root, tag, targets, a.get("out"), a.has("dry-run"), a.has("force"))
+    let rep = run_release_package(root, tag, targets, out_arg, a.has("dry-run"), a.has("force"))
     ext_emit(a, std.json.encode(rep), format_release_package(rep))
     if rep.ok { 0u8 } else { 1u8 }
 }

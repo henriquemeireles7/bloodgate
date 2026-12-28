@@ -42,6 +42,8 @@ pub fn load_hash_cache(tk: [u8], path: str, root: str) -> Map<str, str> needs { 
     if !trust_ok(tk, std.bytes.of_str(text[0u64..(cut + 1u64)]), text[(cut + 5u64)..(text.len() - 1u64)].clone()) { return m }
     let end = cut + 1u64
     let at = head.len()
+    let est = if end > at { (end - at) / 72u64 + 16u64 } else { 16u64 }
+    m = Map.with_capacity(est)
     while at < end {
         let nl = std.text.find_byte_in(text, at, end, 10u8)
         hc_insert_entry(mut m, text, at, nl)

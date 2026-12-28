@@ -201,8 +201,12 @@ priv fn cmd_gen_init(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if !a.has("force") && (std.sys.Fs.exists(path) ?? false) {
         return gen_emit_err(a, "init", "file already exists at '$path'", "Pass --force to overwrite or choose a new path.", 1u8)
     }
+    let parent_dir = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    if path_is_symlink(path) || path_is_symlink(parent_dir) {
+        return gen_emit_err(a, "init", "refusing to write through symlink '$path'", "Use a regular non-symlink output path.", 2u8)
+    }
     if gen_write_parent(path) is .Err(msg) { return gen_emit_err(a, "init", msg, "Check permissions.", 1u8) }
-    let ok = try { std.sys.write_text(path, gen_starter_content(path, service))?; true } catch { std.sys.IoError { .. } => false }
+    let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(gen_starter_content(path, service)))?; true } catch { std.sys.IoError { .. } => false }
     if !ok { return gen_emit_err(a, "init", "could not write '$path'", "Check directory permissions.", 1u8) }
     let rep = GenReport { ok: true, mode: "init", service, out_dir: path.clone(), files: [path] }
     ext_emit(a, std.json.encode(rep), gen_format_text(rep))
@@ -231,11 +235,13 @@ priv fn gen_file_matches(path: str, expected: str) -> bool needs { std.sys.Fs } 
 }
 
 priv fn gen_write_files(out_dir: str, files: [GenFile]) -> Result<bool, str> needs { std.sys.Fs } {
+    if path_is_symlink(out_dir) { return .Err("refusing to write into symlinked output directory '$out_dir'") }
     try { std.sys.Fs.make_dir_all(out_dir)? } catch { std.sys.IoError { .. } => { return .Err("could not create output directory '$out_dir'") } }
     for f in files {
         let p = std.path.join(out_dir, f.name)
+        if path_is_symlink(p) { return .Err("refusing to overwrite symlink '$p'") }
         if gen_file_matches(p, f.content) { continue }
-        try { std.sys.write_text(p, f.content)? } catch { std.sys.IoError { .. } => { return .Err("could not write '$p'") } }
+        try { std.sys.Fs.write_atomic(p, std.bytes.of_str(f.content))? } catch { std.sys.IoError { .. } => { return .Err("could not write '$p'") } }
     }
     .Ok(true)
 }

@@ -66,15 +66,13 @@ priv fn affected_owner(dirs: Map<str, u64>, root_idx: Option<u64>, path: str) ->
     root_idx
 }
 
-// Marks per package: 0 none, 1 changed, 2 dependent, 3 global. Graph order is deps-first.
-pub fn affected_marks(pkgs: [WsPackage], changed: [str]) -> Vec<u8> {
+// Marks per package using precomputed index: 0 none, 1 changed, 2 dependent, 3 global.
+priv fn affected_marks_with(pkgs: [WsPackage], ix: AffIndex, changed: [str]) -> Vec<u8> {
     let marks: Vec<u8> = [0u8 for _ in pkgs]
     let global = false
-    let dirs = owner_dirs(pkgs)
-    let root_idx = affected_root_idx(pkgs)
     for f in changed {
         if is_global_input(f) { global = true }
-        if affected_owner(dirs, root_idx, f) is .Some(i) { marks[i] = 1u8 }
+        if affected_owner(ix.dirs, ix.root_idx, f) is .Some(i) { marks[i] = 1u8 }
     }
     if global {
         for i in 0u64..pkgs.len() {
@@ -82,11 +80,17 @@ pub fn affected_marks(pkgs: [WsPackage], changed: [str]) -> Vec<u8> {
         }
         return marks
     }
-    let hit = ws_reach(ws_rev_index(ws_dep_index(pkgs)), [m != 0u8 for m in marks])
+    let hit = ws_reach(ws_rev_index(ix.deps), [m != 0u8 for m in marks])
     for i in 0u64..pkgs.len() {
         if hit[i] && marks[i] == 0u8 { marks[i] = 2u8 }
     }
     marks
+}
+
+// Marks per package: 0 none, 1 changed, 2 dependent, 3 global. Graph order is deps-first.
+pub fn affected_marks(pkgs: [WsPackage], changed: [str]) -> Vec<u8> {
+    let ix = AffIndex { deps: ws_dep_index(pkgs), dirs: owner_dirs(pkgs), root_idx: affected_root_idx(pkgs) }
+    affected_marks_with(pkgs, ix, changed)
 }
 
 priv fn why_str(m: u8) -> str {
@@ -95,8 +99,8 @@ priv fn why_str(m: u8) -> str {
 
 pub fn compute_affected(g: WsGraph, changed: [str]) -> AffectedReport {
     let rep = AffectedReport { changed_files: changed.len(), total_packages: g.packages.len() }
-    let marks = affected_marks(g.packages, changed)
     let ix = AffIndex { deps: ws_dep_index(g.packages), dirs: owner_dirs(g.packages), root_idx: affected_root_idx(g.packages) }
+    let marks = affected_marks_with(g.packages, ix, changed)
     for i in 0u64..g.packages.len() {
         if marks[i] == 0u8 { continue }
         let p = g.packages[i]

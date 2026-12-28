@@ -1,0 +1,203 @@
+namespace clot
+
+// Regression tests for Phase 1 red-team security audit & OTel contract findings.
+
+priv fn sat_write(dir: str, rel: str, text: str) needs { std.sys.Fs } {
+    let full = std.path.join(dir, rel)
+    let parent = try { std.path.parent(full)? } catch { std.NotFound { .. } => dir.clone() }
+    let _ = try { std.sys.Fs.make_dir_all(parent)?; std.sys.write_text(full, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "security: docs and release reject path traversal and symlink escape in --out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-sec-out-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.path.normalize(std.test.TempDir.path(tmp))
+        let repo = std.path.join(base, "repo")
+        let outside = std.path.join(base, "outside")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(outside)?
+        sat_write(repo, "package.blood", "Package {\n    name: \"demo\"\n    version: \"0.9.0\"\n    caps: [.Fs]\n}\n")
+
+        // Path traversal via relative .. and absolute path containing ..
+        assert cmd_docs(["docs", repo.clone(), "--out", "../outside", "--only", "cli"]) == 2u8
+        assert !(std.sys.Fs.exists(std.path.join(outside, "CLI.md")) ?? false)
+        assert cmd_docs(["docs", repo.clone(), "--out", "$repo/../outside", "--only", "cli"]) == 2u8
+        assert !(std.sys.Fs.exists(std.path.join(outside, "CLI.md")) ?? false)
+
+        // Symlinked output directory must not write into outside target
+        let sym_docs = std.path.join(repo, "sym-docs")
+        std.sys.Fs.symlink(outside, sym_docs)?
+        let drep = run_docs(repo, sym_docs, ["cli"], false, false)
+        assert !drep.ok
+        assert !(std.sys.Fs.exists(std.path.join(outside, "CLI.md")) ?? false)
+
+        // Release package --out traversal and symlink escape
+        assert cmd_release(["release", "package", "v0.9.0", "--root", repo.clone(), "--out", "../outside", "--dry-run", "--force"]) == 2u8
+        assert cmd_release(["release", "package", "v0.9.0", "--root", repo.clone(), "--out", "$repo/../outside", "--dry-run", "--force"]) == 2u8
+        let rsym = run_release_package(repo, "v0.9.0", ["linux-x86_64"], sym_docs, true, true)
+        assert !rsym.ok
+
+        // Prune --out traversal
+        assert cmd_prune(parse_ext_args(["prune", "demo", "--out", "../outside"], 1u64, ext_bool_flags()), repo) == 2u8
+    }
+}
+
+test "security: gen refuses symlink escape on output dir and generated files" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-sec-gen-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.path.normalize(std.test.TempDir.path(tmp))
+        let repo = std.path.join(base, "repo")
+        let outside = std.path.join(base, "outside")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(outside)?
+        let victim = std.path.join(outside, "victim.txt")
+        std.sys.write_text(victim, "ORIGINAL_SECRET")?
+
+        let contract = std.path.join(repo, "billing.contract.blood")
+        std.sys.write_text(contract, gen_starter_blood("billing"))?
+
+        // Symlinked out dir pointing outside
+        let sym_out = std.path.join(repo, "gen-link")
+        std.sys.Fs.symlink(outside, sym_out)?
+        let a1 = parse_ext_args(["gen", contract.clone(), "--out", sym_out.clone(), "--only", "docs"], 1u64, ext_bool_flags())
+        assert cmd_gen(a1, repo) != 0u8
+        assert !(std.sys.Fs.exists(std.path.join(outside, "API.md")) ?? false)
+
+        // Symlinked target file inside real out dir
+        let real_out = std.path.join(repo, "gen-real")
+        std.sys.Fs.make_dir_all(real_out)?
+        std.sys.Fs.symlink(victim, std.path.join(real_out, "API.md"))?
+        let a2 = parse_ext_args(["gen", contract.clone(), "--out", real_out.clone(), "--only", "docs"], 1u64, ext_bool_flags())
+        assert cmd_gen(a2, repo) != 0u8
+        assert read_text_or_empty(victim) == "ORIGINAL_SECRET"
+
+        // gen init --force targeting a symlink must refuse
+        let sym_init = std.path.join(repo, "init-link.blood")
+        std.sys.Fs.symlink(victim, sym_init)?
+        let a3 = parse_ext_args(["gen", "init", sym_init.clone(), "--force"], 1u64, ext_bool_flags())
+        assert cmd_gen(a3, repo) != 0u8
+        assert read_text_or_empty(victim) == "ORIGINAL_SECRET"
+    }
+}
+
+test "security: secrets rejects git option injection in --history and skips symlink dirs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-sec-sec-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.path.normalize(std.test.TempDir.path(tmp))
+        let repo = std.path.join(base, "repo")
+        let outside = std.path.join(base, "outside")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(outside)?
+        let _ = px_git(repo, ["init", "-q"])
+        let _ = px_git(repo, ["config", "user.email", "t@example.com"])
+        let _ = px_git(repo, ["config", "user.name", "Test"])
+        sat_write(repo, "a.txt", "hello\n")
+        let _ = px_git(repo, ["add", "."])
+        let _ = px_git(repo, ["commit", "-q", "-m", "chore: init"])
+
+        // Git option injection via --history --range must be rejected without writing file
+        let pwn = std.path.join(outside, "pwned.txt")
+        let rep = run_secrets(repo, SecretsOptions { mode: "history", range: "--output=$pwn", width: 1u64 }, ExtConfig {})
+        assert !rep.ok && rep.errors.len() > 0u64
+        assert !(std.sys.Fs.exists(pwn) ?? false)
+
+        // Non-git symlink directory loop and external symlink dir must not hang or escape
+        let nongit = std.path.join(base, "nongit")
+        std.sys.Fs.make_dir_all(nongit)?
+        sat_write(nongit, "ok.txt", "clean\n")
+        sat_write(outside, "ext.txt", "external\n")
+        std.sys.Fs.symlink(outside, std.path.join(nongit, "ext_link"))?
+        std.sys.Fs.symlink(nongit, std.path.join(nongit, "self_loop"))?
+        let walked = sec_walk_files(nongit, [])
+        assert walked == ["ok.txt"]
+    }
+}
+
+test "security: wt open rejects git option injection in --base" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-sec-wt-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.normalize(std.test.TempDir.path(tmp))
+        let _ = px_git(repo, ["init", "-q"])
+        let _ = px_git(repo, ["config", "user.email", "t@example.com"])
+        let _ = px_git(repo, ["config", "user.name", "Test"])
+        sat_write(repo, "a.txt", "ok\n")
+        let _ = px_git(repo, ["add", "."])
+        let _ = px_git(repo, ["commit", "-q", "-m", "chore: init"])
+        let pool = std.path.join(repo, ".pool")
+        assert wt_open(repo, "s", "--git-dir=/tmp/evil", pool, false, true, WtOpenOpts {}) is .Err(_)
+        assert !wt_is_safe_git_ref("--upload-pack=evil")
+        assert !wt_is_safe_git_ref("origin/--exec=evil")
+        assert wt_is_safe_git_ref("origin/main")
+    }
+}
+
+test "otel check: project_id satisfies service context for getzeny.otel while empty service still fails" {
+    let getzeny_span = std.text.join([
+        "pub fn emit_trace() -> str {",
+        "    getzeny.otel.format_span_jsonl(getzeny.otel.OtelSpan {",
+        "        trace_id: \"t1\",",
+        "        span_id: \"s1\",",
+        "        project_id: \"scaly\",",
+        "        name: \"http GET /\",",
+        "    })",
+        "}"
+    ], "\n")
+    let fs1 = otel_scan_source("apps/scaly/src/trace.blood", getzeny_span)
+    assert fs1.is_empty()
+
+    // Explicit empty service: "" must still fail
+    let empty_svc = std.text.join([
+        "fn bad() {",
+        "    let s = OtelSpan {",
+        "        project_id: \"p1\",",
+        "        service: \"\",",
+        "        name: \"op\"",
+        "    }",
+        "}"
+    ], "\n")
+    let fs2 = otel_scan_source("src/bad.blood", empty_svc)
+    assert list_has([f.rule.clone() for f in fs2], "otel/missing-service-context")
+
+    // Blood field punning shorthand (project_id, service) must pass
+    let shorthand = std.text.join([
+        "fn ok(project_id: str, service: str) {",
+        "    let s = OtelSpan { project_id, service, name: \"op\" }",
+        "}"
+    ], "\n")
+    let fs3 = otel_scan_source("src/short.blood", shorthand)
+    assert fs3.is_empty()
+}
+
+test "security: check skips oversized files and symlinks before reading, secrets bounds newline-less streams" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-sec-dos-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.path.normalize(std.test.TempDir.path(tmp))
+        let outside = std.path.join(dir, "outside.blood")
+        let repo = std.path.join(dir, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let fake_sk = "${"sk_"}${"live_0123456789abcdef0123456789"}"
+        std.sys.write_text(outside, "let secret = \"${fake_sk}\"\n")?
+        std.sys.Fs.symlink(outside, std.path.join(repo, "link.blood"))?
+        // Oversized file > max_file_bytes (1024 B) skipped before read
+        std.sys.write_text(std.path.join(repo, "big.blood"), std.text.repeat("a", 4096u64))?
+        std.sys.write_text(std.path.join(repo, "ok.blood"), "pub fn ok() -> u64 { 1u64 }\n")?
+        let cfg = default_config()
+        cfg.max_file_bytes = 1024u64
+        let st = run_scan(repo, ["link.blood", "big.blood", "ok.blood"], cfg, 1u64)
+        assert st.files_scanned == 1u64 && st.skipped_large == 1u64 && st.findings.is_empty()
+
+        // Secrets streaming on a >4MB single-line file without newlines completes in bounded memory and finds secret past 4MB
+        let pad = std.text.repeat("x", 4200000u64)
+        let tok = "${"gh"}${"p_Q7v2Lm9Xc4Rt8Bn1Kd6Wf3Hy5Js0Pa2Ze7Tu"}"
+        let huge = std.path.join(repo, "huge_one_line.txt")
+        std.sys.write_text(huge, "${pad} token=${tok}")?
+        let pack = secrets_pack()
+        let hits = sec_scan_file_hits(pack, repo, ["huge_one_line.txt"], 1u64)
+        assert hits.len() == 1u64 && hits[0].f.rule == "github-pat" && hits[0].f.line == 1u64
+    }
+}

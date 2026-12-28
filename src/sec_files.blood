@@ -30,7 +30,7 @@ priv fn sec_scan_nested(pack: SecretPack, file: str, bytes: [u8], commit: str, a
     }
     if sec_is_binary(bytes) { sec_path_hits(pack, file, commit, mut out); return }
     if bytes.len() > SEC_TEXT_MAX { sec_scan_large(pack, file, bytes, commit, mut out); return }
-    for h in sec_scan_hits(pack, file, std.text.from_utf8_lossy(bytes), commit) { out.push(h.clone()) }
+    sec_scan_hits_bytes(pack, file, bytes, commit, mut out)
 }
 
 // A text file over SEC_TEXT_MAX, scanned in pieces cut after a newline so memory stays bounded
@@ -89,7 +89,8 @@ priv fn sec_stream_cut(v: [u8], eof: bool) -> u64 {
 }
 
 // Scans a large plain-text file from an open descriptor in newline-aligned pieces so peak RSS
-// stays bounded; a single line longer than `chunk` is still read whole so no secret is cut.
+// stays bounded; a single line longer than SEC_TEXT_MAX is split with a 512-byte overlap so memory
+// stays bounded against newline-less OOM inputs while secrets crossing the cut are still caught.
 priv fn sec_scan_stream(pack: SecretPack, rel: str, fd: std.os.Fd, move head: std.bytes.Bytes, chunk: u64, mut out: Vec<SecHit>) needs { std.sys.Fs } {
     sec_path_hits(pack, rel, "", mut out)
     let buf = move head
@@ -105,7 +106,15 @@ priv fn sec_scan_stream(pack: SecretPack, rel: str, fd: std.os.Fd, move head: st
         if buf.len() == 0u64 { break }
         let cut = sec_stream_cut(buf.view_of(), eof)
         if cut == 0u64 {
-            let (at, done) = sec_read_up_to(fd, off, buf.len() + chunk, mut buf)
+            if buf.len() >= SEC_TEXT_MAX {
+                let (nls, tail) = sec_stream_long_piece(pack, rel, move buf, line, mut out)
+                line = line + nls
+                buf = move tail
+                if eof { break }
+                continue
+            }
+            let next_target = std.num.min(buf.len() + chunk, SEC_TEXT_MAX)
+            let (at, done) = sec_read_up_to(fd, off, next_target, mut buf)
             off = at
             eof = done
             continue
@@ -115,6 +124,18 @@ priv fn sec_scan_stream(pack: SecretPack, rel: str, fd: std.os.Fd, move head: st
         buf = move tail
         if eof { break }
     }
+}
+
+priv fn sec_stream_long_piece(pack: SecretPack, rel: str, move buf: std.bytes.Bytes, line: u64, mut out: Vec<SecHit>) -> (u64, std.bytes.Bytes) {
+    let v = buf.view_of()
+    let overlap = if v.len() > 512u64 { 512u64 } else { 0u64 }
+    let tail = std.bytes.Bytes.new()
+    if overlap > 0u64 { tail.push_bytes(v[(v.len() - overlap)..v.len()]) }
+    let text = if std.bytes.is_valid_utf8(v) {
+        try { std.Vec.into_str(std.bytes.Bytes.into_vec(move buf))? } catch { std.Malformed { .. } => "" }
+    } else { std.text.from_utf8_lossy(v) }
+    sec_piece_hits(pack, rel, text, "", line, mut out)
+    (0u64, tail)
 }
 
 priv fn sec_stream_piece(pack: SecretPack, rel: str, move buf: std.bytes.Bytes, cut: u64, line: u64, mut out: Vec<SecHit>) -> (u64, std.bytes.Bytes) {
@@ -154,25 +175,32 @@ priv fn sec_scan_big_file(pack: SecretPack, path: str, rel: str, size: u64, mut 
     sec_scan_vec(pack, rel, std.bytes.Bytes.into_vec(move head), mut out)
 }
 
-priv fn sec_scan_file(pack: SecretPack, root: str, rel: str) -> Vec<SecHit> needs { std.sys.Fs } {
+pub fn sec_scan_file_buf(pack: SecretPack, root_slash: str, rel: str, mut buf: std.bytes.Bytes) -> Vec<SecHit> needs { std.sys.Fs } {
     let out: Vec<SecHit> = []
     if sec_file_skipped(pack, rel) { return out }
-    let path = std.path.join(root, rel)
+    let path = "${root_slash}${rel}"
     // lstat: skip symlinks (never follow links outside the repo) and non-regular files (FIFOs/devices).
     let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return out } }
     if st.kind != .File || st.len == 0u64 { return out }
     if st.len > SEC_SNIFF_MIN { sec_scan_big_file(pack, path, rel, st.len, mut out); return out }
-    sec_scan_vec(pack, rel, std.sys.Fs.read(path) ?? [], mut out)
+    if !read_into_ok(path, mut buf) { return out }
+    sec_scan_bytes(pack, rel, buf.view_of(), "", pack.archive_depth, mut out)
     out
 }
 
-priv fn sec_worker(pack: SecretPack, root: str, files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<(u64, Vec<SecHit>)> needs { std.sys.Fs } {
+priv fn sec_worker(pack: SecretPack, root_slash: str, files: [str], next_idx: std.sync.Atomic<u64>) -> Vec<(u64, Vec<SecHit>)> needs { std.sys.Fs } {
     let out: Vec<(u64, Vec<SecHit>)> = []
+    let buf = std.bytes.Bytes.with_capacity(SEC_SNIFF_MIN + 1024u64)
+    let total = files.len()
+    let batch: u64 = 32
     loop {
-        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
-        if i >= files.len() { break }
-        let found = sec_scan_file(pack, root, files[i])
-        if !found.is_empty() { out.push((i, found)) }
+        let start = next_idx.fetch_add(batch, std.sync.Ordering.Relaxed)
+        if start >= total { break }
+        let end = if start + batch > total { total } else { start + batch }
+        for i in start..end {
+            let found = sec_scan_file_buf(pack, root_slash, files[i], mut buf)
+            if !found.is_empty() { out.push((i, found)) }
+        }
     }
     out
 }
@@ -190,12 +218,13 @@ priv fn sec_insert_pair(mut pairs: Vec<(u64, Vec<SecHit>)>, move p: (u64, Vec<Se
 }
 
 priv fn sec_collect_pairs(pack: SecretPack, root: str, files: [str], w: u64) -> Vec<(u64, Vec<SecHit>)> needs { std.sys.Fs, std.tasks.Tasks } {
+    let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
     let next_idx = std.sync.Atomic.new(0u64)
-    if w <= 1u64 { return sec_worker(pack, root, files, next_idx) }
+    if w <= 1u64 { return sec_worker(pack, root_slash, files, next_idx) }
     let pairs: Vec<(u64, Vec<SecHit>)> = []
     scope {
         let tasks: Vec<std.tasks.Task<Vec<(u64, Vec<SecHit>)>, std.tasks.NoError>> = []
-        for _wi in 0u64..w { tasks.push(fork { sec_worker(pack, root, files, next_idx) }) }
+        for _wi in 0u64..w { tasks.push(fork { sec_worker(pack, root_slash, files, next_idx) }) }
         for t in move tasks {
             for pair in move std.tasks.Task.join_ok(move t) { sec_insert_pair(mut pairs, move pair) }
         }

@@ -112,6 +112,7 @@ priv fn hk_write_backup(root: str, backup: [str]) -> bool needs { std.sys.Fs, st
         let tab = std.bytes.find_byte(e, 0u64, e.len(), 9u8)
         if tab >= e.len() { continue }
         let sha = std.text.trim(e[0u64..tab])
+        if sha != "-" && !git_is_oid(sha) { return false }
         let path = sh_quote(glob.drop_bytes(e, tab + 1u64))
         parts.push(if sha == "-" { "rm -f -- $path" } else { "git cat-file blob $sha > $path" })
     }

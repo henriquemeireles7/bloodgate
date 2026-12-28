@@ -153,10 +153,15 @@ pub fn git_toplevel(root: str) -> Result<str, str> needs { std.sys.Process, std.
     .Ok(out)
 }
 
+pub fn wt_is_safe_git_ref(r: str) -> bool { is_safe_git_ref_arg(r) }
+
 priv fn git_toplevel_and_sha(root: str, base_ref: str) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !base_ref.is_empty() && !wt_is_safe_git_ref(base_ref) {
+        return .Err("unsafe git ref '$base_ref'")
+    }
     if git_toplevel_ref_native(root, base_ref) is .Some(v) { return .Ok(v) }
     let r = if base_ref.is_empty() { "HEAD" } else { base_ref.clone() }
-    let (ok, out) = run_git_ok(root, ["rev-parse", "--show-toplevel", r])
+    let (ok, out) = run_git_ok(root, ["rev-parse", "--show-toplevel", "--end-of-options", r])
     if !ok || out.is_empty() { return .Err("not a git repository or invalid ref '$base_ref': $root") }
     let lines: Vec<str> = []
     for ln in move out.lines() {
@@ -321,7 +326,8 @@ pub fn run_git_retry(cwd: str, args: [str]) -> (bool, str) needs { std.sys.Fs, s
 // Fetch the remote branch before opening a worktree (`clot wt open --sync`).
 pub fn wt_sync_remote(root: str, base_ref: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let branch = if base_ref.starts_with("origin/") { glob.drop_bytes(base_ref, 7u64) } else { "main" }
-    let _ = run_git_retry(root, ["fetch", "--quiet", "--no-tags", "origin", branch])
+    if !wt_is_safe_git_ref(branch) { return }
+    let _ = run_git_retry(root, ["fetch", "--quiet", "--no-tags", "--end-of-options", "origin", branch])
 }
 
 priv fn reset_warm_slot(wt_path: str, sha: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
@@ -366,7 +372,7 @@ priv fn create_worktree(repo_root: str, dest: str, sha: str, o: WtOpenOpts) -> R
     if !ok { return .Err("git worktree add failed: $err") }
     if o.sparse.len() > 0u64 {
         // `set` writes the cone; on a --no-checkout tree only read-tree then fills the index and those folders.
-        let args: Vec<str> = ["sparse-checkout", "set", "--cone"]
+        let args: Vec<str> = ["sparse-checkout", "set", "--cone", "--"]
         for p in o.sparse { args.push(p.clone()) }
         let (ok2, err2) = run_git_retry(dest, args)
         if !ok2 { return .Err("git sparse-checkout failed in $dest: $err2") }

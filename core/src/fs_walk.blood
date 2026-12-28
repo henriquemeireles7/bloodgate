@@ -10,7 +10,13 @@ priv fn is_skipped_dir(name: str, skip_dirs: [str]) -> bool {
 // Reject path traversal segments, NUL bytes, or absolute paths in relative file lists.
 pub fn is_safe_rel_path(rel: str) -> bool {
     if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") { return false }
-    let b: [u8] = rel
+    is_safe_path_no_traversal(rel)
+}
+
+// Reject NUL bytes, root '/', oversized paths, or '..' segments in both relative and absolute paths.
+pub fn is_safe_path_no_traversal(path: str) -> bool {
+    if path.is_empty() || path == "/" || path.len() > 1024u64 { return false }
+    let b: [u8] = path
     let n = b.len()
     if std.bytes.find_byte(b, 0, n, 0u8) < n { return false }
     let seg_start: u64 = 0
@@ -22,6 +28,26 @@ pub fn is_safe_rel_path(rel: str) -> bool {
             seg_start = i + 1u64
         }
         i = i + 1u64
+    }
+    true
+}
+
+// True when `path` itself is a symlink (uses lstat via std.sys.Fs.stat).
+pub fn path_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return false } }
+    st.kind == .Symlink
+}
+
+// Reject git flag injection, NUL/control bytes, whitespace, or shell metachars in git ref/range args.
+pub fn is_safe_git_ref_arg(ref_s: str) -> bool {
+    if ref_s.is_empty() || ref_s.starts_with("-") || ref_s.len() > 256u64 { return false }
+    if std.text.contains(ref_s, "/-") { return false }
+    let b: [u8] = ref_s
+    for c in b {
+        let ok = is_alnum(c) || c == 46u8 || c == 95u8 || c == 45u8 || c == 47u8
+            || c == 126u8 || c == 94u8 || c == 64u8 || c == 123u8 || c == 125u8 || c == 58u8
+        if !ok { return false }
     }
     true
 }
@@ -104,6 +130,24 @@ priv fn walk_subdirs_parallel(root_slash: str, subdirs: [str], skip_dirs: [str],
     }
 }
 
+priv fn expand_subdirs_one_level(root_slash: str, subdirs: [str], skip_dirs: [str], custom_exts: [str], use_defaults: bool, hygiene: bool, mut out: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    if subdirs.len() >= 8u64 { return [s.clone() for s in subdirs] }
+    let expanded: Vec<str> = []
+    for sd in subdirs {
+        let entries = try { std.sys.Fs.list("${root_slash}${sd}")? } catch { std.sys.IoError { .. } => { continue } }
+        for ent in entries {
+            if ent.kind == .Symlink || ent.kind == .Other { continue }
+            let rel = "${sd}/${ent.name}"
+            if ent.kind == .Dir && !is_skipped_dir(ent.name, skip_dirs) {
+                expanded.push(move rel)
+            } else if ent.kind == .File && should_keep_file(rel, custom_exts, use_defaults, hygiene) {
+                out.push(move rel)
+            }
+        }
+    }
+    expanded
+}
+
 pub fn discover_files(root: str, cfg: Config, sorted: bool, parallel: bool) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
     let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
     let custom_exts = collect_custom_exts(cfg.rules)
@@ -123,7 +167,8 @@ pub fn discover_files(root: str, cfg: Config, sorted: bool, parallel: bool) -> V
             out.push(ent.name.clone())
         }
     }
-    walk_subdirs_parallel(root_slash, subdirs, cfg.skip_dirs, custom_exts, cfg.defaults, hygiene, mut out)
+    let work_dirs = expand_subdirs_one_level(root_slash, subdirs, cfg.skip_dirs, custom_exts, cfg.defaults, hygiene, mut out)
+    walk_subdirs_parallel(root_slash, work_dirs, cfg.skip_dirs, custom_exts, cfg.defaults, hygiene, mut out)
     if sorted { out.sort() }
     out
 }

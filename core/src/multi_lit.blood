@@ -197,20 +197,15 @@ pub fn multi_lit_each(m: MultiLit, hay: [u8], seen: (u64, u64) -> ()) {
     let tl = ml_tab(m.lo)
     let th = ml_tab(m.hi)
     let wb: [u64] = m.wbits
+    let g = m.groups
     let at: u64 = 0
     while at + 2u64 < n {
         let nb = ml_nibbles(ml_load4(hay, at))
-        let r = ml_block(tl, th, nb, 0u64) | ml_block(tl, th, nb, 1u64)
-        if m.groups > 2u64 { r = r | ml_block(tl, th, nb, 2u64) | ml_block(tl, th, nb, 3u64) }
+        let r = ml_block(tl, th, nb, 0u64)
+        if g > 1u64 { r = r | ml_block(tl, th, nb, 1u64) }
+        if g > 2u64 { r = r | ml_block(tl, th, nb, 2u64) | ml_block(tl, th, nb, 3u64) }
         let mask = std.simd.boolx32.bitmask(r == zero) ^ 4294967295u32
-        // The last two offsets of a block need bytes past it; the final block may end early.
-        if at + 34u64 > n { mask = mask & ml_fit(n - at) }
-        while mask != 0u32 {
-            let q = at + std.u32.trailing_zeros(mask).to_u64()
-            mask = mask & (mask - 1u32)
-            let h = ml_hash(hay[q], hay[q + 1u64], hay[q + 2u64])
-            if (wb[h >> 6u64] >> (h & 63u64)) & 1u64 != 0u64 { ml_verify(m, hay, q, h, seen) }
-        }
+        if mask != 0u32 { ml_drain_mask(m, wb, hay, at, n, mask, 0u8, |_w, e, p| { seen(e, p) }) }
         at = at + 32u64
     }
 }
@@ -223,19 +218,64 @@ priv fn ml_fit(k: u64) -> u32 {
 }
 
 // Exact check of the literals whose window hashes to `h`, the hash of the 3 bytes at `q`.
-priv fn ml_verify(m: MultiLit, hay: [u8], q: u64, h: u64, seen: (u64, u64) -> ()) {
+priv fn ml_verify(m: MultiLit, hay: [u8], q: u64, h: u64, which: u8, seen: (u8, u64, u64) -> ()) {
     let s = h >> 4u64
     let lo = m.slot_off[s].to_u64()
     let hi = m.slot_off[s + 1u64].to_u64()
     for i in lo..hi {
         let e = m.slot_vals[i].to_u64()
         let k = m.offs[e]
-        if q >= k && ml_same(m, hay, q - k, e) { seen(e, q - k) }
+        if q >= k && ml_same(m, hay, q - k, e) { seen(which, e, q - k) }
     }
 }
 
 priv fn ml_same(m: MultiLit, hay: [u8], at: u64, e: u64) -> bool {
     if m.fold[e] { starts_at_ci(hay, at, m.needles[e]) } else { starts_at(hay, at, m.needles[e]) }
+}
+
+// Cold path: called only on 32-byte blocks where the Teddy mask is non-zero.
+priv fn ml_drain_mask(m: MultiLit, wb: [u64], hay: [u8], at: u64, n: u64, raw_mask: u32, which: u8, seen: (u8, u64, u64) -> ()) {
+    let mask = if at + 34u64 > n { raw_mask & ml_fit(n - at) } else { raw_mask }
+    while mask != 0u32 {
+        let q = at + std.u32.trailing_zeros(mask).to_u64()
+        mask = mask & (mask - 1u32)
+        let h = ml_hash(hay[q], hay[q + 1u64], hay[q + 2u64])
+        if (wb[h >> 6u64] >> (h & 63u64)) & 1u64 != 0u64 {
+            ml_verify(m, hay, q, h, which, seen)
+        }
+    }
+}
+
+// Runs two independent MultiLit matchers in one pass over `hay` (sharing loads and nibble
+// extraction in L1 without saturating bucket tables). Calls `seen(0u8, e, p)` for `m1` and
+// `seen(1u8, e, p)` for `m2` (while ASCII). Returns false if any non-ASCII byte was encountered.
+pub fn multi_lit_each_pair(m1: MultiLit, m2: MultiLit, hay: [u8], seen: (u8, u64, u64) -> ()) -> bool {
+    let n = hay.len()
+    if n < 3u64 { return std.bytes.find_non_ascii(hay, 0u64, n) == n }
+    let zero = std.simd.u8x32.splat(0u8)
+    let hi_bit = std.simd.u8x32.splat(128u8)
+    let tl1 = ml_tab(m1.lo); let th1 = ml_tab(m1.hi); let wb1: [u64] = m1.wbits; let g1 = m1.groups
+    let tl2 = ml_tab(m2.lo); let th2 = ml_tab(m2.hi); let wb2: [u64] = m2.wbits; let g2 = m2.groups
+    let ascii = true
+    let at: u64 = 0
+    while at + 2u64 < n {
+        let v4 = ml_load4(hay, at)
+        if ascii && std.simd.boolx32.bitmask((v4[0] & hi_bit) == zero) != 4294967295u32 { ascii = false }
+        let nb = ml_nibbles(v4)
+        let r1 = ml_block(tl1, th1, nb, 0u64) | ml_block(tl1, th1, nb, 1u64)
+        if g1 > 2u64 { r1 = r1 | ml_block(tl1, th1, nb, 2u64) | ml_block(tl1, th1, nb, 3u64) }
+        let k1 = std.simd.boolx32.bitmask(r1 == zero) ^ 4294967295u32
+        if k1 != 0u32 { ml_drain_mask(m1, wb1, hay, at, n, k1, 0u8, seen) }
+        if ascii {
+            let r2 = ml_block(tl2, th2, nb, 0u64) | ml_block(tl2, th2, nb, 1u64)
+            if g2 > 2u64 { r2 = r2 | ml_block(tl2, th2, nb, 2u64) | ml_block(tl2, th2, nb, 3u64) }
+            let k2 = std.simd.boolx32.bitmask(r2 == zero) ^ 4294967295u32
+            if k2 != 0u32 { ml_drain_mask(m2, wb2, hay, at, n, k2, 1u8, seen) }
+        }
+        at = at + 32u64
+    }
+    if ascii && n >= 2u64 && ((hay[n - 1u64] | hay[n - 2u64]) & 128u8) != 0u8 { ascii = false }
+    ascii
 }
 
 // The start of every line holding an enabled literal goes to `starts`; `found[e]` turns true for

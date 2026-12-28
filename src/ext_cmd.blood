@@ -186,6 +186,28 @@ pub fn git_status_z_paths(raw: str) -> Vec<str> {
     out
 }
 
+priv fn git_changed_from_base_par(root: str, base: str, is_head: bool, genv: Option<Vec<str>>) -> Vec<str> needs { std.sys.Process, std.tasks.Tasks } {
+    if is_head {
+        let (ok, out) = run_git_env(root, ["status", "--porcelain=v1", "-z", "-uall"], genv)
+        if ok { return git_status_z_paths(out) }
+    }
+    let d_out = ""
+    let u_out = ""
+    scope {
+        let t1 = fork { run_git_env(root, ["diff", "--name-only", "-z", "--end-of-options", base.clone()], genv).1 }
+        let t2 = fork { run_git_env(root, ["ls-files", "-z", "--others", "--exclude-standard"], genv).1 }
+        d_out = std.tasks.Task.join_ok(move t1)
+        u_out = std.tasks.Task.join_ok(move t2)
+    }
+    let files = px_nul_paths(d_out)
+    let seen: Set<str> = Set.new()
+    for f in files { let _ = seen.insert(f.clone()) }
+    for u in move px_nul_paths(u_out) {
+        if seen.insert(u.clone()) { files.push(move u) }
+    }
+    files
+}
+
 priv fn git_changed_from_base(root: str, base: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let is_head = base == "HEAD" || match git_head_native(root) { .Some((_, sha)) => sha == base, .None => false }
     if is_head {
@@ -278,8 +300,23 @@ priv fn ext_default_base(root: str) -> str needs { std.sys.Fs, std.sys.Process, 
 }
 
 priv fn cmd_affected(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
-    let g = ws_load_graph(root)
-    let (base, files) = ext_changed_files(a, root)
+    let staged = a.has("staged")
+    let base = if staged { "index" } else { ext_base(a, root) }
+    let is_head = !staged && (base == "HEAD" || match git_head_native(root) { .Some((_, sha)) => sha == base, .None => false })
+    let genv = px_git_env()
+    let g = WsGraph { root: root.clone() }
+    let files: Vec<str> = []
+    scope {
+        let tf = fork {
+            if staged {
+                px_nul_paths(run_git_env(root, ["diff", "--cached", "--name-only", "-z"], genv).1)
+            } else {
+                git_changed_from_base_par(root, base, is_head, genv)
+            }
+        }
+        g = ws_load_graph_fast(root)
+        files = std.tasks.Task.join_ok(move tf)
+    }
     let rep = compute_affected(g, files)
     rep.base = base
     let cmd = a.get("run")

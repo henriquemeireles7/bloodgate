@@ -89,26 +89,51 @@ priv fn scan_git_commits(opts: LineageIndexOpts, mut res: LineageScanResult) nee
     }
     let (ok, raw) = run_git_ok(opts.root, move args)
     if !ok || raw.is_empty() { return }
-    for rec in std.text.split(raw, "\u{1e}") {
-        parse_commit_rec(rec, mut res)
+    let rb: [u8] = raw
+    let n = rb.len()
+    let pos = 0u64
+    while pos < n {
+        let end = std.bytes.find_byte(rb, pos, n, 30u8)
+        parse_commit_rec_span(raw, rb, pos, end, mut res)
+        pos = if end < n { end + 1u64 } else { n }
     }
 }
 
-priv fn parse_commit_rec(rec: str, mut res: LineageScanResult) {
-    let trimmed = std.text.trim(rec)
-    if trimmed.is_empty() { return }
-    let f = std.text.split(trimmed, "\u{1f}")
-    if f.len() < 7u64 || f[0u64].len() < 7u64 { return }
-    let sha = std.text.trim(f[0u64])
-    let short_sha = std.text.trim(f[1u64])
-    let parents = std.text.trim(f[2u64])
-    let is_merge = parents.contains(" ")
-    let author = f[3u64].clone()
-    let ts_s = try { std.num.parse_u64(std.text.trim(f[4u64]))?.to_i64() } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
-    let subject = f[5u64].clone()
-    let body = join_tail_fields(f, 6u64)
+priv fn trim_span(b: [u8], lo_in: u64, hi_in: u64) -> (u64, u64) {
+    let lo = lo_in
+    let hi = hi_in
+    while lo < hi && is_ascii_ws(b[lo]) { lo = lo + 1u64 }
+    while hi > lo && is_ascii_ws(b[hi - 1u64]) { hi = hi - 1u64 }
+    (lo, hi)
+}
+
+priv fn parse_commit_rec_span(raw: str, b: [u8], rec_lo: u64, rec_hi: u64, mut res: LineageScanResult) {
+    let (lo, hi) = trim_span(b, rec_lo, rec_hi)
+    if lo >= hi { return }
+    let s0 = std.bytes.find_byte(b, lo, hi, 31u8)
+    if s0 >= hi || s0 - lo < 7u64 { return }
+    let s1 = std.bytes.find_byte(b, s0 + 1u64, hi, 31u8)
+    if s1 >= hi { return }
+    let s2 = std.bytes.find_byte(b, s1 + 1u64, hi, 31u8)
+    if s2 >= hi { return }
+    let s3 = std.bytes.find_byte(b, s2 + 1u64, hi, 31u8)
+    if s3 >= hi { return }
+    let s4 = std.bytes.find_byte(b, s3 + 1u64, hi, 31u8)
+    if s4 >= hi { return }
+    let s5 = std.bytes.find_byte(b, s4 + 1u64, hi, 31u8)
+    if s5 >= hi { return }
+    let (sh_lo, sh_hi) = trim_span(b, lo, s0)
+    let sha = raw[sh_lo..sh_hi].clone()
+    let (ss_lo, ss_hi) = trim_span(b, s0 + 1u64, s1)
+    let short_sha = raw[ss_lo..ss_hi].clone()
+    let (p_lo, p_hi) = trim_span(b, s1 + 1u64, s2)
+    let is_merge = std.bytes.find_byte(b, p_lo, p_hi, 32u8) < p_hi
+    let author = raw[(s2 + 1u64)..s3].clone()
+    let (t_lo, t_hi) = trim_span(b, s3 + 1u64, s4)
+    let ts_s = try { std.num.parse_u64(raw[t_lo..t_hi])?.to_i64() } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+    let subject = raw[(s4 + 1u64)..s5].clone()
     let meta = CommitMeta { short_sha: short_sha.clone(), author, is_merge }
-    parse_commit_trailers(sha, body, mut meta, mut res)
+    parse_commit_trailers_span(sha, raw, b, s5 + 1u64, hi, mut meta, mut res)
     res.nodes.push(LineageNode {
         id: sha, kind: "commit", title: subject,
         status: if is_merge { "merge" } else { "commit" },
@@ -116,68 +141,76 @@ priv fn parse_commit_rec(rec: str, mut res: LineageScanResult) {
     })
 }
 
-priv fn join_tail_fields(fields: [str], from: u64) -> str {
-    if fields.len() == from + 1u64 { return fields[from].clone() }
-    let b = std.text.Builder.new()
-    for i in from..fields.len() {
-        if i > from { b.push_str("\u{1f}") }
-        b.push_str(fields[i])
-    }
-    b.finish()
-}
-
-priv fn find_trailer_colon(line: str) -> u64 {
-    let b: [u8] = line
-    let n = b.len()
-    let i = 0u64
-    while i < n && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
-    if i >= n { return n }
+priv fn find_trailer_colon_span(b: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let i = lo
+    while i < hi && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+    if i >= hi { return (hi, hi) }
     let c0 = to_lower(b[i])
-    if c0 != 116u8 && c0 != 99u8 && c0 != 102u8 && c0 != 98u8 && c0 != 101u8 && c0 != 119u8 && c0 != 118u8 && c0 != 117u8 { return n }
-    let limit = std.num.min(n, i + 12u64)
+    if c0 != 116u8 && c0 != 99u8 && c0 != 102u8 && c0 != 98u8 && c0 != 101u8 && c0 != 119u8 && c0 != 118u8 && c0 != 117u8 { return (hi, hi) }
+    let limit = std.num.min(hi, i + 12u64)
     let j = i + 1u64
     while j < limit {
-        if b[j] == 58u8 { return j }
-        if !is_lower_alpha(to_lower(b[j])) { return n }
+        if b[j] == 58u8 { return (i, j) }
+        if !is_lower_alpha(to_lower(b[j])) { return (hi, hi) }
         j = j + 1u64
     }
-    n
+    (hi, hi)
 }
 
-priv fn parse_commit_trailers(sha: str, body: str, mut meta: CommitMeta, mut res: LineageScanResult) {
-    if body.is_empty() { return }
-    for line in std.text.lines(body) {
-        let colon = find_trailer_colon(line)
-        if colon >= line.len() { continue }
-        let key = std.text.lower(std.text.trim(line[0u64..colon]))
-        let val = std.text.trim(line[(colon + 1u64)..line.len()])
-        if val.is_empty() { continue }
-        apply_commit_trailer(sha, key, val, mut meta, mut res)
+priv fn trailer_key_id(b: [u8], lo: u64, hi: u64) -> u8 {
+    let len = hi - lo
+    if len == 4u64 && starts_at_ci(b, lo, b"task") { return 1u8 }
+    if len == 6u64 && starts_at_ci(b, lo, b"closes") { return 2u8 }
+    if len == 5u64 && starts_at_ci(b, lo, b"fixes") { return 2u8 }
+    if len == 5u64 && starts_at_ci(b, lo, b"brief") { return 3u8 }
+    if len == 10u64 && starts_at_ci(b, lo, b"experiment") { return 4u8 }
+    if len == 3u64 && starts_at_ci(b, lo, b"why") { return 5u8 }
+    if len == 8u64 && starts_at_ci(b, lo, b"verified") { return 6u8 }
+    if len == 9u64 && starts_at_ci(b, lo, b"unchecked") { return 7u8 }
+    0u8
+}
+
+priv fn parse_commit_trailers_span(sha: str, raw: str, b: [u8], from: u64, to: u64, mut meta: CommitMeta, mut res: LineageScanResult) {
+    let pos = from
+    while pos < to {
+        let nl = std.bytes.find_byte(b, pos, to, 10u8)
+        let line_end = if nl > pos && b[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let (k_lo, colon) = find_trailer_colon_span(b, pos, line_end)
+        if colon < line_end {
+            let kid = trailer_key_id(b, k_lo, colon)
+            if kid != 0u8 {
+                let (v_lo, v_hi) = trim_span(b, colon + 1u64, line_end)
+                if v_lo < v_hi {
+                    apply_commit_trailer_id(sha, kid, move raw[v_lo..v_hi].clone(), mut meta, mut res)
+                }
+            }
+        }
+        pos = if nl < to { nl + 1u64 } else { to }
     }
 }
 
-priv fn apply_commit_trailer(sha: str, key: str, val: str, mut meta: CommitMeta, mut res: LineageScanResult) {
-    if key == "task" {
+priv fn apply_commit_trailer_id(sha: str, kid: u8, move val: str, mut meta: CommitMeta, mut res: LineageScanResult) {
+    if kid == 1u8 {
         for id in lineage_split_refs(val) {
             res.edges.push(LineageEdge { from_id: sha.clone(), to_id: id.clone(), relation: "implements", source: "git:task" })
         }
-    } else if key == "closes" || key == "fixes" {
+    } else if kid == 2u8 {
         for id in lineage_split_refs(val) {
             if lineage_is_issue_token(id) {
                 res.edges.push(LineageEdge { from_id: sha.clone(), to_id: id.clone(), relation: "implements", source: "git:task" })
             }
         }
-    } else if key == "brief" {
+    } else if kid == 3u8 {
         for id in lineage_split_refs(val) {
             res.edges.push(LineageEdge { from_id: sha.clone(), to_id: id.clone(), relation: "documents", source: "git:brief" })
         }
-    } else if key == "experiment" {
+    } else if kid == 4u8 {
         for id in lineage_split_refs(val) {
             res.edges.push(LineageEdge { from_id: sha.clone(), to_id: id.clone(), relation: "validates", source: "git:experiment" })
         }
-    } else if key == "why" && meta.why.is_empty() { meta.why = val.clone() }
-    else if key == "verified" && meta.verified.is_empty() { meta.verified = val.clone() }
-    else if key == "unchecked" && meta.unchecked.is_empty() { meta.unchecked = val.clone() }
+    } else if kid == 5u8 && meta.why.is_empty() { meta.why = val }
+    else if kid == 6u8 && meta.verified.is_empty() { meta.verified = val }
+    else if kid == 7u8 && meta.unchecked.is_empty() { meta.unchecked = val }
 }
 
 // --- 2. Work board tasks ---
@@ -246,10 +279,15 @@ priv fn scan_tasks_jsonl_if_exists(path: str, label: str, mut res: LineageScanRe
     res.work_board = true
     let raw = read_file_capped(path)
     if raw.is_empty() { return }
-    for line in std.text.lines(raw) {
-        let t = std.text.trim(line)
-        if t.is_empty() { continue }
-        let row = try { std.json.decode<TaskJsonlRow>(t)? } catch { _ => { continue } }
+    let rb: [u8] = raw
+    let n = rb.len()
+    let pos = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(rb, pos, n, 10u8)
+        let (lo, hi) = trim_span(rb, pos, nl)
+        pos = if nl < n { nl + 1u64 } else { n }
+        if lo >= hi { continue }
+        let row = try { std.json.decode<TaskJsonlRow>(raw[lo..hi])? } catch { _ => { continue } }
         if row.id.is_empty() { continue }
         let title = if !row.title.is_empty() { row.title.clone() } else { row.name.clone() }
         let body = if !row.description.is_empty() { row.description.clone() } else { row.body.clone() }
@@ -517,32 +555,38 @@ priv fn strip_dot_slash(s: str) -> str {
 }
 
 priv fn resolve_lineage_graph(mut res: LineageScanResult) {
-    let ref_to_id: Map<str, str> = Map.new()
-    let seen_nodes: Map<str, u64> = Map.new()
+    let ref_to_id: Map<str, str> = Map.with_capacity(res.nodes.len() / 2u64 + 16u64)
+    let seen_nodes: Map<str, u64> = Map.with_capacity(res.nodes.len())
     let dedup_nodes: Vec<LineageNode> = []
-    for n in res.nodes {
+    let raw_nodes = res.nodes
+    res.nodes = []
+    for n in move raw_nodes {
         if n.kind != "task" && !n.path_or_ref.is_empty() && n.path_or_ref != n.id {
             ref_to_id.insert(n.path_or_ref.clone(), n.id.clone())
         }
         match try seen_nodes.get(n.id) {
-            .Ok(idx) => { dedup_nodes[idx] = n.clone() }
+            .Ok(idx) => { dedup_nodes[idx] = move n }
             .Err(_) => {
-                seen_nodes.insert(n.id.clone(), dedup_nodes.len())
-                dedup_nodes.push(n.clone())
+                let id_k = n.id.clone()
+                seen_nodes.insert(id_k, dedup_nodes.len())
+                dedup_nodes.push(move n)
             }
         }
     }
+    let has_refs = ref_to_id.len() > 0u64
     let seen_edges: Set<str> = Set.new()
     let dedup_edges: Vec<LineageEdge> = []
-    for e in res.edges {
+    let raw_edges = res.edges
+    res.edges = []
+    for e in move raw_edges {
         let raw_from = strip_dot_slash(e.from_id)
         let raw_to = strip_dot_slash(e.to_id)
-        let from_id = ref_to_id.get(raw_from) ?? raw_from.clone()
-        let to_id = ref_to_id.get(raw_to) ?? raw_to.clone()
+        let from_id = if has_refs { ref_to_id.get(raw_from) ?? raw_from } else { raw_from }
+        let to_id = if has_refs { ref_to_id.get(raw_to) ?? raw_to } else { raw_to }
         if from_id.is_empty() || to_id.is_empty() || from_id == to_id { continue }
         let key = "${from_id}\u{1f}${to_id}\u{1f}${e.relation}"
         if seen_edges.insert(key) {
-            dedup_edges.push(LineageEdge { from_id, to_id, relation: e.relation.clone(), source: e.source.clone() })
+            dedup_edges.push(LineageEdge { from_id, to_id, relation: e.relation, source: e.source })
         }
     }
     res.nodes = dedup_nodes

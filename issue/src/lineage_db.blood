@@ -133,6 +133,38 @@ priv fn lineage_write_scan_in(mut db: bsqlite.Database, scan: LineageScanResult,
     lmeta_set(mut db, "work_board", if scan.work_board || had_wb { "1" } else { "0" })?
 }
 
+// Atomic full-index build: writes into a fresh temp DB (zero WAL/freelist/DELETE overhead),
+// switches back to normal journal/sync, closes cleanly, and atomically renames over `db_path`.
+pub fn lineage_write_fresh_atomic(db_path: str, scan: LineageScanResult, stamp: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    lineage_ensure_parent(db_path)
+    let tmp_path = "${db_path}.tmp.${stamp}"
+    let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+    let db = bsqlite.Database.open_rw_trusted(tmp_path)?
+    let res = try {
+        let _ = try { db.exec("PRAGMA synchronous=OFF")?; true } catch { _ => false }
+        let _ = db.exec("${LINEAGE_SCHEMA} PRAGMA user_version=${LINEAGE_SCHEMA_VERSION};")?
+        issue_tx_begin(mut db)?
+        let w = try {
+            batch_insert_nodes(mut db, scan.nodes, true)?
+            batch_insert_edges(mut db, scan.edges)?
+            lmeta_set(mut db, "work_board", if scan.work_board { "1" } else { "0" })?
+        }
+        issue_tx_end(mut db, w is .Ok(_))?
+        if w is .Err(e) { fail e }
+    }
+    bsqlite.Database.close(move db)
+    if res is .Err(e) {
+        let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+        fail e
+    }
+    let _ = try { std.sys.Fs.remove("${db_path}-wal")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove("${db_path}-shm")?; true } catch { std.sys.IoError { .. } => false }
+    try { std.sys.Fs.rename(tmp_path, db_path)? } catch { std.sys.IoError { .. } => {
+        let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+        fail bsqlite.Error.Io
+    } }
+}
+
 priv fn repeat_tuple_placeholders(cols: str, count: u64) -> str {
     let b = std.text.Builder.new()
     for i in 0u64..count {
@@ -146,11 +178,20 @@ priv fn batch_insert_nodes(mut db: bsqlite.Database, nodes: [LineageNode], repla
     let total = nodes.len()
     let i = 0u64
     let conflict = if replace_all { "" } else { " ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, title = excluded.title, status = excluded.status, path_or_ref = excluded.path_or_ref, ts_s = excluded.ts_s, meta_json = excluded.meta_json" }
+    let full_batch = 128u64
+    let full_sql = if total >= full_batch {
+        let vals = repeat_tuple_placeholders("(?,?,?,?,?,?,?)", full_batch)
+        "INSERT INTO lineage_nodes(id, kind, title, status, path_or_ref, ts_s, meta_json) VALUES ${vals}${conflict}"
+    } else { "" }
     while i < total {
-        let end = std.num.min(i + 64u64, total)
+        let end = std.num.min(i + full_batch, total)
         let n = end - i
-        let vals = repeat_tuple_placeholders("(?,?,?,?,?,?,?)", n)
-        let sql = "INSERT INTO lineage_nodes(id, kind, title, status, path_or_ref, ts_s, meta_json) VALUES ${vals}${conflict}"
+        let sql = if n == full_batch {
+            full_sql.clone()
+        } else {
+            let vals = repeat_tuple_placeholders("(?,?,?,?,?,?,?)", n)
+            "INSERT INTO lineage_nodes(id, kind, title, status, path_or_ref, ts_s, meta_json) VALUES ${vals}${conflict}"
+        }
         let p: Vec<bsqlite.OwnedVal> = []
         for k in i..end {
             let row = nodes[k]
@@ -170,11 +211,20 @@ priv fn batch_insert_nodes(mut db: bsqlite.Database, nodes: [LineageNode], repla
 priv fn batch_insert_edges(mut db: bsqlite.Database, edges: [LineageEdge]) needs { std.sys.Fs } fails { bsqlite.Error } {
     let total = edges.len()
     let i = 0u64
+    let full_batch = 128u64
+    let full_sql = if total >= full_batch {
+        let vals = repeat_tuple_placeholders("(?,?,?,?)", full_batch)
+        "INSERT OR IGNORE INTO lineage_edges(from_id, to_id, relation, source) VALUES ${vals}"
+    } else { "" }
     while i < total {
-        let end = std.num.min(i + 64u64, total)
+        let end = std.num.min(i + full_batch, total)
         let n = end - i
-        let vals = repeat_tuple_placeholders("(?,?,?,?)", n)
-        let sql = "INSERT OR IGNORE INTO lineage_edges(from_id, to_id, relation, source) VALUES ${vals}"
+        let sql = if n == full_batch {
+            full_sql.clone()
+        } else {
+            let vals = repeat_tuple_placeholders("(?,?,?,?)", n)
+            "INSERT OR IGNORE INTO lineage_edges(from_id, to_id, relation, source) VALUES ${vals}"
+        }
         let p: Vec<bsqlite.OwnedVal> = []
         for k in i..end {
             let e = edges[k]
@@ -343,13 +393,17 @@ priv fn fetch_nodes_by_ids(mut db: bsqlite.Database, ids: [str]) -> Vec<LineageN
 
 // --- Audit ---
 
+priv fn row_to_audit_node(r: bsqlite.OutRow) -> LineageNode {
+    LineageNode { id: iq_str(r, 0u64), kind: iq_str(r, 1u64), title: iq_str(r, 2u64), status: iq_str(r, 3u64) }
+}
+
 pub fn lineage_audit(mut db: bsqlite.Database, db_path: str) -> LineageAuditReport needs { std.sys.Fs } fails { bsqlite.Error } {
     let empty: Vec<bsqlite.OwnedVal> = []
-    let nrs = db.query_params("SELECT id, kind, title, status, path_or_ref, ts_s, meta_json FROM lineage_nodes", empty.view_of())?
+    let nrs = db.query_params("SELECT id, kind, title, status FROM lineage_nodes", empty.view_of())?
     let ers = db.query_params("SELECT from_id, to_id, relation, source FROM lineage_edges", empty.view_of())?
-    let nodes = [row_to_node(r) for r in nrs.rows]
+    let nodes = [row_to_audit_node(r) for r in nrs.rows]
     let edges = [row_to_edge(r) for r in ers.rows]
-    let kind_by_id: Map<str, str> = Map.new()
+    let kind_by_id: Map<str, str> = Map.with_capacity(nodes.len())
     let has_task_node = false
     for n in nodes {
         kind_by_id.insert(n.id.clone(), n.kind.clone())

@@ -143,13 +143,9 @@ pub fn lineage_is_safe_git_ref(ref_s: str) -> bool {
     true
 }
 
-// Reject NUL bytes in any path, and `..` segments in relative paths.
+// Reject NUL bytes and `..` traversal segments in BOTH relative and absolute paths.
 pub fn lineage_is_safe_path_arg(p: str) -> bool {
-    if p.is_empty() { return false }
-    let b: [u8] = p
-    if std.bytes.find_byte(b, 0u64, b.len(), 0u8) < b.len() { return false }
-    if p.starts_with("/") { return true }
-    is_safe_rel_path(p)
+    is_safe_path_no_traversal(p)
 }
 
 pub fn lineage_clean_token(raw: str) -> str {
@@ -169,12 +165,16 @@ priv fn is_lead_punct(ch: u8) -> bool {
 // Split a trailer or frontmatter value like `j_123456, cl-abcd` into clean non-empty IDs.
 pub fn lineage_split_refs(raw: str) -> Vec<str> {
     let out: Vec<str> = []
-    let norm = std.text.replace(std.text.replace(raw, ",", " "), "\t", " ")
-    for part in std.text.split(norm, " ") {
-        let t = std.text.trim(part)
-        if t.is_empty() { continue }
-        if t.starts_with("(") || t.starts_with("#") { break }
-        let clean = lineage_clean_token(t)
+    let b: [u8] = raw
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 44u8 || b[i] == 13u8) { i = i + 1u64 }
+        if i >= n { break }
+        if b[i] == 40u8 || b[i] == 35u8 { break }
+        let start = i
+        while i < n && b[i] != 32u8 && b[i] != 9u8 && b[i] != 44u8 && b[i] != 13u8 { i = i + 1u64 }
+        let clean = lineage_clean_token(raw[start..i].clone())
         if !clean.is_empty() && !out.contains(clean) { out.push(clean) }
     }
     out
