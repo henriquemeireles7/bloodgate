@@ -55,6 +55,8 @@ pub struct FleetDepsTotals {
     pub repos: u64 = 0
     pub pins_checked: u64 = 0
     pub stale_pins: u64 = 0
+    // Stale pins more than max_behind commits behind, or with an unknown distance: these fail the report.
+    pub stale_over_limit: u64 = 0
     pub layer_violations: u64 = 0
     pub spine_packages_synced: u64 = 0
     pub spine_packages_drifted: u64 = 0
@@ -67,6 +69,7 @@ pub struct FleetDepsReport {
     pub manifest_path: str = ""
     pub elapsed_ms: f64 = 0.0
     pub ok: bool = true
+    pub max_behind: u64 = 0
     pub totals: FleetDepsTotals = FleetDepsTotals {}
     pub pins: Vec<FleetPinAudit> = []
     pub layer_violations: Vec<FleetLayerViolation> = []
@@ -539,7 +542,17 @@ priv fn fd_short_sha(s: str) -> str {
     if s.len() > 8u64 { s[0u64..8u64].clone() } else if s.is_empty() { "-" } else { s.clone() }
 }
 
-pub fn fleet_collect_deps(manifest_path: str, all_repos: [FleetRepoEntry], selected_repos: [FleetRepoEntry], filtered: bool) -> FleetDepsReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+// A stale pin fails the report when its distance is unknown or above the --max-behind tolerance.
+pub fn fd_pin_over_limit(p: FleetPinAudit, max_behind: u64) -> bool {
+    p.stale && (p.commits_behind < 0 || p.commits_behind.to_u64() > max_behind)
+}
+
+// Pins within --max-behind are reported but do not fail; violations and spine drift always do.
+pub fn fd_report_ok(t: FleetDepsTotals) -> bool {
+    t.layer_violations == 0u64 && t.stale_over_limit == 0u64 && t.spine_packages_drifted == 0u64
+}
+
+pub fn fleet_collect_deps(manifest_path: str, all_repos: [FleetRepoEntry], selected_repos: [FleetRepoEntry], filtered: bool, max_behind: u64) -> FleetDepsReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let t0 = std.sys.Clock.now()
     let now_s = now_epoch_s()
     let genv = px_git_env()
@@ -556,20 +569,25 @@ pub fn fleet_collect_deps(manifest_path: str, all_repos: [FleetRepoEntry], selec
     }
     let spine_sync = fd_audit_spine_sync(all_repos, selected_repos, filtered)
     let stale_n = 0u64
-    for p in pins { if p.stale { stale_n = stale_n + 1u64 } }
+    let over_n = 0u64
+    for p in pins {
+        if p.stale { stale_n = stale_n + 1u64 }
+        if fd_pin_over_limit(p, max_behind) { over_n = over_n + 1u64 }
+    }
     let totals = FleetDepsTotals {
         repos: selected_repos.len(),
         pins_checked: pins.len(),
         stale_pins: stale_n,
+        stale_over_limit: over_n,
         layer_violations: violations.len(),
         spine_packages_synced: spine_sync.synced_packages.len(),
         spine_packages_drifted: spine_sync.drifted_packages.len()
     }
-    let ok = totals.layer_violations == 0u64 && totals.stale_pins == 0u64 && totals.spine_packages_drifted == 0u64
+    let ok = fd_report_ok(totals)
     let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
     FleetDepsReport {
         version: 1u64, generated_at_s: now_s, manifest_path: manifest_path.clone(),
-        elapsed_ms, ok, totals, pins, layer_violations: violations, spine_sync
+        elapsed_ms, ok, max_behind, totals, pins, layer_violations: violations, spine_sync
     }
 }
 
@@ -594,7 +612,7 @@ pub fn fleet_format_deps_text(rep: FleetDepsReport) -> str {
     if !rep.pins.is_empty() {
         b.push_line("CONSUMER -> UPSTREAM  DEP  PINNED -> TIP  STATE")
         for p in rep.pins {
-            let state = if !p.stale { "fresh" } else if p.commits_behind >= 0 { "STALE (-${p.commits_behind})" } else { "STALE (unknown)" }
+            let state = if !p.stale { "fresh" } else if !fd_pin_over_limit(p, rep.max_behind) { "behind (-${p.commits_behind}, within --max-behind ${rep.max_behind})" } else if p.commits_behind >= 0 { "STALE (-${p.commits_behind})" } else { "STALE (unknown)" }
             b.push_line("${p.consumer} (L${p.consumer_layer}) -> ${p.upstream} (L${p.upstream_layer})  ${p.dep_name}  ${fd_short_sha(p.pinned_commit)} -> ${fd_short_sha(p.upstream_sha)}  $state")
         }
     }
@@ -606,6 +624,6 @@ pub fn fleet_format_deps_text(rep: FleetDepsReport) -> str {
     }
     fd_format_spine_text(rep.spine_sync, mut b)
     let t = rep.totals
-    b.push_line("fleet deps: ${t.repos} repos | ${t.pins_checked} pins (${t.stale_pins} stale) | ${t.layer_violations} layer violations | spine sync ${t.spine_packages_synced} synced, ${t.spine_packages_drifted} drifted | ${std.text.fmt_f64_fixed(rep.elapsed_ms, 1u64)} ms")
+    b.push_line("fleet deps: ${t.repos} repos | ${t.pins_checked} pins (${t.stale_pins} stale, ${t.stale_over_limit} over --max-behind ${rep.max_behind}) | ${t.layer_violations} layer violations | spine sync ${t.spine_packages_synced} synced, ${t.spine_packages_drifted} drifted | ${std.text.fmt_f64_fixed(rep.elapsed_ms, 1u64)} ms")
     b.finish()
 }

@@ -72,7 +72,7 @@ Usage
   clot fleet doctor [--strict] [--config FILE] [--repo NAME] [--json]
   clot fleet watchdogs [--heal] [--config FILE] [--repo NAME] [--json]
   clot fleet wt-gc [--dry-run] [--max-age-min N] [--config FILE] [--repo NAME] [--json]
-  clot fleet deps [--config FILE] [--repo NAME] [--json]
+  clot fleet deps [--config FILE] [--repo NAME] [--max-behind N] [--json]
   clot fleet help
 
 Manifest resolution order: --config FILE -> $$CLOT_FLEET_CONFIG -> ~/.config/clot/fleet.json
@@ -274,7 +274,8 @@ priv fn fleet_cmd_deps(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, st
             return 2u8
         }
     }
-    let rep = fleet_collect_deps(mpath, manifest.repos, selected, !filters.is_empty())
+    let max_behind = a.num("max-behind", 0u64)
+    let rep = fleet_collect_deps(mpath, manifest.repos, selected, !filters.is_empty(), max_behind)
     ext_emit(a, std.json.encode(rep), fleet_format_deps_text(rep))
     if rep.ok { 0u8 } else { 1u8 }
 }

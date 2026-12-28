@@ -108,7 +108,7 @@ test "fleet deps detects fresh pins, stale pins with commits_behind, layer viola
         let mpath = std.path.join(dir, "fleet.json")
         fdt_write(mpath, std.json.encode(FleetManifest { version: 1u64, repos: repos.clone() }))
 
-        let rep = fleet_collect_deps(mpath, repos, repos, false)
+        let rep = fleet_collect_deps(mpath, repos, repos, false, 0u64)
         assert !rep.ok
         assert rep.totals.repos == 5u64
         assert rep.totals.pins_checked == 3u64
@@ -154,7 +154,25 @@ test "fleet deps detects fresh pins, stale pins with commits_behind, layer viola
         assert decoded.totals == rep.totals && decoded.pins == rep.pins && decoded.layer_violations == rep.layer_violations && decoded.spine_sync == rep.spine_sync
         let txt = fleet_format_deps_text(rep)
         assert txt.contains("STALE (-2)") && txt.contains("LAYER-VIOLATION") && txt.contains("only in bloodspine") && txt.contains("only in getzeny")
+        assert rep.totals.stale_over_limit == 1u64 && decoded.max_behind == 0u64
+
+        // --max-behind: a pin 2 commits behind is tolerated at 2, still fails at 1; unknown distance always fails.
+        let tol = fleet_collect_deps(mpath, repos, repos, false, 2u64)
+        assert tol.totals.stale_pins == 1u64 && tol.totals.stale_over_limit == 0u64 && tol.max_behind == 2u64
+        assert fleet_format_deps_text(tol).contains("behind (-2, within --max-behind 2)")
+        let strict = fleet_collect_deps(mpath, repos, repos, false, 1u64)
+        assert strict.totals.stale_over_limit == 1u64 && fleet_format_deps_text(strict).contains("STALE (-2)")
+        let unknown = FleetPinAudit { stale: true, commits_behind: -1 }
+        assert fd_pin_over_limit(unknown, 1000u64) && !fd_pin_over_limit(FleetPinAudit { stale: false }, 0u64)
     }
+}
+
+test "fleet deps: --max-behind lets a fully tolerated report pass" {
+    let p = FleetPinAudit { stale: true, commits_behind: 3 }
+    assert !fd_pin_over_limit(p, 3u64) && fd_pin_over_limit(p, 2u64)
+    assert fd_report_ok(FleetDepsTotals { pins_checked: 4u64, stale_pins: 2u64, stale_over_limit: 0u64 })
+    assert !fd_report_ok(FleetDepsTotals { stale_pins: 2u64, stale_over_limit: 1u64 })
+    assert !fd_report_ok(FleetDepsTotals { layer_violations: 1u64 }) && !fd_report_ok(FleetDepsTotals { spine_packages_drifted: 1u64 })
 }
 
 test "cross-repo repo:cl-xxxx deps block downstream until upstream closes and fail closed when missing" {
