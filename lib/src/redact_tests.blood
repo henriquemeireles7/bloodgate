@@ -56,3 +56,49 @@ test "every secret key name is found in any case" {
     }
     assert clot.lib.redact.redact("keyboard=qwerty1") == "keyboard=qwerty1"
 }
+
+test "all 32 token prefixes and min_body boundaries" {
+    let cases = [
+        ("sk-ant-", "anthropic-key", 20u64), ("sk-proj-", "openai-key", 20u64), ("sk-", "openai-key", 20u64),
+        ("github_pat_", "github-token", 20u64), ("ghp_", "github-token", 20u64), ("gho_", "github-token", 20u64),
+        ("ghu_", "github-token", 20u64), ("ghs_", "github-token", 20u64), ("ghr_", "github-token", 20u64),
+        ("glpat-", "gitlab-token", 16u64), ("xoxb-", "slack-token", 10u64), ("xoxp-", "slack-token", 10u64),
+        ("xoxa-", "slack-token", 10u64), ("xoxe-", "slack-token", 10u64), ("xoxs-", "slack-token", 10u64),
+        ("xapp-", "slack-token", 10u64), ("AKIA", "aws-key-id", 16u64), ("ASIA", "aws-key-id", 16u64),
+        ("AIza", "google-key", 30u64), ("ya29.", "google-token", 20u64), ("sk_live_", "stripe-key", 16u64),
+        ("sk_test_", "stripe-key", 16u64), ("rk_live_", "stripe-key", 16u64), ("whsec_", "webhook-secret", 16u64),
+        ("npm_", "npm-token", 30u64), ("pypi-", "pypi-token", 30u64), ("hf_", "huggingface-token", 30u64),
+        ("SG.", "sendgrid-key", 30u64), ("shpat_", "shopify-token", 20u64), ("dop_v1_", "digitalocean-token", 40u64),
+        ("glc_", "grafana-token", 30u64), ("lin_api_", "linear-key", 30u64)
+    ]
+    for (p, kind, min_len) in cases {
+        let short_tok = glue(p, std.text.repeat("a", min_len - 1u64))
+        assert r("x $short_tok y") == "x $short_tok y"
+        let ok_tok = glue(p, std.text.repeat("a", min_len))
+        assert r("x $ok_tok y") == "x [REDACTED:$kind] y"
+        assert clot.lib.redact.has_secret("x $ok_tok y")
+    }
+}
+
+test "detector precedence, base64 padding, utf8 boundaries and has_secret parity" {
+    let gh = glue("ghp", "_Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56Qr78")
+    // Prefixed wins over keyed and over surrounding path/b64 run
+    assert r("token=$gh") == "token=[REDACTED:github-token]"
+    assert r("path/$gh/tail") == "path/[REDACTED:github-token]"
+    // URL password wins over keyed when username is a secret key name
+    assert r("https://secret:hunter2@db.internal/app") == "https://secret:[REDACTED:url-password]@db.internal/app"
+    // Keyed wins over high-entropy on the value
+    let blob = glue("Zx9Qp2Lm7Rt4Vb8Nc1Kd5Wf3", "Hy6Js0Ga8Ue2Io4Pq")
+    assert r("password=$blob") == "password=[REDACTED:secret-value]"
+    // Base64 == padding brings a 30-char high-entropy run to 32 chars
+    let b30 = glue("Zx9Qp2Lm7Rt4Vb8", "Nc1Kd5Wf3Hy6Js0")
+    assert r("pad ${b30}== end") == "pad [REDACTED:high-entropy] end"
+    assert r("pad ${b30}=== end") == "pad [REDACTED:high-entropy]= end"
+    // Non-ASCII UTF-8 bytes around tokens and clean text
+    assert r("zażółć $gh gęślą") == "zażółć [REDACTED:github-token] gęślą"
+    assert !clot.lib.redact.has_secret("zażółć gęślą jaźń event=ok status=200")
+    // Short strings and has_secret == !find().is_empty() parity
+    for s in ["", "a", "pwd=1", "x://a:b@c", "Basic abc123def456", "token  abc123def456", "plain clean 120 byte log line event=ok session=123 status=200 path=/api/v1/chat"] {
+        assert clot.lib.redact.has_secret(s) == !clot.lib.redact.find(s).is_empty()
+    }
+}
