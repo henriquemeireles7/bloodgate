@@ -225,3 +225,32 @@ test "issue commands refuse a directory outside a clone and make no store there"
         assert !std.sys.Fs.exists(std.path.join(bare, ".git"))?
     }
 }
+
+test "issue_deps_of merges both directions in created_ms order and ready skips deep blocked prefixes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-issue-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.test.TempDir.join(tmp, "issues.db")?
+        let db = issue_open(path)?
+        defer { bsqlite.Database.close(move db) }
+        let c1 = it_ctx(path, "ann", 1000)
+        let gate = issue_create(mut db, c1, NewIssue { title: "gate", priority: 4 })?
+        let mid = issue_create(mut db, it_ctx(path, "ann", 1005), NewIssue { title: "mid", priority: 2 })?
+        let leaf = issue_create(mut db, it_ctx(path, "ann", 1010), NewIssue { title: "leaf", priority: 2 })?
+        assert issue_dep_add(mut db, it_ctx(path, "ann", 1100), mid, gate, "blocks")?.is_empty()
+        assert issue_dep_add(mut db, it_ctx(path, "ann", 1200), leaf, mid, "related")?.is_empty()
+        assert issue_dep_add(mut db, it_ctx(path, "ann", 1300), mid, leaf, "discovered-from")?.is_empty()
+        let deps = issue_deps_of(mut db, mid)?
+        assert deps.len() == 3u64
+        assert deps[0u64].issue == mid && deps[0u64].on == gate && deps[0u64].on_title == "gate"
+        assert deps[1u64].issue == leaf && deps[1u64].on == mid && deps[1u64].on_title == "leaf"
+        assert deps[2u64].issue == mid && deps[2u64].on == leaf && deps[2u64].on_title == "leaf"
+        // 90 blocked P0 cards (> page 1 of 80) ahead of a free P1 card exercises issue_free_deep + blocked set.
+        for i in 0u64..90u64 {
+            let _ = issue_create(mut db, it_ctx(path, "ann", 2000 + i.to_i64()), NewIssue { title: "blk $i", priority: 0, links: [("needs", gate.clone())] })?
+        }
+        let free = issue_create(mut db, it_ctx(path, "ann", 3000), NewIssue { title: "free-p1", priority: 1 })?
+        let r = issue_ready(mut db, it_ctx(path, "ann", 4000), 2u64)?
+        assert r.len() == 2u64 && r[0u64].id == free && r[1u64].id == leaf
+    }
+}

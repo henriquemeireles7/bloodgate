@@ -167,42 +167,106 @@ priv fn issue_must_exist(mut db: bsqlite.Database, id: str) needs { std.sys.Fs }
     if issue_get(mut db, id)?.is_none() { fail bsqlite.Error.NotFound }
 }
 
+priv fn issue_raw_rows(mut db: bsqlite.Database, sql: str, p: [bsqlite.OwnedVal]) -> Vec<bsqlite.OutRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query_params(sql, p)?.rows
+}
+
+// All issue rows of the repo (or all repos) sorted by `id` via the PRIMARY KEY index, for bulk export.
+pub fn issue_export_rows(mut db: bsqlite.Database, ctx: IssueCtx, all: bool) -> Vec<bsqlite.OutRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if all { return issue_raw_rows(mut db, "SELECT ${ISSUE_COLS} FROM issues ORDER BY id LIMIT 1000000", [])? }
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo)]
+    issue_raw_rows(mut db, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? ORDER BY id LIMIT 1000000", p.view_of())?
+}
+
 // --- reading ---
 
 // The first `limit` free cards in queue order: open ones, merged with claims whose lease ran out (a card
-// whose agent died is taken again). Both walks read a page at a time, so the cost follows `limit`, not the
-// store: one SQL pass over the waiting set read every issue (3 ms vs 0.5 ms on 2,000), and 500 lapsed claims
-// read whole cost 37 ms against 3 ms paged.
+// whose agent died is taken again). Page 1 reads full rows so healthy boards cost 1 query; once enough
+// blocked cards are encountered, one bulk query loads the blocked-ID set and deeper pages project only
+// `(id, kind, parent)` before fetching the winning `<= limit` full rows by primary key.
 pub fn issue_ready(mut db: bsqlite.Database, ctx: IssueCtx, limit: u64) -> Vec<Issue> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let open = issue_free_paged(mut db, ctx, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND status = 'open' ORDER BY priority, created_ms LIMIT ?", 0, limit)?
-    let lapsed = issue_free_paged(mut db, ctx, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND status = 'in_progress' AND lease_ms < ? ORDER BY priority, created_ms LIMIT ?", ctx.now_ms, limit)?
+    if limit == 0u64 { return [] }
+    let blocked_hits = 0u64
+    let blocked_loaded = false
+    let blocked: Set<str> = Set.new()
+    let open = issue_free_paged(mut db, ctx, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND status = 'open' ORDER BY priority, created_ms LIMIT ?", 0, limit, mut blocked_hits, mut blocked_loaded, mut blocked)?
+    let lapsed = issue_free_paged(mut db, ctx, "SELECT ${ISSUE_COLS} FROM issues WHERE repo = ? AND status = 'in_progress' AND lease_ms < ? ORDER BY priority, created_ms LIMIT ?", ctx.now_ms, limit, mut blocked_hits, mut blocked_loaded, mut blocked)?
     issue_merge_queue(open, lapsed, limit)
 }
 
-// Runs `sql` (repo, [lease bound when `below` > 0], page size) on growing pages and keeps the first `limit`
-// free rows. bsqlite drops index order for an extra `kind` filter, so epics are skipped here, not in SQL.
-priv fn issue_free_paged(mut db: bsqlite.Database, ctx: IssueCtx, sql: str, below: i64, limit: u64) -> Vec<Issue> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn issue_free_paged(mut db: bsqlite.Database, ctx: IssueCtx, sql: str, below: i64, limit: u64, mut blocked_hits: u64, mut blocked_loaded: bool, mut blocked: Set<str>) -> Vec<Issue> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Vec<Issue> = []
-    let seen = 0u64
     let page = std.num.max(limit * 4u64, 16u64)
-    while out.len() < limit {
+    let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo)]
+    if below > 0 { p.push(iq_i(below)) }
+    p.push(iq_i(page.to_i64()))
+    let rows = issue_rows(mut db, sql, p.view_of())?
+    for r in rows {
+        if out.len() < limit && issue_free_cached(mut db, r.id, r.kind, r.parent, mut blocked_hits, mut blocked_loaded, mut blocked)? { out.push(r.clone()) }
+    }
+    if out.len() >= limit || rows.len() < page { return out }
+    issue_free_deep(mut db, ctx, below, limit, rows.len(), mut blocked_loaded, mut blocked, mut out)?
+    out
+}
+
+priv fn issue_free_deep(mut db: bsqlite.Database, ctx: IssueCtx, below: i64, limit: u64, start_offset: u64, mut blocked_loaded: bool, mut blocked: Set<str>, mut out: Vec<Issue>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !blocked_loaded {
+        blocked = issue_blocked_set(mut db)?
+        blocked_loaded = true
+    }
+    let deep_sql = if below > 0 {
+        "SELECT id, kind, parent FROM issues WHERE repo = ? AND status = 'in_progress' AND lease_ms < ? ORDER BY priority, created_ms LIMIT ? OFFSET ?"
+    } else {
+        "SELECT id, kind, parent FROM issues WHERE repo = ? AND status = 'open' ORDER BY priority, created_ms LIMIT ? OFFSET ?"
+    }
+    let offset = start_offset
+    let page = 2048u64
+    let need = limit - out.len()
+    let ids: Vec<str> = []
+    while ids.len() < need {
         let p: Vec<bsqlite.OwnedVal> = [iq_text(ctx.repo)]
         if below > 0 { p.push(iq_i(below)) }
         p.push(iq_i(page.to_i64()))
-        let rows = issue_rows(mut db, sql, p.view_of())?
-        for i in seen..rows.len() {
-            if out.len() < limit && issue_free(mut db, rows[i])? { out.push(rows[i].clone()) }
+        p.push(iq_i(offset.to_i64()))
+        let rs = db.query_params(deep_sql, p.view_of())?
+        for r in rs.rows {
+            if ids.len() >= need { break }
+            let id = iq_str(r, 0u64)
+            let kind = iq_str(r, 1u64)
+            let parent = iq_str(r, 2u64)
+            if kind != "epic" && !blocked.contains(id) && (parent.is_empty() || !blocked.contains(parent)) { ids.push(id) }
         }
-        seen = rows.len()
-        if rows.len() < page { break }
-        page = page * 4u64
+        if rs.rows.len() < page { break }
+        offset = offset + rs.rows.len()
+        page = std.num.min(page * 2u64, 8192u64)
     }
+    for id in ids {
+        if issue_get(mut db, id)? is .Some(it) { out.push(it) }
+    }
+}
+
+priv fn issue_blocked_set(mut db: bsqlite.Database) -> Set<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT d.issue FROM deps d JOIN issues b ON b.id = d.on_id WHERE d.kind = 'blocks' AND b.status != 'closed'")?
+    let out: Set<str> = Set.new()
+    for r in rs.rows { out.insert(iq_str(r, 0u64)) }
     out
 }
 
 // Not an epic, and neither it nor its parent waits on anything open.
-priv fn issue_free(mut db: bsqlite.Database, it: Issue) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    it.kind != "epic" && !issue_waits(mut db, it.id)? && !issue_waits(mut db, it.parent)?
+priv fn issue_free_cached(mut db: bsqlite.Database, id: str, kind: str, parent: str, mut blocked_hits: u64, mut blocked_loaded: bool, mut blocked: Set<str>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if kind == "epic" { return false }
+    if blocked_loaded {
+        return !blocked.contains(id) && (parent.is_empty() || !blocked.contains(parent))
+    }
+    let waits = issue_waits(mut db, id)? || issue_waits(mut db, parent)?
+    if waits {
+        blocked_hits = blocked_hits + 1u64
+        if blocked_hits >= 8u64 {
+            blocked = issue_blocked_set(mut db)?
+            blocked_loaded = true
+        }
+    }
+    !waits
 }
 
 // One exact lookup on the deps key.
@@ -263,17 +327,29 @@ priv fn issue_in_status(mut db: bsqlite.Database, ctx: IssueCtx, status: str, li
 }
 
 // Both directions: what `id` waits on or is linked to, and what waits on `id`.
+// Two indexed queries (deps PK on `issue`, deps_on on `on_id`) instead of an OR table scan.
 pub fn issue_deps_of(mut db: bsqlite.Database, id: str) -> Vec<IssueDep> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [iq_text(id), iq_text(id)]
-    let sql = "SELECT d.issue, d.on_id, d.kind, coalesce(o.status, ''), coalesce(o.title, ''), coalesce(s.status, ''), coalesce(s.title, '') FROM deps d LEFT JOIN issues o ON o.id = d.on_id LEFT JOIN issues s ON s.id = d.issue WHERE d.issue = ? OR d.on_id = ? ORDER BY d.created_ms"
-    let rs = db.query_params(sql, p.view_of())?
+    let p1: Vec<bsqlite.OwnedVal> = [iq_text(id)]
+    let r1 = db.query_params("SELECT d.issue, d.on_id, d.kind, coalesce(o.status, ''), coalesce(o.title, ''), d.created_ms FROM deps d LEFT JOIN issues o ON o.id = d.on_id WHERE d.issue = ? ORDER BY d.created_ms", p1.view_of())?
+    let p2: Vec<bsqlite.OwnedVal> = [iq_text(id), iq_text(id)]
+    let r2 = db.query_params("SELECT d.issue, d.on_id, d.kind, coalesce(s.status, ''), coalesce(s.title, ''), d.created_ms FROM deps d LEFT JOIN issues s ON s.id = d.issue WHERE d.on_id = ? AND d.issue != ? ORDER BY d.created_ms", p2.view_of())?
+    issue_merge_deps(r1.rows.view_of(), r2.rows.view_of())
+}
+
+priv fn issue_dep_row(r: bsqlite.OutRow) -> IssueDep {
+    IssueDep { issue: iq_str(r, 0u64), on: iq_str(r, 1u64), kind: iq_str(r, 2u64), on_status: iq_str(r, 3u64), on_title: iq_str(r, 4u64) }
+}
+
+priv fn issue_merge_deps(a: [bsqlite.OutRow], b: [bsqlite.OutRow]) -> Vec<IssueDep> {
     let out: Vec<IssueDep> = []
-    for r in rs.rows {
-        let mine = iq_str(r, 0u64) == id
-        out.push(IssueDep {
-            issue: iq_str(r, 0u64), on: iq_str(r, 1u64), kind: iq_str(r, 2u64),
-            on_status: iq_str(r, if mine { 3u64 } else { 5u64 }), on_title: iq_str(r, if mine { 4u64 } else { 6u64 })
-        })
+    let i = 0u64
+    let j = 0u64
+    while i < a.len() || j < b.len() {
+        if j >= b.len() || (i < a.len() && iq_int(a[i], 5u64) <= iq_int(b[j], 5u64)) {
+            out.push(issue_dep_row(a[i])); i = i + 1u64
+        } else {
+            out.push(issue_dep_row(b[j])); j = j + 1u64
+        }
     }
     out
 }

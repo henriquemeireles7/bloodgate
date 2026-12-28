@@ -242,78 +242,421 @@ pub fn sec_scan_file_hits(pack: SecretPack, root: str, files: [str], width: u64)
     out
 }
 
-// Extracts one staged binary/archive blob to a temp file via git checkout-index so raw bytes
-// survive without UTF-8 loss, scans it, and removes the temp file.
-priv fn sec_scan_staged_archive(pack: SecretPack, root: str, f: str, mut out: Vec<SecHit>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let r = px_git(root, ["checkout-index", "--temp", "--", f.clone()])
-    if !r.ok { return }
-    let line = std.text.trim(r.out)
-    let tab = text_find(line, "\t") ?? 0u64
-    if tab == 0u64 { return }
-    let tmp = std.path.join(root, std.text.from_utf8_lossy(std.bytes.of_str(line)[0..tab]))
-    let st = try { std.sys.Fs.stat(tmp)? } catch { std.sys.IoError { .. } => { return } }
-    if st.kind == .File && st.len <= SEC_ARCHIVE_MAX {
-        sec_scan_bytes(pack, f, (std.sys.Fs.read(tmp) ?? []).view_of(), "", pack.archive_depth, mut out)
+struct SecPipeBuf {
+    buf: std.bytes.Bytes
+    pos: u64
+    eof: bool
+}
+
+struct SecStagedItem {
+    idx: u64
+    file: str
+    bytes: Vec<u8>
+    bin_only: bool
+    empty: bool
+}
+
+priv fn sec_pipe_fill(mut ch: std.sys.PipeChild, mut pb: SecPipeBuf) -> bool needs { std.sys.Process } {
+    if pb.eof { return false }
+    if pb.pos >= pb.buf.len() { pb.buf.clear(); pb.pos = 0u64 }
+    else if pb.pos >= 65536u64 { pb.buf.consume(pb.pos); pb.pos = 0u64 }
+    let n = try { ch.read_some(mut pb.buf)? } catch { std.sys.IoError { .. } => 0u64 }
+    if n == 0u64 { pb.eof = true; return false }
+    true
+}
+
+priv fn sec_pipe_line(mut ch: std.sys.PipeChild, mut pb: SecPipeBuf) -> Option<str> needs { std.sys.Process } {
+    loop {
+        let v = pb.buf.view_of()
+        let nl = std.bytes.find_byte(v, pb.pos, v.len(), 10u8)
+        if nl < v.len() {
+            let line = std.text.from_utf8_lossy(v[pb.pos..nl])
+            pb.pos = nl + 1u64
+            return .Some(line)
+        }
+        if !sec_pipe_fill(mut ch, mut pb) { return .None }
     }
-    let _rm = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn sec_pipe_take(mut ch: std.sys.PipeChild, mut pb: SecPipeBuf, want: u64, mut dst: std.bytes.Bytes) -> bool needs { std.sys.Process } {
+    let left = want
+    while left > 0u64 {
+        let avail = pb.buf.len() - pb.pos
+        if avail == 0u64 {
+            if !sec_pipe_fill(mut ch, mut pb) { return false }
+            continue
+        }
+        let take = if avail < left { avail } else { left }
+        dst.push_bytes(pb.buf.view_range(pb.pos, pb.pos + take))
+        pb.pos = pb.pos + take
+        left = left - take
+    }
+    true
+}
+
+priv fn sec_pipe_skip(mut ch: std.sys.PipeChild, mut pb: SecPipeBuf, skip: u64) -> bool needs { std.sys.Process } {
+    let left = skip
+    while left > 0u64 {
+        let avail = pb.buf.len() - pb.pos
+        if avail == 0u64 {
+            if !sec_pipe_fill(mut ch, mut pb) { return false }
+            continue
+        }
+        let drop = if avail < left { avail } else { left }
+        pb.pos = pb.pos + drop
+        left = left - drop
+    }
+    true
+}
+
+// Parses a `git cat-file --batch=%(objecttype) %(objectsize)` header line:
+// kind 1 = blob, kind 2 = non-blob object (must drain size+1), kind 0 = missing/ambiguous.
+priv fn sec_cat_hdr(hdr: str) -> (u8, u64) {
+    let b: [u8] = hdr
+    if hdr.starts_with("blob ") { return (1u8, std.text.parse_u64(std.text.from_utf8_lossy(b[5u64..b.len()])) ?? 0u64) }
+    if hdr.starts_with("tree ") || hdr.starts_with("commit ") || hdr.starts_with("tag ") {
+        let sp = std.bytes.find_byte(b, 0u64, b.len(), 32u8)
+        if sp < b.len() { return (2u8, std.text.parse_u64(std.text.from_utf8_lossy(b[(sp + 1u64)..b.len()])) ?? 0u64) }
+    }
+    (0u8, 0u64)
+}
+
+priv fn sec_pipe_read_item(mut ch: std.sys.PipeChild, mut pb: SecPipeBuf, idx: u64, f: str, adepth: u64) -> Option<SecStagedItem> needs { std.sys.Process } {
+    let .Some(hdr) = sec_pipe_line(mut ch, mut pb) else { return .None }
+    let (kind, size) = sec_cat_hdr(hdr)
+    if kind == 0u8 { return .None }
+    if kind == 2u8 { let _ = sec_pipe_skip(mut ch, mut pb, size + 1u64); return .None }
+    if size == 0u64 {
+        let _ = sec_pipe_skip(mut ch, mut pb, 1u64)
+        return .Some(SecStagedItem { idx, file: f.clone(), bytes: [], bin_only: false, empty: true })
+    }
+    let is_arc = adepth > 0u64 && sec_archive_name(f)
+    if is_arc && size > SEC_ARCHIVE_MAX { let _ = sec_pipe_skip(mut ch, mut pb, size + 1u64); return .None }
+    if !is_arc && size > SEC_SNIFF_MIN {
+        let head = std.bytes.Bytes.with_capacity(8000u64)
+        if !sec_pipe_take(mut ch, mut pb, 8000u64, mut head) { return .None }
+        if sec_is_binary(head.view_of()) {
+            let _ = sec_pipe_skip(mut ch, mut pb, size - 8000u64 + 1u64)
+            return .Some(SecStagedItem { idx, file: f.clone(), bytes: [], bin_only: true, empty: false })
+        }
+        head.reserve(size - 8000u64)
+        if !sec_pipe_take(mut ch, mut pb, size - 8000u64, mut head) { return .None }
+        let _ = sec_pipe_skip(mut ch, mut pb, 1u64)
+        return .Some(SecStagedItem { idx, file: f.clone(), bytes: std.bytes.Bytes.into_vec(move head), bin_only: false, empty: false })
+    }
+    let out = std.bytes.Bytes.with_capacity(size)
+    if !sec_pipe_take(mut ch, mut pb, size, mut out) { return .None }
+    let _ = sec_pipe_skip(mut ch, mut pb, 1u64)
+    .Some(SecStagedItem { idx, file: f.clone(), bytes: std.bytes.Bytes.into_vec(move out), bin_only: false, empty: false })
+}
+
+priv fn sec_scan_staged_item(pack: SecretPack, it: SecStagedItem) -> Vec<SecHit> {
+    let out: Vec<SecHit> = []
+    if it.bin_only || it.empty { sec_path_hits(pack, it.file, "", mut out); return out }
+    sec_scan_bytes(pack, it.file, it.bytes.view_of(), "", pack.archive_depth, mut out)
+    out
+}
+
+priv fn sec_staged_worker(pack: SecretPack, items: [SecStagedItem], next_idx: std.sync.Atomic<u64>) -> Vec<(u64, Vec<SecHit>)> {
+    let out: Vec<(u64, Vec<SecHit>)> = []
+    let total = items.len()
+    let batch: u64 = 16
+    loop {
+        let start = next_idx.fetch_add(batch, std.sync.Ordering.Relaxed)
+        if start >= total { break }
+        let end = if start + batch > total { total } else { start + batch }
+        for i in start..end {
+            let found = sec_scan_staged_item(pack, items[i])
+            if !found.is_empty() { out.push((items[i].idx, found)) }
+        }
+    }
+    out
+}
+
+priv fn sec_flush_staged_par(pack: SecretPack, items: [SecStagedItem], width: u64, mut pairs: Vec<(u64, Vec<SecHit>)>) needs { std.tasks.Tasks } {
+    if items.is_empty() { return }
+    let w = if width > items.len() / 16u64 + 1u64 { items.len() / 16u64 + 1u64 } else { width }
+    if w <= 1u64 {
+        for it in items {
+            let found = sec_scan_staged_item(pack, it)
+            if !found.is_empty() { sec_insert_pair(mut pairs, (it.idx, found)) }
+        }
+        return
+    }
+    let next_idx = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<(u64, Vec<SecHit>)>, std.tasks.NoError>> = []
+        for _wi in 0u64..w { tasks.push(fork { sec_staged_worker(pack, items, next_idx) }) }
+        for t in move tasks {
+            for pair in move std.tasks.Task.join_ok(move t) { sec_insert_pair(mut pairs, move pair) }
+        }
+    }
+}
+
+priv fn sec_staged_fallback(pack: SecretPack, root: str, idx: u64, f: str, mut pairs: Vec<(u64, Vec<SecHit>)>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let r = px_git(root, ["show", ":$f"])
+    if !r.ok { return }
+    let out: Vec<SecHit> = []
+    let raw: [u8] = r.out
+    if raw.len() == 0u64 { sec_path_hits(pack, f, "", mut out) } else { sec_scan_bytes(pack, f, raw, "", pack.archive_depth, mut out) }
+    if !out.is_empty() { sec_insert_pair(mut pairs, (idx, out)) }
+}
+
+priv fn sec_cat_chunk_end(files: [(u64, str)], start: u64) -> u64 {
+    let end = start
+    let bytes = 0u64
+    while end < files.len() {
+        let need = files[end].1.len() + 2u64
+        if end > start && bytes + need > 3500u64 { break }
+        bytes = bytes + need
+        end = end + 1u64
+    }
+    end
+}
+
+priv fn sec_fetch_cat_chunk(mut ch: std.sys.PipeChild, mut pb: SecPipeBuf, files: [(u64, str)], start: u64, end: u64, adepth: u64, mut batch: Vec<SecStagedItem>) -> (bool, u64) needs { std.sys.Process } {
+    let req = std.bytes.Bytes.with_capacity(3600u64)
+    for i in start..end {
+        req.push_byte(58u8)
+        req.push_str(files[i].1)
+        req.push_byte(0u8)
+    }
+    let ok = try { ch.write_all(req.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return (false, 0u64) }
+    let added = 0u64
+    for i in start..end {
+        if sec_pipe_read_item(mut ch, mut pb, files[i].0, files[i].1, adepth) is .Some(it) {
+            added = added + it.bytes.len()
+            batch.push(move it)
+        }
+    }
+    (true, added)
+}
+
+priv fn sec_staged_split(pack: SecretPack, files: [str]) -> (Vec<(u64, str)>, Vec<(u64, str)>) {
+    let normal: Vec<(u64, str)> = []
+    let odd: Vec<(u64, str)> = []
+    for i in 0u64..files.len() {
+        let f = files[i]
+        if sec_file_skipped(pack, f) { continue }
+        if std.text.contains(f, "\n") { odd.push((i, f.clone())) } else { normal.push((i, f.clone())) }
+    }
+    (normal, odd)
+}
+
+priv fn sec_cat_cmd(root: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = px_command("git", root)
+    cmd.args = ["cat-file", "--batch=%(objecttype) %(objectsize)", "-z"]
+    cmd
+}
+
+// Single-process `git cat-file --batch` staged blob scan (parallel when `width > 1`).
+pub fn sec_scan_staged_hits(pack: SecretPack, root: str, files: [str], width: u64) -> Vec<SecHit> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    if width <= 1u64 { return sec_scan_staged(pack, root, files) }
+    let (normal, odd) = sec_staged_split(pack, files)
+    let pairs: Vec<(u64, Vec<SecHit>)> = []
+    for o in odd { sec_staged_fallback(pack, root, o.0, o.1, mut pairs) }
+    if !normal.is_empty() {
+        let child_res = try { std.sys.spawn_stdin(sec_cat_cmd(root))? }
+        match move child_res {
+            .Ok(ch) => {
+                let pb = SecPipeBuf { buf: std.bytes.Bytes.with_capacity(65536u64), pos: 0u64, eof: false }
+                let batch: Vec<SecStagedItem> = []
+                let batch_bytes = 0u64
+                let pos = 0u64
+                while pos < normal.len() {
+                    let end = sec_cat_chunk_end(normal.view_of(), pos)
+                    let (ok, added) = sec_fetch_cat_chunk(mut ch, mut pb, normal.view_of(), pos, end, pack.archive_depth, mut batch)
+                    if !ok { break }
+                    batch_bytes = batch_bytes + added
+                    if batch_bytes >= 16777216u64 {
+                        sec_flush_staged_par(pack, batch.view_of(), width, mut pairs)
+                        batch = []
+                        batch_bytes = 0u64
+                    }
+                    pos = end
+                }
+                ch.close_stdin()
+                let _ = try { std.sys.PipeChild.close_exit(move ch)?; true } catch { std.sys.IoError { .. } => false }
+                sec_flush_staged_par(pack, batch.view_of(), width, mut pairs)
+            }
+            .Err(_) => ()
+        }
+    }
+    let out: Vec<SecHit> = []
+    for pair in pairs { for h in pair.1 { out.push(h.clone()) } }
+    out
+}
+
+priv fn sec_staged_seq_loop(pack: SecretPack, move ch: std.sys.PipeChild, normal: [(u64, str)], mut pairs: Vec<(u64, Vec<SecHit>)>) needs { std.sys.Process } {
+    let pb = SecPipeBuf { buf: std.bytes.Bytes.with_capacity(65536u64), pos: 0u64, eof: false }
+    let batch: Vec<SecStagedItem> = []
+    let pos = 0u64
+    while pos < normal.len() {
+        let end = sec_cat_chunk_end(normal, pos)
+        let (ok, _added) = sec_fetch_cat_chunk(mut ch, mut pb, normal, pos, end, pack.archive_depth, mut batch)
+        if !ok { break }
+        for it in batch {
+            let found = sec_scan_staged_item(pack, it)
+            if !found.is_empty() { sec_insert_pair(mut pairs, (it.idx, found)) }
+        }
+        batch = []
+        pos = end
+    }
+    ch.close_stdin()
+    let _ = try { std.sys.PipeChild.close_exit(move ch)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 pub fn sec_scan_staged(pack: SecretPack, root: str, files: [str]) -> Vec<SecHit> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let (normal, odd) = sec_staged_split(pack, files)
+    let pairs: Vec<(u64, Vec<SecHit>)> = []
+    for o in odd { sec_staged_fallback(pack, root, o.0, o.1, mut pairs) }
+    if !normal.is_empty() {
+        let child_res = try { std.sys.spawn_stdin(sec_cat_cmd(root))? }
+        match move child_res {
+            .Ok(ch) => sec_staged_seq_loop(pack, move ch, normal.view_of(), mut pairs)
+            .Err(_) => ()
+        }
+    }
     let out: Vec<SecHit> = []
-    for f in files {
-        if sec_file_skipped(pack, f) { continue }
-        if pack.archive_depth > 0u64 && sec_archive_name(f) { sec_scan_staged_archive(pack, root, f, mut out); continue }
-        let r = px_git(root, ["show", ":$f"])
-        let raw: [u8] = r.out
-        if !r.ok { continue }
-        if sec_is_binary(raw) { sec_path_hits(pack, f, "", mut out); continue }
-        if raw.len() > SEC_TEXT_MAX { sec_scan_large(pack, f, raw, "", mut out); continue }
-        for x in sec_scan_hits(pack, f, r.out, "") { out.push(x.clone()) }
+    for pair in pairs { for h in pair.1 { out.push(h.clone()) } }
+    out
+}
+
+struct SecLogChunk {
+    commit: str
+    file: str
+    data: Vec<u8>
+    lines: Vec<u64>
+    check_path: bool
+}
+
+priv fn sec_bytes_prefix(b: [u8], ls: u64, le: u64, pfx: [u8]) -> bool {
+    le - ls >= pfx.len() && b[ls..(ls + pfx.len())] == pfx
+}
+
+priv fn sec_flush_log_chunk(commit: str, file: str, mut buf: std.bytes.Bytes, mut lines: Vec<u64>, mut path_done: bool, mut chunks: Vec<SecLogChunk>) {
+    if lines.is_empty() { return }
+    let check_path = !path_done
+    path_done = true
+    let data = std.bytes.Bytes.into_vec(move buf)
+    buf = std.bytes.Bytes.new()
+    let lns = move lines
+    lines = []
+    chunks.push(SecLogChunk { commit: commit.clone(), file: file.clone(), data, lines: lns, check_path })
+}
+
+priv fn sec_parse_log_chunks(pack: SecretPack, b: [u8]) -> (Vec<SecLogChunk>, u64) {
+    let chunks: Vec<SecLogChunk> = []
+    let commit = ""
+    let file = ""
+    let skip = true
+    let path_done = false
+    let line_no = 0u64
+    let commits = 0u64
+    let buf = std.bytes.Bytes.new()
+    let lines: Vec<u64> = []
+    let pos = 0u64
+    while pos < b.len() {
+        let nl = std.bytes.find_byte(b, pos, b.len(), 10u8)
+        let le = if nl > pos && b[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let ls = pos
+        pos = if nl < b.len() { nl + 1u64 } else { b.len() }
+        if sec_bytes_prefix(b, ls, le, b"@@bloodgate-commit ") {
+            sec_flush_log_chunk(commit, file, mut buf, mut lines, mut path_done, mut chunks)
+            commit = std.text.trim(std.text.from_utf8_lossy(b[(ls + 19u64)..le]))
+            file = ""
+            skip = true
+            commits = commits + 1u64
+        } else if sec_bytes_prefix(b, ls, le, b"+++ ") {
+            sec_flush_log_chunk(commit, file, mut buf, mut lines, mut path_done, mut chunks)
+            file = if sec_bytes_prefix(b, ls, le, b"+++ b/") { std.text.from_utf8_lossy(b[(ls + 6u64)..le]) } else { "" }
+            skip = file.is_empty() || sec_file_skipped(pack, file)
+            path_done = false
+        } else if sec_bytes_prefix(b, ls, le, b"@@ ") {
+            line_no = sec_hunk_start(b[ls..le])
+        } else if !skip && le > ls && b[ls] == 43u8 {
+            if buf.len() >= SEC_TEXT_MAX { sec_flush_log_chunk(commit, file, mut buf, mut lines, mut path_done, mut chunks) }
+            if !lines.is_empty() { buf.push_byte(10u8) }
+            buf.push_bytes(b[(ls + 1u64)..le])
+            lines.push(line_no)
+            line_no = line_no + 1u64
+        }
+    }
+    sec_flush_log_chunk(commit, file, mut buf, mut lines, mut path_done, mut chunks)
+    (chunks, commits)
+}
+
+priv fn sec_scan_log_chunk(pack: SecretPack, c: SecLogChunk) -> Vec<SecHit> {
+    let out: Vec<SecHit> = []
+    if c.check_path { sec_path_hits(pack, c.file, c.commit, mut out) }
+    let v = c.data.view_of()
+    let raws = sec_raws_in_bytes(pack, c.file, v, c.commit, false, 1u64)
+    for i in 0u64..raws.len() {
+        let ln = raws[i].line
+        if ln >= 1u64 && ln <= c.lines.len() { raws[i].line = c.lines[ln - 1u64] }
+    }
+    sec_finish(pack, raws, c.file, c.commit, 0u64, mut out)
+    if pack.decode_depth > 0u64 { sec_decoded_hits_mapped(pack, c.file, v, c.commit, c.lines.view_of(), mut out) }
+    out
+}
+
+priv fn sec_log_worker(pack: SecretPack, chunks: [SecLogChunk], next_idx: std.sync.Atomic<u64>) -> Vec<(u64, Vec<SecHit>)> {
+    let out: Vec<(u64, Vec<SecHit>)> = []
+    let total = chunks.len()
+    let batch: u64 = 16
+    loop {
+        let start = next_idx.fetch_add(batch, std.sync.Ordering.Relaxed)
+        if start >= total { break }
+        let end = if start + batch > total { total } else { start + batch }
+        for i in start..end {
+            let found = sec_scan_log_chunk(pack, chunks[i])
+            if !found.is_empty() { out.push((i, found)) }
+        }
     }
     out
 }
 
 // Added lines in `git log -p -U0` output whose commits are marked `@@bloodgate-commit <sha>`.
-// Returns the findings and the number of commits seen.
-pub fn sec_scan_log_hits(pack: SecretPack, log: str) -> (Vec<SecHit>, u64) {
+// Batches added lines per (commit, file) and scans across parallel workers directly on raw bytes.
+pub fn sec_scan_log_bytes_par(pack: SecretPack, log: [u8], width: u64) -> (Vec<SecHit>, u64) needs { std.tasks.Tasks } {
+    if width <= 1u64 { return sec_scan_log_hits(pack, log) }
+    let (chunks, commits) = sec_parse_log_chunks(pack, log)
+    if chunks.is_empty() { return ([], commits) }
+    let w = if width > chunks.len() / 16u64 + 1u64 { chunks.len() / 16u64 + 1u64 } else { width }
     let out: Vec<SecHit> = []
-    let commit = ""
-    let file = ""
-    let line_no = 0u64
-    let commits = 0u64
-    for l in std.text.lines(log) {
-        if l.starts_with("@@bloodgate-commit ") {
-            commit = std.text.trim(std.text.replace(l, "@@bloodgate-commit ", ""))
-            commits = commits + 1u64
-            continue
-        }
-        if l.starts_with("+++ ") {
-            file = if l.starts_with("+++ b/") { std.text.replace(l, "+++ b/", "") } else { "" }
-            continue
-        }
-        if l.starts_with("@@ ") { line_no = sec_hunk_start(l); continue }
-        if l.starts_with("+") && !file.is_empty() {
-            let b: [u8] = l
-            for x in sec_scan_hits(pack, file, std.text.from_utf8_lossy(b[1..b.len()]), commit) {
-                let y = x.clone()
-                y.f.line = line_no
-                y.f.fingerprint = "$commit:$file:${x.f.rule}:$line_no"
-                out.push(y)
-            }
-            line_no = line_no + 1u64
+    if w <= 1u64 {
+        for c in chunks { for h in sec_scan_log_chunk(pack, c) { out.push(h.clone()) } }
+        return (out, commits)
+    }
+    let next_idx = std.sync.Atomic.new(0u64)
+    let pairs: Vec<(u64, Vec<SecHit>)> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<(u64, Vec<SecHit>)>, std.tasks.NoError>> = []
+        for _wi in 0u64..w { tasks.push(fork { sec_log_worker(pack, chunks.view_of(), next_idx) }) }
+        for t in move tasks {
+            for pair in move std.tasks.Task.join_ok(move t) { sec_insert_pair(mut pairs, move pair) }
         }
     }
+    for pair in pairs { for h in pair.1 { out.push(h.clone()) } }
+    (out, commits)
+}
+
+pub fn sec_scan_log_hits(pack: SecretPack, log: [u8]) -> (Vec<SecHit>, u64) {
+    let (chunks, commits) = sec_parse_log_chunks(pack, log)
+    let out: Vec<SecHit> = []
+    for c in chunks { for h in sec_scan_log_chunk(pack, c) { out.push(h.clone()) } }
     (out, commits)
 }
 
 // New-file start line from a `@@ -a,b +c,d @@` hunk header.
-pub fn sec_hunk_start(h: str) -> u64 {
-    let plus = text_find(h, " +") ?? 0u64
-    let b: [u8] = h
+pub fn sec_hunk_start(h: [u8]) -> u64 {
+    let plus = std.bytes.find(h, 0u64, h.len(), b" +")
+    if plus >= h.len() { return 0u64 }
     let i = plus + 2u64
     let v = 0u64
-    while i < b.len() && std.text.is_ascii_digit(b[i]) {
-        v = v * 10u64 + (b[i] - 48u8).to_u64()
+    while i < h.len() && std.text.is_ascii_digit(h[i]) {
+        v = v * 10u64 + (h[i] - 48u8).to_u64()
         i = i + 1u64
     }
     v

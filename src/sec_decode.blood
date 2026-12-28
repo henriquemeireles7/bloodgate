@@ -280,15 +280,20 @@ priv fn sec_seen_hit(out: [SecHit], h: SecHit) -> bool {
     false
 }
 
-// Findings that only appear after decoding, tagged with the layer they came from.
-// `first` is the 1-based line number of `b`'s first line (1 for a whole file).
-pub fn sec_decoded_hits_bytes(pack: SecretPack, file: str, b: [u8], commit: str, first: u64, mut out: Vec<SecHit>) {
+priv fn sec_decoded_hits_core(pack: SecretPack, file: str, b: [u8], commit: str, first: u64, lines: [u64], mut out: Vec<SecHit>) {
     let tv: [u8] = pack.dec_tab
     let cur = sec_decode_once_bytes(tv, b)
     let depth = 1u64
     while !cur.is_empty() && depth <= pack.decode_depth {
+        let raws = sec_raws_at(pack, file, cur, commit, first)
+        if !lines.is_empty() {
+            for i in 0u64..raws.len() {
+                let ln = raws[i].line
+                if ln >= 1u64 && ln <= lines.len() { raws[i].line = lines[ln - 1u64] }
+            }
+        }
         let found: Vec<SecHit> = []
-        sec_finish(pack, sec_raws_at(pack, file, cur, commit, first), file, commit, depth, mut found)
+        sec_finish(pack, raws, file, commit, depth, mut found)
         for h in found {
             let hb: [u8] = h.secret
             if std.bytes.find(b, 0u64, b.len(), hb) >= b.len() && !sec_seen_hit(out, h) { out.push(h.clone()) }
@@ -298,6 +303,17 @@ pub fn sec_decoded_hits_bytes(pack: SecretPack, file: str, b: [u8], commit: str,
     }
 }
 
+// Findings that only appear after decoding, tagged with the layer they came from.
+// `first` is the 1-based line number of `b`'s first line (1 for a whole file).
+pub fn sec_decoded_hits_bytes(pack: SecretPack, file: str, b: [u8], commit: str, first: u64, mut out: Vec<SecHit>) {
+    sec_decoded_hits_core(pack, file, b, commit, first, [], mut out)
+}
+
 pub fn sec_decoded_hits(pack: SecretPack, file: str, text: str, commit: str, first: u64, mut out: Vec<SecHit>) {
     sec_decoded_hits_bytes(pack, file, text, commit, first, mut out)
+}
+
+// Decoded hits for a batched history chunk whose buffer line `k` (1-based) maps to `lines[k - 1]`.
+pub fn sec_decoded_hits_mapped(pack: SecretPack, file: str, b: [u8], commit: str, lines: [u64], mut out: Vec<SecHit>) {
+    sec_decoded_hits_core(pack, file, b, commit, 1u64, lines, mut out)
 }
