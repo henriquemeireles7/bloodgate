@@ -236,6 +236,69 @@ priv fn dl_collect_blocks(fi: u64, lines: [DupCodeLine], cov: [Vec<u64>], paths:
     out
 }
 
+priv fn dl_cmp_hit(x: DlHit, y: DlHit) -> std.Ordering {
+    if x.file < y.file { return std.Ordering.Less }
+    if x.file > y.file { return std.Ordering.Greater }
+    if x.at < y.at { return std.Ordering.Less }
+    if x.at > y.at { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+priv fn dl_bucket_shard(ws: [DlWinRef]) -> Vec<Vec<u64>> {
+    let first_seen: Map<u64, u64> = Map.new()
+    let dup_idx: Map<u64, u64> = Map.new()
+    let dup_buckets: Vec<Vec<u64>> = []
+    for k in 0u64..ws.len() {
+        let h = ws[k].hash
+        match first_seen.lookup(h) {
+            .None => { first_seen.insert(h, k) }
+            .Some(prev) => {
+                match dup_idx.lookup(h) {
+                    .None => {
+                        let bi = dup_buckets.len()
+                        dup_buckets.push([prev, k])
+                        dup_idx.insert(h, bi)
+                    }
+                    .Some(bi) => { dup_buckets[bi].push(k) }
+                }
+            }
+        }
+    }
+    dup_buckets
+}
+
+priv fn dl_match_bucket_from(ws: [DlWinRef], bucket: [u64], a: u64, raw_to_fi: [u64], min_lines: u64, bodies: [str], code: [Vec<DupCodeLine>], mut used: Vec<bool>) -> Vec<DlHit> {
+    used[a] = true
+    let wa = ws[bucket[a]]
+    let fa = raw_to_fi[wa.raw_idx]
+    let ba: [u8] = bodies[fa]
+    let group: Vec<DlHit> = [DlHit { file: fa, at: wa.at }]
+    for b in (a + 1u64)..bucket.len() {
+        if used[b] { continue }
+        let wb = ws[bucket[b]]
+        let fb = raw_to_fi[wb.raw_idx]
+        let bb: [u8] = bodies[fb]
+        if dl_win_equal(ba, code[fa], wa.at, bb, code[fb], wb.at, min_lines) {
+            used[b] = true
+            group.push(DlHit { file: fb, at: wb.at })
+        }
+    }
+    group
+}
+
+priv fn dl_process_bucket(ws: [DlWinRef], bucket: [u64], raw_to_fi: [u64], min_lines: u64, bodies: [str], code: [Vec<DupCodeLine>], mut out_groups: Vec<Vec<DlHit>>) {
+    let m = bucket.len()
+    let used: Vec<bool> = [false for _ in 0u64..m]
+    for a in 0u64..m {
+        if used[a] { continue }
+        let group = dl_match_bucket_from(ws, bucket, a, raw_to_fi, min_lines, bodies, code, mut used)
+        if group.len() < 2u64 { continue }
+        group.sort_by { (x: DlHit, y: DlHit) -> std.Ordering => dl_cmp_hit(x, y) }
+        let copies = dl_distinct(group, min_lines)
+        if copies.len() >= 2u64 { out_groups.push(copies) }
+    }
+}
+
 priv fn dl_shard_worker(shards: [Vec<DlWinRef>], raw_to_fi: [u64], min_lines: u64, bodies: [str], code: [Vec<DupCodeLine>], next_shard: std.sync.Atomic<u64>) -> Vec<Vec<DlHit>> {
     let out_groups: Vec<Vec<DlHit>> = []
     loop {
@@ -243,60 +306,68 @@ priv fn dl_shard_worker(shards: [Vec<DlWinRef>], raw_to_fi: [u64], min_lines: u6
         if si >= shards.len() { break }
         let ws = shards[si]
         if ws.len() < 2u64 { continue }
-        let first_seen: Map<u64, u64> = Map.new()
-        let dup_idx: Map<u64, u64> = Map.new()
-        let dup_buckets: Vec<Vec<u64>> = []
-        for k in 0u64..ws.len() {
-            let h = ws[k].hash
-            match first_seen.lookup(h) {
-                .None => { first_seen.insert(h, k) }
-                .Some(prev) => {
-                    match dup_idx.lookup(h) {
-                        .None => {
-                            let bi = dup_buckets.len()
-                            dup_buckets.push([prev, k])
-                            dup_idx.insert(h, bi)
-                        }
-                        .Some(bi) => { dup_buckets[bi].push(k) }
-                    }
-                }
-            }
-        }
-        for bucket in dup_buckets {
-            let m = bucket.len()
-            let used: Vec<bool> = [false for _ in 0u64..m]
-            for a in 0u64..m {
-                if used[a] { continue }
-                used[a] = true
-                let wa = ws[bucket[a]]
-                let fa = raw_to_fi[wa.raw_idx]
-                let ba: [u8] = bodies[fa]
-                let group: Vec<DlHit> = [DlHit { file: fa, at: wa.at }]
-                for b in (a + 1u64)..m {
-                    if used[b] { continue }
-                    let wb = ws[bucket[b]]
-                    let fb = raw_to_fi[wb.raw_idx]
-                    let bb: [u8] = bodies[fb]
-                    if dl_win_equal(ba, code[fa], wa.at, bb, code[fb], wb.at, min_lines) {
-                        used[b] = true
-                        group.push(DlHit { file: fb, at: wb.at })
-                    }
-                }
-                if group.len() >= 2u64 {
-                    group.sort_by { (x: DlHit, y: DlHit) -> std.Ordering =>
-                        if x.file < y.file { std.Ordering.Less }
-                        else if x.file > y.file { std.Ordering.Greater }
-                        else if x.at < y.at { std.Ordering.Less }
-                        else if x.at > y.at { std.Ordering.Greater }
-                        else { std.Ordering.Equal }
-                    }
-                    let copies = dl_distinct(group, min_lines)
-                    if copies.len() >= 2u64 { out_groups.push(copies) }
-                }
-            }
+        for bucket in dl_bucket_shard(ws) {
+            dl_process_bucket(ws, bucket, raw_to_fi, min_lines, bodies, code, mut out_groups)
         }
     }
     out_groups
+}
+
+priv fn dl_load_all(root: str, raw_paths: [str], min_lines: u64, min_chars: u64, w: u64) -> Vec<DlLoaded> needs { std.sys.Fs, std.tasks.Tasks } {
+    let next_idx = std.sync.Atomic.new(0u64)
+    let w2 = if raw_paths.len() < 16u64 { 1u64 } else if w > raw_paths.len() / 16u64 + 1u64 { raw_paths.len() / 16u64 + 1u64 } else { w }
+    if w2 <= 1u64 { return dl_load_worker(root, raw_paths, min_lines, min_chars, next_idx) }
+    let acc: Vec<DlLoaded> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<DlLoaded>, std.tasks.NoError>> = []
+        for _wi in 0u64..w2 { tasks.push(fork { dl_load_worker(root, raw_paths, min_lines, min_chars, next_idx) }) }
+        for t in move tasks {
+            for r in move std.tasks.Task.join_ok(move t) { acc.push(move r) }
+        }
+    }
+    acc
+}
+
+priv fn dl_run_shards(shards: [Vec<DlWinRef>], raw_to_fi: [u64], min_lines: u64, bodies: [str], code: [Vec<DupCodeLine>], w: u64) -> Vec<Vec<DlHit>> needs { std.tasks.Tasks } {
+    let next_shard = std.sync.Atomic.new(0u64)
+    let sw = if w > 32u64 { 32u64 } else { w }
+    if sw <= 1u64 { return dl_shard_worker(shards, raw_to_fi, min_lines, bodies, code, next_shard) }
+    let acc: Vec<Vec<DlHit>> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<Vec<DlHit>>, std.tasks.NoError>> = []
+        for _wi in 0u64..sw { tasks.push(fork { dl_shard_worker(shards, raw_to_fi, min_lines, bodies, code, next_shard) }) }
+        for t in move tasks {
+            for g in move std.tasks.Task.join_ok(move t) { acc.push(move g) }
+        }
+    }
+    acc
+}
+
+priv fn dl_mark_hit_cov(h: DlHit, copies: [DlHit], min_lines: u64, code: [Vec<DupCodeLine>], mut sparse_cov: Map<u64, Vec<Vec<u64>>>) {
+    let file_cov = match sparse_cov.lookup(h.file) {
+        .Some(fc) => fc
+        .None => [[] for _ in code[h.file]]
+    }
+    for j in h.at..(h.at + min_lines) {
+        for o in copies {
+            if o.file != h.file || o.at != h.at { file_cov[j].push(o.file) }
+        }
+    }
+    sparse_cov.insert(h.file, file_cov)
+}
+
+priv fn dl_build_blocks(groups: [Vec<DlHit>], min_lines: u64, code: [Vec<DupCodeLine>], paths: [str]) -> Vec<DupLineBlock> {
+    let sparse_cov: Map<u64, Vec<Vec<u64>>> = Map.new()
+    for copies in groups {
+        for h in copies { dl_mark_hit_cov(h, copies, min_lines, code, mut sparse_cov) }
+    }
+    let blocks: Vec<DupLineBlock> = []
+    for fi in 0u64..code.len() {
+        if sparse_cov.lookup(fi) is .Some(fc) {
+            for bl in dl_collect_blocks(fi, code[fi], fc, paths) { blocks.push(bl.clone()) }
+        }
+    }
+    blocks
 }
 
 pub fn run_dup_line_blocks(root: str, min_lines: u64, min_chars: u64) -> Vec<DupLineBlock> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
@@ -305,22 +376,8 @@ pub fn run_dup_line_blocks(root: str, min_lines: u64, min_chars: u64) -> Vec<Dup
         if dl_is_dup_path(p) { raw_paths.push(p.clone()) }
     }
     raw_paths.sort()
-    let next_idx = std.sync.Atomic.new(0u64)
     let w = std.tasks.Tasks.width()
-    let w2 = if raw_paths.len() < 16u64 { 1u64 } else if w > raw_paths.len() / 16u64 + 1u64 { raw_paths.len() / 16u64 + 1u64 } else { w }
-    let loaded: Vec<DlLoaded> = if w2 <= 1u64 {
-        dl_load_worker(root, raw_paths, min_lines, min_chars, next_idx)
-    } else {
-        let acc: Vec<DlLoaded> = []
-        scope {
-            let tasks: Vec<std.tasks.Task<Vec<DlLoaded>, std.tasks.NoError>> = []
-            for _wi in 0u64..w2 { tasks.push(fork { dl_load_worker(root, raw_paths, min_lines, min_chars, next_idx) }) }
-            for t in move tasks {
-                for r in move std.tasks.Task.join_ok(move t) { acc.push(move r) }
-            }
-        }
-        acc
-    }
+    let loaded = dl_load_all(root, raw_paths, min_lines, min_chars, w)
     let ordered: Vec<DlLoaded> = [DlLoaded { idx: i } for i in 0u64..raw_paths.len()]
     for r in move loaded { let idx = r.idx; ordered[idx] = move r }
     let paths: Vec<str> = []
@@ -337,43 +394,8 @@ pub fn run_dup_line_blocks(root: str, min_lines: u64, min_chars: u64) -> Vec<Dup
         code.push(move r.lines)
         for wr in move r.wins { shards[wr.hash & 31u64].push(wr) }
     }
-    let next_shard = std.sync.Atomic.new(0u64)
-    let sw = if w > 32u64 { 32u64 } else { w }
-    let groups: Vec<Vec<DlHit>> = if sw <= 1u64 {
-        dl_shard_worker(shards, raw_to_fi, min_lines, bodies, code, next_shard)
-    } else {
-        let acc: Vec<Vec<DlHit>> = []
-        scope {
-            let tasks: Vec<std.tasks.Task<Vec<Vec<DlHit>>, std.tasks.NoError>> = []
-            for _wi in 0u64..sw { tasks.push(fork { dl_shard_worker(shards, raw_to_fi, min_lines, bodies, code, next_shard) }) }
-            for t in move tasks {
-                for g in move std.tasks.Task.join_ok(move t) { acc.push(move g) }
-            }
-        }
-        acc
-    }
-    let sparse_cov: Map<u64, Vec<Vec<u64>>> = Map.new()
-    for copies in groups {
-        for h in copies {
-            let file_cov = match sparse_cov.lookup(h.file) {
-                .Some(fc) => fc
-                .None => [[] for _ in code[h.file]]
-            }
-            for j in h.at..(h.at + min_lines) {
-                for o in copies {
-                    if o.file != h.file || o.at != h.at { file_cov[j].push(o.file) }
-                }
-            }
-            sparse_cov.insert(h.file, file_cov)
-        }
-    }
-    let blocks: Vec<DupLineBlock> = []
-    for fi in 0u64..code.len() {
-        if sparse_cov.lookup(fi) is .Some(fc) {
-            for bl in dl_collect_blocks(fi, code[fi], fc, paths) { blocks.push(bl.clone()) }
-        }
-    }
-    blocks
+    let groups = dl_run_shards(shards, raw_to_fi, min_lines, bodies, code, w)
+    dl_build_blocks(groups, min_lines, code, paths)
 }
 
 pub fn dl_target_of(path: str, targets: [str]) -> Option<str> {

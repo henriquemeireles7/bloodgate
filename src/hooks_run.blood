@@ -193,6 +193,35 @@ priv fn hk_skip(j: HkJob, reason: str) -> HkJobResult {
     HkJobResult { id: j.id.clone(), source: j.source.clone(), status: "skipped", output: reason.clone() }
 }
 
+priv struct HkQueued {
+    parallel_jobs: Vec<PxJob> = []
+    parallel_meta: Vec<(HkJob, u64)> = []
+    inproc: Vec<(HkJob, Vec<str>)> = []
+}
+
+priv fn hk_partition_jobs(root: str, jobs: [HkJob], files: [str], restage: bool, mut rep: HkReport) -> HkQueued needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
+    let q = HkQueued {}
+    for j in jobs {
+        if !j.skip.is_empty() { rep.jobs.push(hk_skip(j, j.skip)); continue }
+        let jf = hk_job_files(j, files)
+        if jf.len() == 0u64 && !j.always_run { rep.jobs.push(hk_skip(j, "no matching files")); continue }
+        if hk_fixer_guess(j) && !hk_readonly_fixer(j) { rep.jobs.push(hk_run_fixer(root, j, jf, restage)); continue }
+        if !j.builtin.is_empty() { q.inproc.push((j.clone(), jf)); continue }
+        let cwd = if j.root.is_empty() { root.clone() } else { std.path.join(root, j.root) }
+        q.parallel_jobs.push(PxJob { id: j.id.clone(), cwd, script: hk_job_script(j, jf), timeout_ms: j.timeout_ms })
+        q.parallel_meta.push((j.clone(), jf.len()))
+    }
+    q
+}
+
+priv fn hk_save_timings(tpath: str, timings: HkTimings) needs { std.sys.Fs } {
+    let _t = try {
+        std.sys.Fs.make_dir_all(std.path.parent(tpath) ?? ".")?
+        std.sys.write_text(tpath, std.json.encode(timings))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
 pub fn hk_run(root: str, opts: HkOpts, ext: ExtConfig) -> HkReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     let t0 = std.sys.Clock.now()
     let plan = hk_load_plan(root, opts.hook, ext)
@@ -201,35 +230,22 @@ pub fn hk_run(root: str, opts: HkOpts, ext: ExtConfig) -> HkReport needs { std.s
     let files = if listed is .Some(l) { l.clone() } else { hk_input_files(root, opts) }
     let rep = HkReport { hook: opts.hook.clone(), files: files.len(), sources: plan.sources.clone() }
     if opts.hook == "pre-commit" { rep.warnings = lease_warnings_for(root, files) }
-    if opts.hook == "pre-commit" && !opts.all_files && !opts.no_stash && opts.files.len() == 0u64 { hk_stash_unstaged(root, mut rep) }
-    let restage = ext.hooks_restage && !opts.no_fix
-    let parallel_jobs: Vec<PxJob> = []
-    let parallel_meta: Vec<(HkJob, u64)> = []
-    let inproc: Vec<(HkJob, Vec<str>)> = []
-    for j in plan.jobs {
-        if !j.skip.is_empty() { rep.jobs.push(hk_skip(j, j.skip)); continue }
-        let jf = hk_job_files(j, files)
-        if jf.len() == 0u64 && !j.always_run { rep.jobs.push(hk_skip(j, "no matching files")); continue }
-        if hk_fixer_guess(j) && !hk_readonly_fixer(j) { rep.jobs.push(hk_run_fixer(root, j, jf, restage)); continue }
-        if !j.builtin.is_empty() { inproc.push((j.clone(), jf)); continue }
-        let cwd = if j.root.is_empty() { root.clone() } else { std.path.join(root, j.root) }
-        parallel_jobs.push(PxJob { id: j.id.clone(), cwd, script: hk_job_script(j, jf), timeout_ms: j.timeout_ms })
-        parallel_meta.push((j.clone(), jf.len()))
-    }
+    if hk_plain_pre_commit(opts) && !opts.no_stash { hk_stash_unstaged(root, mut rep) }
+    let q = hk_partition_jobs(root, plan.jobs, files, ext.hooks_restage && !opts.no_fix, mut rep)
     // Only checker jobs are blamed for edits, so with none there is nothing to diff before or after.
-    let before: Vec<str> = if parallel_jobs.len() == 0u64 { [] } else { hk_worktree_changes(root) }
+    let before: Vec<str> = if q.parallel_jobs.len() == 0u64 { [] } else { hk_worktree_changes(root) }
     let known = listed.is_some() && !hk_any_modified(rep.jobs)
-    for r in hk_run_inproc(root, inproc, opts.all_files, known, files) { rep.jobs.push(r.clone()) }
+    for r in hk_run_inproc(root, q.inproc, opts.all_files, known, files) { rep.jobs.push(r.clone()) }
     let tpath = hk_timings_path(resolve_state_dir(root))
     let timings = hk_timings_load(tpath)
-    let width = if !plan.parallel { 1u64 } else if opts.auto { hk_auto_width(parallel_jobs.len(), opts.width) } else { opts.width }
-    for r in hk_run_checkers(root, timings, opts.hook, parallel_jobs, parallel_meta, width, before) { rep.jobs.push(r.clone()) }
+    let width = if !plan.parallel { 1u64 } else if opts.auto { hk_auto_width(q.parallel_jobs.len(), opts.width) } else { opts.width }
+    for r in hk_run_checkers(root, timings, opts.hook, q.parallel_jobs, q.parallel_meta, width, before) { rep.jobs.push(r.clone()) }
     for r in rep.jobs {
         if r.status == "failed" { rep.ok = false }
     }
     hk_restore_unstaged(root, mut rep)
     hk_timings_add(mut timings, opts.hook, rep.jobs)
-    let _t = try { std.sys.Fs.make_dir_all(std.path.parent(tpath) ?? ".")?; std.sys.write_text(tpath, std.json.encode(timings))?; true } catch { std.sys.IoError { .. } => false }
+    hk_save_timings(tpath, timings)
     rep.elapsed_ms = ms_since(t0)
     rep
 }

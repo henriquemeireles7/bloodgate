@@ -1,0 +1,250 @@
+namespace clot
+
+// Companion helpers for `src/arch_map.blood`: regex literal prefilter extraction
+// and Kosaraju SCC cycle detection.
+
+priv fn rx_lit_commit(mut cur: std.bytes.Bytes, mut best: str) {
+    if cur.len() > best.len() { best = std.text.from_utf8_lossy(cur.view_of()) }
+    cur = std.bytes.Bytes.with_capacity(32u64)
+}
+
+priv fn rx_lit_is_esc_char(n: u8) -> bool {
+    n == 46u8 || n == 47u8 || n == 45u8 || n == 95u8 || n == 58u8
+}
+
+priv fn rx_lit_is_meta(c: u8) -> bool {
+    c == 46u8 || c == 42u8 || c == 43u8 || c == 63u8 || c == 94u8 || c == 36u8 || c == 123u8 || c == 125u8 || c == 124u8
+}
+
+priv fn rx_lit_is_opt_next(b: [u8], pos: u64) -> bool {
+    pos < b.len() && (b[pos] == 63u8 || b[pos] == 42u8)
+}
+
+priv fn rx_lit_step_escape(b: [u8], i: u64, mut cur: std.bytes.Bytes, mut best: str) -> u64 {
+    let n = b[i + 1u64]
+    if rx_lit_is_esc_char(n) && !rx_lit_is_opt_next(b, i + 2u64) {
+        cur.push_byte(n)
+    } else {
+        rx_lit_commit(mut cur, mut best)
+    }
+    i + 2u64
+}
+
+priv fn rx_lit_step_plain(b: [u8], i: u64, mut cur: std.bytes.Bytes, mut best: str) -> u64 {
+    let c = b[i]
+    if c == 92u8 && i + 1u64 < b.len() { return rx_lit_step_escape(b, i, mut cur, mut best) }
+    if rx_lit_is_meta(c) || rx_lit_is_opt_next(b, i + 1u64) {
+        rx_lit_commit(mut cur, mut best)
+    } else {
+        cur.push_byte(c)
+    }
+    i + 1u64
+}
+
+priv fn rx_branch_literal(branch: str) -> str {
+    let b: [u8] = branch
+    let best = ""
+    let cur = std.bytes.Bytes.with_capacity(32u64)
+    let depth = 0u64
+    let in_cls = false
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_cls {
+            if c == 92u8 { i = i + 2u64; continue }
+            if c == 93u8 { in_cls = false }
+            i = i + 1u64; continue
+        }
+        if c == 91u8 { rx_lit_commit(mut cur, mut best); in_cls = true; i = i + 1u64; continue }
+        if c == 40u8 { rx_lit_commit(mut cur, mut best); depth = depth + 1u64; i = i + 1u64; continue }
+        if c == 41u8 {
+            rx_lit_commit(mut cur, mut best)
+            if depth > 0u64 { depth = depth - 1u64 }
+            i = i + 1u64; continue
+        }
+        if depth > 0u64 { i = i + 1u64; continue }
+        i = rx_lit_step_plain(b, i, mut cur, mut best)
+    }
+    if cur.len() > best.len() { best = std.text.from_utf8_lossy(cur.view_of()) }
+    best
+}
+
+priv fn rx_split_top(pat: str) -> Vec<str> {
+    let b: [u8] = pat
+    let branches: Vec<str> = []
+    let start = 0u64
+    let depth = 0u64
+    let in_cls = false
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 { i = i + 2u64; continue }
+        if in_cls { if c == 93u8 { in_cls = false }; i = i + 1u64; continue }
+        if c == 91u8 { in_cls = true; i = i + 1u64; continue }
+        if c == 40u8 { depth = depth + 1u64; i = i + 1u64; continue }
+        if c == 41u8 && depth > 0u64 { depth = depth - 1u64; i = i + 1u64; continue }
+        if c == 124u8 && depth == 0u64 {
+            branches.push(std.text.from_utf8_lossy(b[start..i]))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    branches.push(std.text.from_utf8_lossy(b[start..b.len()]))
+    branches
+}
+
+pub fn rx_group_span(b: [u8], open: u64) -> Option<(u64, u64)> {
+    let start = if open + 2u64 < b.len() && b[open + 1u64] == 63u8 && b[open + 2u64] == 58u8 { open + 3u64 } else { open + 1u64 }
+    let d = 1u64
+    let j = open + 1u64
+    while j < b.len() && d > 0u64 {
+        if b[j] == 92u8 { j = j + 2u64; continue }
+        if b[j] == 40u8 { d = d + 1u64 }
+        else if b[j] == 41u8 { d = d - 1u64 }
+        j = j + 1u64
+    }
+    if d == 0u64 && j <= b.len() { .Some((start, j)) } else { .None }
+}
+
+priv fn rx_group_sub_lits(inner: str) -> Option<Vec<str>> {
+    let subs = rx_split_top(inner)
+    if subs.len() < 2u64 { return .None }
+    let out: Vec<str> = []
+    for s in subs {
+        let lit = rx_branch_literal(s)
+        if lit.len() < 3u64 { return .None }
+        out.push(lit)
+    }
+    .Some(out)
+}
+
+priv fn rx_branch_group_lits(branch: str) -> Option<Vec<str>> {
+    // If branch contains a required `(...)` alternation group with no `?`/`*` after `)`, extract its inner literals.
+    let b: [u8] = branch
+    let i = 0u64
+    let in_cls = false
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 { i = i + 2u64; continue }
+        if in_cls { if c == 93u8 { in_cls = false }; i = i + 1u64; continue }
+        if c == 91u8 { in_cls = true; i = i + 1u64; continue }
+        if c == 40u8 {
+            if rx_group_span(b, i) is .Some((start, j)) {
+                if !rx_lit_is_opt_next(b, j) {
+                    let inner = std.text.from_utf8_lossy(b[start..(j - 1u64)])
+                    if rx_group_sub_lits(inner) is .Some(out) { return .Some(out) }
+                }
+                i = j
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn rx_prefilter_lits(pat: str) -> Option<Vec<str>> {
+    if pat.contains("(?i") { return .None }
+    let lits: Vec<str> = []
+    for br in rx_split_top(pat) {
+        let lit = rx_branch_literal(br)
+        if rx_branch_group_lits(br) is .Some(glits) {
+            for g in glits { lits.push(g.clone()) }
+        } else if lit.len() >= 3u64 {
+            lits.push(lit)
+        } else {
+            return .None
+        }
+    }
+    .Some(lits)
+}
+
+pub fn text_has_any(body: str, lits: [str]) -> bool {
+    for l in lits {
+        if text_find(body, l) is .Some(_) { return true }
+    }
+    false
+}
+
+// --- Kosaraju SCC helpers for `map_rule_cycles` ---
+
+priv fn map_cycles_forward(mut g: MapGraph, targets: [str], scope: [str]) -> Map<str, Vec<(str, u64)>> needs { std.sys.Fs } {
+    let next: Map<str, Vec<(str, u64)>> = Map.new()
+    let queue: Vec<str> = []
+    for t in targets { if map_in_scope(t, scope) { queue.push(t.clone()) } }
+    let qi = 0u64
+    while qi < queue.len() {
+        let p = queue[qi].clone()
+        qi = qi + 1u64
+        if next.contains(p) { continue }
+        let out: Vec<(str, u64)> = []
+        for e in map_edges_of(mut g, p) {
+            if !e.type_only && map_in_scope(e.to, scope) {
+                out.push((e.to.clone(), e.line))
+                if !next.contains(e.to) { queue.push(e.to.clone()) }
+            }
+        }
+        next.insert(p.clone(), out)
+    }
+    next
+}
+
+priv fn map_cycles_reverse(next: Map<str, Vec<(str, u64)>>) -> (Vec<str>, Map<str, Vec<str>>) {
+    let back: Map<str, Vec<str>> = Map.new()
+    let nodes: Vec<str> = []
+    for from in next.keys_view() {
+        nodes.push(from.clone())
+        for (to, _) in next.lookup(from) ?? [] {
+            let xs = back.lookup(to) ?? []
+            xs.push(from.clone())
+            back.insert(to.clone(), xs)
+        }
+    }
+    (nodes, back)
+}
+
+priv fn map_cycles_finish_order(nodes: [str], next: Map<str, Vec<(str, u64)>>) -> Vec<str> {
+    let visited: Set<str> = Set.new()
+    let order: Vec<str> = []
+    for start in nodes {
+        if visited.contains(start) { continue }
+        let dfs: Vec<(str, bool)> = [(start.clone(), false)]
+        while dfs.len() > 0u64 {
+            let (u, done) = dfs.pop() ?? ("", true)
+            if done { order.push(u); continue }
+            if !visited.insert(u.clone()) { continue }
+            dfs.push((u.clone(), true))
+            for (v, _) in next.lookup(u) ?? [] {
+                if !visited.contains(v) { dfs.push((v.clone(), false)) }
+            }
+        }
+    }
+    order
+}
+
+priv fn map_cycles_components(order: [str], back: Map<str, Vec<str>>) -> (Map<str, u64>, Vec<u64>) {
+    let comp: Map<str, u64> = Map.new()
+    let comp_sz: Vec<u64> = []
+    let oi = order.len()
+    while oi > 0u64 {
+        oi = oi - 1u64
+        let u = order[oi]
+        if comp.contains(u) { continue }
+        let cid = comp_sz.len()
+        let sz = 0u64
+        let st: Vec<str> = [u.clone()]
+        comp.insert(u.clone(), cid)
+        while st.len() > 0u64 {
+            let p = st.pop() ?? ""
+            sz = sz + 1u64
+            for q in back.lookup(p) ?? [] {
+                if !comp.contains(q) {
+                    comp.insert(q.clone(), cid)
+                    st.push(q.clone())
+                }
+            }
+        }
+        comp_sz.push(sz)
+    }
+    (comp, comp_sz)
+}

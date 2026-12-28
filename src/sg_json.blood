@@ -67,38 +67,36 @@ priv fn spec_ext_dot(path: str) -> str {
     }
 }
 
+priv fn spec_match_wild_seg(pb: [u8], pos: u64, sb: [u8]) -> Option<u64> {
+    let next_slash = std.bytes.find_byte(pb, pos, pb.len(), 47u8)
+    if sb.len() == 0u64 {
+        return if pos >= next_slash { .None } else { .Some(next_slash) }
+    }
+    // Find `sb` inside the current path segment or immediately after `/` if `sb` starts with `/`.
+    if sb[0u64] == 47u8 {
+        if pos >= next_slash || next_slash + sb.len() > pb.len() || !starts_at(pb, next_slash, sb) { return .None }
+        return .Some(next_slash + sb.len())
+    }
+    let lim = if next_slash < pb.len() { next_slash } else { pb.len() }
+    let found = std.bytes.find(pb, pos + 1u64, lim, sb)
+    if found >= lim { .None } else { .Some(found + sb.len()) }
+}
+
 priv fn spec_under_prefix(path: str, prefix: str) -> bool {
     if !prefix.contains("*") { return path.starts_with(prefix) }
     // Single-segment wildcard `*` stands for `[^/]+` (e.g. `apps/products/*/server/`).
     let segs = std.text.split(prefix, "*")
     let pos = 0u64
     let pb: [u8] = path
-    for i in 0u64..segs.len() {
-        let s = segs[i]
-        let sb: [u8] = s
-        if i == 0u64 {
-            if sb.len() > 0u64 {
-                if pos + sb.len() > pb.len() || !starts_at(pb, pos, sb) { return false }
-                pos = pos + sb.len()
-            }
-        } else {
-            let next_slash = std.bytes.find_byte(pb, pos, pb.len(), 47u8)
-            if sb.len() == 0u64 {
-                if pos >= next_slash { return false }
-                pos = next_slash
-            } else {
-                // Find `sb` inside the current path segment or immediately after `/` if `sb` starts with `/`.
-                if sb[0u64] == 47u8 {
-                    if pos >= next_slash || next_slash + sb.len() > pb.len() || !starts_at(pb, next_slash, sb) { return false }
-                    pos = next_slash + sb.len()
-                } else {
-                    let lim = if next_slash < pb.len() { next_slash } else { pb.len() }
-                    let found = std.bytes.find(pb, pos + 1u64, lim, sb)
-                    if found >= lim { return false }
-                    pos = found + sb.len()
-                }
-            }
-        }
+    let first: [u8] = segs[0u64]
+    if first.len() > 0u64 {
+        if first.len() > pb.len() || !starts_at(pb, 0u64, first) { return false }
+        pos = first.len()
+    }
+    for i in 1u64..segs.len() {
+        let sb: [u8] = segs[i]
+        let .Some(next_pos) = spec_match_wild_seg(pb, pos, sb) else { return false }
+        pos = next_pos
     }
     true
 }
@@ -190,6 +188,46 @@ priv fn spec_strip_anchor_prefix(s: str) -> str {
     if i == 0u64 { s.clone() } else { std.text.from_utf8_lossy(b[i..b.len()]) }
 }
 
+priv fn spec_lit_flush(mut cur: std.text.Builder, mut best: str) {
+    let cand = cur.finish()
+    if cand.len() > best.len() { best = cand }
+    cur = std.text.Builder.new()
+}
+
+priv fn spec_lit_is_meta_esc(e: u8) -> bool {
+    e == 100u8 || e == 68u8 || e == 119u8 || e == 87u8 || e == 115u8 || e == 83u8 || e == 98u8 || e == 66u8
+}
+
+priv fn spec_lit_is_op(c: u8) -> bool {
+    c == 46u8 || c == 94u8 || c == 36u8 || c == 42u8 || c == 43u8 || c == 63u8 || c == 123u8 || c == 125u8 || c == 124u8
+}
+
+priv fn spec_lit_next_opt(b: [u8], pos: u64) -> bool {
+    pos < b.len() && (b[pos] == 63u8 || b[pos] == 42u8 || b[pos] == 123u8)
+}
+
+priv fn spec_lit_step_escape(b: [u8], i: u64, mut cur: std.text.Builder, mut best: str) -> u64 {
+    let e = b[i + 1u64]
+    if spec_lit_is_meta_esc(e) || spec_lit_next_opt(b, i + 2u64) {
+        spec_lit_flush(mut cur, mut best)
+    } else {
+        cur.push_str(std.text.from_utf8_lossy(b[(i + 1u64)..(i + 2u64)]))
+    }
+    i + 2u64
+}
+
+priv fn spec_lit_step_char(b: [u8], i_init: u64, mut cur: std.text.Builder, mut best: str) -> u64 {
+    let i = i_init
+    let c = b[i]
+    if spec_lit_is_op(c) || spec_lit_next_opt(b, i + 1u64) {
+        spec_lit_flush(mut cur, mut best)
+        if c == 123u8 { while i < b.len() && b[i] != 125u8 { i = i + 1u64 } }
+        return i + 1u64
+    }
+    cur.push_str(std.text.from_utf8_lossy(b[i..(i + 1u64)]))
+    i + 1u64
+}
+
 priv fn spec_branch_best_lit(br: str) -> str {
     // Longest contiguous unescaped literal run outside [...] and optional quantifiers in `br`.
     let b: [u8] = br
@@ -203,42 +241,18 @@ priv fn spec_branch_best_lit(br: str) -> str {
         if in_cls {
             if c == 92u8 { i = i + 2u64; continue }
             if c == 93u8 { in_cls = false }
-            i = i + 1u64
-            continue
-        }
-        if c == 91u8 {
-            let cand = cur.finish(); if cand.len() > best.len() { best = cand }; cur = std.text.Builder.new()
-            in_cls = true; i = i + 1u64; continue
-        }
-        if c == 40u8 {
-            let cand = cur.finish(); if cand.len() > best.len() { best = cand }; cur = std.text.Builder.new()
-            depth = depth + 1u64; i = i + 1u64; continue
-        }
-        if c == 41u8 {
-            let cand = cur.finish(); if cand.len() > best.len() { best = cand }; cur = std.text.Builder.new()
-            if depth > 0u64 { depth = depth - 1u64 }; i = i + 1u64; continue
-        }
-        if depth > 0u64 { i = i + 1u64; continue }
-        if c == 92u8 && i + 1u64 < b.len() {
-            let e = b[i + 1u64]
-            let is_meta = e == 100u8 || e == 68u8 || e == 119u8 || e == 87u8 || e == 115u8 || e == 83u8 || e == 98u8 || e == 66u8
-            let next_opt = i + 2u64 < b.len() && (b[i + 2u64] == 63u8 || b[i + 2u64] == 42u8 || b[i + 2u64] == 123u8)
-            if is_meta || next_opt {
-                let cand = cur.finish(); if cand.len() > best.len() { best = cand }; cur = std.text.Builder.new()
-            } else {
-                cur.push_str(std.text.from_utf8_lossy(b[(i + 1u64)..(i + 2u64)]))
-            }
-            i = i + 2u64; continue
-        }
-        let is_op = c == 46u8 || c == 94u8 || c == 36u8 || c == 42u8 || c == 43u8 || c == 63u8 || c == 123u8 || c == 125u8 || c == 124u8
-        let next_opt = i + 1u64 < b.len() && (b[i + 1u64] == 63u8 || b[i + 1u64] == 42u8 || b[i + 1u64] == 123u8)
-        if is_op || next_opt {
-            let cand = cur.finish(); if cand.len() > best.len() { best = cand }; cur = std.text.Builder.new()
-            if c == 123u8 { while i < b.len() && b[i] != 125u8 { i = i + 1u64 } }
             i = i + 1u64; continue
         }
-        cur.push_str(std.text.from_utf8_lossy(b[i..(i + 1u64)]))
-        i = i + 1u64
+        if c == 91u8 { spec_lit_flush(mut cur, mut best); in_cls = true; i = i + 1u64; continue }
+        if c == 40u8 { spec_lit_flush(mut cur, mut best); depth = depth + 1u64; i = i + 1u64; continue }
+        if c == 41u8 {
+            spec_lit_flush(mut cur, mut best)
+            if depth > 0u64 { depth = depth - 1u64 }
+            i = i + 1u64; continue
+        }
+        if depth > 0u64 { i = i + 1u64; continue }
+        if c == 92u8 && i + 1u64 < b.len() { i = spec_lit_step_escape(b, i, mut cur, mut best); continue }
+        i = spec_lit_step_char(b, i, mut cur, mut best)
     }
     let cand = cur.finish()
     if cand.len() > best.len() { cand } else { best }
@@ -268,6 +282,29 @@ priv fn spec_split_top_alt(pat: str) -> Vec<str> {
     out
 }
 
+priv fn spec_group_sub_lits(inner: str, icase: bool) -> Option<Vec<str>> {
+    let subs = spec_split_top_alt(inner)
+    if subs.len() < 2u64 { return .None }
+    let out: Vec<str> = []
+    for s in subs {
+        let lit = spec_branch_best_lit(spec_strip_anchor_prefix(s))
+        if lit.len() < 2u64 { return .None }
+        out.push(if icase { std.text.lower(lit) } else { lit })
+    }
+    .Some(out)
+}
+
+priv fn spec_scan_req_group(b: [u8], i: u64, icase: bool, mut groups: Vec<Vec<str>>) -> Option<u64> {
+    let is_look = i + 2u64 < b.len() && b[i + 1u64] == 63u8 && (b[i + 2u64] == 33u8 || b[i + 2u64] == 61u8)
+    let .Some((start, j)) = rx_group_span(b, i) else { return .None }
+    let next_opt = j < b.len() && (b[j] == 63u8 || b[j] == 42u8)
+    if !is_look && !next_opt {
+        let inner = std.text.from_utf8_lossy(b[start..(j - 1u64)])
+        if spec_group_sub_lits(inner, icase) is .Some(out) { groups.push(out) }
+    }
+    .Some(j)
+}
+
 priv fn spec_all_req_group_lits(br: str, icase: bool) -> Vec<Vec<str>> {
     let groups: Vec<Vec<str>> = []
     let b: [u8] = br
@@ -279,26 +316,7 @@ priv fn spec_all_req_group_lits(br: str, icase: bool) -> Vec<Vec<str>> {
         if in_cls { if c == 93u8 { in_cls = false }; i = i + 1u64; continue }
         if c == 91u8 { in_cls = true; i = i + 1u64; continue }
         if c == 40u8 {
-            let is_look = i + 2u64 < b.len() && b[i + 1u64] == 63u8 && (b[i + 2u64] == 33u8 || b[i + 2u64] == 61u8)
-            if rx_group_span(b, i) is .Some((start, j)) {
-                let next_opt = j < b.len() && (b[j] == 63u8 || b[j] == 42u8)
-                if !is_look && !next_opt {
-                    let inner = std.text.from_utf8_lossy(b[start..(j - 1u64)])
-                    let subs = spec_split_top_alt(inner)
-                    if subs.len() >= 2u64 {
-                        let out: Vec<str> = []
-                        let ok = true
-                        for s in subs {
-                            let lit = spec_branch_best_lit(spec_strip_anchor_prefix(s))
-                            if lit.len() < 2u64 { ok = false; break }
-                            out.push(if icase { std.text.lower(lit) } else { lit })
-                        }
-                        if ok { groups.push(out) }
-                    }
-                }
-                i = j
-                continue
-            }
+            if spec_scan_req_group(b, i, icase, mut groups) is .Some(j) { i = j; continue }
         }
         i = i + 1u64
     }
@@ -401,6 +419,27 @@ priv fn spec_load_rules(raw: str) -> (Vec<SpecRule>, Vec<str>) {
     (rules, skipped)
 }
 
+priv fn spec_scan_rule_lines(r: SpecRule, rel: str, lines: [str], mut out: Vec<UFinding>) {
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        if r.has_lits && !spec_has_any_lit(line, r.lits, r.icase) { continue }
+        if r.has_lits2 && !spec_has_any_lit(line, r.lits2, r.icase) { continue }
+        let .Some((s, _e)) = r.re.find(line) else { continue }
+        if r.escape && spec_is_escaped(line) { continue }
+        if r.has_unless && r.unless_re.find(line) is .Some(_) { continue }
+        out.push(UFinding {
+            tool: "clot-rules"
+            rule: r.id.clone()
+            file: rel.clone()
+            line: li + 1u64
+            col: s + 1u64
+            severity: r.severity.clone()
+            message: r.violation.clone()
+            fingerprint: "$rel:${r.id}:${li + 1u64}"
+        })
+    }
+}
+
 pub fn spec_scan_text(rules: [SpecRule], rel: str, text: str) -> Vec<UFinding> {
     let is_t = spec_is_test_path(rel)
     let ext = spec_ext_dot(rel)
@@ -418,25 +457,7 @@ pub fn spec_scan_text(rules: [SpecRule], rel: str, text: str) -> Vec<UFinding> {
         if r.has_lits && !spec_has_any_lit(text, r.lits, r.icase) { continue }
         if r.has_lits2 && !spec_has_any_lit(text, r.lits2, r.icase) { continue }
         if !lines_ready { lines = arch_py_splitlines(text); lines_ready = true }
-        for li in 0u64..lines.len() {
-            let line = lines[li]
-            if r.has_lits && !spec_has_any_lit(line, r.lits, r.icase) { continue }
-            if r.has_lits2 && !spec_has_any_lit(line, r.lits2, r.icase) { continue }
-            if r.re.find(line) is .Some((s, _e)) {
-                if r.escape && spec_is_escaped(line) { continue }
-                if r.has_unless && r.unless_re.find(line) is .Some(_) { continue }
-                out.push(UFinding {
-                    tool: "clot-rules"
-                    rule: r.id.clone()
-                    file: rel.clone()
-                    line: li + 1u64
-                    col: s + 1u64
-                    severity: r.severity.clone()
-                    message: r.violation.clone()
-                    fingerprint: "$rel:${r.id}:${li + 1u64}"
-                })
-            }
-        }
+        spec_scan_rule_lines(r, rel, lines, mut out)
     }
     out
 }

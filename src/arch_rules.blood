@@ -56,30 +56,35 @@ pub fn arch_blocked_path(path: str) -> bool {
     false
 }
 
-priv fn match_token_at(b: [u8], i: u64) -> bool {
+priv fn match_sk_token(b: [u8], i: u64) -> bool {
     let n = b.len()
-    if i + 19u64 <= n && b[i] == 115u8 && b[i + 1u64] == 107u8 && b[i + 2u64] == 45u8 {
-        let j = i + 3u64
-        while j < n && (arch_is_word_byte(b[j]) || b[j] == 45u8) { j = j + 1u64 }
-        if j - (i + 3u64) >= 16u64 { return true }
+    if i + 19u64 > n || b[i] != 115u8 || b[i + 1u64] != 107u8 || b[i + 2u64] != 45u8 { return false }
+    let j = i + 3u64
+    while j < n && (arch_is_word_byte(b[j]) || b[j] == 45u8) { j = j + 1u64 }
+    j - (i + 3u64) >= 16u64
+}
+
+priv fn match_gh_token(b: [u8], i: u64) -> bool {
+    let n = b.len()
+    if i + 24u64 > n || b[i] != 103u8 || b[i + 1u64] != 104u8 || b[i + 3u64] != 95u8 { return false }
+    let c = b[i + 2u64]
+    if !(c == 112u8 || c == 111u8 || c == 117u8 || c == 115u8 || c == 114u8) { return false }
+    let j = i + 4u64
+    while j < n && std.text.is_ascii_alnum(b[j]) { j = j + 1u64 }
+    j - (i + 4u64) >= 20u64
+}
+
+priv fn match_akia_token(b: [u8], i: u64) -> bool {
+    if i + 20u64 > b.len() || !starts_at(b, i, b"AKIA") { return false }
+    for k in (i + 4u64)..(i + 20u64) {
+        let c = b[k]
+        if !((c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8)) { return false }
     }
-    if i + 24u64 <= n && b[i] == 103u8 && b[i + 1u64] == 104u8 && b[i + 3u64] == 95u8 {
-        let c = b[i + 2u64]
-        if c == 112u8 || c == 111u8 || c == 117u8 || c == 115u8 || c == 114u8 {
-            let j = i + 4u64
-            while j < n && std.text.is_ascii_alnum(b[j]) { j = j + 1u64 }
-            if j - (i + 4u64) >= 20u64 { return true }
-        }
-    }
-    if i + 20u64 <= n && starts_at(b, i, b"AKIA") {
-        let ok = true
-        for k in (i + 4u64)..(i + 20u64) {
-            let c = b[k]
-            if !((c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8)) { ok = false; break }
-        }
-        if ok { return true }
-    }
-    false
+    true
+}
+
+priv fn match_token_at(b: [u8], i: u64) -> bool {
+    match_sk_token(b, i) || match_gh_token(b, i) || match_akia_token(b, i)
 }
 
 priv fn match_ssn_at(b: [u8], i: u64) -> bool {
@@ -134,6 +139,57 @@ priv fn is_random_shaped_24(b: [u8], start: u64, end: u64) -> bool {
     has_up && has_lo && has_di
 }
 
+priv fn cred_skip_ws(b: [u8], pos: u64, limit: u64) -> u64 {
+    let i = pos
+    while i < limit && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+    i
+}
+
+priv fn cred_name_ok(b: [u8], start: u64, end: u64) -> bool {
+    let name_len = end - start
+    (name_len >= 9u64 && name_len <= 89u64 && starts_at(b, end - 8u64, b"_API_KEY"))
+        || (name_len >= 12u64 && name_len <= 92u64 && starts_at(b, end - 11u64, b"_SECRET_KEY"))
+        || (name_len >= 7u64 && name_len <= 87u64 && starts_at(b, end - 6u64, b"_TOKEN"))
+}
+
+// Form 1: NAME["']?[ \t]*[:=][ \t]*("lit"|'lit')
+priv fn cred_match_quoted_val(b: [u8], p: u64) -> bool {
+    let n = b.len()
+    let q_after = if p < n && (b[p] == 34u8 || b[p] == 39u8) { p + 1u64 } else { p }
+    q_after = cred_skip_ws(b, q_after, n)
+    if q_after >= n || (b[q_after] != 58u8 && b[q_after] != 61u8) { return false }
+    let v = cred_skip_ws(b, q_after + 1u64, n)
+    if v >= n || (b[v] != 34u8 && b[v] != 39u8) { return false }
+    let qch = b[v]
+    let vs = v + 1u64
+    let ve = vs
+    while ve < n && is_cred_val_byte(b[ve]) { ve = ve + 1u64 }
+    ve < n && b[ve] == qch && is_random_shaped_24(b, vs, ve)
+}
+
+priv fn cred_line_prefix_ok(b: [u8], name_start: u64) -> bool {
+    let lead = cred_skip_ws(b, 0u64, name_start)
+    if lead == name_start { return true }
+    if lead + 7u64 > name_start || !starts_at(b, lead, b"export") { return false }
+    if b[lead + 6u64] != 32u8 && b[lead + 6u64] != 9u8 { return false }
+    cred_skip_ws(b, lead + 6u64, name_start) == name_start
+}
+
+// Form 2: ^[ \t]*(export[ \t]+)?NAME[ \t]*=[ \t]*lit[ \t]*(#.*)?$
+priv fn cred_match_bare_val(b: [u8], name_start: u64, p: u64) -> bool {
+    let n = b.len()
+    if !cred_line_prefix_ok(b, name_start) { return false }
+    let eq = cred_skip_ws(b, p, n)
+    if eq >= n || b[eq] != 61u8 { return false }
+    let vs = cred_skip_ws(b, eq + 1u64, n)
+    let ve = vs
+    while ve < n && is_cred_val_byte(b[ve]) { ve = ve + 1u64 }
+    if !is_random_shaped_24(b, vs, ve) { return false }
+    let tail = ve
+    while tail < n && (b[tail] == 32u8 || b[tail] == 9u8 || b[tail] == 13u8) { tail = tail + 1u64 }
+    tail == n || b[tail] == 35u8
+}
+
 priv fn match_credential_assignment(b: [u8]) -> bool {
     let n = b.len()
     let has_marker = std.bytes.find(b, 0u64, n, b"_API_KEY") < n || std.bytes.find(b, 0u64, n, b"_SECRET_KEY") < n || std.bytes.find(b, 0u64, n, b"_TOKEN") < n
@@ -144,51 +200,7 @@ priv fn match_credential_assignment(b: [u8]) -> bool {
         let name_start = i
         let j = i
         while j < n && ((b[j] >= 65u8 && b[j] <= 90u8) || (b[j] >= 48u8 && b[j] <= 57u8) || b[j] == 95u8) { j = j + 1u64 }
-        let name_len = j - name_start
-        let name_ok = (name_len >= 9u64 && name_len <= 89u64 && starts_at(b, j - 8u64, b"_API_KEY"))
-            || (name_len >= 12u64 && name_len <= 92u64 && starts_at(b, j - 11u64, b"_SECRET_KEY"))
-            || (name_len >= 7u64 && name_len <= 87u64 && starts_at(b, j - 6u64, b"_TOKEN"))
-        if !name_ok { i = j; continue }
-        let p = j
-        // Form 1: NAME["']?[ \t]*[:=][ \t]*("lit"|'lit')
-        let q_after = p
-        if q_after < n && (b[q_after] == 34u8 || b[q_after] == 39u8) { q_after = q_after + 1u64 }
-        while q_after < n && (b[q_after] == 32u8 || b[q_after] == 9u8) { q_after = q_after + 1u64 }
-        if q_after < n && (b[q_after] == 58u8 || b[q_after] == 61u8) {
-            let v = q_after + 1u64
-            while v < n && (b[v] == 32u8 || b[v] == 9u8) { v = v + 1u64 }
-            if v < n && (b[v] == 34u8 || b[v] == 39u8) {
-                let qch = b[v]
-                let vs = v + 1u64
-                let ve = vs
-                while ve < n && is_cred_val_byte(b[ve]) { ve = ve + 1u64 }
-                if ve < n && b[ve] == qch && is_random_shaped_24(b, vs, ve) { return true }
-            }
-        }
-        // Form 2: ^[ \t]*(export[ \t]+)?NAME[ \t]*=[ \t]*lit[ \t]*(#.*)?$
-        let lead = 0u64
-        while lead < name_start && (b[lead] == 32u8 || b[lead] == 9u8) { lead = lead + 1u64 }
-        let line_prefix_ok = lead == name_start
-        if !line_prefix_ok && lead + 7u64 <= name_start && starts_at(b, lead, b"export") && (b[lead + 6u64] == 32u8 || b[lead + 6u64] == 9u8) {
-            let k = lead + 6u64
-            while k < name_start && (b[k] == 32u8 || b[k] == 9u8) { k = k + 1u64 }
-            line_prefix_ok = k == name_start
-        }
-        if line_prefix_ok {
-            let eq = p
-            while eq < n && (b[eq] == 32u8 || b[eq] == 9u8) { eq = eq + 1u64 }
-            if eq < n && b[eq] == 61u8 {
-                let vs = eq + 1u64
-                while vs < n && (b[vs] == 32u8 || b[vs] == 9u8) { vs = vs + 1u64 }
-                let ve = vs
-                while ve < n && is_cred_val_byte(b[ve]) { ve = ve + 1u64 }
-                if is_random_shaped_24(b, vs, ve) {
-                    let tail = ve
-                    while tail < n && (b[tail] == 32u8 || b[tail] == 9u8 || b[tail] == 13u8) { tail = tail + 1u64 }
-                    if tail == n || b[tail] == 35u8 { return true }
-                }
-            }
-        }
+        if cred_name_ok(b, name_start, j) && (cred_match_quoted_val(b, j) || cred_match_bare_val(b, name_start, j)) { return true }
         i = j
     }
     false
@@ -327,6 +339,21 @@ priv fn arch_find_node(cfg: ArchCfg, id: str) -> Option<ArchNode> {
     .None
 }
 
+priv fn arch_symlink_target(link: str, mut acc: Vec<str>) -> str {
+    if link.starts_with("/") { return link.clone() }
+    let _ = acc.pop() ?? ""
+    let base = if acc.len() == 0u64 { "" } else { "/${std.text.join(acc, "/")}" }
+    "$base/$link"
+}
+
+priv fn arch_split_nonempty(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for seg in std.text.split(path, "/") {
+        if !seg.is_empty() { out.push(seg.clone()) }
+    }
+    out
+}
+
 // POSIX realpath(strict=False) on an absolute path.
 pub fn arch_realpath(filename: str) -> str needs { std.sys.Fs } {
     let parts = std.text.split(filename, "/")
@@ -341,16 +368,8 @@ pub fn arch_realpath(filename: str) -> str needs { std.sys.Fs } {
         let cur = "/${std.text.join(acc, "/")}"
         let link = try { std.sys.Fs.read_link(cur)? } catch { std.sys.IoError { .. } => "" }
         if !link.is_empty() {
-            let next = if link.starts_with("/") { link } else {
-                let _ = acc.pop() ?? ""
-                let base = if acc.len() == 0u64 { "" } else { "/${std.text.join(acc, "/")}" }
-                "$base/$link"
-            }
-            let resolved = arch_realpath(next)
-            acc = []
-            for seg in std.text.split(resolved, "/") {
-                if !seg.is_empty() { acc.push(seg.clone()) }
-            }
+            let next = arch_symlink_target(link, mut acc)
+            acc = arch_split_nonempty(arch_realpath(next))
         }
     }
     if acc.len() == 0u64 { "/" } else { "/${std.text.join(acc, "/")}" }
@@ -523,6 +542,27 @@ priv fn js_ws(mut p: JsonScan) {
     }
 }
 
+priv fn js_read_escape(mut p: JsonScan, mut out: std.bytes.Bytes) -> bool {
+    if p.i >= p.b.len() { p.status = 1u8; return false }
+    let e = p.b[p.i]
+    p.i = p.i + 1u64
+    if e == 34u8 || e == 92u8 || e == 47u8 { out.push_byte(e); return true }
+    if e == 110u8 { out.push_byte(10u8); return true }
+    if e == 114u8 { out.push_byte(13u8); return true }
+    if e == 116u8 { out.push_byte(9u8); return true }
+    if e == 98u8 { out.push_byte(8u8); return true }
+    if e == 102u8 { out.push_byte(12u8); return true }
+    if e == 117u8 && p.i + 4u64 <= p.b.len() {
+        let hex = std.text.from_utf8_lossy(p.b[p.i..(p.i + 4u64)])
+        p.i = p.i + 4u64
+        let v = try { std.num.parse_u64_radix(hex, 16u8)? } catch { std.Malformed { .. } | std.Overflow { .. } => { p.status = 1u8; return false } }
+        if v < 128u64 { out.push_byte(v.to_u8()) }
+        return true
+    }
+    p.status = 1u8
+    false
+}
+
 priv fn js_read_str(mut p: JsonScan) -> str {
     if p.i >= p.b.len() || p.b[p.i] != 34u8 { p.status = 1u8; return "" }
     p.i = p.i + 1u64
@@ -533,21 +573,7 @@ priv fn js_read_str(mut p: JsonScan) -> str {
         if c == 34u8 { return std.text.from_utf8_lossy(out.view_of()) }
         if c < 32u8 { p.status = 1u8; return "" }
         if c == 92u8 {
-            if p.i >= p.b.len() { p.status = 1u8; return "" }
-            let e = p.b[p.i]
-            p.i = p.i + 1u64
-            if e == 34u8 || e == 92u8 || e == 47u8 { out.push_byte(e) }
-            else if e == 110u8 { out.push_byte(10u8) }
-            else if e == 114u8 { out.push_byte(13u8) }
-            else if e == 116u8 { out.push_byte(9u8) }
-            else if e == 98u8 { out.push_byte(8u8) }
-            else if e == 102u8 { out.push_byte(12u8) }
-            else if e == 117u8 && p.i + 4u64 <= p.b.len() {
-                let hex = std.text.from_utf8_lossy(p.b[p.i..(p.i + 4u64)])
-                p.i = p.i + 4u64
-                let v = try { std.num.parse_u64_radix(hex, 16u8)? } catch { std.Malformed { .. } | std.Overflow { .. } => { p.status = 1u8; return "" } }
-                if v < 128u64 { out.push_byte(v.to_u8()) }
-            } else { p.status = 1u8; return "" }
+            if !js_read_escape(mut p, mut out) { return "" }
         } else {
             out.push_byte(c)
         }
@@ -622,38 +648,47 @@ priv fn js_scan_arr(mut p: JsonScan) -> bool {
     false
 }
 
+priv struct JsObjState {
+    any_mark: bool = false
+    bundle_mark: bool = false
+    table_briefs: bool = false
+    has_id: bool = false
+    has_status: bool = false
+}
+
+priv fn js_scan_obj_entry(mut p: JsonScan, mut st: JsObjState) -> bool {
+    js_ws(mut p)
+    let k = js_read_str(mut p)
+    if p.status != 0u8 { return false }
+    if k.contains("authentic-queue-snapshot") { st.any_mark = true }
+    js_ws(mut p)
+    if p.i >= p.b.len() || p.b[p.i] != 58u8 { p.status = 1u8; return false }
+    p.i = p.i + 1u64
+    let (m, sv) = js_scan_val(mut p)
+    if p.status != 0u8 { return false }
+    if m { st.any_mark = true }
+    if k == "bundle_id" { st.bundle_mark = m }
+    if k == "table" { st.table_briefs = sv.ends_with("_briefs") }
+    if k == "id" { st.has_id = true }
+    if k == "status" { st.has_status = true }
+    true
+}
+
 priv fn js_scan_obj(mut p: JsonScan) -> bool {
     p.depth = p.depth + 1u64
     if p.depth > 200u64 { p.status = 3u8; return false }
     p.i = p.i + 1u64
     js_ws(mut p)
-    let any_mark = false
-    let bundle_mark = false
-    let table_briefs = false
-    let has_id = false
-    let has_status = false
     if p.i < p.b.len() && p.b[p.i] == 125u8 { p.i = p.i + 1u64; p.depth = p.depth - 1u64; return false }
+    let st = JsObjState {}
     loop {
-        js_ws(mut p)
-        let k = js_read_str(mut p)
-        if p.status != 0u8 { p.depth = p.depth - 1u64; return false }
-        if k.contains("authentic-queue-snapshot") { any_mark = true }
-        js_ws(mut p)
-        if p.i >= p.b.len() || p.b[p.i] != 58u8 { p.status = 1u8; p.depth = p.depth - 1u64; return false }
-        p.i = p.i + 1u64
-        let (m, sv) = js_scan_val(mut p)
-        if p.status != 0u8 { p.depth = p.depth - 1u64; return false }
-        if m { any_mark = true }
-        if k == "bundle_id" { bundle_mark = m }
-        if k == "table" { table_briefs = sv.ends_with("_briefs") }
-        if k == "id" { has_id = true }
-        if k == "status" { has_status = true }
+        if !js_scan_obj_entry(mut p, mut st) { p.depth = p.depth - 1u64; return false }
         js_ws(mut p)
         if p.i < p.b.len() && p.b[p.i] == 125u8 {
             p.i = p.i + 1u64
             p.depth = p.depth - 1u64
-            if bundle_mark || (table_briefs && has_id && has_status) { p.status = 2u8 }
-            return any_mark
+            if st.bundle_mark || (st.table_briefs && st.has_id && st.has_status) { p.status = 2u8 }
+            return st.any_mark
         }
         if p.i < p.b.len() && p.b[p.i] == 44u8 { p.i = p.i + 1u64; continue }
         p.status = 1u8

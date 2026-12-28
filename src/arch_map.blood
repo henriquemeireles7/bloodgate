@@ -218,30 +218,34 @@ priv fn map_rule_tiers(chk: yml.Node, mut g: MapGraph, targets: [str]) -> Vec<Ma
     out
 }
 
+priv fn map_pair_excepted(from: str, excepts: [str]) -> bool {
+    for x in excepts {
+        if map_within(from, x) { return true }
+    }
+    false
+}
+
+priv fn map_edge_forbidden(e: MapEdge, pairs: [yml.Node]) -> bool {
+    for p in pairs {
+        if map_within(e.from, p.get("from").str_val()) && map_within(e.to, p.get("to").str_val()) {
+            if !map_pair_excepted(e.from, p.get("except").str_list()) { return true }
+        }
+    }
+    false
+}
+
 priv fn map_rule_forbid(chk: yml.Node, mut g: MapGraph, targets: [str]) -> Vec<MapRaw> needs { std.sys.Fs } {
     let out: Vec<MapRaw> = []
     let allow_types = chk.get("types").str_val() == "allow"
     let pairs = chk.get("pairs").items()
     for t in targets {
         for e in map_edges_of(mut g, t) {
-            if e.type_only && allow_types { continue }
-            let hit = false
-            for p in pairs {
-                let pf = p.get("from").str_val()
-                let pt = p.get("to").str_val()
-                if map_within(e.from, pf) && map_within(e.to, pt) {
-                    let exc = false
-                    for x in p.get("except").str_list() { if map_within(e.from, x) { exc = true; break } }
-                    if !exc { hit = true; break }
-                }
-            }
-            if hit {
-                let suf = if e.type_only { " (type only)" } else { "" }
-                out.push(MapRaw {
-                    key: "${e.from} -> ${e.to}", file: e.from.clone(), line: e.line,
-                    violation: "${e.from} imports ${e.to}$suf, which this boundary forbids."
-                })
-            }
+            if (e.type_only && allow_types) || !map_edge_forbidden(e, pairs) { continue }
+            let suf = if e.type_only { " (type only)" } else { "" }
+            out.push(MapRaw {
+                key: "${e.from} -> ${e.to}", file: e.from.clone(), line: e.line,
+                violation: "${e.from} imports ${e.to}$suf, which this boundary forbids."
+            })
         }
     }
     out
@@ -256,72 +260,10 @@ priv fn map_in_scope(path: str, scope: [str]) -> bool {
 
 priv fn map_rule_cycles(chk: yml.Node, mut g: MapGraph, targets: [str]) -> Vec<MapRaw> needs { std.sys.Fs } {
     let scope = chk.get("scope").str_list()
-    let next: Map<str, Vec<(str, u64)>> = Map.new()
-    let queue: Vec<str> = []
-    for t in targets { if map_in_scope(t, scope) { queue.push(t.clone()) } }
-    let qi = 0u64
-    while qi < queue.len() {
-        let p = queue[qi].clone()
-        qi = qi + 1u64
-        if next.contains(p) { continue }
-        let out: Vec<(str, u64)> = []
-        for e in map_edges_of(mut g, p) {
-            if !e.type_only && map_in_scope(e.to, scope) {
-                out.push((e.to.clone(), e.line))
-                if !next.contains(e.to) { queue.push(e.to.clone()) }
-            }
-        }
-        next.insert(p.clone(), out)
-    }
-    let back: Map<str, Vec<str>> = Map.new()
-    let nodes: Vec<str> = []
-    for from in next.keys_view() {
-        nodes.push(from.clone())
-        for (to, _) in next.lookup(from) ?? [] {
-            let xs = back.lookup(to) ?? []
-            xs.push(from.clone())
-            back.insert(to.clone(), xs)
-        }
-    }
-    // Iterative Kosaraju SCC in O(V+E).
-    let visited: Set<str> = Set.new()
-    let order: Vec<str> = []
-    for start in nodes {
-        if visited.contains(start) { continue }
-        let dfs: Vec<(str, bool)> = [(start.clone(), false)]
-        while dfs.len() > 0u64 {
-            let (u, done) = dfs.pop() ?? ("", true)
-            if done { order.push(u); continue }
-            if !visited.insert(u.clone()) { continue }
-            dfs.push((u.clone(), true))
-            for (v, _) in next.lookup(u) ?? [] {
-                if !visited.contains(v) { dfs.push((v.clone(), false)) }
-            }
-        }
-    }
-    let comp: Map<str, u64> = Map.new()
-    let comp_sz: Vec<u64> = []
-    let oi = order.len()
-    while oi > 0u64 {
-        oi = oi - 1u64
-        let u = order[oi]
-        if comp.contains(u) { continue }
-        let cid = comp_sz.len()
-        let sz = 0u64
-        let st: Vec<str> = [u.clone()]
-        comp.insert(u.clone(), cid)
-        while st.len() > 0u64 {
-            let p = st.pop() ?? ""
-            sz = sz + 1u64
-            for q in back.lookup(p) ?? [] {
-                if !comp.contains(q) {
-                    comp.insert(q.clone(), cid)
-                    st.push(q.clone())
-                }
-            }
-        }
-        comp_sz.push(sz)
-    }
+    let next = map_cycles_forward(mut g, targets, scope)
+    let (nodes, back) = map_cycles_reverse(next)
+    let order = map_cycles_finish_order(nodes, next)
+    let (comp, comp_sz) = map_cycles_components(order, back)
     let found: Vec<MapRaw> = []
     for f in targets {
         if !map_in_scope(f, scope) { continue }
@@ -337,159 +279,6 @@ priv fn map_rule_cycles(chk: yml.Node, mut g: MapGraph, targets: [str]) -> Vec<M
         }
     }
     found
-}
-
-priv fn rx_branch_literal(branch: str) -> str {
-    let b: [u8] = branch
-    let best = ""
-    let cur = std.bytes.Bytes.with_capacity(32u64)
-    let depth = 0u64
-    let in_cls = false
-    let i = 0u64
-    while i < b.len() {
-        let c = b[i]
-        if in_cls {
-            if c == 92u8 { i = i + 2u64; continue }
-            if c == 93u8 { in_cls = false }
-            i = i + 1u64
-            continue
-        }
-        if c == 91u8 {
-            if cur.len() > best.len() { best = std.text.from_utf8_lossy(cur.view_of()) }
-            cur = std.bytes.Bytes.with_capacity(32u64)
-            in_cls = true; i = i + 1u64; continue
-        }
-        if c == 40u8 {
-            if cur.len() > best.len() { best = std.text.from_utf8_lossy(cur.view_of()) }
-            cur = std.bytes.Bytes.with_capacity(32u64)
-            depth = depth + 1u64; i = i + 1u64; continue
-        }
-        if c == 41u8 {
-            if cur.len() > best.len() { best = std.text.from_utf8_lossy(cur.view_of()) }
-            cur = std.bytes.Bytes.with_capacity(32u64)
-            if depth > 0u64 { depth = depth - 1u64 }
-            i = i + 1u64; continue
-        }
-        if depth > 0u64 { i = i + 1u64; continue }
-        if c == 92u8 && i + 1u64 < b.len() {
-            let n = b[i + 1u64]
-            let is_esc_lit = n == 46u8 || n == 47u8 || n == 45u8 || n == 95u8 || n == 58u8
-            if is_esc_lit {
-                let next_q = i + 2u64 < b.len() && (b[i + 2u64] == 63u8 || b[i + 2u64] == 42u8)
-                if !next_q { cur.push_byte(n); i = i + 2u64; continue }
-            }
-            if cur.len() > best.len() { best = std.text.from_utf8_lossy(cur.view_of()) }
-            cur = std.bytes.Bytes.with_capacity(32u64)
-            i = i + 2u64; continue
-        }
-        let is_meta = c == 46u8 || c == 42u8 || c == 43u8 || c == 63u8 || c == 94u8 || c == 36u8 || c == 123u8 || c == 125u8 || c == 124u8
-        let next_opt = i + 1u64 < b.len() && (b[i + 1u64] == 63u8 || b[i + 1u64] == 42u8)
-        if is_meta || next_opt {
-            if cur.len() > best.len() { best = std.text.from_utf8_lossy(cur.view_of()) }
-            cur = std.bytes.Bytes.with_capacity(32u64)
-            i = i + 1u64; continue
-        }
-        cur.push_byte(c)
-        i = i + 1u64
-    }
-    if cur.len() > best.len() { best = std.text.from_utf8_lossy(cur.view_of()) }
-    best
-}
-
-priv fn rx_split_top(pat: str) -> Vec<str> {
-    let b: [u8] = pat
-    let branches: Vec<str> = []
-    let start = 0u64
-    let depth = 0u64
-    let in_cls = false
-    let i = 0u64
-    while i < b.len() {
-        let c = b[i]
-        if c == 92u8 { i = i + 2u64; continue }
-        if in_cls { if c == 93u8 { in_cls = false }; i = i + 1u64; continue }
-        if c == 91u8 { in_cls = true; i = i + 1u64; continue }
-        if c == 40u8 { depth = depth + 1u64; i = i + 1u64; continue }
-        if c == 41u8 && depth > 0u64 { depth = depth - 1u64; i = i + 1u64; continue }
-        if c == 124u8 && depth == 0u64 {
-            branches.push(std.text.from_utf8_lossy(b[start..i]))
-            start = i + 1u64
-        }
-        i = i + 1u64
-    }
-    branches.push(std.text.from_utf8_lossy(b[start..b.len()]))
-    branches
-}
-
-pub fn rx_group_span(b: [u8], open: u64) -> Option<(u64, u64)> {
-    let start = if open + 2u64 < b.len() && b[open + 1u64] == 63u8 && b[open + 2u64] == 58u8 { open + 3u64 } else { open + 1u64 }
-    let d = 1u64
-    let j = open + 1u64
-    while j < b.len() && d > 0u64 {
-        if b[j] == 92u8 { j = j + 2u64; continue }
-        if b[j] == 40u8 { d = d + 1u64 }
-        else if b[j] == 41u8 { d = d - 1u64 }
-        j = j + 1u64
-    }
-    if d == 0u64 && j <= b.len() { .Some((start, j)) } else { .None }
-}
-
-priv fn rx_branch_group_lits(branch: str) -> Option<Vec<str>> {
-    // If branch contains a required `(...)` alternation group with no `?`/`*` after `)`, extract its inner literals.
-    let b: [u8] = branch
-    let i = 0u64
-    let in_cls = false
-    while i < b.len() {
-        let c = b[i]
-        if c == 92u8 { i = i + 2u64; continue }
-        if in_cls { if c == 93u8 { in_cls = false }; i = i + 1u64; continue }
-        if c == 91u8 { in_cls = true; i = i + 1u64; continue }
-        if c == 40u8 {
-            if rx_group_span(b, i) is .Some((start, j)) {
-                let next_opt = j < b.len() && (b[j] == 63u8 || b[j] == 42u8)
-                if !next_opt {
-                    let inner = std.text.from_utf8_lossy(b[start..(j - 1u64)])
-                    let subs = rx_split_top(inner)
-                    if subs.len() >= 2u64 {
-                        let out: Vec<str> = []
-                        let ok = true
-                        for s in subs {
-                            let lit = rx_branch_literal(s)
-                            if lit.len() < 3u64 { ok = false; break }
-                            out.push(lit)
-                        }
-                        if ok { return .Some(out) }
-                    }
-                }
-                i = j
-                continue
-            }
-        }
-        i = i + 1u64
-    }
-    .None
-}
-
-pub fn rx_prefilter_lits(pat: str) -> Option<Vec<str>> {
-    if pat.contains("(?i") { return .None }
-    let lits: Vec<str> = []
-    for br in rx_split_top(pat) {
-        let lit = rx_branch_literal(br)
-        if rx_branch_group_lits(br) is .Some(glits) {
-            for g in glits { lits.push(g.clone()) }
-        } else if lit.len() >= 3u64 {
-            lits.push(lit)
-        } else {
-            return .None
-        }
-    }
-    .Some(lits)
-}
-
-pub fn text_has_any(body: str, lits: [str]) -> bool {
-    for l in lits {
-        if text_find(body, l) is .Some(_) { return true }
-    }
-    false
 }
 
 priv fn map_text_scan_one(t: str, body: str, re: rx.Regex, has_lits: bool, lits: [str], what: str, only_note: str) -> Option<MapRaw> {
@@ -522,6 +311,16 @@ priv fn map_text_worker(root: str, cands: [str], bodies: Map<str, str>, re: rx.R
     out
 }
 
+priv fn map_text_is_candidate(t: str, scope: [str], only: [str], skip: [str]) -> bool {
+    if t.ends_with(".json") { return false }
+    let in_sc = false
+    for s in scope { if t.starts_with(s) { in_sc = true; break } }
+    if !in_sc { return false }
+    for o in only { if (o.ends_with("/") && t.starts_with(o)) || t == o { return false } }
+    for sk in skip { if t.contains(sk) { return false } }
+    true
+}
+
 priv fn map_rule_text(chk: yml.Node, root: str, targets: [str], bodies: Map<str, str>) -> Vec<MapRaw> needs { std.sys.Fs, std.tasks.Tasks } {
     let out: Vec<MapRaw> = []
     let scope_node = chk.get("scope")
@@ -538,16 +337,7 @@ priv fn map_rule_text(chk: yml.Node, root: str, targets: [str], bodies: Map<str,
     let only_note = if only.len() == 0u64 { "" } else { ", which only ${std.text.join(only, ", ")} may do" }
     let cands: Vec<str> = []
     for t in targets {
-        if t.ends_with(".json") { continue }
-        let in_sc = false
-        for s in scope { if t.starts_with(s) { in_sc = true; break } }
-        if !in_sc { continue }
-        let is_only = false
-        for o in only { if (o.ends_with("/") && t.starts_with(o)) || t == o { is_only = true; break } }
-        if is_only { continue }
-        let is_skip = false
-        for sk in skip { if t.contains(sk) { is_skip = true; break } }
-        if !is_skip { cands.push(t.clone()) }
+        if map_text_is_candidate(t, scope, only, skip) { cands.push(t.clone()) }
     }
     let next_idx = std.sync.Atomic.new(0u64)
     let w = std.tasks.Tasks.width()
@@ -577,6 +367,27 @@ priv fn map_dep_pinned(chk: yml.Node, t: str, dep: str, ver: str) -> bool {
     false
 }
 
+priv fn map_dep_find_line(lines: [str], key: str) -> u64 {
+    let quoted = "\"$key\""
+    for idx in 0u64..lines.len() {
+        if lines[idx].contains(quoted) { return idx + 1u64 }
+    }
+    0u64
+}
+
+priv fn map_check_pkg_deps(chk: yml.Node, t: str, doc: yml.Node, lines: [str], allow: [str], mut out: Vec<MapRaw>) {
+    for field in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+        for e in doc.get(field).entries() {
+            if map_dep_allowed(e.key, allow) { continue }
+            if field == "dependencies" && map_dep_pinned(chk, t, e.key, e.val.str_val()) { continue }
+            out.push(MapRaw {
+                key: "$t: ${e.key}", file: t.clone(), line: map_dep_find_line(lines, e.key),
+                violation: "$t depends on ${e.key}, which is not in the factory stack.", item: e.key.clone()
+            })
+        }
+    }
+}
+
 priv fn map_rule_deps(chk: yml.Node, root: str, targets: [str], bodies: Map<str, str>) -> Vec<MapRaw> needs { std.sys.Fs } {
     let out: Vec<MapRaw> = []
     let scope = chk.get("scope").str_list()
@@ -589,20 +400,7 @@ priv fn map_rule_deps(chk: yml.Node, root: str, targets: [str], bodies: Map<str,
             out.push(MapRaw { key: "$t: (unreadable)", file: t.clone(), line: 1u64, violation: "$t is not valid JSON." })
             continue
         }
-        let lines = std.text.split(text, "\n")
-        for field in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
-            for e in doc.get(field).entries() {
-                if map_dep_allowed(e.key, allow) { continue }
-                if field == "dependencies" && map_dep_pinned(chk, t, e.key, e.val.str_val()) { continue }
-                let quoted = "\"${e.key}\""
-                let ln = 0u64
-                for idx in 0u64..lines.len() { if lines[idx].contains(quoted) { ln = idx + 1u64; break } }
-                out.push(MapRaw {
-                    key: "$t: ${e.key}", file: t.clone(), line: ln,
-                    violation: "$t depends on ${e.key}, which is not in the factory stack.", item: e.key.clone()
-                })
-            }
-        }
+        map_check_pkg_deps(chk, t, doc, std.text.split(text, "\n"), allow, mut out)
     }
     out
 }
@@ -681,86 +479,104 @@ priv fn map_count_external(root: str, source: str, rule_id: str) -> Result<(u64,
     .Ok((written, written - unchecked.len(), unchecked))
 }
 
+priv struct MapEvalAcc {
+    findings: Vec<ArchFinding> = []
+    summaries: Vec<ArchRuleSummary> = []
+    written: u64 = 0
+    checked: u64 = 0
+    unchecked: Vec<str> = []
+    totals: ArchTotals = ArchTotals {}
+}
+
+priv fn map_dispatch_rule(kind: str, chk: yml.Node, root: str, mut g: MapGraph, targets: [str], bodies: Map<str, str>) -> Vec<MapRaw> needs { std.sys.Fs, std.tasks.Tasks } {
+    if kind == "tiers" { return map_rule_tiers(chk, mut g, targets) }
+    if kind == "forbid" { return map_rule_forbid(chk, mut g, targets) }
+    if kind == "cycles" { return map_rule_cycles(chk, mut g, targets) }
+    if kind == "text" { return map_rule_text(chk, root, targets, bodies) }
+    if kind == "deps" { return map_rule_deps(chk, root, targets, bodies) }
+    []
+}
+
+priv fn map_dedupe_raws(raws: [MapRaw]) -> (Vec<str>, Map<str, MapRaw>) {
+    let unique: Vec<str> = []
+    let by_key: Map<str, MapRaw> = Map.new()
+    for r in raws {
+        if !by_key.contains(r.key) { unique.push(r.key.clone()) }
+        by_key.insert(r.key.clone(), r.clone())
+    }
+    unique.sort()
+    (unique, by_key)
+}
+
+priv fn map_eval_one_rule(root: str, rule: yml.Node, mut g: MapGraph, targets: [str], bodies: Map<str, str>, count_external: bool, mut acc: MapEvalAcc) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let chk = rule.get("check")
+    let kind = chk.get("kind").str_val()
+    let id = rule.get("id").str_val()
+    let mode = rule.get("mode").str_val()
+    let principle = rule.get("principle").str_val()
+    let reason = rule.get("reason").str_val()
+    let fix = rule.get("fix").str_val()
+    let cmd_tmpl = rule.get("command").str_val()
+    let bl = rule.get("baseline").str_list()
+    if kind == "external" {
+        if count_external {
+            let (w, c, u) = map_count_external(root, chk.get("source").str_val(), id)?
+            acc.written = acc.written + w
+            acc.checked = acc.checked + c
+            for x in u { acc.unchecked.push(x.clone()) }
+        }
+    } else {
+        acc.written = acc.written + 1u64
+        acc.checked = acc.checked + 1u64
+    }
+    let raws = map_dispatch_rule(kind, chk, root, mut g, targets, bodies)
+    let (unique, by_key) = map_dedupe_raws(raws)
+    let r_new = 0u64
+    let r_frozen = 0u64
+    for key in unique {
+        let r = by_key.lookup(key) ?? MapRaw { key: key.clone(), file: "", line: 1u64, violation: "" }
+        let state = if mode == "watch" { "watch" } else if mode == "ratchet" && bl.contains(key) { "frozen" } else { "new" }
+        if state == "new" { r_new = r_new + 1u64 }
+        else if state == "frozen" { r_frozen = r_frozen + 1u64 }
+        else { acc.totals.watch = acc.totals.watch + 1u64 }
+        acc.findings.push(ArchFinding {
+            kind: "map", entry: -1i64, rule: id.clone(), state, key: key.clone(),
+            path: r.file.clone(), line: r.line, violation: r.violation.clone(),
+            why: reason.clone(), fix: fix.clone(), command: map_fix_cmd(cmd_tmpl, r)
+        })
+    }
+    let stale: Vec<str> = []
+    for k in bl { if !by_key.contains(k) { stale.push(k.clone()) } }
+    stale.sort()
+    if mode != "watch" { acc.totals.violations = acc.totals.violations + unique.len() }
+    acc.totals.new = acc.totals.new + r_new
+    acc.totals.frozen = acc.totals.frozen + r_frozen
+    acc.totals.stale = acc.totals.stale + stale.len()
+    acc.summaries.push(ArchRuleSummary { id, mode, principle, found: unique.len(), new: r_new, frozen: r_frozen, stale })
+    .Ok(())
+}
+
 pub fn arch_eval_map_doc(root: str, doc: yml.Node, targets: [str], known: Map<str, Vec<ArchEdge>>, bodies: Map<str, str>, count_external: bool, full_repo: bool) -> Result<ArchFullResult, str> needs { std.sys.Fs, std.tasks.Tasks } {
     let rules = doc.get("rules").items()
     if rules.len() == 0u64 { return .Err("architecture map has no rules") }
     let g = MapGraph { root: root.clone(), full_repo, known: known.clone() }
-    let findings: Vec<ArchFinding> = []
-    let summaries: Vec<ArchRuleSummary> = []
-    let written = 0u64
-    let checked = 0u64
-    let unchecked: Vec<str> = []
-    let totals = ArchTotals {}
+    let acc = MapEvalAcc {}
     for rule in rules {
-        let chk = rule.get("check")
-        let kind = chk.get("kind").str_val()
-        let id = rule.get("id").str_val()
-        let mode = rule.get("mode").str_val()
-        let principle = rule.get("principle").str_val()
-        let reason = rule.get("reason").str_val()
-        let fix = rule.get("fix").str_val()
-        let cmd_tmpl = rule.get("command").str_val()
-        let bl = rule.get("baseline").str_list()
-        if kind == "external" {
-            if count_external {
-                let (w, c, u) = map_count_external(root, chk.get("source").str_val(), id)?
-                written = written + w
-                checked = checked + c
-                for x in u { unchecked.push(x.clone()) }
-            }
-        } else {
-            written = written + 1u64
-            checked = checked + 1u64
-        }
-        let raws: Vec<MapRaw> = if kind == "tiers" { map_rule_tiers(chk, mut g, targets) }
-            else if kind == "forbid" { map_rule_forbid(chk, mut g, targets) }
-            else if kind == "cycles" { map_rule_cycles(chk, mut g, targets) }
-            else if kind == "text" { map_rule_text(chk, root, targets, bodies) }
-            else if kind == "deps" { map_rule_deps(chk, root, targets, bodies) }
-            else { [] }
-        let unique: Vec<str> = []
-        let by_key: Map<str, MapRaw> = Map.new()
-        for r in raws {
-            if !by_key.contains(r.key) { unique.push(r.key.clone()) }
-            by_key.insert(r.key.clone(), r.clone())
-        }
-        unique.sort()
-        let r_new = 0u64
-        let r_frozen = 0u64
-        for key in unique {
-            let r = by_key.lookup(key) ?? MapRaw { key: key.clone(), file: "", line: 1u64, violation: "" }
-            let state = if mode == "watch" { "watch" } else if mode == "ratchet" && bl.contains(key) { "frozen" } else { "new" }
-            if state == "new" { r_new = r_new + 1u64 }
-            else if state == "frozen" { r_frozen = r_frozen + 1u64 }
-            else { totals.watch = totals.watch + 1u64 }
-            findings.push(ArchFinding {
-                kind: "map", entry: -1i64, rule: id.clone(), state, key: key.clone(),
-                path: r.file.clone(), line: r.line, violation: r.violation.clone(),
-                why: reason.clone(), fix: fix.clone(), command: map_fix_cmd(cmd_tmpl, r)
-            })
-        }
-        let stale: Vec<str> = []
-        for k in bl { if !by_key.contains(k) { stale.push(k.clone()) } }
-        stale.sort()
-        if mode != "watch" { totals.violations = totals.violations + unique.len() }
-        totals.new = totals.new + r_new
-        totals.frozen = totals.frozen + r_frozen
-        totals.stale = totals.stale + stale.len()
-        summaries.push(ArchRuleSummary { id, mode, principle, found: unique.len(), new: r_new, frozen: r_frozen, stale })
+        map_eval_one_rule(root, rule, mut g, targets, bodies, count_external, mut acc)?
     }
-    unchecked.sort()
-    findings.sort_by { (a: ArchFinding, b: ArchFinding) -> std.Ordering =>
+    acc.unchecked.sort()
+    acc.findings.sort_by { (a: ArchFinding, b: ArchFinding) -> std.Ordering =>
         let ka = "${a.rule}|${a.key}"
         let kb = "${b.rule}|${b.key}"
         std.bytes.cmp(ka, kb)
     }
-    let pct = if written == 0u64 { 100u64 } else { (checked * 100u64) / written }
+    let pct = if acc.written == 0u64 { 100u64 } else { (acc.checked * 100u64) / acc.written }
     .Ok(ArchFullResult {
-        ok: totals.new == 0u64,
+        ok: acc.totals.new == 0u64,
         files: targets.len(),
-        totals,
-        coverage: ArchCoverage { written, checked, pct, unchecked },
-        rules: summaries,
-        findings
+        totals: acc.totals,
+        coverage: ArchCoverage { written: acc.written, checked: acc.checked, pct, unchecked: acc.unchecked },
+        rules: acc.summaries,
+        findings: acc.findings
     })
 }

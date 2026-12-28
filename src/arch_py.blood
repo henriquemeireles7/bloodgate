@@ -74,6 +74,18 @@ priv struct PyLexOut {
     parse_err: u64
 }
 
+priv fn py_lex_num(mut lx: PyLex, blen: u64, nl: bool) {
+    let s = lx.i
+    while lx.i < blen && (std.text.is_ascii_alnum(lx.b[lx.i]) || lx.b[lx.i] == 95u8 || lx.b[lx.i] == 46u8) { lx.i = lx.i + 1u64 }
+    lx.toks.push(PyTok { kind: 2u8, text: std.text.from_utf8_lossy(lx.b[s..lx.i]), off: s, nl })
+}
+
+priv fn py_lex_ident(mut lx: PyLex, blen: u64, nl: bool) {
+    let s = lx.i
+    while lx.i < blen && (std.text.is_ascii_alnum(lx.b[lx.i]) || lx.b[lx.i] == 95u8 || lx.b[lx.i] >= 128u8) { lx.i = lx.i + 1u64 }
+    lx.toks.push(PyTok { kind: 1u8, text: std.text.from_utf8_lossy(lx.b[s..lx.i]), off: s, nl })
+}
+
 priv fn py_lex_all(source: str, lines: [u64]) -> PyLexOut {
     let lx = PyLex { b: std.bytes.of_str(source), lines: lines.to_vec() }
     let blen = lx.b.len()
@@ -91,20 +103,8 @@ priv fn py_lex_all(source: str, lines: [u64]) -> PyLexOut {
             nl = false
             continue
         }
-        if std.text.is_ascii_digit(c) {
-            let s = lx.i
-            while lx.i < blen && (std.text.is_ascii_alnum(lx.b[lx.i]) || lx.b[lx.i] == 95u8 || lx.b[lx.i] == 46u8) { lx.i = lx.i + 1u64 }
-            lx.toks.push(PyTok { kind: 2u8, text: std.text.from_utf8_lossy(lx.b[s..lx.i]), off: s, nl })
-            nl = false
-            continue
-        }
-        if std.text.is_ascii_alpha(c) || c == 95u8 || c >= 128u8 {
-            let s = lx.i
-            while lx.i < blen && (std.text.is_ascii_alnum(lx.b[lx.i]) || lx.b[lx.i] == 95u8 || lx.b[lx.i] >= 128u8) { lx.i = lx.i + 1u64 }
-            lx.toks.push(PyTok { kind: 1u8, text: std.text.from_utf8_lossy(lx.b[s..lx.i]), off: s, nl })
-            nl = false
-            continue
-        }
+        if std.text.is_ascii_digit(c) { py_lex_num(mut lx, blen, nl); nl = false; continue }
+        if std.text.is_ascii_alpha(c) || c == 95u8 || c >= 128u8 { py_lex_ident(mut lx, blen, nl); nl = false; continue }
         let s = lx.i
         lx.toks.push(PyTok { kind: 4u8, text: std.text.from_utf8_lossy(lx.b[s..(s + 1u64)]), off: s, nl })
         lx.i = lx.i + 1u64
@@ -170,19 +170,41 @@ priv fn py_dotted(toks: [PyTok], i: u64) -> (str, u64) {
     (b.finish(), j)
 }
 
+priv fn py_scan_plain_import(cfg: ArchCfg, path: str, is_app: bool, project: Option<str>, toks: [PyTok], i: u64, line: u64, mut hits: Vec<ArchHit>) -> u64 {
+    let n = toks.len()
+    let j = i + 1u64
+    while j < n && !toks[j].nl && toks[j].text != ";" {
+        let (m, nx) = py_dotted(toks, j)
+        if !m.is_empty() { py_record_mod(cfg, path, is_app, project, line, 0u64, .None, m, mut hits) }
+        j = nx
+        if j < n && toks[j].text == "as" { j = j + 2u64 }
+        if j < n && toks[j].text == "," { j = j + 1u64 } else { break }
+    }
+    j
+}
+
+priv fn py_scan_from_names(cfg: ArchCfg, path: str, is_app: bool, project: Option<str>, toks: [PyTok], j_init: u64, end: u64, in_paren: bool, line: u64, level: u64, mod_name: str, mut hits: Vec<ArchHit>) -> u64 {
+    let j = j_init
+    while j < end {
+        if !in_paren && (toks[j].nl || toks[j].text == ";") { break }
+        if toks[j].text == ")" { return j + 1u64 }
+        if toks[j].kind == 1u8 || toks[j].text == "*" {
+            let full = if mod_name.is_empty() { ".${toks[j].text}" } else { "$mod_name.${toks[j].text}" }
+            py_record_mod(cfg, path, is_app, project, line, level, .Some(mod_name.clone()), full, mut hits)
+            j = j + 1u64
+            if j < end && toks[j].text == "as" { j = j + 2u64 }
+        } else {
+            j = j + 1u64
+        }
+    }
+    j
+}
+
 priv fn py_scan_import_stmt(cfg: ArchCfg, path: str, is_app: bool, project: Option<str>, toks: [PyTok], jump: [u64], i: u64, lines: [u64], mut hits: Vec<ArchHit>) -> u64 {
     let n = toks.len()
     let line = arch_line_of_starts(lines, toks[i].off)
     if toks[i].text == "import" {
-        let j = i + 1u64
-        while j < n && !toks[j].nl && toks[j].text != ";" {
-            let (m, nx) = py_dotted(toks, j)
-            if !m.is_empty() { py_record_mod(cfg, path, is_app, project, line, 0u64, .None, m, mut hits) }
-            j = nx
-            if j < n && toks[j].text == "as" { j = j + 2u64 }
-            if j < n && toks[j].text == "," { j = j + 1u64 } else { break }
-        }
-        return j
+        return py_scan_plain_import(cfg, path, is_app, project, toks, i, line, mut hits)
     }
     // `from ... import ...`
     let j = i + 1u64
@@ -199,19 +221,7 @@ priv fn py_scan_import_stmt(cfg: ArchCfg, path: str, is_app: bool, project: Opti
     let end = n
     let in_paren = false
     if j < n && toks[j].text == "(" { end = jump[j]; j = j + 1u64; in_paren = true }
-    while j < end {
-        if !in_paren && (toks[j].nl || toks[j].text == ";") { break }
-        if toks[j].text == ")" { j = j + 1u64; break }
-        if toks[j].kind == 1u8 || toks[j].text == "*" {
-            let full = if mod_name.is_empty() { ".${toks[j].text}" } else { "$mod_name.${toks[j].text}" }
-            py_record_mod(cfg, path, is_app, project, line, level, .Some(mod_name.clone()), full, mut hits)
-            j = j + 1u64
-            if j < end && toks[j].text == "as" { j = j + 2u64 }
-        } else {
-            j = j + 1u64
-        }
-    }
-    j
+    py_scan_from_names(cfg, path, is_app, project, toks, j, end, in_paren, line, level, mod_name, mut hits)
 }
 
 priv fn py_call_chain(toks: [PyTok], lp: u64) -> (str, u64) {
@@ -253,6 +263,24 @@ priv fn py_has_os_env(toks: [PyTok], lo: u64, hi: u64) -> bool {
     false
 }
 
+priv fn py_is_exempt_app(cfg: ArchCfg, path: str, project: Option<str>) -> bool {
+    let .Some(p) = project else { return false }
+    if !cfg.relaxed_python_project.is_empty() && p == cfg.relaxed_python_project { return true }
+    if !path.starts_with("apps/internal/$p/") { return false }
+    (!cfg.operator_project.is_empty() && p == cfg.operator_project) || cfg.internal_python_apps.contains(p)
+}
+
+priv fn py_check_call(toks: [PyTok], jump: [u64], i: u64, lines: [u64], mut hits: Vec<ArchHit>) {
+    let end = jump[i]
+    let (name, start) = py_call_chain(toks, i)
+    let line = arch_line_of_starts(lines, toks[start].off)
+    let is_dyn = list_has(["eval", "exec", "os.system", "os.popen", "builtins.eval", "builtins.exec", "__import__"], name)
+        || (name.starts_with("subprocess.") && py_has_shell_true(toks, i + 1u64, end))
+    if is_dyn { hits.push(ArchHit { line, rule: "DYNAMIC" }) }
+    let is_log = list_has(["print", "sys.stdout.write", "sys.stderr.write"], name) || name.starts_with("logging.") || name.starts_with("logger.")
+    if is_log && py_has_os_env(toks, i + 1u64, end) { hits.push(ArchHit { line, rule: "LOG-ENV" }) }
+}
+
 pub fn arch_py_findings(cfg: ArchCfg, path: str, body: str) -> Vec<ArchHit> {
     let b: [u8] = body
     let lines = arch_py_lines(b)
@@ -262,13 +290,7 @@ pub fn arch_py_findings(cfg: ArchCfg, path: str, body: str) -> Vec<ArchHit> {
     let hits: Vec<ArchHit> = []
     let project = arch_owner(cfg, path)
     let is_app = arch_has_prefix(path, cfg.app_prefixes)
-    let exempt = match project {
-        .Some(p) => (!cfg.relaxed_python_project.is_empty() && p == cfg.relaxed_python_project)
-            || (!cfg.operator_project.is_empty() && p == cfg.operator_project && path.starts_with("apps/internal/$p/"))
-            || (cfg.internal_python_apps.contains(p) && path.starts_with("apps/internal/$p/"))
-        .None => false
-    }
-    if is_app && !exempt { hits.push(ArchHit { line: 1u64, rule: "IMPORT" }) }
+    if is_app && !py_is_exempt_app(cfg, path, project) { hits.push(ArchHit { line: 1u64, rule: "IMPORT" }) }
     let toks = lx.toks
     let jump = py_build_jump(toks)
     let n = toks.len()
@@ -280,18 +302,7 @@ pub fn arch_py_findings(cfg: ArchCfg, path: str, body: str) -> Vec<ArchHit> {
             i = py_scan_import_stmt(cfg, path, is_app, project, toks, jump, i, lines, mut hits)
             continue
         }
-        if t.kind == 4u8 && t.text == "(" {
-            let end = jump[i]
-            let (name, start) = py_call_chain(toks, i)
-            let line = arch_line_of_starts(lines, toks[start].off)
-            if list_has(["eval", "exec", "os.system", "os.popen", "builtins.eval", "builtins.exec", "__import__"], name)
-                || (name.starts_with("subprocess.") && py_has_shell_true(toks, i + 1u64, end)) {
-                hits.push(ArchHit { line, rule: "DYNAMIC" })
-            }
-            if list_has(["print", "sys.stdout.write", "sys.stderr.write"], name) || name.starts_with("logging.") || name.starts_with("logger.") {
-                if py_has_os_env(toks, i + 1u64, end) { hits.push(ArchHit { line, rule: "LOG-ENV" }) }
-            }
-        }
+        if t.kind == 4u8 && t.text == "(" { py_check_call(toks, jump, i, lines, mut hits) }
         i = i + 1u64
     }
     hits

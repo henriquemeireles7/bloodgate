@@ -520,12 +520,36 @@ priv fn cmd_workflow(first: str, a: ExtArgs, root: str) -> u8 needs { std.sys.Fs
 // Task and branch names are not paths, even when a directory has the same name.
 priv fn takes_plain_words(first: str) -> bool { first == "test" || first == "issue" || first == "ready" || first == "task" || first == "ls" || first == "prune" || first == "branch-check" || first == "stack" || is_workflow_cmd(first) }
 
+priv fn ext_load_cfg_or_emit(a: ExtArgs, first: str, root: str) -> Option<ExtConfig> needs { std.sys.Fs, std.sys.Stdio } {
+    // `clot secrets --config FILE` names a gitleaks TOML (secrets_cfg.blood), not clot.json.
+    let cfg_override = if first == "secrets" { "" } else { a.get("config") }
+    let res = if cfg_override.is_empty() { load_ext_config(root) } else { load_ext_config_path(cfg_override) }
+    match res {
+        .Ok(c) => .Some(c)
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), "invalid_config", msg, "Fix clot.json (see README: parity sections).")
+            .None
+        }
+    }
+}
+
+priv fn cmd_ext_dispatch(first: str, sub: str, a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    if first == "hooks" { return cmd_hooks_any(a, sub, root, ext) }
+    if first == "branch-check" { return cmd_branch_check(a, root, ext) }
+    if is_ws_command(first) { return cmd_ws(first, a, root, ext) }
+    if first == "train" || (first == "queue" && sub == "train") { return cmd_train(a, root) }
+    if first == "queue" && sub == "approve" { return cmd_queue_approve(a, root) }
+    if first == "queue" && (sub == "pause" || sub == "resume") { return cmd_queue_pause(a, root, sub == "pause") }
+    if is_workflow_cmd(first) { return cmd_workflow(first, a, root) }
+    cmd_ext_tools(first, sub, a, root, ext)
+}
+
 pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let first = args[0]
     // The issue tracker and the release check (its post-quantum verifier) run in clot-issue.
-    if first == "issue" || first == "ready" || first == "verify-release" || first == "lineage" || first == "fleet" { return cmd_issue_exec(args) }
+    if list_has(["issue", "ready", "verify-release", "lineage", "fleet"], first) { return cmd_issue_exec(args) }
     if ext_wants_help(args) { write_stdout(help_text()); return 0u8 }
-    if first == "verify" || first == "release" || first == "docs" { return cmd_vrd(first, args) }
+    if list_has(["verify", "release", "docs"], first) { return cmd_vrd(first, args) }
     let sub = if args.len() > 1u64 { args[1].clone() } else { "" }
     let a = parse_ext_args(args, ext_sub_start(first), ext_bool_flags())
     if !a.error.is_empty() {
@@ -535,23 +559,8 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     if first == "gen" { return cmd_gen(a, "") }
     if first == "bench" { return cmd_bench(a) }
     let root = if takes_plain_words(first) || (first == "wt" && wt_admin_sub(sub)) { ext_root_plain(a) } else { ext_root(mut a) }
-    // `clot secrets --config FILE` names a gitleaks TOML (secrets_cfg.blood), not clot.json.
-    let cfg_override = if first == "secrets" { "" } else { a.get("config") }
-    let ext = match if cfg_override.is_empty() { load_ext_config(root) } else { load_ext_config_path(cfg_override) } {
-        .Ok(c) => c
-        .Err(msg) => {
-            emit_cli_error(ext_format(a), "invalid_config", msg, "Fix clot.json (see README: parity sections).")
-            return 2u8
-        }
-    }
-    if first == "hooks" { return cmd_hooks_any(a, sub, root, ext) }
-    if first == "branch-check" { return cmd_branch_check(a, root, ext) }
-    if is_ws_command(first) { return cmd_ws(first, a, root, ext) }
-    if first == "train" || (first == "queue" && sub == "train") { return cmd_train(a, root) }
-    if first == "queue" && sub == "approve" { return cmd_queue_approve(a, root) }
-    if first == "queue" && (sub == "pause" || sub == "resume") { return cmd_queue_pause(a, root, sub == "pause") }
-    if is_workflow_cmd(first) { return cmd_workflow(first, a, root) }
-    cmd_ext_tools(first, sub, a, root, ext)
+    let .Some(ext) = ext_load_cfg_or_emit(a, first, root) else { return 2u8 }
+    cmd_ext_dispatch(first, sub, a, root, ext)
 }
 
 // The second half of the dispatch: commands that need a resolved root and parity config but no queue.

@@ -197,60 +197,66 @@ priv fn arch_entries_touch_pin(pins: [ArchPin], entries: [ArchEntry]) -> bool {
     false
 }
 
+priv struct ArchEvalAcc {
+    findings: Vec<ArchFinding> = []
+    defers: Vec<(u64, str)> = []
+    known: Map<str, Vec<ArchEdge>> = Map.new()
+    bodies: Map<str, str> = Map.new()
+    map_targets: Vec<str> = []
+    checked: Vec<str> = []
+}
+
+priv fn arch_eval_one_entry(root: str, cfg: ArchCfg, rules_text: Map<str, ArchRuleText>, idx: u64, e: ArchEntry, gate_only: bool, mut acc: ArchEvalAcc) needs { std.sys.Fs } {
+    acc.checked.push(e.path.clone())
+    if e.path.ends_with(".png") { acc.defers.push((idx, e.path.clone())); return }
+    let (has_b, body) = if e.has_body { (true, e.body.clone()) } else {
+        match arch_read_repo_file(root, e.path) { .Some(b) => (true, b), .None => (false, "") }
+    }
+    let (hs, df, edges) = arch_lint_one(cfg, e.path, has_b, body)
+    let is_manifest = e.path.ends_with(".json")
+    if df { acc.defers.push((idx, e.path.clone())); if !is_manifest { return } }
+    for h in hs {
+        let rt = rules_text.lookup(h.rule) ?? ArchRuleText {}
+        acc.findings.push(ArchFinding {
+            kind: "gate", entry: idx.to_i64(), rule: h.rule.clone(), state: "new",
+            path: e.path.clone(), line: h.line, violation: "${h.rule} at ${e.path}:${h.line}",
+            why: rt.why.clone(), fix: rt.fix.clone()
+        })
+    }
+    if !gate_only && arch_map_listed(e.path) && !acc.map_targets.contains(e.path) {
+        acc.known.insert(e.path.clone(), edges)
+        if has_b { acc.bodies.insert(e.path.clone(), body) }
+        acc.map_targets.push(e.path.clone())
+    }
+}
+
+priv fn arch_eval_map_targets(root: str, has_map_doc: bool, map_doc: yml.Node, map_err_init: str, mut acc: ArchEvalAcc) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    if acc.map_targets.len() == 0u64 { return "" }
+    if !has_map_doc { return map_err_init.clone() }
+    match arch_eval_map_doc(root, map_doc, acc.map_targets, acc.known, acc.bodies, false, false) {
+        .Ok(res) => {
+            for m in res.findings { acc.findings.push(m.clone()) }
+            ""
+        }
+        .Err(err) => err
+    }
+}
+
 priv fn arch_files_eval_one(root: str, snap_cfg: yml.Node, base_cfg: ArchCfg, rules_text: Map<str, ArchRuleText>, has_map_doc: bool, map_doc: yml.Node, map_err_init: str, entries: [ArchEntry], gate_only: bool) -> (u8, Vec<str>, Vec<(u64, str)>, str, Vec<ArchFinding>) needs { std.sys.Fs, std.tasks.Tasks } {
-    let custom_cfg: Option<ArchCfg> = if arch_entries_touch_pin(base_cfg.pins, entries) {
+    let cfg = if arch_entries_touch_pin(base_cfg.pins, entries) {
         let c = parse_arch_cfg(snap_cfg, root)
         arch_verify_pins(mut c, entries)
-        .Some(c)
-    } else { .None }
-    let findings: Vec<ArchFinding> = []
-    let defers: Vec<(u64, str)> = []
-    let known: Map<str, Vec<ArchEdge>> = Map.new()
-    let bodies: Map<str, str> = Map.new()
-    let map_targets: Vec<str> = []
-    let checked: Vec<str> = []
+        c
+    } else { base_cfg }
+    let acc = ArchEvalAcc {}
     for idx in 0u64..entries.len() {
-        let e = entries[idx]
-        checked.push(e.path.clone())
-        if e.path.ends_with(".png") { defers.push((idx, e.path.clone())); continue }
-        let (has_b, body) = if e.has_body { (true, e.body.clone()) } else {
-            match arch_read_repo_file(root, e.path) { .Some(b) => (true, b), .None => (false, "") }
-        }
-        let (hs, df, edges) = match custom_cfg {
-            .Some(c) => arch_lint_one(c, e.path, has_b, body)
-            .None => arch_lint_one(base_cfg, e.path, has_b, body)
-        }
-        let is_manifest = e.path.ends_with(".json")
-        if df { defers.push((idx, e.path.clone())); if !is_manifest { continue } }
-        for h in hs {
-            let rt = rules_text.lookup(h.rule) ?? ArchRuleText {}
-            findings.push(ArchFinding {
-                kind: "gate", entry: idx.to_i64(), rule: h.rule.clone(), state: "new",
-                path: e.path.clone(), line: h.line, violation: "${h.rule} at ${e.path}:${h.line}",
-                why: rt.why.clone(), fix: rt.fix.clone()
-            })
-        }
-        if !gate_only && arch_map_listed(e.path) && !map_targets.contains(e.path) {
-            known.insert(e.path.clone(), edges)
-            if has_b { bodies.insert(e.path.clone(), body) }
-            map_targets.push(e.path.clone())
-        }
+        arch_eval_one_entry(root, cfg, rules_text, idx, entries[idx], gate_only, mut acc)
     }
-    let map_err = ""
-    if map_targets.len() > 0u64 {
-        if !has_map_doc {
-            map_err = map_err_init.clone()
-        } else {
-            match arch_eval_map_doc(root, map_doc, map_targets, known, bodies, false, false) {
-                .Ok(res) => { for m in res.findings { findings.push(m.clone()) } }
-                .Err(err) => { map_err = err }
-            }
-        }
-    }
+    let map_err = arch_eval_map_targets(root, has_map_doc, map_doc, map_err_init, mut acc)
     let new_cnt = 0u64
-    for f in findings { if f.state == "new" { new_cnt = new_cnt + 1u64 } }
-    let code = if defers.len() > 0u64 || !map_err.is_empty() { 4u8 } else if new_cnt > 0u64 { 1u8 } else { 0u8 }
-    (code, checked, defers, map_err, findings)
+    for f in acc.findings { if f.state == "new" { new_cnt = new_cnt + 1u64 } }
+    let code = if acc.defers.len() > 0u64 || !map_err.is_empty() { 4u8 } else if new_cnt > 0u64 { 1u8 } else { 0u8 }
+    (code, acc.checked, acc.defers, map_err, acc.findings)
 }
 
 priv fn batch_worker(root: str, snap_cfg: yml.Node, base_cfg: ArchCfg, rules_text: Map<str, ArchRuleText>, has_map_doc: bool, map_doc: yml.Node, map_err_init: str, items: [BatchItem], next_idx: std.sync.Atomic<u64>) -> Vec<(u64, str)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
@@ -263,6 +269,54 @@ priv fn batch_worker(root: str, snap_cfg: yml.Node, base_cfg: ArchCfg, rules_tex
         let (code, checked, defers, map_err, findings) = arch_files_eval_one(root, snap_cfg, base_cfg, rules_text, has_map_doc, map_doc, map_err_init, it.entries, it.gate_only)
         let ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
         out.push((i, format_arch_files_json(code, checked, defers, map_err, findings, ms)))
+    }
+    out
+}
+
+priv fn cmd_arch_files_batch(root: str, snap_cfg: yml.Node, cfg: ArchCfg, rules_text: Map<str, ArchRuleText>, has_map_doc: bool, map_doc: yml.Node, map_err_init: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let reqs = arch_parse_json(read_stdin_all()).items()
+    let items: Vec<BatchItem> = []
+    for req in reqs {
+        let go = req.get("flags").str_list().contains("--gate-only")
+        items.push(BatchItem { gate_only: go, entries: parse_arch_entries(req.get("entries")) })
+    }
+    let next_idx = std.sync.Atomic.new(0u64)
+    let w = std.tasks.Tasks.width()
+    let w2 = if items.len() < 2u64 { 1u64 } else if w > items.len() { items.len() } else { w }
+    let got: Vec<(u64, str)> = if w2 <= 1u64 {
+        batch_worker(root, snap_cfg, cfg, rules_text, has_map_doc, map_doc, map_err_init, items, next_idx)
+    } else {
+        let acc: Vec<(u64, str)> = []
+        scope {
+            let tasks: Vec<std.tasks.Task<Vec<(u64, str)>, std.tasks.NoError>> = []
+            for _wi in 0u64..w2 { tasks.push(fork { batch_worker(root, snap_cfg, cfg, rules_text, has_map_doc, map_doc, map_err_init, items, next_idx) }) }
+            for tk in move tasks {
+                for r in move std.tasks.Task.join_ok(move tk) { acc.push(move r) }
+            }
+        }
+        acc
+    }
+    let ordered: Vec<str> = ["" for _ in 0u64..items.len()]
+    for (idx, js) in move got { ordered[idx] = move js }
+    let b = std.text.Builder.new()
+    b.push_str("[")
+    for i in 0u64..ordered.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str(ordered[i])
+    }
+    b.push_str("]\n")
+    write_stdout(b.finish())
+    0u8
+}
+
+priv fn arch_cli_entries(a: ExtArgs, root: str) -> Vec<ArchEntry> needs { std.sys.Fs, std.sys.Stdio } {
+    if a.has("stdin") { return parse_arch_entries(arch_parse_json(read_stdin_all())) }
+    let out: Vec<ArchEntry> = []
+    let start = if a.word(0u64, "") == "files" { 1u64 } else { 0u64 }
+    for idx in start..a.words.len() {
+        let w = a.words[idx]
+        let rel = if w.starts_with("$root/") { glob.drop_bytes(w, root.len() + 1u64) } else { w.clone() }
+        if std.sys.Fs.exists(std.path.join(root, rel)) ?? false { out.push(ArchEntry { path: rel, has_body: false }) }
     }
     out
 }
@@ -289,54 +343,8 @@ priv fn cmd_arch_files(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.
     let has_map_doc = !map_raw.is_empty()
     let map_doc = if has_map_doc { arch_parse_json(map_raw) } else { yml.Node.Null }
     let map_err_init = if has_map_doc { "" } else { "$map_rel: file not found or empty" }
-    if a.has("batch") {
-        let reqs = arch_parse_json(read_stdin_all()).items()
-        let items: Vec<BatchItem> = []
-        for req in reqs {
-            let flags = req.get("flags").str_list()
-            let go = flags.contains("--gate-only")
-            items.push(BatchItem { gate_only: go, entries: parse_arch_entries(req.get("entries")) })
-        }
-        let next_idx = std.sync.Atomic.new(0u64)
-        let w = std.tasks.Tasks.width()
-        let w2 = if items.len() < 2u64 { 1u64 } else if w > items.len() { items.len() } else { w }
-        let got: Vec<(u64, str)> = if w2 <= 1u64 {
-            batch_worker(root, snap_cfg, cfg, rules_text, has_map_doc, map_doc, map_err_init, items, next_idx)
-        } else {
-            let acc: Vec<(u64, str)> = []
-            scope {
-                let tasks: Vec<std.tasks.Task<Vec<(u64, str)>, std.tasks.NoError>> = []
-                for _wi in 0u64..w2 { tasks.push(fork { batch_worker(root, snap_cfg, cfg, rules_text, has_map_doc, map_doc, map_err_init, items, next_idx) }) }
-                for tk in move tasks {
-                    for r in move std.tasks.Task.join_ok(move tk) { acc.push(move r) }
-                }
-            }
-            acc
-        }
-        let ordered: Vec<str> = ["" for _ in 0u64..items.len()]
-        for (idx, js) in move got { ordered[idx] = move js }
-        let b = std.text.Builder.new()
-        b.push_str("[")
-        for i in 0u64..ordered.len() {
-            if i > 0u64 { b.push_str(",") }
-            b.push_str(ordered[i])
-        }
-        b.push_str("]\n")
-        write_stdout(b.finish())
-        return 0u8
-    }
-    let entries: Vec<ArchEntry> = if a.has("stdin") {
-        parse_arch_entries(arch_parse_json(read_stdin_all()))
-    } else {
-        let out: Vec<ArchEntry> = []
-        let start = if a.word(0u64, "") == "files" { 1u64 } else { 0u64 }
-        for idx in start..a.words.len() {
-            let w = a.words[idx]
-            let rel = if w.starts_with("$root/") { glob.drop_bytes(w, root.len() + 1u64) } else { w.clone() }
-            if std.sys.Fs.exists(std.path.join(root, rel)) ?? false { out.push(ArchEntry { path: rel, has_body: false }) }
-        }
-        out
-    }
+    if a.has("batch") { return cmd_arch_files_batch(root, snap_cfg, cfg, rules_text, has_map_doc, map_doc, map_err_init) }
+    let entries = arch_cli_entries(a, root)
     let (code, checked, defers, map_err, findings) = arch_files_eval_one(root, snap_cfg, cfg, rules_text, has_map_doc, map_doc, map_err_init, entries, a.has("gate-only"))
     let ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
     emit_arch_files_out(a.has("text"), code, checked, defers, map_err, findings, ms)
@@ -350,6 +358,21 @@ priv struct FullEdgeOut {
     err: str = ""
 }
 
+priv fn full_has_edge_kw(body: str) -> bool {
+    let bb: [u8] = body
+    std.bytes.find(bb, 0u64, bb.len(), b"import") < bb.len()
+        || std.bytes.find(bb, 0u64, bb.len(), b"export") < bb.len()
+        || std.bytes.find(bb, 0u64, bb.len(), b"require") < bb.len()
+}
+
+priv fn full_keep_body(p: str, body_scopes: [str]) -> bool {
+    if p == "package.json" || p.ends_with("/package.json") { return true }
+    for sc in body_scopes {
+        if p.starts_with(sc) { return true }
+    }
+    false
+}
+
 priv fn full_edges_worker(root: str, files: [str], body_scopes: [str], next_idx: std.sync.Atomic<u64>) -> Vec<FullEdgeOut> needs { std.sys.Fs } {
     let out: Vec<FullEdgeOut> = []
     loop {
@@ -359,24 +382,13 @@ priv fn full_edges_worker(root: str, files: [str], body_scopes: [str], next_idx:
         let body = read_text_or_empty(std.path.join(root, p))
         let edges: Vec<ArchEdge> = []
         let err = ""
-        if !(p.ends_with(".html") || p.ends_with(".json") || body.is_empty()) {
-            let bb: [u8] = body
-            let has_edge_kw = std.bytes.find(bb, 0u64, bb.len(), b"import") < bb.len()
-                || std.bytes.find(bb, 0u64, bb.len(), b"export") < bb.len()
-                || std.bytes.find(bb, 0u64, bb.len(), b"require") < bb.len()
-            if has_edge_kw {
-                match arch_scan_js_edges(p, body) {
-                    .Ok(es) => { edges = es }
-                    .Err(e) => { err = e }
-                }
+        if !(p.ends_with(".html") || p.ends_with(".json") || body.is_empty()) && full_has_edge_kw(body) {
+            match arch_scan_js_edges(p, body) {
+                .Ok(es) => { edges = es }
+                .Err(e) => { err = e }
             }
         }
-        let keep_body = p == "package.json" || p.ends_with("/package.json")
-        if !keep_body {
-            for sc in body_scopes {
-                if p.starts_with(sc) { keep_body = true; break }
-            }
-        }
+        let keep_body = full_keep_body(p, body_scopes)
         out.push(FullEdgeOut { path: p.clone(), edges, body: if keep_body { body } else { "" }, err })
     }
     out
@@ -401,6 +413,36 @@ priv fn emit_arch_full_json(res: ArchFullResult, ms: f64) needs { std.sys.Stdio 
     write_stdout(b.finish())
 }
 
+priv fn arch_collect_body_scopes(map_doc: yml.Node) -> Vec<str> {
+    let body_scopes: Vec<str> = []
+    for rule in map_doc.get("rules").items() {
+        let chk = rule.get("check")
+        if chk.get("kind").str_val() != "text" { continue }
+        let sc_node = chk.get("scope")
+        let items: Vec<str> = if sc_node is .Str(s) { [s.clone()] } else { sc_node.str_list() }
+        for s in items {
+            if !body_scopes.contains(s) { body_scopes.push(s.clone()) }
+        }
+    }
+    body_scopes
+}
+
+priv fn arch_scan_full_edges(root: str, listed: [str], body_scopes: [str]) -> Vec<FullEdgeOut> needs { std.sys.Fs, std.tasks.Tasks } {
+    let next_idx = std.sync.Atomic.new(0u64)
+    let w = std.tasks.Tasks.width()
+    let w2 = if listed.len() < 16u64 { 1u64 } else if w > listed.len() / 8u64 + 1u64 { listed.len() / 8u64 + 1u64 } else { w }
+    if w2 <= 1u64 { return full_edges_worker(root, listed, body_scopes, next_idx) }
+    let acc: Vec<FullEdgeOut> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<FullEdgeOut>, std.tasks.NoError>> = []
+        for _wi in 0u64..w2 { tasks.push(fork { full_edges_worker(root, listed, body_scopes, next_idx) }) }
+        for t in move tasks {
+            for r in move std.tasks.Task.join_ok(move t) { acc.push(move r) }
+        }
+    }
+    acc
+}
+
 priv fn cmd_arch_full(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
     let map_rel = if !a.get("map").is_empty() { a.get("map") } else if !ext.arch_map.is_empty() { ext.arch_map.clone() } else { "packages/architecture/map.json" }
@@ -410,36 +452,13 @@ priv fn cmd_arch_full(a: ExtArgs, root: str, ext: ExtConfig) -> u8 needs { std.s
         return 2u8
     }
     let map_doc = arch_parse_json(map_raw)
-    let body_scopes: Vec<str> = []
-    for rule in map_doc.get("rules").items() {
-        let chk = rule.get("check")
-        if chk.get("kind").str_val() == "text" {
-            let sc_node = chk.get("scope")
-            if sc_node is .Str(s) { if !body_scopes.contains(s) { body_scopes.push(s.clone()) } }
-            else { for s in sc_node.str_list() { if !body_scopes.contains(s) { body_scopes.push(s.clone()) } } }
-        }
-    }
+    let body_scopes = arch_collect_body_scopes(map_doc)
     let listed: Vec<str> = []
     for p in px_nul_paths(px_git_out(root, ["ls-files", "-z", "apps", "packages", "tools"])) {
         if arch_map_listed(p) { listed.push(p.clone()) }
     }
     listed.sort()
-    let next_idx = std.sync.Atomic.new(0u64)
-    let w = std.tasks.Tasks.width()
-    let w2 = if listed.len() < 16u64 { 1u64 } else if w > listed.len() / 8u64 + 1u64 { listed.len() / 8u64 + 1u64 } else { w }
-    let parsed: Vec<FullEdgeOut> = if w2 <= 1u64 {
-        full_edges_worker(root, listed, body_scopes, next_idx)
-    } else {
-        let acc: Vec<FullEdgeOut> = []
-        scope {
-            let tasks: Vec<std.tasks.Task<Vec<FullEdgeOut>, std.tasks.NoError>> = []
-            for _wi in 0u64..w2 { tasks.push(fork { full_edges_worker(root, listed, body_scopes, next_idx) }) }
-            for t in move tasks {
-                for r in move std.tasks.Task.join_ok(move t) { acc.push(move r) }
-            }
-        }
-        acc
-    }
+    let parsed = arch_scan_full_edges(root, listed, body_scopes)
     let known: Map<str, Vec<ArchEdge>> = Map.new()
     let bodies: Map<str, str> = Map.new()
     let parse_errs: Vec<str> = []
