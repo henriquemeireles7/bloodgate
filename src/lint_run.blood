@@ -70,10 +70,12 @@ priv fn lint_cached(path: str) -> Option<Vec<UFinding>> needs { std.sys.Fs } {
     try { .Some(std.json.decode<Vec<UFinding>>(raw)?) } catch { std.json.Bad { .. } => .None }
 }
 
-priv fn lint_store(path: str, fs: [UFinding]) needs { std.sys.Fs } {
+priv fn lint_store(path: str, fs: [UFinding]) -> u64 needs { std.sys.Fs } {
     let dir = std.path.parent(path) ?? ""
     let owned: Vec<UFinding> = [f.clone() for f in fs]
-    let _ok = try { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text(path, std.json.encode(owned))?; true } catch { std.sys.IoError { .. } => false }
+    let payload = std.json.encode(owned)
+    let ok = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic(path, std.bytes.of_str(payload))?; true } catch { std.sys.IoError { .. } => false }
+    if ok { payload.len() } else { 0u64 }
 }
 
 pub fn lint_script(cmd: str, files: [str]) -> str {
@@ -168,7 +170,7 @@ priv fn lint_fix_pass(root: str, specs: [LintSpec], width: u64, mut plans: Vec<L
     }
 }
 
-priv fn lint_finish(root: str, s: LintSpec, p: LintPlan, results: [PxResult], state: str, mut rep: LintReport) needs { std.sys.Fs } {
+priv fn lint_finish(root: str, s: LintSpec, p: LintPlan, results: [PxResult], state: str, mut rep: LintReport) needs { std.sys.Fs, std.sys.Clock } {
     let run = LintToolRun { id: s.id.clone(), files: p.files.len() }
     let fs = lint_collect(root, s, results, p.jobs, mut run)
     run.findings = fs.len()
@@ -177,7 +179,10 @@ priv fn lint_finish(root: str, s: LintSpec, p: LintPlan, results: [PxResult], st
         for f in fs {
             if f.severity == "error" { run.status = "fail" }
         }
-        if !p.key.is_empty() { lint_store(lint_cache_file(state, s.id, p.key), fs) }
+        if !p.key.is_empty() {
+            let n = lint_store(lint_cache_file(state, s.id, p.key), fs)
+            if n > 0u64 { cache_auto_gc_for_root(root, state, p.key, n) }
+        }
     }
     rep.tools.push(run)
     for f in fs { rep.findings.push(f.clone()) }

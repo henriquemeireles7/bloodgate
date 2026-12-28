@@ -354,5 +354,6 @@ pub fn act_cache_save(mut r: ActRun, name: str, key: str, paths: [str]) -> ActSt
     let script = "rm -rf $q && mkdir -p $q && tar -cf $q/data.tar$ex -T ${sh_quote(list)} && printf '%s' ${sh_quote(key)} > $q/key && printf '%s' $ver > $q/version && printf '%s' ${sh_quote(r.host.git_ref)} > $q/ref && rm -rf ${sh_quote(dir)} && mv $q ${sh_quote(dir)} && cd ${sh_quote(root)} && ls -t | grep -v tmp- | tail -n +65 | while read -r d; do rm -rf \"$$d\"; done"
     let res = px_run_in(PxJob { id: "cache-save", cwd: r.work.clone(), script, timeout_ms: 1800000u64 }, .Some(r.host.env.clone()))
     if !res.ok { return ActStepResult { name: name.clone(), status: "ok", detail: "cache not saved: ${std.text.trim(res.err)}", ms: res.ms } }
+    cache_auto_gc_for_root(r.work, r.host.state_dir, id, tree_bytes(dir))
     ActStepResult { name: name.clone(), status: "ok", detail: "saved ${picks.len()} path(s) as $key$skipped", ms: res.ms }
 }

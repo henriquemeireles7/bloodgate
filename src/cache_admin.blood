@@ -130,15 +130,18 @@ pub fn cache_stats_of(state_dir: str, entries: [CacheEntry]) -> CacheStats {
     st
 }
 
-// "500M", "2G", "64K", "1T" or plain bytes; .None when it does not parse.
+// "500M", "500MB", "2G", "64K", "1T" or plain bytes; .None when it does not parse or overflows u64.
 pub fn parse_size(raw: str) -> Option<u64> {
-    let t = std.text.upper(raw.trim())
+    let up = std.text.upper(raw.trim())
+    let unit_b = up.ends_with("KB") || up.ends_with("MB") || up.ends_with("GB") || up.ends_with("TB")
+    let t = if unit_b { up[0u64..(up.len() - 1u64)].clone() } else { up.clone() }
     if t.is_empty() { return .None }
     let b: [u8] = t
     let last = b[b.len() - 1u64]
     let mul = if last == 75u8 { 1024u64 } else if last == 77u8 { 1048576u64 } else if last == 71u8 { 1073741824u64 } else if last == 84u8 { 1099511627776u64 } else { 1u64 }
     let digits = if mul == 1u64 { t.clone() } else { std.text.from_utf8_lossy(b[0..(b.len() - 1u64)]) }
     let n = try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    if mul > 1u64 && n > 18446744073709551615u64 / mul { return .None }
     .Some(n * mul)
 }
 
@@ -214,6 +217,7 @@ pub fn cmd_cache_admin(a: ExtArgs, root: str, sub: str) -> u8 needs { std.sys.Fs
         ext_emit(a, std.json.encode(st), format_cache_stats(st, now))
         return 0u8
     }
+    if sub == "gc" { return cmd_cache_gc(a, root, state, now) }
     let size_raw = a.get("max-size")
     let max_bytes: Option<u64> = if size_raw.is_empty() { .Some(0u64) } else { parse_size(size_raw) }
     let age_raw = a.get("max-age-d")

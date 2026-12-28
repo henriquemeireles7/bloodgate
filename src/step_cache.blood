@@ -41,7 +41,10 @@ pub fn sc_drop(state_dir: str, key: str) needs { std.sys.Fs } {
 pub fn sc_save(root: str, state_dir: str, key: str, outputs: [str], log: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let dir = sc_dir(state_dir, key)
     let _ = try { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text(std.path.join(dir, "log"), log)?; true } catch { std.sys.IoError { .. } => false }
-    if outputs.len() == 0u64 { return }
+    if outputs.len() == 0u64 {
+        cache_auto_gc_for_root(root, state_dir, key, log.len())
+        return
+    }
     let out = std.path.join(dir, "out")
     let tk = trust_key()
     let digest = if sc_copy_all(root, out, outputs) { outputs_digest(out, outputs) } else { "" }
@@ -51,6 +54,7 @@ pub fn sc_save(root: str, state_dir: str, key: str, outputs: [str], log: str) ne
     }
     let body = manifest_body(key, digest)
     let _ = try { std.sys.Fs.write_atomic(std.path.join(dir, "manifest"), std.bytes.of_str("${body}mac=${trust_mac(tk, std.bytes.of_str(body))}\n"))?; true } catch { std.sys.IoError { .. } => false }
+    cache_auto_gc_for_root(root, state_dir, key, tree_bytes(dir))
 }
 
 // The signed digest of a cache entry, or "" when the manifest is missing, edited or from another key.

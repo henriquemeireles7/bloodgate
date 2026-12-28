@@ -5,6 +5,8 @@ pub const DEFAULT_MAX_FILE_LINES: u64 = 800
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 4194304
 pub const DEFAULT_MAX_BINARY_BYTES: u64 = 1048576
 pub const DEFAULT_DUP_MIN_LINES: u64 = 12
+pub const DEFAULT_CACHE_MAX_MB: u64 = 512
+pub const DEFAULT_CACHE_MAX_AGE_D: u64 = 14
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum Severity {
@@ -218,6 +220,10 @@ pub struct Config {
     pub gate_offload_cmd: str = ""
     // While a gate step runs, new steps wait for this much free memory (MiB, Linux; 0 = off).
     pub gate_min_free_mb: u64 = 1024
+    // Max .git/clot/cache total size in MiB enforced via LRU GC on writes and `clot cache gc` (0 = unlimited).
+    pub cache_max_mb: u64 = 512
+    // Stale cache eviction threshold in days for `clot cache gc` and auto-GC (0 = no age limit).
+    pub cache_max_age_d: u64 = 14
 }
 
 @derive(std.Json, Eq, Show)
@@ -358,6 +364,8 @@ pub fn default_config() -> Config {
         ci_on_result: ""
         ci_autostart: false
         ci_revert_red: false
+        cache_max_mb: DEFAULT_CACHE_MAX_MB
+        cache_max_age_d: DEFAULT_CACHE_MAX_AGE_D
     }
 }
 

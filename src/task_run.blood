@@ -335,6 +335,7 @@ priv fn task_try_hit(root: str, state_dir: str, mut n: TaskNode, opts: TaskOpts)
     if opts.no_cache || !n.cache { return false }
     let .Some(log) = task_cached_log(state_dir, n) else { return false }
     if !opts.dry_run && n.outputs.len() > 0u64 && !sc_restore(root, state_dir, n.key, n.outputs) { return false }
+    if !opts.dry_run { sc_touch(state_dir, n.key, now_epoch_s()) }
     n.status = "cached"
     n.reason = if n.outputs.len() > 0u64 { "same inputs; outputs restored, log replayed" } else { "same inputs; log replayed" }
     n.output = log

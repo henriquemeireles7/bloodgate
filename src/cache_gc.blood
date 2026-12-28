@@ -1,0 +1,484 @@
+namespace clot
+
+// Automatic LRU size-cap GC and stale/orphan eviction for `<state>/cache`, `<state>/lint`, and
+// `<state>/act/cache`. Enforced on cache writes via a lightweight watermark+interval check under a
+// non-blocking flock so hot writes stay sub-millisecond, and exposed explicitly via `clot cache gc`.
+// Hot CI inputs (entries backed by a fresh receipt in `<state>/receipts/<key>`, plus the currently
+// written key) are preserved ahead of cold/unreferenced entries during LRU eviction.
+
+pub const CACHE_GC_INTERVAL_S: u64 = 60
+pub const CACHE_GC_ORPHAN_GRACE_S: u64 = 300
+pub const CACHE_GC_HOT_WINDOW_S: u64 = 86400
+priv const U64_MAX: u64 = 18446744073709551615
+
+@derive(Copy, Eq, Show)
+pub enum CacheEntryKind {
+    Normal
+    HotCi
+    Orphan
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CachePolicyCfg {
+    pub cache_max_mb: u64 = 512
+    pub cache_max_age_d: u64 = 14
+    pub receipt_ttl_h: u64 = 24
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CacheGcPolicy {
+    pub max_bytes: u64 = 536870912
+    pub max_age_s: u64 = 1209600
+    pub hot_window_s: u64 = 86400
+    pub orphan_grace_s: u64 = 300
+    pub pin_key: str = ""
+}
+
+@derive(Eq, Show)
+pub struct GcItem {
+    pub area: str
+    pub key: str
+    pub path: str
+    pub bytes: u64 = 0
+    pub used_s: u64 = 0
+    pub kind: CacheEntryKind = .Normal
+    pub is_dir: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CacheGcReport {
+    pub dry_run: bool = false
+    pub max_bytes: u64 = 0
+    pub max_age_s: u64 = 0
+    pub before_entries: u64 = 0
+    pub before_bytes: u64 = 0
+    pub removed: u64 = 0
+    pub removed_stale: u64 = 0
+    pub removed_orphans: u64 = 0
+    pub removed_lru: u64 = 0
+    pub freed: u64 = 0
+    pub kept: u64 = 0
+    pub kept_bytes: u64 = 0
+    pub hot_kept: u64 = 0
+    pub paths: Vec<str> = []
+}
+
+pub struct GcPlan {
+    pub orphans: Vec<GcItem> = []
+    pub stale: Vec<GcItem> = []
+    pub lru: Vec<GcItem> = []
+    pub keep: Vec<GcItem> = []
+}
+
+// Overflow-safe conversions for CLI flags and config fields.
+pub fn mb_to_bytes(mb: u64) -> Option<u64> {
+    if mb > U64_MAX / 1048576u64 { return .None }
+    .Some(mb * 1048576u64)
+}
+
+pub fn days_to_secs(days: u64) -> Option<u64> {
+    if days > U64_MAX / 86400u64 { return .None }
+    .Some(days * 86400u64)
+}
+
+pub fn gc_age_exceeded(used_s: u64, max_age_s: u64, now_s: u64) -> bool {
+    max_age_s > 0u64 && now_s > used_s && (now_s - used_s) > max_age_s
+}
+
+pub fn gc_past_grace(ts_s: u64, grace_s: u64, now_s: u64) -> bool {
+    if grace_s == 0u64 { return true }
+    now_s >= ts_s && (now_s - ts_s) >= grace_s
+}
+
+pub fn gc_safe_name(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("\\")
+}
+
+priv fn gc_under_state(state_dir: str, path: str) -> bool {
+    if state_dir.is_empty() || path.len() <= state_dir.len() { return false }
+    let prefix = if state_dir.ends_with("/") { state_dir.clone() } else { "${state_dir}/" }
+    path.starts_with(prefix) && !path.contains("/../") && !path.ends_with("/..")
+}
+
+pub fn default_cache_gc_policy(pin_key: str) -> CacheGcPolicy {
+    CacheGcPolicy {
+        max_bytes: DEFAULT_CACHE_MAX_MB * 1048576u64,
+        max_age_s: DEFAULT_CACHE_MAX_AGE_D * 86400u64,
+        hot_window_s: CACHE_GC_HOT_WINDOW_S,
+        orphan_grace_s: CACHE_GC_ORPHAN_GRACE_S,
+        pin_key: pin_key.clone()
+    }
+}
+
+pub fn cache_gc_policy_from_cfg(cfg: CachePolicyCfg, pin_key: str) -> CacheGcPolicy {
+    let max_bytes = mb_to_bytes(cfg.cache_max_mb) ?? 0u64
+    let max_age_s = days_to_secs(cfg.cache_max_age_d) ?? 0u64
+    let hot_h = if cfg.receipt_ttl_h == 0u64 { 24u64 } else { cfg.receipt_ttl_h }
+    let hot_s = if hot_h > U64_MAX / 3600u64 { CACHE_GC_HOT_WINDOW_S } else { hot_h * 3600u64 }
+    CacheGcPolicy {
+        max_bytes, max_age_s, hot_window_s: hot_s, orphan_grace_s: CACHE_GC_ORPHAN_GRACE_S, pin_key: pin_key.clone()
+    }
+}
+
+pub fn load_cache_gc_policy_path(path: str, pin_key: str) -> CacheGcPolicy needs { std.sys.Fs } {
+    let raw = read_text_or_empty(path)
+    if raw.is_empty() { return default_cache_gc_policy(pin_key) }
+    let cfg = try { std.json.decode<CachePolicyCfg>(raw)? } catch { std.json.Bad { .. } => CachePolicyCfg {} }
+    cache_gc_policy_from_cfg(cfg, pin_key)
+}
+
+pub fn load_cache_gc_policy(root: str, pin_key: str) -> CacheGcPolicy needs { std.sys.Fs } {
+    if root.is_empty() { return default_cache_gc_policy(pin_key) }
+    load_cache_gc_policy_path(config_path_in(root), pin_key)
+}
+
+// ---- scanning & classification ----
+
+priv fn gc_stat_meta(path: str) -> (bool, u64, u64) needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        let ts = if st.modified.ns <= 0 { 0u64 } else { (st.modified.ns / 1000000000).to_u64() }
+        (true, st.len, ts)
+    } catch {
+        std.sys.IoError { .. } => (false, 0u64, 0u64)
+    }
+}
+
+priv fn gc_receipt_hot(receipts_dir: str, key: str, hot_window_s: u64, now_s: u64) -> bool needs { std.sys.Fs } {
+    if hot_window_s == 0u64 || !gc_safe_name(key) { return false }
+    let (ok, _len, ts) = gc_stat_meta(std.path.join(receipts_dir, key))
+    if !ok || ts == 0u64 { return false }
+    if now_s <= ts { return true }
+    (now_s - ts) <= hot_window_s
+}
+
+priv fn gc_max_u64(a: u64, b: u64) -> u64 { if a >= b { a } else { b } }
+
+// Single-pass scan of one step cache directory: collects bytes, used_s, and structural completeness.
+priv fn gc_scan_step_dir(p: str, key: str, receipts_dir: str, pol: CacheGcPolicy, now_s: u64) -> GcItem needs { std.sys.Fs } {
+    let kids = list_names(p)
+    let bytes = 0u64
+    let used_s = 0u64
+    let has_log = false
+    let has_manifest = false
+    let has_out = false
+    for k in kids {
+        if !gc_safe_name(k.name) { continue }
+        let kp = std.path.join(p, k.name)
+        if k.kind == .Dir {
+            if k.name == "out" { has_out = true }
+            bytes = bytes + tree_bytes(kp)
+            continue
+        }
+        let (_ok, len, ts) = gc_stat_meta(kp)
+        bytes = bytes + len
+        if k.name == "log" { has_log = true; used_s = gc_max_u64(used_s, ts) }
+        else if k.name == "used" { used_s = gc_max_u64(used_s, ts) }
+        else if k.name == "manifest" { has_manifest = true; used_s = gc_max_u64(used_s, ts) }
+    }
+    if used_s == 0u64 { used_s = gc_stat_meta(p).2 }
+    let broken = (has_out && !has_manifest) || (!has_log && !has_manifest && !has_out) || key.contains(".tmp-")
+    let kind = if broken && key != pol.pin_key && gc_past_grace(used_s, pol.orphan_grace_s, now_s) {
+        CacheEntryKind.Orphan
+    } else if gc_receipt_hot(receipts_dir, key, pol.hot_window_s, now_s) {
+        CacheEntryKind.HotCi
+    } else {
+        CacheEntryKind.Normal
+    }
+    GcItem { area: "steps", key: key.clone(), path: p.clone(), bytes, used_s, kind, is_dir: true }
+}
+
+priv fn gc_scan_steps(state_dir: str, pol: CacheGcPolicy, now_s: u64, mut out: Vec<GcItem>) needs { std.sys.Fs } {
+    let steps = std.path.join(state_dir, "cache")
+    let receipts = std.path.join(state_dir, "receipts")
+    for e in list_names(steps) {
+        if !gc_safe_name(e.name) { continue }
+        let p = std.path.join(steps, e.name)
+        if e.kind == .Dir {
+            out.push(gc_scan_step_dir(p, e.name, receipts, pol, now_s))
+            continue
+        }
+        let (_ok, len, ts) = gc_stat_meta(p)
+        if gc_past_grace(ts, pol.orphan_grace_s, now_s) {
+            out.push(GcItem { area: "steps", key: e.name.clone(), path: p, bytes: len, used_s: ts, kind: .Orphan, is_dir: false })
+        }
+    }
+}
+
+priv fn gc_scan_act(state_dir: str, pol: CacheGcPolicy, now_s: u64, mut out: Vec<GcItem>) needs { std.sys.Fs } {
+    let acts = std.path.join(std.path.join(state_dir, "act"), "cache")
+    for e in list_names(acts) {
+        if !gc_safe_name(e.name) { continue }
+        let p = std.path.join(acts, e.name)
+        if e.kind != .Dir {
+            let (_ok, len, ts) = gc_stat_meta(p)
+            if gc_past_grace(ts, pol.orphan_grace_s, now_s) {
+                out.push(GcItem { area: "act", key: e.name.clone(), path: p, bytes: len, used_s: ts, kind: .Orphan, is_dir: false })
+            }
+            continue
+        }
+        let (has_key, _kl, kts) = gc_stat_meta(std.path.join(p, "key"))
+        let used_s = if has_key && kts > 0u64 { kts } else { gc_stat_meta(p).2 }
+        let orphan = (!has_key || e.name.contains(".tmp-")) && e.name != pol.pin_key && gc_past_grace(used_s, pol.orphan_grace_s, now_s)
+        let kind = if orphan { CacheEntryKind.Orphan } else { CacheEntryKind.Normal }
+        out.push(GcItem { area: "act", key: e.name.clone(), path: p.clone(), bytes: tree_bytes(p), used_s, kind, is_dir: true })
+    }
+}
+
+priv fn gc_scan_lint(state_dir: str, pol: CacheGcPolicy, now_s: u64, mut out: Vec<GcItem>) needs { std.sys.Fs } {
+    let lint = std.path.join(state_dir, "lint")
+    for t in list_names(lint) {
+        if t.kind != .Dir || !gc_safe_name(t.name) { continue }
+        let td = std.path.join(lint, t.name)
+        for f in list_names(td) {
+            if !gc_safe_name(f.name) || (f.kind != .File && f.kind != .Symlink) { continue }
+            let p = std.path.join(td, f.name)
+            let (_ok, len, ts) = gc_stat_meta(p)
+            let key = if f.name.ends_with(".json") { f.name[0u64..(f.name.len() - 5u64)].clone() } else { f.name.clone() }
+            let broken = (f.kind == .Symlink || len == 0u64) && key != pol.pin_key && gc_past_grace(ts, pol.orphan_grace_s, now_s)
+            let kind = if broken { CacheEntryKind.Orphan } else { CacheEntryKind.Normal }
+            out.push(GcItem { area: "lint", key, path: p, bytes: len, used_s: ts, kind, is_dir: false })
+        }
+    }
+}
+
+pub fn gc_scan_entries(state_dir: str, pol: CacheGcPolicy, now_s: u64) -> Vec<GcItem> needs { std.sys.Fs } {
+    let out: Vec<GcItem> = []
+    gc_scan_steps(state_dir, pol, now_s, mut out)
+    gc_scan_act(state_dir, pol, now_s, mut out)
+    gc_scan_lint(state_dir, pol, now_s, mut out)
+    out
+}
+
+// ---- pure deterministic planner ----
+
+priv fn gc_tier(kind: CacheEntryKind) -> u64 {
+    match kind {
+        .Orphan => 0u64
+        .Normal => 1u64
+        .HotCi => 2u64
+    }
+}
+
+priv fn gc_cmp_evict(x: GcItem, y: GcItem) -> std.Ordering {
+    let tx = gc_tier(x.kind)
+    let ty = gc_tier(y.kind)
+    if tx < ty { return .Less }
+    if tx > ty { return .Greater }
+    if x.used_s < y.used_s { return .Less }
+    if x.used_s > y.used_s { return .Greater }
+    std.bytes.cmp(x.path, y.path)
+}
+
+// Pure GC plan:
+// 1. Pinned key (`pol.pin_key`) is always kept.
+// 2. Orphans (incomplete/corrupt/stray entries) are always dropped first.
+// 3. Age-stale entries (`now_s - used_s > max_age_s`) are dropped next.
+// 4. If total remaining bytes still exceed `max_bytes`, cold `.Normal` entries are evicted LRU
+//    before `.HotCi` entries, preserving hot CI inputs.
+pub fn gc_plan(items: [GcItem], pol: CacheGcPolicy, now_s: u64) -> GcPlan {
+    let plan = GcPlan {}
+    let candidates: Vec<GcItem> = []
+    let total = 0u64
+    for it in items {
+        let pinned = !pol.pin_key.is_empty() && it.key == pol.pin_key
+        if pinned {
+            total = total + it.bytes
+            plan.keep.push(it.clone())
+            continue
+        }
+        if it.kind == .Orphan {
+            plan.orphans.push(it.clone())
+            continue
+        }
+        if gc_age_exceeded(it.used_s, pol.max_age_s, now_s) {
+            plan.stale.push(it.clone())
+            continue
+        }
+        total = total + it.bytes
+        candidates.push(it.clone())
+    }
+    if pol.max_bytes == 0u64 || total <= pol.max_bytes {
+        for c in move candidates { plan.keep.push(move c) }
+        return plan
+    }
+    candidates.sort_by { (x: GcItem, y: GcItem) -> std.Ordering => gc_cmp_evict(x, y) }
+    for c in move candidates {
+        if total > pol.max_bytes {
+            total = total - c.bytes
+            plan.lru.push(move c)
+        } else {
+            plan.keep.push(move c)
+        }
+    }
+    plan
+}
+
+// ---- execution & reporting ----
+
+priv fn gc_remove_item(state_dir: str, it: GcItem, dry_run: bool) -> bool needs { std.sys.Fs } {
+    if !gc_under_state(state_dir, it.path) { return false }
+    if dry_run { return true }
+    try {
+        if it.is_dir { std.sys.Fs.remove_tree(it.path)? } else { std.sys.Fs.remove(it.path)? }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn gc_apply_bucket(state_dir: str, items: [GcItem], dry_run: bool, mut rep: CacheGcReport) -> u64 needs { std.sys.Fs } {
+    let count = 0u64
+    for it in items {
+        if !gc_remove_item(state_dir, it, dry_run) { continue }
+        count = count + 1u64
+        rep.removed = rep.removed + 1u64
+        rep.freed = rep.freed + it.bytes
+        rep.paths.push(it.path.clone())
+    }
+    count
+}
+
+pub fn run_cache_gc(state_dir: str, pol: CacheGcPolicy, now_s: u64, dry_run: bool) -> CacheGcReport needs { std.sys.Fs } {
+    let items = gc_scan_entries(state_dir, pol, now_s)
+    let before_entries = items.len()
+    let before_bytes = 0u64
+    for it in items { before_bytes = before_bytes + it.bytes }
+    let plan = gc_plan(items, pol, now_s)
+    let rep = CacheGcReport {
+        dry_run, max_bytes: pol.max_bytes, max_age_s: pol.max_age_s,
+        before_entries, before_bytes, kept: plan.keep.len()
+    }
+    for k in plan.keep {
+        rep.kept_bytes = rep.kept_bytes + k.bytes
+        if k.kind == .HotCi || (!pol.pin_key.is_empty() && k.key == pol.pin_key) {
+            rep.hot_kept = rep.hot_kept + 1u64
+        }
+    }
+    rep.removed_orphans = gc_apply_bucket(state_dir, plan.orphans, dry_run, mut rep)
+    rep.removed_stale = gc_apply_bucket(state_dir, plan.stale, dry_run, mut rep)
+    rep.removed_lru = gc_apply_bucket(state_dir, plan.lru, dry_run, mut rep)
+    rep
+}
+
+// ---- fast write-path auto-GC (watermark + interval + non-blocking flock) ----
+
+priv fn gc_state_path(state_dir: str) -> str { std.path.join(state_dir, "cache-gc.state") }
+priv fn gc_lock_path(state_dir: str) -> str { std.path.join(state_dir, "cache-gc.lock") }
+
+pub fn gc_read_state(state_dir: str) -> (u64, u64) needs { std.sys.Fs } {
+    let raw = read_text_or_empty(gc_state_path(state_dir)).trim()
+    if raw.is_empty() { return (0u64, 0u64) }
+    let parts = std.text.split(raw, " ")
+    if parts.len() < 2u64 { return (0u64, 0u64) }
+    let ts = try { std.num.parse_u64(parts[0])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    let bytes = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    (ts, bytes)
+}
+
+pub fn gc_write_state(state_dir: str, now_s: u64, bytes: u64) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.write_atomic(gc_state_path(state_dir), std.bytes.of_str("$now_s $bytes\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn gc_sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+// Enforces size-cap and stale-entry GC on cache writes. Fast path under cap and within
+// `CACHE_GC_INTERVAL_S` does zero directory walks; triggers immediately if the write pushes
+// estimated size over `pol.max_bytes` or the interval elapsed. Uses a non-blocking flock so
+// concurrent writers never contend.
+pub fn cache_enforce_on_write(state_dir: str, pol: CacheGcPolicy, written_bytes: u64, now_s: u64) -> Option<CacheGcReport> needs { std.sys.Fs } {
+    if state_dir.is_empty() || (pol.max_bytes == 0u64 && pol.max_age_s == 0u64) { return .None }
+    let (last_s, est_bytes) = gc_read_state(state_dir)
+    let next_est = gc_sat_add(est_bytes, written_bytes)
+    let over_cap = pol.max_bytes > 0u64 && next_est > pol.max_bytes
+    let due_time = last_s == 0u64 || (now_s >= last_s && (now_s - last_s) >= CACHE_GC_INTERVAL_S)
+    if !over_cap && !due_time {
+        if written_bytes > 0u64 { gc_write_state(state_dir, last_s, next_est) }
+        return .None
+    }
+    let got = try { std.sys.Fs.try_lock_path(gc_lock_path(state_dir))? } catch { std.sys.IoError { .. } => Option<std.sys.Fs.Lock>.None }
+    let .Some(lock) = got else { return .None }
+    let rep = run_cache_gc(state_dir, pol, now_s, false)
+    gc_write_state(state_dir, now_s, rep.kept_bytes)
+    lock.release()
+    .Some(rep)
+}
+
+pub fn cache_auto_gc_for_root(root: str, state_dir: str, pin_key: str, written_bytes: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let pol = load_cache_gc_policy(root, pin_key)
+    let _ = cache_enforce_on_write(state_dir, pol, written_bytes, now_epoch_s())
+}
+
+// ---- formatting & CLI (`clot cache gc`) ----
+
+pub fn format_cache_gc(r: CacheGcReport) -> str {
+    let verb = if r.dry_run { "would remove" } else { "removed" }
+    let cap = if r.max_bytes == 0u64 { "unlimited" } else { fmt_bytes(r.max_bytes) }
+    "cache gc: $verb ${r.removed} entries (${fmt_bytes(r.freed)}: ${r.removed_orphans} orphan, ${r.removed_stale} stale, ${r.removed_lru} lru); kept ${r.kept} (${fmt_bytes(r.kept_bytes)}, ${r.hot_kept} hot CI, cap $cap)\n"
+}
+
+priv fn parse_gc_size_override(a: ExtArgs, fallback: u64) -> Result<u64, str> {
+    let has_size = a.has("max-size")
+    let has_mb = a.has("max-mb")
+    if has_size && has_mb { return .Err("pass either --max-size or --max-mb, not both") }
+    if has_size {
+        let raw = a.get("max-size")
+        return match parse_size(raw) {
+            .Some(v) => .Ok(v)
+            .None => .Err("invalid --max-size '$raw' (use bytes or K/M/G/T, e.g. 512M or 2G)")
+        }
+    }
+    if has_mb {
+        let raw = a.get("max-mb")
+        let n = try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return .Err("invalid --max-mb '$raw' (use whole MiB, e.g. 512, or 0 for unlimited)") } }
+        return match mb_to_bytes(n) {
+            .Some(v) => .Ok(v)
+            .None => .Err("--max-mb '$raw' overflows byte limit")
+        }
+    }
+    .Ok(fallback)
+}
+
+priv fn parse_gc_age_override(a: ExtArgs, fallback: u64) -> Result<u64, str> {
+    if !a.has("max-age-d") { return .Ok(fallback) }
+    let raw = a.get("max-age-d")
+    let d = try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return .Err("invalid --max-age-d '$raw' (use whole days, e.g. 14, or 0 for no limit)") } }
+    match days_to_secs(d) {
+        .Some(v) => .Ok(v)
+        .None => .Err("--max-age-d '$raw' overflows second limit")
+    }
+}
+
+pub fn cmd_cache_gc(a: ExtArgs, root: str, state: str, now: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg_override = a.get("config")
+    let pol = if cfg_override.is_empty() { load_cache_gc_policy(root, "") } else { load_cache_gc_policy_path(cfg_override, "") }
+    let max_bytes = match parse_gc_size_override(a, pol.max_bytes) {
+        .Ok(v) => v
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Invalid cache GC size cap.", "e.g. `clot cache gc --max-mb 512` or `clot cache gc --max-size 2G`.")
+            return 2u8
+        }
+    }
+    let max_age_s = match parse_gc_age_override(a, pol.max_age_s) {
+        .Ok(v) => v
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Invalid cache GC age limit.", "e.g. `clot cache gc --max-age-d 14`.")
+            return 2u8
+        }
+    }
+    pol.max_bytes = max_bytes
+    pol.max_age_s = max_age_s
+    let dry = a.has("dry-run")
+    let rep = run_cache_gc(state, pol, now, dry)
+    if !dry { gc_write_state(state, now, rep.kept_bytes) }
+    ext_emit(a, std.json.encode(rep), format_cache_gc(rep))
+    0u8
+}

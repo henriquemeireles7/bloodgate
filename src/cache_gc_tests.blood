@@ -1,0 +1,209 @@
+namespace clot
+
+test "cache_max_mb and cache_max_age_d config parsing, defaults, and overflow guards" {
+    let def = default_config()
+    assert def.cache_max_mb == 512u64 && def.cache_max_age_d == 14u64
+    let bare = std.json.decode<Config>("{}")?
+    assert bare.cache_max_mb == 512u64 && bare.cache_max_age_d == 14u64
+    let custom = std.json.decode<Config>("{\"cache_max_mb\":256,\"cache_max_age_d\":7}")?
+    assert custom.cache_max_mb == 256u64 && custom.cache_max_age_d == 7u64
+    let off = std.json.decode<Config>("{\"cache_max_mb\":0,\"cache_max_age_d\":0}")?
+    assert off.cache_max_mb == 0u64 && off.cache_max_age_d == 0u64
+    assert parse_size("512MB") == .Some(536870912u64) && parse_size("2GB") == .Some(2147483648u64)
+    assert parse_size("99999999999T") is .None
+    assert mb_to_bytes(512u64) == .Some(536870912u64) && mb_to_bytes(18446744073709551615u64) is .None
+    assert days_to_secs(14u64) == .Some(1209600u64) && days_to_secs(18446744073709551615u64) is .None
+    assert !gc_age_exceeded(2000u64, 100u64, 1000u64)
+    assert gc_age_exceeded(800u64, 100u64, 1000u64)
+    assert !gc_safe_name("..") && !gc_safe_name("a/b") && !gc_safe_name("") && gc_safe_name("abc123")
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-gc-cfg-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let missing = load_cache_gc_policy(dir, "k1")
+        assert missing.max_bytes == 512u64 * 1048576u64 && missing.max_age_s == 14u64 * 86400u64 && missing.pin_key == "k1"
+        std.sys.write_text(std.path.join(dir, "clot.json"), "{\"cache_max_mb\":64,\"cache_max_age_d\":3,\"receipt_ttl_h\":12}")?
+        let loaded = load_cache_gc_policy(dir, "k2")
+        assert loaded.max_bytes == 64u64 * 1048576u64 && loaded.max_age_s == 3u64 * 86400u64 && loaded.hot_window_s == 12u64 * 3600u64
+        std.sys.write_text(std.path.join(dir, "clot.json"), "{bad json")?
+        let fallback = load_cache_gc_policy(dir, "")
+        assert fallback.max_bytes == 512u64 * 1048576u64
+    }
+}
+
+test "gc_plan: evicts orphans and stale first, preserves hot CI and pinned key under LRU cap" {
+    let items: Vec<GcItem> = [
+        GcItem { area: "steps", key: "orphan1", path: "/s/cache/orphan1", bytes: 50, used_s: 990, kind: .Orphan },
+        GcItem { area: "steps", key: "stale1", path: "/s/cache/stale1", bytes: 100, used_s: 100, kind: .Normal },
+        GcItem { area: "steps", key: "hot1", path: "/s/cache/hot1", bytes: 100, used_s: 600, kind: .HotCi },
+        GcItem { area: "lint", key: "cold_new", path: "/s/lint/e/cold_new.json", bytes: 100, used_s: 950, kind: .Normal, is_dir: false },
+        GcItem { area: "steps", key: "cold_old", path: "/s/cache/cold_old", bytes: 100, used_s: 800, kind: .Normal },
+        GcItem { area: "steps", key: "pinned_big", path: "/s/cache/pinned_big", bytes: 200, used_s: 999, kind: .Normal }
+    ]
+    let pol = CacheGcPolicy { max_bytes: 350u64, max_age_s: 500u64, hot_window_s: 1000u64, orphan_grace_s: 0u64, pin_key: "pinned_big" }
+    let plan = gc_plan(items, pol, 1000u64)
+    assert plan.orphans.len() == 1u64 && plan.orphans[0].key == "orphan1"
+    assert plan.stale.len() == 1u64 && plan.stale[0].key == "stale1"
+    // Remaining before LRU: hot1(100) + cold_new(100) + cold_old(100) + pinned_big(200) = 500 > 350.
+    // Cold entries (cold_old then cold_new) go BEFORE hot1 even though cold_new is newer!
+    assert plan.lru.len() == 2u64 && plan.lru[0].key == "cold_old" && plan.lru[1].key == "cold_new"
+    assert plan.keep.len() == 2u64
+    let kept_keys: Vec<str> = [k.key.clone() for k in plan.keep]
+    assert kept_keys.contains("pinned_big") && kept_keys.contains("hot1")
+
+    // When cap is smaller than pinned entry alone, pinned still survives and older hot CI goes LRU.
+    let tight = CacheGcPolicy { max_bytes: 150u64, max_age_s: 0u64, hot_window_s: 1000u64, orphan_grace_s: 0u64, pin_key: "pinned_big" }
+    let p2 = gc_plan(items, tight, 1000u64)
+    assert p2.keep.len() == 1u64 && p2.keep[0].key == "pinned_big"
+}
+
+test "run_cache_gc: evicts stale, orphans, symlinks safely while preserving hot CI inputs and in-flight writes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-gc-disk-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let state = std.path.join(base, "state")
+        let outside = std.path.join(base, "outside-secret.txt")
+        std.sys.write_text(outside, "must-not-be-deleted")?
+
+        // Empty / missing dir is a safe no-op.
+        let empty_rep = run_cache_gc(state, default_cache_gc_policy(""), now_epoch_s(), false)
+        assert empty_rep.before_entries == 0u64 && empty_rep.removed == 0u64 && empty_rep.kept == 0u64
+
+        // Build realistic cache layout with hot CI, cold, stale, orphans, and a symlink.
+        let setup = "mkdir -p cache/hot_ci cache/cold_old cache/cold_new cache/stale_old cache/orphan_out/out cache/orphan_empty cache/inflight_out/out receipts lint/eslint act/cache/ok act/cache/aborted.tmp-1"
+        assert sh_ok(base, "mkdir -p state && cd state && $setup")
+        assert sh_ok(state, "printf '1234567890' > cache/hot_ci/log && printf 'r' > receipts/hot_ci && touch -t 202601010100 cache/hot_ci/log")
+        assert sh_ok(state, "printf '1234567890' > cache/cold_old/log && touch -t 202601010200 cache/cold_old/log")
+        assert sh_ok(state, "printf '1234567890' > cache/cold_new/log && touch -t 202601010300 cache/cold_new/log")
+        assert sh_ok(state, "printf '1234567890' > cache/stale_old/log && touch -t 202001010000 cache/stale_old/log")
+        assert sh_ok(state, "printf 'partial' > cache/orphan_out/out/bin && touch -t 202001010000 cache/orphan_out/out/bin cache/orphan_out")
+        assert sh_ok(state, "touch -t 202001010000 cache/orphan_empty")
+        assert sh_ok(state, "printf 'writing' > cache/inflight_out/out/bin")
+        assert sh_ok(state, "printf 'stray' > cache/stray.tmp && touch -t 202001010000 cache/stray.tmp")
+        assert sh_ok(state, "ln -s '$outside' cache/badlink && touch -h -t 202001010000 cache/badlink")
+        assert sh_ok(state, "touch -t 202001010000 lint/eslint/zero.json && printf '[]' > lint/eslint/good.json")
+        assert sh_ok(state, "printf 'k' > act/cache/ok/key && printf 'x' > act/cache/aborted.tmp-1/data && touch -t 202001010000 act/cache/aborted.tmp-1 act/cache/aborted.tmp-1/data")
+
+        let now = now_epoch_s()
+        // Cap = 25 bytes: hot_ci(10) + inflight_out(7) + lint good(2) + act ok(1) = 20 <= 25.
+        // cold_old(10) and cold_new(10) should be evicted by LRU while hot_ci is preserved!
+        let pol = CacheGcPolicy { max_bytes: 25u64, max_age_s: 365u64 * 86400u64, hot_window_s: 86400u64, orphan_grace_s: 300u64, pin_key: "" }
+        let dry = run_cache_gc(state, pol, now, true)
+        assert dry.dry_run && dry.removed_orphans == 6u64 && dry.removed_stale == 1u64 && dry.removed_lru == 2u64
+        assert std.sys.Fs.exists(std.path.join(state, "cache/stale_old"))?
+
+        let real = run_cache_gc(state, pol, now, false)
+        assert !real.dry_run && real.removed_orphans == 6u64 && real.removed_stale == 1u64 && real.removed_lru == 2u64
+        assert real.hot_kept == 1u64 && real.kept_bytes <= 25u64
+        // Hot CI input and in-flight write survived; cold/stale/orphans gone; symlink target untouched!
+        assert std.sys.Fs.exists(std.path.join(state, "cache/hot_ci"))?
+        assert std.sys.Fs.exists(std.path.join(state, "cache/inflight_out"))?
+        assert !(std.sys.Fs.exists(std.path.join(state, "cache/stale_old")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(state, "cache/cold_old")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(state, "cache/cold_new")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(state, "cache/orphan_out")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(state, "cache/orphan_empty")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(state, "cache/stray.tmp")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(state, "lint/eslint/zero.json")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(state, "act/cache/aborted.tmp-1")) ?? false)
+        assert read_text_or_empty(outside) == "must-not-be-deleted"
+    }
+}
+
+test "cache_enforce_on_write: fast-paths under cap, triggers on cap breach, respects non-blocking lock" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-gc-write-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = std.test.TempDir.path(tmp)
+        assert sh_ok(state, "mkdir -p cache/e1 cache/e2 && printf '0123456789' > cache/e1/log && touch -t 202601010100 cache/e1/log && printf '0123456789' > cache/e2/log && touch -t 202601010200 cache/e2/log")
+        let now = now_epoch_s()
+        // Seed state within interval and under cap (20 / 25 bytes).
+        gc_write_state(state, now, 20u64)
+        let pol = CacheGcPolicy { max_bytes: 25u64, max_age_s: 0u64, hot_window_s: 86400u64, orphan_grace_s: 300u64, pin_key: "e3" }
+        // Small write (+3 bytes -> 23 <= 25): stays on fast path (None), updates watermark.
+        assert cache_enforce_on_write(state, pol, 3u64, now) is .None
+        assert gc_read_state(state).1 == 23u64
+
+        // Add e3 (10 bytes -> 33 > 25): triggers GC immediately, evicts e1 (oldest), keeps e2 + pinned e3!
+        assert sh_ok(state, "mkdir -p cache/e3 && printf '0123456789' > cache/e3/log")
+        let ran = cache_enforce_on_write(state, pol, 10u64, now)
+        assert ran is .Some(_)
+        if ran is .Some(rep) {
+            assert rep.removed_lru == 1u64 && rep.kept == 2u64 && rep.kept_bytes == 20u64
+        }
+        assert !(std.sys.Fs.exists(std.path.join(state, "cache/e1")) ?? false)
+        assert std.sys.Fs.exists(std.path.join(state, "cache/e2"))?
+        assert std.sys.Fs.exists(std.path.join(state, "cache/e3"))?
+        assert gc_read_state(state).1 == 20u64
+
+        // Held lock skips GC without blocking.
+        let held = std.sys.Fs.try_lock_path(std.path.join(state, "cache-gc.lock"))?
+        match held {
+            .Some(l) => {
+                defer { l.release() }
+                assert cache_enforce_on_write(state, pol, 100u64, now + 1000u64) is .None
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "sc_save automatically enforces cache_max_mb from clot.json on write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-gc-sc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(state)?
+        // Configure 1 MiB cap in clot.json.
+        std.sys.write_text(std.path.join(repo, "clot.json"), "{\"cache_max_mb\":1,\"cache_max_age_d\":14}")?
+        // Pre-populate two recent 600 KiB entries (1.2 MiB total); recent so age eviction keeps them.
+        assert sh_ok(state, "mkdir -p cache/old1 cache/old2 && dd if=/dev/zero bs=1024 count=600 of=cache/old1/log 2>/dev/null && dd if=/dev/zero bs=1024 count=600 of=cache/old2/log 2>/dev/null && touch -d '-2 hours' cache/old1/log && touch -d '-1 hour' cache/old2/log")
+        // Saving a fresh entry triggers auto-GC and trims old1 so total <= 1 MiB.
+        sc_save(repo, state, "fresh1", [], "fresh-log")
+        assert !(std.sys.Fs.exists(std.path.join(state, "cache/old1")) ?? false)
+        assert std.sys.Fs.exists(std.path.join(state, "cache/old2"))?
+        assert std.sys.Fs.exists(std.path.join(state, "cache/fresh1"))?
+    }
+}
+
+test "clot cache gc CLI: respects clot.json, supports --dry-run, --json, overrides, and rejects bad flags" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-gc-cli-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "clot.json", "{\"cache_max_mb\":1,\"cache_max_age_d\":30}")
+        let state = resolve_state_dir(repo)
+        std.sys.Fs.make_dir_all(state)?
+        assert sh_ok(state, "mkdir -p cache/k1 cache/k2 && dd if=/dev/zero bs=1024 count=700 of=cache/k1/log 2>/dev/null && dd if=/dev/zero bs=1024 count=700 of=cache/k2/log 2>/dev/null && touch -d '-2 hours' cache/k1/log && touch -d '-1 hour' cache/k2/log")
+
+        // Dry run keeps everything on disk.
+        let a_dry = parse_ext_args(["cache", "gc", "--dry-run", "--json"], 1u64, ext_bool_flags())
+        assert cmd_cache_admin(a_dry, repo, "gc") == 0u8
+        assert std.sys.Fs.exists(std.path.join(state, "cache/k1"))?
+
+        // Actual run uses clot.json cache_max_mb=1 and evicts k1.
+        let a_run = parse_ext_args(["cache", "gc"], 1u64, ext_bool_flags())
+        assert cmd_cache_admin(a_run, repo, "gc") == 0u8
+        assert !(std.sys.Fs.exists(std.path.join(state, "cache/k1")) ?? false)
+        assert std.sys.Fs.exists(std.path.join(state, "cache/k2"))?
+
+        // --max-size override trims k2 too when cap is 100 bytes.
+        let a_tiny = parse_ext_args(["cache", "gc", "--max-size", "100"], 1u64, ext_bool_flags())
+        assert cmd_cache_admin(a_tiny, repo, "gc") == 0u8
+        assert !(std.sys.Fs.exists(std.path.join(state, "cache/k2")) ?? false)
+
+        // Conflicting or invalid flags return exit code 2.
+        let a_both = parse_ext_args(["cache", "gc", "--max-size", "1G", "--max-mb", "10"], 1u64, ext_bool_flags())
+        assert cmd_cache_admin(a_both, repo, "gc") == 2u8
+        let a_bad_mb = parse_ext_args(["cache", "gc", "--max-mb", "nope"], 1u64, ext_bool_flags())
+        assert cmd_cache_admin(a_bad_mb, repo, "gc") == 2u8
+        let a_bad_age = parse_ext_args(["cache", "gc", "--max-age-d", "nope"], 1u64, ext_bool_flags())
+        assert cmd_cache_admin(a_bad_age, repo, "gc") == 2u8
+    }
+}
