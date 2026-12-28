@@ -1,0 +1,505 @@
+namespace clot.lib.search
+
+// Adapted from 0xkernveil/BloodDB (MIT License).
+// Pure zero-I/O search, similarity, ranking, fusion, and retrieval evaluation primitives (caps: []):
+// 1. SIMD f32x4 exact cosine similarity over unaligned IEEE-754 little-endian f32 bytes
+// 2. UTF-8 (ASCII + Latin-1 0xC3 + Cyrillic 0xD0/0xD1) case-folding tokenizer, Okapi BM25, and RRF
+// 3. Retrieval regression evaluation metrics (Recall@k, MRR@k, NDCG@k) and before/after ranking diff
+
+const BM25_K1: f64 = 1.2
+const BM25_B: f64 = 0.75
+const SIMD_FOLD_BYTES: u64 = 1024u64
+const SUBNORMAL_FLOOR: f64 = 1e-20
+
+// ---------- SIMD f32x4 Exact Cosine Similarity ----------
+
+// Packs f64 values as IEEE-754 little-endian f32 bytes (4 bytes per dimension).
+pub fn pack_f32_le(vals: [f64]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for v in vals {
+        buf.push_u32_le(v.to_f32().to_bits())
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+@inline(always)
+priv fn read_f32_le(raw: [u8], off: u64) -> f32 {
+    let b0 = raw[off].to_u32()
+    let b1 = raw[off + 1u64].to_u32() << 8u32
+    let b2 = raw[off + 2u64].to_u32() << 16u32
+    let b3 = raw[off + 3u64].to_u32() << 24u32
+    std.f32.from_bits(b0 | b1 | b2 | b3)
+}
+
+// Validates packed LE f32 vector bytes: non-empty, 4-byte aligned, matches expected_dims (> 0),
+// all values finite, and strictly non-zero L2 norm.
+pub fn validate_f32_le(raw: [u8], expected_dims: u64) -> bool {
+    let n = raw.len()
+    if n == 0u64 || (n & 3u64) != 0u64 { return false }
+    let dims = n >> 2u64
+    if expected_dims > 0u64 && dims != expected_dims { return false }
+    let has_nonzero = false
+    let i: u64 = 0u64
+    while i < n {
+        let v = read_f32_le(raw, i)
+        if !std.f32.is_finite(v) { return false }
+        if v != 0.0f32 { has_nonzero = true }
+        i = i + 4u64
+    }
+    has_nonzero
+}
+
+priv fn clamp_unit(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return 0.0 }
+    std.f64.clamp(x, -1.0, 1.0)
+}
+
+priv fn wide_max_abs(a: [u8], b: [u8]) -> (bool, f64, f64) {
+    let max_a: f64 = 0.0
+    let max_b: f64 = 0.0
+    let i: u64 = 0u64
+    while i < a.len() {
+        let fa = read_f32_le(a, i).to_f64()
+        let fb = read_f32_le(b, i).to_f64()
+        if !std.f64.is_finite(fa) || !std.f64.is_finite(fb) { return (false, 0.0, 0.0) }
+        let aa = std.f64.abs(fa)
+        let ab = std.f64.abs(fb)
+        if aa > max_a { max_a = aa }
+        if ab > max_b { max_b = ab }
+        i = i + 4u64
+    }
+    (true, max_a, max_b)
+}
+
+// Scaled f64 fallback immune to subnormal underflow and large-magnitude f32 overflow.
+priv fn wide_cosine(a: [u8], b: [u8]) -> f64 {
+    let (ok, max_a, max_b) = wide_max_abs(a, b)
+    if !ok || max_a == 0.0 || max_b == 0.0 { return 0.0 }
+    let dot: f64 = 0.0
+    let aa: f64 = 0.0
+    let bb: f64 = 0.0
+    let i: u64 = 0u64
+    while i < a.len() {
+        let sa = read_f32_le(a, i).to_f64() / max_a
+        let sb = read_f32_le(b, i).to_f64() / max_b
+        dot = dot + sa * sb
+        aa = aa + sa * sa
+        bb = bb + sb * sb
+        i = i + 4u64
+    }
+    let denom = std.f64.sqrt(aa) * std.f64.sqrt(bb)
+    if !std.f64.is_finite(denom) || denom <= 0.0 { return 0.0 }
+    clamp_unit(dot / denom)
+}
+
+priv fn simd_cosine_block(a: [u8], b: [u8], start: u64, end: u64) -> (f64, f64, f64) {
+    let vdot = std.simd.f32x4.splat(0.0f32)
+    let vaa = std.simd.f32x4.splat(0.0f32)
+    let vbb = std.simd.f32x4.splat(0.0f32)
+    let i = start
+    while i < end {
+        let va = std.simd.f32x4.load(a, i)
+        let vb = std.simd.f32x4.load(b, i)
+        vdot = std.simd.f32x4.fma(va, vb, vdot)
+        vaa = std.simd.f32x4.fma(va, va, vaa)
+        vbb = std.simd.f32x4.fma(vb, vb, vbb)
+        i = i + 16u64
+    }
+    (
+        std.simd.f32x4.reduce_add(vdot).to_f64(),
+        std.simd.f32x4.reduce_add(vaa).to_f64(),
+        std.simd.f32x4.reduce_add(vbb).to_f64()
+    )
+}
+
+// Exact SIMD f32x4 cosine similarity directly over unaligned LE f32 byte slices.
+// Folds partial f32x4 sums into f64 every 1024 bytes, handles scalar tail, and falls back
+// to scaled wide_cosine on overflow, non-finite intermediates, or subnormal norms (< 1e-20).
+pub fn cosine_f32_le(a: [u8], b: [u8]) -> f64 {
+    let n = a.len()
+    if n == 0u64 || n != b.len() || (n & 3u64) != 0u64 { return 0.0 }
+    let dot: f64 = 0.0
+    let aa: f64 = 0.0
+    let bb: f64 = 0.0
+    let i: u64 = 0u64
+    let simd_end = n - (n & 15u64)
+    while i < simd_end {
+        let block_end = if i + SIMD_FOLD_BYTES < simd_end { i + SIMD_FOLD_BYTES } else { simd_end }
+        let (bd, ba, b_norm) = simd_cosine_block(a, b, i, block_end)
+        dot = dot + bd
+        aa = aa + ba
+        bb = bb + b_norm
+        i = block_end
+    }
+    while i < n {
+        let fa = read_f32_le(a, i).to_f64()
+        let fb = read_f32_le(b, i).to_f64()
+        dot = dot + fa * fb
+        aa = aa + fa * fa
+        bb = bb + fb * fb
+        i = i + 4u64
+    }
+    if !std.f64.is_finite(dot) || !std.f64.is_finite(aa) || !std.f64.is_finite(bb) || aa < SUBNORMAL_FLOOR || bb < SUBNORMAL_FLOOR {
+        return wide_cosine(a, b)
+    }
+    let denom = std.f64.sqrt(aa) * std.f64.sqrt(bb)
+    if !std.f64.is_finite(denom) || denom <= 0.0 { return wide_cosine(a, b) }
+    clamp_unit(dot / denom)
+}
+
+// ---------- UTF-8 Case-Folding Tokenizer, BM25, and RRF Fusion ----------
+
+@derive(Eq, Show)
+pub struct SearchDoc {
+    pub id: str
+    pub text: str
+}
+
+@derive(Show)
+pub struct RankedHit {
+    pub id: str
+    pub score: f64
+    pub rank: u64
+}
+
+@derive(Show)
+pub struct FusedHit {
+    pub id: str
+    pub score: f64
+    pub lexical_rank: u64
+    pub semantic_rank: u64
+}
+
+priv fn fold_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b + 32u8 }
+    if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) { return b }
+    0u8
+}
+
+priv fn fold_latin1_c3(b1: u8) -> u8 {
+    if (b1 >= 128u8 && b1 <= 150u8) || (b1 >= 152u8 && b1 <= 158u8) { return b1 + 32u8 }
+    if (b1 >= 159u8 && b1 <= 182u8) || (b1 >= 184u8 && b1 <= 191u8) { return b1 }
+    0u8
+}
+
+priv fn fold_cyrillic_d0(b1: u8) -> (u8, u8) {
+    if b1 >= 128u8 && b1 <= 143u8 { return (209u8, b1 + 16u8) }
+    if b1 >= 144u8 && b1 <= 159u8 { return (208u8, b1 + 32u8) }
+    if b1 >= 160u8 && b1 <= 175u8 { return (209u8, b1 - 32u8) }
+    if b1 >= 176u8 && b1 <= 191u8 { return (208u8, b1) }
+    (0u8, 0u8)
+}
+
+priv fn is_utf8_cont(b: u8) -> bool { (b & 192u8) == 128u8 }
+
+priv fn flush_tok(mut cur: std.bytes.Bytes, mut out: Vec<str>) {
+    if cur.is_empty() { return }
+    let s = try { std.text.from_utf8_slice(cur.view_of())? } catch { std.Malformed { .. } => "" }
+    if !s.is_empty() { out.push(s) }
+    cur.clear()
+}
+
+priv fn step_multibyte(raw: [u8], i: u64, mut cur: std.bytes.Bytes, mut out: Vec<str>) -> u64 {
+    let b0 = raw[i]
+    let n = raw.len()
+    if b0 == 195u8 && i + 1u64 < n {
+        let folded = fold_latin1_c3(raw[i + 1u64])
+        if folded != 0u8 { cur.push_byte(195u8); cur.push_byte(folded) } else { flush_tok(mut cur, mut out) }
+        return i + 2u64
+    }
+    if b0 == 208u8 && i + 1u64 < n {
+        let (c0, c1) = fold_cyrillic_d0(raw[i + 1u64])
+        if c0 != 0u8 { cur.push_byte(c0); cur.push_byte(c1) } else { flush_tok(mut cur, mut out) }
+        return i + 2u64
+    }
+    if b0 == 209u8 && i + 1u64 < n {
+        let b1 = raw[i + 1u64]
+        if b1 >= 128u8 && b1 <= 159u8 { cur.push_byte(209u8); cur.push_byte(b1) } else { flush_tok(mut cur, mut out) }
+        return i + 2u64
+    }
+    step_other_utf8(raw, i, mut cur, mut out)
+}
+
+priv fn step_other_utf8(raw: [u8], i: u64, mut cur: std.bytes.Bytes, mut out: Vec<str>) -> u64 {
+    let b0 = raw[i]
+    let n = raw.len()
+    if b0 >= 196u8 && b0 <= 223u8 && i + 1u64 < n && is_utf8_cont(raw[i + 1u64]) {
+        cur.push_byte(b0); cur.push_byte(raw[i + 1u64])
+        return i + 2u64
+    }
+    if b0 >= 224u8 && b0 <= 239u8 && i + 2u64 < n && is_utf8_cont(raw[i + 1u64]) && is_utf8_cont(raw[i + 2u64]) {
+        if b0 == 226u8 { flush_tok(mut cur, mut out) } else { cur.push_bytes(raw[i..(i + 3u64)]) }
+        return i + 3u64
+    }
+    if b0 >= 240u8 && b0 <= 244u8 && i + 3u64 < n && is_utf8_cont(raw[i + 1u64]) && is_utf8_cont(raw[i + 2u64]) && is_utf8_cont(raw[i + 3u64]) {
+        cur.push_bytes(raw[i..(i + 4u64)])
+        return i + 4u64
+    }
+    flush_tok(mut cur, mut out)
+    i + 1u64
+}
+
+// Tokenizes UTF-8 bytes into lowercased alphanumeric tokens with ASCII, Latin-1 (0xC3),
+// and Cyrillic (0xD0/0xD1) case folding.
+pub fn tokenize_utf8_fold(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b < 128u8 {
+            let f = fold_ascii(b)
+            if f != 0u8 { cur.push_byte(f) } else { flush_tok(mut cur, mut out) }
+            i = i + 1u64
+        } else {
+            i = step_multibyte(raw, i, mut cur, mut out)
+        }
+    }
+    flush_tok(mut cur, mut out)
+    out
+}
+
+// Computes Okapi BM25 term contribution (k1 = 1.2, b = 0.75) with smoothed positive IDF.
+pub fn bm25_score(n: u64, df: u64, tf: u64, doc_len: u64, avg_len: f64) -> f64 {
+    if n == 0u64 || df == 0u64 || tf == 0u64 || doc_len == 0u64 || !std.f64.is_finite(avg_len) || avg_len <= 0.0 {
+        return 0.0
+    }
+    let df_c = if df > n { n } else { df }
+    let idf = std.f64.ln(1.0 + ((n - df_c).to_f64() + 0.5) / (df_c.to_f64() + 0.5))
+    let tf_f = tf.to_f64()
+    let norm = 1.0 - BM25_B + BM25_B * (doc_len.to_f64() / avg_len)
+    let denom = tf_f + BM25_K1 * norm
+    if denom <= 0.0 { return 0.0 }
+    let score = idf * ((tf_f * (BM25_K1 + 1.0)) / denom)
+    if std.f64.is_finite(score) && score > 0.0 { score } else { 0.0 }
+}
+
+priv fn cmp_ranked_hit(a: RankedHit, b: RankedHit) -> std.Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    std.text.cmp(a.id, b.id)
+}
+
+priv fn cmp_fused_hit(a: FusedHit, b: FusedHit) -> std.Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    std.text.cmp(a.id, b.id)
+}
+
+priv fn unique_query_terms(query: str) -> Vec<str> {
+    let qb: [u8] = query
+    let seen: Set<str> = Set.new()
+    let terms: Vec<str> = []
+    for t in tokenize_utf8_fold(qb) {
+        if !seen.contains(t) {
+            seen.insert(t.clone())
+            terms.push(t.clone())
+        }
+    }
+    terms
+}
+
+priv fn count_doc_terms(text: str, q_set: Set<str>) -> (u64, Map<str, u64>) {
+    let tb: [u8] = text
+    let toks = tokenize_utf8_fold(tb)
+    let len = toks.len()
+    let tf: Map<str, u64> = Map.new()
+    for tok in toks {
+        if q_set.contains(tok) {
+            let prev = tf.lookup_str(tok) ?? 0u64
+            tf.insert(tok.clone(), prev + 1u64)
+        }
+    }
+    (len, tf)
+}
+
+// Ranks documents against query using Okapi BM25 with deterministic score-desc, id-asc ordering.
+pub fn bm25_rank(docs: [SearchDoc], query: str, limit: u64) -> Vec<RankedHit> {
+    let q_terms = unique_query_terms(query)
+    if docs.is_empty() || q_terms.is_empty() || limit == 0u64 { return [] }
+    let q_set: Set<str> = Set.new()
+    for t in q_terms { q_set.insert(t.clone()) }
+    let doc_lens: Vec<u64> = Vec.with_capacity(docs.len())
+    let doc_tfs: Vec<Map<str, u64>> = Vec.with_capacity(docs.len())
+    let df_map: Map<str, u64> = Map.new()
+    let total_len: u64 = 0u64
+    for d in docs {
+        let (dlen, tf) = count_doc_terms(d.text, q_set)
+        total_len = total_len + dlen
+        for qt in q_terms {
+            if (tf.lookup_str(qt) ?? 0u64) > 0u64 {
+                df_map.insert(qt.clone(), (df_map.lookup_str(qt) ?? 0u64) + 1u64)
+            }
+        }
+        doc_lens.push(dlen)
+        doc_tfs.push(tf)
+    }
+    if total_len == 0u64 { return [] }
+    let n = docs.len()
+    let avg_len = total_len.to_f64() / n.to_f64()
+    let hits: Vec<RankedHit> = []
+    for i in 0u64..n {
+        let total: f64 = 0.0
+        for qt in q_terms {
+            let tf = doc_tfs[i].lookup_str(qt) ?? 0u64
+            if tf > 0u64 {
+                let df = df_map.lookup_str(qt) ?? 0u64
+                total = total + bm25_score(n, df, tf, doc_lens[i], avg_len)
+            }
+        }
+        if total > 0.0 { hits.push(RankedHit { id: docs[i].id.clone(), score: total, rank: 0u64 }) }
+    }
+    hits.sort_by(cmp_ranked_hit)
+    let out_len = if hits.len() < limit { hits.len() } else { limit }
+    let out: Vec<RankedHit> = Vec.with_capacity(out_len)
+    for i in 0u64..out_len {
+        out.push(RankedHit { id: hits[i].id.clone(), score: hits[i].score, rank: i + 1u64 })
+    }
+    out
+}
+
+priv fn collect_best_ranks(list: [RankedHit]) -> Map<str, u64> {
+    let ranks: Map<str, u64> = Map.new()
+    for i in 0u64..list.len() {
+        let h = list[i]
+        let r = if h.rank > 0u64 { h.rank } else { i + 1u64 }
+        let prev = ranks.lookup_str(h.id) ?? 0u64
+        if prev == 0u64 || r < prev { ranks.insert(h.id.clone(), r) }
+    }
+    ranks
+}
+
+// Combines lexical and semantic rankings via Reciprocal Rank Fusion: 1 / (rrf_k + rank).
+// Ranks are 1-based; 0 indicates absence from that channel. Tie-breaks deterministically by id.
+pub fn rrf_fuse(lexical: [RankedHit], semantic: [RankedHit], rrf_k: u64, limit: u64) -> Vec<FusedHit> {
+    if limit == 0u64 || (lexical.is_empty() && semantic.is_empty()) { return [] }
+    let lex_ranks = collect_best_ranks(lexical)
+    let sem_ranks = collect_best_ranks(semantic)
+    let seen: Set<str> = Set.new()
+    let ids: Vec<str> = []
+    for h in lexical {
+        if !seen.contains(h.id) { seen.insert(h.id.clone()); ids.push(h.id.clone()) }
+    }
+    for h in semantic {
+        if !seen.contains(h.id) { seen.insert(h.id.clone()); ids.push(h.id.clone()) }
+    }
+    let fused: Vec<FusedHit> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let lr = lex_ranks.lookup_str(id) ?? 0u64
+        let sr = sem_ranks.lookup_str(id) ?? 0u64
+        let score: f64 = 0.0
+        if lr > 0u64 { score = score + 1.0 / (rrf_k + lr).to_f64() }
+        if sr > 0u64 { score = score + 1.0 / (rrf_k + sr).to_f64() }
+        fused.push(FusedHit { id: id.clone(), score, lexical_rank: lr, semantic_rank: sr })
+    }
+    fused.sort_by(cmp_fused_hit)
+    if fused.len() <= limit { return fused }
+    let out: Vec<FusedHit> = Vec.with_capacity(limit)
+    for i in 0u64..limit {
+        let f = fused[i]
+        out.push(FusedHit { id: f.id.clone(), score: f.score, lexical_rank: f.lexical_rank, semantic_rank: f.semantic_rank })
+    }
+    out
+}
+
+// ---------- Retrieval Regression Evals & Ranking Diff ----------
+
+@derive(Show)
+pub struct EvalMetrics {
+    pub recall: f64
+    pub mrr: f64
+    pub ndcg: f64
+}
+
+@derive(Eq, Show)
+pub struct SearchDiff {
+    pub gained: Vec<str>
+    pub lost: Vec<str>
+    pub promoted: Vec<str>
+    pub demoted: Vec<str>
+}
+
+// Computes binary-relevance Recall@k, MRR@k, and NDCG@k (base-2 log discount).
+pub fn eval_retrieval(hit_ids: [str], relevant_ids: [str], k: u64) -> EvalMetrics {
+    let rel: Set<str> = Set.new()
+    for id in relevant_ids { rel.insert(id.clone()) }
+    if rel.is_empty() || k == 0u64 || hit_ids.is_empty() {
+        return EvalMetrics { recall: 0.0, mrr: 0.0, ndcg: 0.0 }
+    }
+    let top_k = if hit_ids.len() < k { hit_ids.len() } else { k }
+    let seen_rel: Set<str> = Set.new()
+    let found: u64 = 0u64
+    let mrr: f64 = 0.0
+    let dcg: f64 = 0.0
+    for i in 0u64..top_k {
+        let id = hit_ids[i]
+        if rel.contains(id) && !seen_rel.contains(id) {
+            seen_rel.insert(id.clone())
+            found = found + 1u64
+            if mrr == 0.0 { mrr = 1.0 / (i + 1u64).to_f64() }
+            dcg = dcg + 1.0 / std.f64.log2((i + 2u64).to_f64())
+        }
+    }
+    let ideal_n = if rel.len() < k { rel.len() } else { k }
+    let idcg: f64 = 0.0
+    for j in 0u64..ideal_n {
+        idcg = idcg + 1.0 / std.f64.log2((j + 2u64).to_f64())
+    }
+    let recall = found.to_f64() / rel.len().to_f64()
+    let ndcg = if idcg > 0.0 { dcg / idcg } else { 0.0 }
+    EvalMetrics { recall, mrr, ndcg }
+}
+
+// Averages retrieval metrics across an evaluation suite.
+pub fn eval_suite_avg(items: [EvalMetrics]) -> EvalMetrics {
+    if items.is_empty() { return EvalMetrics { recall: 0.0, mrr: 0.0, ndcg: 0.0 } }
+    let sum_recall: f64 = 0.0
+    let sum_mrr: f64 = 0.0
+    let sum_ndcg: f64 = 0.0
+    for m in items {
+        sum_recall = sum_recall + m.recall
+        sum_mrr = sum_mrr + m.mrr
+        sum_ndcg = sum_ndcg + m.ndcg
+    }
+    let n = items.len().to_f64()
+    EvalMetrics { recall: sum_recall / n, mrr: sum_mrr / n, ndcg: sum_ndcg / n }
+}
+
+priv fn index_first_ranks(ids: [str]) -> Map<str, u64> {
+    let map: Map<str, u64> = Map.new()
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        if map.lookup_str(id) is .None { map.insert(id.clone(), i) }
+    }
+    map
+}
+
+// Computes gained, lost, promoted, and demoted document IDs between two ranked result lists.
+pub fn search_diff(before_ids: [str], after_ids: [str]) -> SearchDiff {
+    let before = index_first_ranks(before_ids)
+    let after = index_first_ranks(after_ids)
+    let gained: Vec<str> = []
+    let lost: Vec<str> = []
+    let promoted: Vec<str> = []
+    let demoted: Vec<str> = []
+    let seen_after: Set<str> = Set.new()
+    for i in 0u64..after_ids.len() {
+        let id = after_ids[i]
+        if seen_after.contains(id) { continue }
+        seen_after.insert(id.clone())
+        match before.lookup_str(id) {
+            .None => gained.push(id.clone())
+            .Some(old_pos) => {
+                if i < old_pos { promoted.push(id.clone()) }
+                else if i > old_pos { demoted.push(id.clone()) }
+            }
+        }
+    }
+    let seen_before: Set<str> = Set.new()
+    for id in before_ids {
+        if seen_before.contains(id) { continue }
+        seen_before.insert(id.clone())
+        if after.lookup_str(id) is .None { lost.push(id.clone()) }
+    }
+    SearchDiff { gained, lost, promoted, demoted }
+}

@@ -4,6 +4,7 @@ namespace clot.lib.structured
 // 1. RFC 4180 CSV parser and encoder
 // 2. Prefix/suffix-trimmed hash-accelerated Myers/LCS line & ARIA-snapshot diff
 // 3. Pure TOML section/key/value/array/bool/int parser
+// 4. Deterministic 3-way shallow JSON object field merge (Adapted from 0xkernveil/BloodDB, MIT License)
 
 // ---------- RFC 4180 CSV ----------
 
@@ -509,4 +510,111 @@ pub fn toml_get_arr(doc: TomlDoc, key: str) -> Option<Vec<str>> {
         .Some(.Arr { items }) => .Some(items)
         _ => .None
     }
+}
+
+// ---------- Deterministic 3-Way Shallow JSON Object Field Merge ----------
+// Adapted from 0xkernveil/BloodDB (MIT License).
+
+@derive(Eq, Show)
+pub struct JsonMergeResult {
+    pub ok: bool
+    pub merged: str
+    pub conflicts: Vec<str>
+}
+
+priv fn parse_shallow_json_obj(src: str) -> Option<Map<str, str>> {
+    let raw: [u8] = src
+    let p = std.json.Pull.new(raw)
+    let scratch = std.bytes.Bytes.new()
+    let fields: Map<str, str> = Map.new()
+    let ok = try {
+        p.enter_object()?
+        while true {
+            let key_opt = p.next_field_key_bytes(mut scratch)?
+            let .Some(key_bytes) = key_opt else { break }
+            let key = try { std.text.from_utf8_slice(key_bytes)? } catch { std.Malformed { .. } => return .None }
+            let val_bytes = p.read_raw()?
+            let val = try { std.text.from_utf8_slice(val_bytes)? } catch { std.Malformed { .. } => return .None }
+            fields.insert(key, val)
+        }
+        p.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok { return .None }
+    .Some(fields)
+}
+
+priv fn collect_union_keys(a: Map<str, str>, b: Map<str, str>, c: Map<str, str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let keys: Vec<str> = []
+    for k in a.keys_view() {
+        if !seen.contains(k) { seen.insert(k.clone()); keys.push(k.clone()) }
+    }
+    for k in b.keys_view() {
+        if !seen.contains(k) { seen.insert(k.clone()); keys.push(k.clone()) }
+    }
+    for k in c.keys_view() {
+        if !seen.contains(k) { seen.insert(k.clone()); keys.push(k.clone()) }
+    }
+    keys.sort()
+    keys
+}
+
+priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .None => b is .None
+        .Some(va) => match b {
+            .Some(vb) => va == vb
+            .None => false
+        }
+    }
+}
+
+priv fn merge_field_3way(b: Option<str>, o: Option<str>, t: Option<str>) -> (bool, Option<str>) {
+    if opt_str_eq(o, t) { return (true, o.clone()) }
+    if opt_str_eq(o, b) { return (true, t.clone()) }
+    if opt_str_eq(t, b) { return (true, o.clone()) }
+    (false, .None)
+}
+
+priv fn encode_shallow_json_obj(keys: [str], values: Map<str, str>) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte(123u8)
+    let first = true
+    for k in keys {
+        if values.lookup_str(k) is .Some(raw_val) {
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str(std.json.encode(k))
+            out.push_byte(58u8)
+            out.push_str(raw_val)
+        }
+    }
+    out.push_byte(125u8)
+    out.finish()
+}
+
+// Performs a deterministic 3-way shallow merge of top-level JSON object fields.
+// Preserves missing vs null and exact nested raw JSON values; emits sorted keys on success,
+// or sorted conflicting field names on conflict (`ok: false`). Rejects malformed/non-object JSON.
+pub fn json_merge_3way(base: str, ours: str, theirs: str) -> JsonMergeResult {
+    let b_map = parse_shallow_json_obj(base) ?? return JsonMergeResult { ok: false, merged: "", conflicts: [] }
+    let o_map = parse_shallow_json_obj(ours) ?? return JsonMergeResult { ok: false, merged: "", conflicts: [] }
+    let t_map = parse_shallow_json_obj(theirs) ?? return JsonMergeResult { ok: false, merged: "", conflicts: [] }
+    let keys = collect_union_keys(b_map, o_map, t_map)
+    let merged_vals: Map<str, str> = Map.new()
+    let conflicts: Vec<str> = []
+    for k in keys {
+        let (clean, chosen) = merge_field_3way(b_map.lookup_str(k), o_map.lookup_str(k), t_map.lookup_str(k))
+        if !clean {
+            conflicts.push(k.clone())
+        } else if chosen is .Some(v) {
+            merged_vals.insert(k.clone(), v)
+        }
+    }
+    if !conflicts.is_empty() {
+        return JsonMergeResult { ok: false, merged: "", conflicts }
+    }
+    JsonMergeResult { ok: true, merged: encode_shallow_json_obj(keys.view_of(), merged_vals), conflicts: [] }
 }

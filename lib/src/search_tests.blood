@@ -1,0 +1,209 @@
+namespace clot.lib.search_tests
+
+priv fn near(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn scalar_cosine_ref(a: [f64], b: [f64]) -> f64 {
+    let dot: f64 = 0.0
+    let aa: f64 = 0.0
+    let bb: f64 = 0.0
+    for i in 0u64..a.len() {
+        let fa = a[i].to_f32().to_f64()
+        let fb = b[i].to_f32().to_f64()
+        dot = dot + fa * fb
+        aa = aa + fa * fa
+        bb = bb + fb * fb
+    }
+    dot / (std.f64.sqrt(aa) * std.f64.sqrt(bb))
+}
+
+test "SIMD f32x4 cosine matches scalar reference within 1e-6 across multi-block, tail, and unaligned slices" {
+    let dims: u64 = 771u64
+    let va: Vec<f64> = Vec.with_capacity(dims)
+    let vb: Vec<f64> = Vec.with_capacity(dims)
+    for i in 0u64..dims {
+        let x = ((i % 29u64).to_f64() - 14.0) * 0.13 + 0.05
+        let y = ((i % 37u64).to_f64() - 18.0) * 0.11 - 0.03
+        va.push(x)
+        vb.push(y)
+    }
+    let pa = clot.lib.search.pack_f32_le(va.view_of())
+    let pb = clot.lib.search.pack_f32_le(vb.view_of())
+    assert pa.len() == dims * 4u64
+    assert clot.lib.search.validate_f32_le(pa.view_of(), dims)
+    assert clot.lib.search.validate_f32_le(pa.view_of(), 0u64)
+
+    let expected = scalar_cosine_ref(va.view_of(), vb.view_of())
+    let got = clot.lib.search.cosine_f32_le(pa.view_of(), pb.view_of())
+    assert near(got, expected, 1e-6)
+    assert near(clot.lib.search.cosine_f32_le(pa.view_of(), pa.view_of()), 1.0, 1e-6)
+
+    // Unaligned sub-slice (+1 byte offset) exercising unaligned f32x4.load.
+    let pad_a: Vec<u8> = [0xAAu8]
+    let pad_b: Vec<u8> = [0xBBu8]
+    for b in pa { pad_a.push(b) }
+    for b in pb { pad_b.push(b) }
+    let unaligned_a = pad_a.view_of()[1u64..pad_a.len()]
+    let unaligned_b = pad_b.view_of()[1u64..pad_b.len()]
+    assert near(clot.lib.search.cosine_f32_le(unaligned_a, unaligned_b), expected, 1e-6)
+
+    // Opposite and orthogonal vectors
+    let u = clot.lib.search.pack_f32_le([1.0, 0.0, 0.0, 0.0, 0.0])
+    let neg_u = clot.lib.search.pack_f32_le([-1.0, 0.0, 0.0, 0.0, 0.0])
+    let ortho = clot.lib.search.pack_f32_le([0.0, 1.0, 0.0, 0.0, 0.0])
+    assert near(clot.lib.search.cosine_f32_le(u.view_of(), neg_u.view_of()), -1.0, 1e-6)
+    assert near(clot.lib.search.cosine_f32_le(u.view_of(), ortho.view_of()), 0.0, 1e-6)
+}
+
+test "cosine_f32_le handles subnormal fallback, huge overflow fallback, and invalid/mismatched inputs" {
+    // Subnormal values where f32 squaring underflows to 0.0 (aa < 1e-20 triggers wide_cosine)
+    let tiny_a = clot.lib.search.pack_f32_le([1e-30, 2e-30, 3e-30, 4e-30, 5e-30])
+    let tiny_b = clot.lib.search.pack_f32_le([2e-30, 4e-30, 6e-30, 8e-30, 10e-30])
+    let tiny_c = clot.lib.search.pack_f32_le([-1e-30, -2e-30, -3e-30, -4e-30, -5e-30])
+    assert clot.lib.search.validate_f32_le(tiny_a.view_of(), 5u64)
+    assert near(clot.lib.search.cosine_f32_le(tiny_a.view_of(), tiny_b.view_of()), 1.0, 1e-6)
+    assert near(clot.lib.search.cosine_f32_le(tiny_a.view_of(), tiny_c.view_of()), -1.0, 1e-6)
+
+    // Huge magnitudes where f32 squaring overflows to +Inf (wide_cosine recovers exact angle)
+    let huge_a = clot.lib.search.pack_f32_le([1e25, 0.0, 1e25, 0.0, 0.0])
+    let huge_b = clot.lib.search.pack_f32_le([1e25, 0.0, 0.0, 0.0, 0.0])
+    assert near(clot.lib.search.cosine_f32_le(huge_a.view_of(), huge_b.view_of()), 1.0 / std.f64.sqrt(2.0), 1e-6)
+
+    // Mismatched lengths, empty, non-multiple of 4, zero norm
+    let z = clot.lib.search.pack_f32_le([0.0, 0.0, 0.0, 0.0])
+    let v = clot.lib.search.pack_f32_le([1.0, 2.0, 3.0, 4.0])
+    let short = clot.lib.search.pack_f32_le([1.0, 2.0])
+    assert clot.lib.search.cosine_f32_le([], []) == 0.0
+    assert clot.lib.search.cosine_f32_le(v.view_of(), short.view_of()) == 0.0
+    assert clot.lib.search.cosine_f32_le(v.view_of(), z.view_of()) == 0.0
+    assert clot.lib.search.cosine_f32_le([1u8, 2u8, 3u8], [1u8, 2u8, 3u8]) == 0.0
+}
+
+test "validate_f32_le rejects empty, misaligned, wrong dims, NaN, Inf, and zero-norm vectors" {
+    assert !clot.lib.search.validate_f32_le([], 0u64)
+    assert !clot.lib.search.validate_f32_le([1u8, 2u8, 3u8], 0u64)
+
+    let ok = clot.lib.search.pack_f32_le([1.0, 2.0, 3.0])
+    assert clot.lib.search.validate_f32_le(ok.view_of(), 3u64)
+    assert !clot.lib.search.validate_f32_le(ok.view_of(), 4u64)
+
+    let zero = clot.lib.search.pack_f32_le([0.0, -0.0, 0.0])
+    assert !clot.lib.search.validate_f32_le(zero.view_of(), 3u64)
+
+    let nan_vec = clot.lib.search.pack_f32_le([1.0, std.f64.NAN, 2.0])
+    assert !clot.lib.search.validate_f32_le(nan_vec.view_of(), 3u64)
+    assert clot.lib.search.cosine_f32_le(nan_vec.view_of(), ok.view_of()) == 0.0
+
+    let inf_vec = clot.lib.search.pack_f32_le([1.0, std.f64.INFINITY, 2.0])
+    assert !clot.lib.search.validate_f32_le(inf_vec.view_of(), 3u64)
+    assert clot.lib.search.cosine_f32_le(inf_vec.view_of(), ok.view_of()) == 0.0
+}
+
+test "tokenize_utf8_fold handles ASCII, Latin-1 0xC3, and Cyrillic 0xD0/0xD1 case folding" {
+    let raw: [u8] = "Hello, CAFÉ! Über×Öl — ПРИВЕТ Мир Ёлка 2026"
+    let toks = clot.lib.search.tokenize_utf8_fold(raw)
+    assert toks == ["hello", "café", "über", "öl", "привет", "мир", "ёлка", "2026"]
+
+    let empty_raw: [u8] = "   ---!!!   "
+    assert clot.lib.search.tokenize_utf8_fold(empty_raw).is_empty()
+}
+
+test "bm25_score and bm25_rank rank UTF-8 Latin and Cyrillic documents deterministically" {
+    assert clot.lib.search.bm25_score(0u64, 1u64, 1u64, 5u64, 5.0) == 0.0
+    assert clot.lib.search.bm25_score(10u64, 0u64, 1u64, 5u64, 5.0) == 0.0
+    assert clot.lib.search.bm25_score(10u64, 2u64, 0u64, 5u64, 5.0) == 0.0
+    assert clot.lib.search.bm25_score(10u64, 2u64, 1u64, 5u64, 0.0) == 0.0
+
+    let rare = clot.lib.search.bm25_score(100u64, 2u64, 2u64, 10u64, 10.0)
+    let common = clot.lib.search.bm25_score(100u64, 50u64, 2u64, 10u64, 10.0)
+    assert rare > common && common > 0.0
+
+    let docs = [
+        clot.lib.search.SearchDoc { id: "d1", text: "CAFÉ menu and espresso guide" },
+        clot.lib.search.SearchDoc { id: "d2", text: "Café café café specialty beans" },
+        clot.lib.search.SearchDoc { id: "d3", text: "ПРИВЕТ мир поиск векторный" },
+        clot.lib.search.SearchDoc { id: "d4", text: "Unrelated storage engine notes" }
+    ]
+    let latin_hits = clot.lib.search.bm25_rank(docs, "café", 3u64)
+    assert latin_hits.len() == 2u64
+    assert latin_hits[0].id == "d2" && latin_hits[0].rank == 1u64
+    assert latin_hits[1].id == "d1" && latin_hits[1].rank == 2u64
+    assert latin_hits[0].score > latin_hits[1].score
+
+    let cyr_hits = clot.lib.search.bm25_rank(docs, "привет ПОИСК", 5u64)
+    assert cyr_hits.len() == 1u64 && cyr_hits[0].id == "d3" && cyr_hits[0].rank == 1u64
+
+    // Deterministic tie-breaking by id ascending when scores are identical
+    let tied = [
+        clot.lib.search.SearchDoc { id: "z-doc", text: "alpha beta" },
+        clot.lib.search.SearchDoc { id: "a-doc", text: "alpha beta" }
+    ]
+    let tie_hits = clot.lib.search.bm25_rank(tied, "alpha", 2u64)
+    assert tie_hits.len() == 2u64 && tie_hits[0].id == "a-doc" && tie_hits[1].id == "z-doc"
+}
+
+test "rrf_fuse fuses lexical and semantic hits with exact 1/(k+rank) scores and deterministic ties" {
+    let lex = [
+        clot.lib.search.RankedHit { id: "b", score: 5.0, rank: 1u64 },
+        clot.lib.search.RankedHit { id: "a", score: 4.0, rank: 2u64 },
+        clot.lib.search.RankedHit { id: "c", score: 1.0, rank: 3u64 }
+    ]
+    let sem = [
+        clot.lib.search.RankedHit { id: "a", score: 0.95, rank: 1u64 },
+        clot.lib.search.RankedHit { id: "b", score: 0.90, rank: 2u64 },
+        clot.lib.search.RankedHit { id: "d", score: 0.80, rank: 3u64 }
+    ]
+    let fused = clot.lib.search.rrf_fuse(lex, sem, 60u64, 10u64)
+    assert fused.len() == 4u64
+    // Both "a" and "b" have exact score 1/61 + 1/62; deterministic tie-break orders "a" before "b"
+    let expected_ab = (1.0 / 61.0) + (1.0 / 62.0)
+    assert fused[0].id == "a" && fused[0].lexical_rank == 2u64 && fused[0].semantic_rank == 1u64
+    assert near(fused[0].score, expected_ab, 1e-12)
+    assert fused[1].id == "b" && fused[1].lexical_rank == 1u64 && fused[1].semantic_rank == 2u64
+    assert near(fused[1].score, expected_ab, 1e-12)
+    // "c" and "d" both have score 1/63; "c" before "d"
+    assert fused[2].id == "c" && fused[2].lexical_rank == 3u64 && fused[2].semantic_rank == 0u64
+    assert near(fused[2].score, 1.0 / 63.0, 1e-12)
+    assert fused[3].id == "d" && fused[3].lexical_rank == 0u64 && fused[3].semantic_rank == 3u64
+    assert near(fused[3].score, 1.0 / 63.0, 1e-12)
+
+    let top2 = clot.lib.search.rrf_fuse(lex, sem, 60u64, 2u64)
+    assert top2.len() == 2u64 && top2[0].id == "a" && top2[1].id == "b"
+}
+
+test "eval_retrieval, eval_suite_avg, and search_diff compute exact IR metrics and rank changes" {
+    // relevant=["a","b"], hits=["x","a","b"], k=3:
+    // recall = 2/2 = 1.0, mrr = 1/2 = 0.5, dcg = 1/log2(3) + 1/log2(4), idcg = 1/log2(2) + 1/log2(3)
+    let m1 = clot.lib.search.eval_retrieval(["x", "a", "b"], ["a", "b"], 3u64)
+    let expected_dcg = (1.0 / std.f64.log2(3.0)) + (1.0 / std.f64.log2(4.0))
+    let expected_idcg = 1.0 + (1.0 / std.f64.log2(3.0))
+    assert near(m1.recall, 1.0, 1e-12)
+    assert near(m1.mrr, 0.5, 1e-12)
+    assert near(m1.ndcg, expected_dcg / expected_idcg, 1e-12)
+
+    // Duplicate hit IDs must not inflate Recall or NDCG
+    let m_dup = clot.lib.search.eval_retrieval(["a", "a", "a"], ["a", "b"], 3u64)
+    assert near(m_dup.recall, 0.5, 1e-12)
+    assert near(m_dup.mrr, 1.0, 1e-12)
+    assert near(m_dup.ndcg, 1.0 / expected_idcg, 1e-12)
+
+    // Perfect single hit & suite average
+    let m2 = clot.lib.search.eval_retrieval(["a", "y"], ["a"], 2u64)
+    assert near(m2.recall, 1.0, 1e-12) && near(m2.mrr, 1.0, 1e-12) && near(m2.ndcg, 1.0, 1e-12)
+    let avg = clot.lib.search.eval_suite_avg([m1, m2])
+    assert near(avg.recall, 1.0, 1e-12)
+    assert near(avg.mrr, 0.75, 1e-12)
+    assert near(avg.ndcg, ((expected_dcg / expected_idcg) + 1.0) / 2.0, 1e-12)
+
+    let empty_m = clot.lib.search.eval_retrieval([], ["a"], 5u64)
+    assert empty_m.recall == 0.0 && empty_m.mrr == 0.0 && empty_m.ndcg == 0.0
+    let empty_avg = clot.lib.search.eval_suite_avg([])
+    assert empty_avg.recall == 0.0 && empty_avg.mrr == 0.0 && empty_avg.ndcg == 0.0
+
+    let diff = clot.lib.search.search_diff(["a", "b", "c", "d"], ["b", "e", "a", "c"])
+    assert diff.gained == ["e"]
+    assert diff.lost == ["d"]
+    assert diff.promoted == ["b"]
+    assert diff.demoted == ["a", "c"]
+}
