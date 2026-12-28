@@ -1,0 +1,90 @@
+namespace clot
+
+// `clot lsp`: Content-Length framing across reads, hostile frames, URI paths, and a scripted editor
+// session that gets a diagnostic on the planted secret's line and an empty list for a clean buffer.
+
+// Real-looking tokens are glued together at runtime so this file never holds one verbatim.
+priv fn lsp_glue(a: str, b: str) -> str { "${a}${b}" }
+priv fn lsp_fake_key() -> str { lsp_glue("AK", "IAZ7QW3RT5YU6MP2LK") }
+
+priv fn lsp_bodies(ms: [LspMsg]) -> Vec<str> { [if m.problem.is_empty() { m.body.clone() } else { "!${m.problem}" } for m in ms] }
+
+priv fn lsp_note(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}" }
+
+priv fn lsp_req(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}" }
+
+priv fn lsp_open(uri: str, text: str) -> str {
+    lsp_note("textDocument/didOpen", "{\"textDocument\":{\"uri\":${std.json.encode(uri)},\"languageId\":\"typescript\",\"version\":1,\"text\":${std.json.encode(text)}}}")
+}
+
+priv fn lsp_one(mut st: LspState, body: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let out = lsp_handle(mut st, body)
+    assert out.len() == 1u64
+    out[0].clone()
+}
+
+test "lsp framing: a message split across reads, two in one read, a header with no length" {
+    let f = LspFrame {}
+    assert lsp_feed(mut f, std.bytes.of_str("Content-Length: 7\r\n\r\n{\"a\":1")).len() == 0u64
+    let b = lsp_feed(mut f, std.bytes.of_str("}Content-Length: 7\r\nContent-Type: x\r\n\r\n{\"b\":2}content-length:2\r\n\r\n{}"))
+    assert lsp_bodies(b) == ["{\"a\":1}", "{\"b\":2}", "{}"]
+    assert lsp_bodies(lsp_feed(mut f, std.bytes.of_str("X-Nope: 1\r\n\r\n{}"))) == ["!missing Content-Length"]
+    assert lsp_frame("{}") == "Content-Length: 2\r\n\r\n{}"
+    assert lsp_frame("\"\u{e9}\"") == "Content-Length: 4\r\n\r\n\"\u{e9}\""
+}
+
+test "lsp framing: an oversized body is skipped whole across reads, a runaway header is dropped" {
+    let f = LspFrame { max: 8u64 }
+    assert lsp_bodies(lsp_feed(mut f, std.bytes.of_str("Content-Length: 12\r\n\r\nabcd"))) == ["!message too large"]
+    assert f.skip == 8u64
+    let next = lsp_feed(mut f, std.bytes.of_str("efghijklContent-Length: 2\r\n\r\n{}"))
+    assert lsp_bodies(next) == ["{}"] && f.skip == 0u64
+    let g = LspFrame {}
+    let junk = std.text.repeat("x", LSP_MAX_HEADER + 1u64)
+    assert lsp_bodies(lsp_feed(mut g, std.bytes.of_str(junk))) == ["!header too large"]
+    assert lsp_bodies(lsp_feed(mut g, std.bytes.of_str("Content-Length: 2\r\n\r\n{}"))) == ["{}"]
+}
+
+test "lsp uri: percent-decoding, other schemes, and paths relative to the root" {
+    assert lsp_uri_path("file:///tmp/a%20b%2Fc.ts") == "/tmp/a b/c.ts"
+    assert lsp_uri_path("file:///x%zz%4") == "/x%zz%4"
+    assert lsp_uri_path("untitled:Untitled-1") == "untitled:Untitled-1"
+    assert lsp_rel_path("/r", "file:///r/src/a.ts") == "src/a.ts"
+    assert lsp_rel_path("/r/", "file:///r/src/a.ts") == "src/a.ts"
+    assert lsp_rel_path("/r", "file:///rx/a.ts") == "/rx/a.ts"
+    assert lsp_severity("warning") == 2u64 && lsp_severity("info") == 3u64 && lsp_severity("error") == 1u64
+}
+
+test "lsp session: a planted key is flagged on its line, a clean buffer clears, shutdown then exit" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-lsp-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let st = LspState {}
+        let init = lsp_one(mut st, lsp_req(1u64, "initialize", "{\"rootUri\":${std.json.encode("file://$root")},\"capabilities\":{}}"))
+        assert init.contains("\"textDocumentSync\":{\"openClose\":true,\"change\":1") && st.root == root
+        assert lsp_handle(mut st, lsp_note("initialized", "{}")).len() == 0u64
+        let uri = "file://$root/src/bad.ts"
+        let bad = lsp_one(mut st, lsp_open(uri, "const a = 1\nconst b = 2\nconst k = \"${lsp_fake_key()}\"\n"))
+        assert bad.contains("\"method\":\"textDocument/publishDiagnostics\"") && bad.contains("\"uri\":${std.json.encode(uri)}")
+        assert bad.contains("\"start\":{\"line\":2,\"character\":0}") && bad.contains("\"severity\":1")
+        assert !bad.contains("\"start\":{\"line\":0") && !bad.contains("\"start\":{\"line\":1")
+        assert !bad.contains(lsp_fake_key())
+        let fixed = lsp_one(mut st, lsp_note("textDocument/didChange", "{\"textDocument\":{\"uri\":${std.json.encode(uri)},\"version\":2},\"contentChanges\":[{\"text\":\"const a = 1\\n\"}]}"))
+        assert fixed.contains("\"diagnostics\":[]")
+        let saved = lsp_one(mut st, lsp_note("textDocument/didSave", "{\"textDocument\":{\"uri\":${std.json.encode(uri)}}}"))
+        assert saved.contains("\"diagnostics\":[]")
+        let clean = lsp_one(mut st, lsp_open("file://$root/src/ok.ts", "export const ok = 1\n"))
+        assert clean.contains("\"diagnostics\":[]")
+        let vendored = lsp_one(mut st, lsp_open("file://$root/node_modules/x/a.js", "const k = \"${lsp_fake_key()}\"\n"))
+        assert vendored.contains("\"diagnostics\":[]")
+        assert lsp_one(mut st, lsp_note("textDocument/didClose", "{\"textDocument\":{\"uri\":${std.json.encode(uri)}}}")).contains("\"diagnostics\":[]")
+        assert st.docs.get_cloned(uri) is .None
+        assert lsp_one(mut st, lsp_req(2u64, "textDocument/hover", "{}")).contains("\"code\":-32601")
+        assert lsp_one(mut st, "nope").contains("\"code\":-32700")
+        assert lsp_handle(mut st, "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":null}").len() == 0u64
+        assert lsp_one(mut st, lsp_req(3u64, "shutdown", "null")) == "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}"
+        assert st.shutdown && !st.exit
+        assert lsp_handle(mut st, lsp_note("exit", "null")).len() == 0u64 && st.exit
+    }
+}

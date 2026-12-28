@@ -1,0 +1,332 @@
+namespace clot
+
+// `clot lsp`: a Language Server Protocol server on stdin/stdout that puts `clot check` and
+// `clot secrets` findings in the editor as you type. Content-Length framing, JSON-RPC 2.0, full
+// document sync. Stdio only: no socket, no `.Net`. It scans the editor's buffer, not the file on
+// disk, so a finding shows before the file is saved. Cuts: no completion, hover or formatting.
+
+// The longest message read: a bigger one is dropped whole and the server reads on.
+pub const LSP_MAX_MSG: u64 = 16777216
+// A header block longer than this has no end in sight: it is dropped.
+pub const LSP_MAX_HEADER: u64 = 8192
+
+// Splits stdin into messages across reads. `skip` counts body bytes of a refused message still to drop.
+pub struct LspFrame {
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub skip: u64 = 0
+    pub max: u64 = LSP_MAX_MSG
+}
+
+// One message body, or the reason it cannot be read (`problem`, answered with -32700).
+pub struct LspMsg {
+    pub body: str = ""
+    pub problem: str = ""
+}
+
+// What the server keeps between messages: the rules it scans with and the open documents.
+pub struct LspState {
+    pub root: str = ""
+    pub cfg: Config = default_config()
+    pub ext: ExtConfig = ExtConfig {}
+    pub ignore: Set<str> = Set.new()
+    pub docs: Map<str, str> = Map.new()
+    pub shutdown: bool = false
+    pub exit: bool = false
+}
+
+// Index just past the blank line that ends the header block, or 0 when it has not arrived.
+pub fn lsp_header_end(b: [u8]) -> u64 {
+    if b.len() < 4u64 { return 0u64 }
+    for i in 0u64..(b.len() - 3u64) {
+        if b[i] == 13u8 && b[i + 1u64] == 10u8 && b[i + 2u64] == 13u8 && b[i + 3u64] == 10u8 { return i + 4u64 }
+    }
+    0u64
+}
+
+// The Content-Length a header block declares; .None when it is missing or not a number.
+pub fn lsp_content_length(header: str) -> Option<u64> {
+    for l in std.text.lines(header) {
+        let low = std.text.lower(l)
+        if !low.starts_with("content-length:") { continue }
+        return try { .Some(std.text.parse_u64(std.text.trim(glob.drop_bytes(l, 15u64)))?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+    }
+    .None
+}
+
+priv fn lsp_keep_from(mut f: LspFrame, from: u64) {
+    let all = f.buf.view_of()
+    let rest = std.bytes.Bytes.with_capacity(all.len() - from)
+    rest.push_bytes(all[from..all.len()])
+    f.buf = rest
+}
+
+// One message from the front of the buffer: .None when more bytes are needed.
+priv fn lsp_take(mut f: LspFrame) -> Option<LspMsg> {
+    let b = f.buf.view_of()
+    let end = lsp_header_end(b)
+    if end == 0u64 {
+        if b.len() <= LSP_MAX_HEADER { return .None }
+        f.buf.clear()
+        return .Some(LspMsg { problem: "header too large" })
+    }
+    let header = std.text.from_utf8_lossy(b[0u64..(end - 4u64)])
+    let .Some(n) = lsp_content_length(header) else {
+        lsp_keep_from(mut f, end)
+        return .Some(LspMsg { problem: "missing Content-Length" })
+    }
+    if n > f.max {
+        let have = b.len() - end
+        if have >= n { lsp_keep_from(mut f, end + n) } else { f.skip = n - have; f.buf.clear() }
+        return .Some(LspMsg { problem: "message too large" })
+    }
+    if b.len() - end < n { return .None }
+    let body = try { std.text.from_utf8_slice(b[end..(end + n)])? } catch { std.Malformed { .. } => "" }
+    lsp_keep_from(mut f, end + n)
+    if body.is_empty() && n > 0u64 { return .Some(LspMsg { problem: "message is not UTF-8" }) }
+    .Some(LspMsg { body })
+}
+
+// The complete messages `chunk` ends, in order; a partial one waits for the next read.
+pub fn lsp_feed(mut f: LspFrame, chunk: [u8]) -> Vec<LspMsg> {
+    let out: Vec<LspMsg> = []
+    let start = if f.skip >= chunk.len() { chunk.len() } else { f.skip }
+    f.skip = f.skip - start
+    f.buf.push_bytes(chunk[start..chunk.len()])
+    loop {
+        let .Some(m) = lsp_take(mut f) else { break }
+        out.push(m)
+    }
+    out
+}
+
+// One framed message ready to write.
+pub fn lsp_frame(body: str) -> str {
+    let b: [u8] = body
+    "Content-Length: ${b.len()}\r\n\r\n$body"
+}
+
+priv fn lsp_hex(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    .None
+}
+
+// `file:///a/b%20c.ts` as `/a/b c.ts`; any other scheme is kept as it is.
+pub fn lsp_uri_path(uri: str) -> str {
+    if !uri.starts_with("file://") { return uri.clone() }
+    let b: [u8] = glob.drop_bytes(uri, 7u64)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 37u8 && i + 2u64 < b.len() {
+            let hi = lsp_hex(b[i + 1u64]) ?? 255u8
+            let lo = lsp_hex(b[i + 2u64]) ?? 255u8
+            if hi < 16u8 && lo < 16u8 {
+                out.push_byte(hi * 16u8 + lo)
+                i = i + 3u64
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// The path the rules see: relative to the root when the file is inside it, so path rules match.
+pub fn lsp_rel_path(root: str, uri: str) -> str {
+    let p = lsp_uri_path(uri)
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if !root.is_empty() && p.starts_with(prefix) { glob.drop_bytes(p, prefix.len()) } else { p }
+}
+
+priv fn lsp_in_skipped_dir(rel: str, skip_dirs: [str]) -> bool {
+    for seg in std.text.split(rel, "/") {
+        for d in skip_dirs { if seg == d { return true } }
+    }
+    false
+}
+
+pub fn lsp_severity(sev: str) -> u64 {
+    if sev == "warning" || sev == "warn" { return 2u64 }
+    if sev == "info" || sev == "note" { return 3u64 }
+    1u64
+}
+
+// One LSP Diagnostic covering line `line` (1-based; 0 means the whole file, shown on its first line).
+pub fn lsp_diag(line: u64, sev: str, rule: str, message: str) -> str {
+    let l = if line > 0u64 { line - 1u64 } else { 0u64 }
+    "{\"range\":{\"start\":{\"line\":$l,\"character\":0},\"end\":{\"line\":${l + 1u64},\"character\":0}},\"severity\":${lsp_severity(sev)},\"source\":\"clot\",\"code\":${std.json.encode(rule)},\"message\":${std.json.encode(message)}}"
+}
+
+priv fn lsp_check_msg(f: Finding) -> str {
+    if f.fix.is_empty() { return f.violation.clone() }
+    let sep = if f.violation.ends_with(".") { " " } else { ". " }
+    "${f.violation}${sep}Fix: ${f.fix}"
+}
+
+// The diagnostics for one buffer as a JSON array: check findings, then secrets the check did not
+// already flag on the same line. Secrets honour .clot-secrets-ignore and the secrets baseline.
+pub fn lsp_diagnostics(st: LspState, rel: str, text: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if lsp_in_skipped_dir(rel, st.cfg.skip_dirs) { return "[]" }
+    let found: Vec<Finding> = []
+    scan_file_bytes(rel, text, st.cfg, mut found)
+    let items: Vec<str> = []
+    let sec_lines: Set<u64> = Set.new()
+    for f in found {
+        items.push(lsp_diag(f.line, f.severity, f.rule, lsp_check_msg(f)))
+        if f.rule.starts_with("security/") { sec_lines.insert(f.line) }
+    }
+    let pack = secrets_pack_for(st.root, st.ext.secrets, SecretsCli {})
+    for h in sec_scan_hits(pack, rel, text, "") {
+        let quiet = sec_lines.contains(h.f.line) || st.ignore.contains(h.f.fingerprint) || st.ignore.contains(sec_stable_fp(h.f))
+        if !quiet { items.push(lsp_diag(h.f.line, h.f.severity, h.f.rule, h.f.message)) }
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn lsp_publish(uri: str, diags: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":${std.json.encode(uri)},\"diagnostics\":$diags}}"
+}
+
+// The rules the server scans with, read once from the root: clot.json, its secrets section, and the
+// secrets ignore file and baseline. A broken clot.json falls back to the defaults, as an editor
+// cannot show a config error any better than a missing finding.
+pub fn lsp_state_for(root: str) -> LspState needs { std.sys.Fs, std.sys.Env } {
+    let cfg = try { load_config_if_exists(config_path_in(root))? ?? default_config() } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => default_config()
+    }
+    if cfg.skip_dirs.len() == 0u64 { cfg.skip_dirs = default_skip_dirs() }
+    let ext = match load_ext_config(root) { .Ok(e) => e, .Err(_) => ExtConfig {} }
+    let ignore = sec_ignore_set(read_text_or_empty(std.path.join(root, ext.secrets_ignore_file)), read_text_or_empty(sec_baseline_path(root, "")))
+    LspState { root: root.clone(), cfg, ext, ignore }
+}
+
+priv fn lsp_root_from(params: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let uri = match params {
+        .Some(p) => try { p.opt_str("rootUri")? ?? (p.opt_str("rootPath")? ?? "") } catch { std.json.Bad { .. } => "" }
+        .None => ""
+    }
+    let dir = if uri.is_empty() { "." } else { lsp_uri_path(uri) }
+    let top = git_toplevel_native(dir)
+    if !top.is_empty() { return top }
+    std.sys.Fs.resolve(dir) catch { _ => dir.clone() }
+}
+
+pub fn lsp_init_result() -> str {
+    "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}}},\"serverInfo\":{\"name\":\"clot\",\"version\":${std.json.encode(VERSION)}}}"
+}
+
+priv fn lsp_doc_field(params: Option<std.json.Cursor>, key: str) -> str {
+    let .Some(p) = params else { return "" }
+    try {
+        let .Some(d) = p.opt_field("textDocument")? else { return "" }
+        d.opt_str(key)? ?? ""
+    } catch { std.json.Bad { .. } => "" }
+}
+
+// The new text of a full-sync didChange: the last change that has no range.
+priv fn lsp_changed_text(params: Option<std.json.Cursor>) -> Option<str> {
+    let .Some(p) = params else { return .None }
+    try {
+        let .Some(arr) = p.opt_field("contentChanges")? else { return .None }
+        if !(arr.kind()? is .Array) { return .None }
+        let last: Option<str> = .None
+        let cur = arr
+        loop {
+            let .Some(el) = cur.next_elem()? else { break }
+            if el.opt_field("range")? is .Some(_) { continue }
+            if el.opt_str("text")? is .Some(t) { last = .Some(t) }
+        }
+        last
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn lsp_saved_text(params: Option<std.json.Cursor>) -> Option<str> {
+    let .Some(p) = params else { return .None }
+    try { p.opt_str("text")? } catch { std.json.Bad { .. } => .None }
+}
+
+// Stores the buffer and returns the publish for it.
+priv fn lsp_scan_doc(mut st: LspState, uri: str, text: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    st.docs.insert(uri.clone(), text.clone())
+    lsp_publish(uri, lsp_diagnostics(st, lsp_rel_path(st.root, uri), text))
+}
+
+// A document notification: the publish it causes, or "".
+priv fn lsp_notify(mut st: LspState, method: str, params: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Env } {
+    if method == "exit" { st.exit = true; return "" }
+    let uri = lsp_doc_field(params, "uri")
+    if uri.is_empty() { return "" }
+    if method == "textDocument/didOpen" { return lsp_scan_doc(mut st, uri, lsp_doc_field(params, "text")) }
+    if method == "textDocument/didChange" {
+        let .Some(t) = lsp_changed_text(params) else { return "" }
+        return lsp_scan_doc(mut st, uri, t)
+    }
+    if method == "textDocument/didSave" {
+        let t = lsp_saved_text(params) ?? (st.docs.get_cloned(uri) ?? "")
+        return lsp_scan_doc(mut st, uri, t)
+    }
+    if method == "textDocument/didClose" {
+        let _ = st.docs.remove(uri)
+        return lsp_publish(uri, "[]")
+    }
+    ""
+}
+
+priv fn lsp_request(mut st: LspState, id_json: str, method: str, params: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Env } {
+    if method == "initialize" {
+        let root = lsp_root_from(params)
+        st = lsp_state_for(root)
+        return mcp_rpc_ok(id_json, lsp_init_result())
+    }
+    if method == "shutdown" { st.shutdown = true; return mcp_rpc_ok(id_json, "null") }
+    mcp_rpc_err(id_json, -32601i64, "method not found: $method")
+}
+
+// The replies to one message body, in order ("" entries are never returned).
+pub fn lsp_handle(mut st: LspState, body: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    let text = std.text.trim(body)
+    if !mcp_is_json(text) { out.push(mcp_rpc_err("null", -32700i64, "parse error")); return out }
+    let b: [u8] = text
+    let cur = std.json.Cursor.new(b)
+    let is_obj = try { cur.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj { out.push(mcp_rpc_err("null", -32600i64, "invalid request: expected one JSON object")); return out }
+    let method = try { cur.opt_str("method")? ?? "" } catch { std.json.Bad { .. } => "" }
+    let params = try { cur.opt_field("params")? } catch { std.json.Bad { .. } => .None }
+    let id_json = try {
+        match cur.opt_field("id")? {
+            .Some(c) => if c.kind()? is .Str || c.kind()? is .Number { std.text.from_utf8_lossy(c.raw()?) } else { "null" }
+            .None => ""
+        }
+    } catch { std.json.Bad { .. } => "null" }
+    // A reply from the client (no method) needs nothing back.
+    if method.is_empty() { return out }
+    let resp = if id_json.is_empty() { lsp_notify(mut st, method, params) } else { lsp_request(mut st, id_json, method, params) }
+    if !resp.is_empty() { out.push(resp) }
+    out
+}
+
+priv fn lsp_answer(mut st: LspState, msgs: [LspMsg]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    for m in msgs {
+        if st.exit { return }
+        let replies: Vec<str> = if m.problem.is_empty() { lsp_handle(mut st, m.body) } else { [mcp_rpc_err("null", -32700i64, "parse error: ${m.problem}")].to_vec() }
+        for r in replies { write_stdout(lsp_frame(r)) }
+    }
+}
+
+// Exit status 0 after `shutdown` then `exit`, 1 when the input ends or `exit` comes without `shutdown`.
+pub fn cmd_lsp() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let st = lsp_state_for(lsp_root_from(.None))
+    let f = LspFrame {}
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    while !st.exit {
+        buf.clear()
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        lsp_answer(mut st, lsp_feed(mut f, buf.view_of()))
+    }
+    if st.shutdown { 0u8 } else { 1u8 }
+}

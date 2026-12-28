@@ -134,6 +134,16 @@ Full reference: [docs/ISSUES-AND-PULSE.md](docs/ISSUES-AND-PULSE.md) (5-state qu
 {"mcpServers":{"clot":{"command":"clot","args":["mcp"]}}}
 ```
 
+### Editor diagnostics
+
+`clot lsp` is a Language Server Protocol server on stdin/stdout. It scans the open buffer (not the saved file) with the same `check` rules and `secrets` pack as the gate, so a finding shows as a red or yellow underline while you type, offline. It reads `clot.json`, `.clot-secrets-ignore` and the secrets baseline from the workspace root once at start. Point any LSP client at the command `clot lsp`; in Neovim:
+
+```lua
+vim.lsp.start({ name = "clot", cmd = { "clot", "lsp" }, root_dir = vim.fs.root(0, ".git") })
+```
+
+It only publishes diagnostics: no completion, hover or formatting.
+
 ## Command Index & Docs
 
 Every command supports `--json`; finding commands also support `--sarif`. Generate a starter config with `clot init .` or copy [`examples/clot.json`](examples/clot.json).
