@@ -1,0 +1,262 @@
+namespace clot.lib.markdown_tpl
+
+// Pure HTML-safe Markdown-to-HTML renderer and auto-HTML-escaped `{{key}}` / `{{#if key}}`
+// template engine (caps: []). Raw HTML in Markdown and template values is strictly escaped;
+// link URLs allow only `http://`, `https://`, or safe relative `/...` paths.
+
+// Escapes `&`, `<`, `>`, `"`, and `'` for safe HTML text and quoted attribute values.
+pub fn escape_html(s: str) -> str {
+    let b: [u8] = s
+    let out = std.text.Builder.with_capacity(b.len() + 16u64)
+    for c in b { push_escaped_byte(mut out, c) }
+    out.finish()
+}
+
+priv fn is_safe_md_href(url: str) -> bool {
+    let u = std.text.trim(url)
+    if u.is_empty() { return false }
+    let b: [u8] = u
+    for c in b {
+        if c <= 32u8 || c == 127u8 || c == 92u8 { return false }
+    }
+    let lo = std.text.ascii_lower_str(u)
+    if lo.starts_with("http://") || lo.starts_with("https://") { return true }
+    u.starts_with("/") && !u.starts_with("//")
+}
+
+priv fn render_inline(s: str) -> str {
+    let b: [u8] = s
+    let out = std.text.Builder.with_capacity(b.len() + 32u64)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 96u8 {
+            let end = std.text.find_from(s, "`", i + 1u64) ?? b.len()
+            if end < b.len() {
+                out.push_str("<code>")
+                out.push_str(escape_html(s[(i + 1u64)..end].clone()))
+                out.push_str("</code>")
+                i = end + 1u64
+                continue
+            }
+        }
+        if c == 42u8 && i + 1u64 < b.len() && b[i + 1u64] == 42u8 {
+            let end = std.text.find_from(s, "**", i + 2u64) ?? b.len()
+            if end < b.len() {
+                out.push_str("<strong>")
+                out.push_str(render_inline(s[(i + 2u64)..end].clone()))
+                out.push_str("</strong>")
+                i = end + 2u64
+                continue
+            }
+        }
+        if c == 42u8 {
+            let end = std.text.find_from(s, "*", i + 1u64) ?? b.len()
+            if end < b.len() && end > i + 1u64 {
+                out.push_str("<em>")
+                out.push_str(render_inline(s[(i + 1u64)..end].clone()))
+                out.push_str("</em>")
+                i = end + 1u64
+                continue
+            }
+        }
+        if c == 91u8 {
+            if try_render_link(mut out, s, i) is .Some(next) {
+                i = next
+                continue
+            }
+        }
+        push_escaped_byte(mut out, c)
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+priv fn try_render_link(mut out: std.text.Builder, s: str, start: u64) -> Option<u64> {
+    let mid = std.text.find_from(s, "](", start + 1u64) ?? return .None
+    let close = std.text.find_from(s, ")", mid + 2u64) ?? return .None
+    let label = s[(start + 1u64)..mid].clone()
+    let url = std.text.trim(s[(mid + 2u64)..close].clone())
+    if is_safe_md_href(url) {
+        out.push_str("<a href=\"")
+        out.push_str(escape_html(url))
+        out.push_str("\" rel=\"noopener noreferrer\">")
+        out.push_str(render_inline(label))
+        out.push_str("</a>")
+    } else {
+        out.push_str(escape_html(label))
+    }
+    .Some(close + 1u64)
+}
+
+priv fn push_escaped_byte(mut out: std.text.Builder, c: u8) {
+    match c {
+        38u8 => out.push_str("&amp;")
+        60u8 => out.push_str("&lt;")
+        62u8 => out.push_str("&gt;")
+        34u8 => out.push_str("&quot;")
+        39u8 => out.push_str("&#39;")
+        _ => out.push_byte(c)
+    }
+}
+
+priv fn heading_level(line: str) -> (u64, str) {
+    let b: [u8] = line
+    let n: u64 = 0
+    while n < b.len() && n < 6u64 && b[n] == 35u8 { n = n + 1u64 }
+    if n > 0u64 && n < b.len() && b[n] == 32u8 {
+        return (n, std.text.trim(line[(n + 1u64)..b.len()].clone()))
+    }
+    (0u64, "")
+}
+
+priv fn ordered_item_body(line: str) -> Option<str> {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() && std.text.is_ascii_digit(b[i]) { i = i + 1u64 }
+    if i > 0u64 && i + 1u64 < b.len() && b[i] == 46u8 && b[i + 1u64] == 32u8 {
+        return .Some(line[(i + 2u64)..b.len()].clone())
+    }
+    .None
+}
+
+priv fn close_list(mut out: std.text.Builder, list_kind: u8) -> u8 {
+    if list_kind == 1u8 { out.push_str("</ul>\n") }
+    if list_kind == 2u8 { out.push_str("</ol>\n") }
+    0u8
+}
+
+priv fn is_fence(trimmed: str) -> bool {
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+// Renders Markdown to safe HTML (headings, bold, italic, inline code, fenced code blocks,
+// lists, blockquotes, and allowlisted links). Raw HTML is strictly escaped.
+pub fn render_markdown_safe(md: str) -> str {
+    let out = std.text.Builder.with_capacity(md.len() + 64u64)
+    let in_code = false
+    let list_kind: u8 = 0u8
+    for raw_line in std.text.lines(md) {
+        let line = if raw_line.ends_with("\r") { raw_line[0u64..(raw_line.len() - 1u64)].clone() } else { raw_line.clone() }
+        let trimmed = std.text.trim(line)
+        if is_fence(trimmed) {
+            list_kind = close_list(mut out, list_kind)
+            if in_code { out.push_str("</code></pre>\n"); in_code = false } else { out.push_str("<pre><code>"); in_code = true }
+            continue
+        }
+        if in_code {
+            out.push_str(escape_html(line))
+            out.push_byte(10u8)
+            continue
+        }
+        if trimmed.is_empty() {
+            list_kind = close_list(mut out, list_kind)
+            continue
+        }
+        list_kind = render_md_block_line(mut out, line, trimmed, list_kind)
+    }
+    if in_code { out.push_str("</code></pre>\n") }
+    let _ = close_list(mut out, list_kind)
+    out.finish()
+}
+
+priv fn render_md_block_line(mut out: std.text.Builder, line: str, trimmed: str, list_kind: u8) -> u8 {
+    if trimmed == "---" || trimmed == "***" {
+        let _ = close_list(mut out, list_kind)
+        out.push_str("<hr>\n")
+        return 0u8
+    }
+    let (h_lvl, h_body) = heading_level(trimmed)
+    if h_lvl > 0u64 {
+        let _ = close_list(mut out, list_kind)
+        out.push_str("<h$h_lvl>")
+        out.push_str(render_inline(h_body))
+        out.push_str("</h$h_lvl>\n")
+        return 0u8
+    }
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+        let lk = if list_kind != 1u8 { let _ = close_list(mut out, list_kind); out.push_str("<ul>\n"); 1u8 } else { 1u8 }
+        out.push_str("<li>${render_inline(trimmed[2u64..trimmed.len()].clone())}</li>\n")
+        return lk
+    }
+    if ordered_item_body(trimmed) is .Some(body) {
+        let lk = if list_kind != 2u8 { let _ = close_list(mut out, list_kind); out.push_str("<ol>\n"); 2u8 } else { 2u8 }
+        out.push_str("<li>${render_inline(body)}</li>\n")
+        return lk
+    }
+    let _ = close_list(mut out, list_kind)
+    if trimmed.starts_with("> ") {
+        out.push_str("<blockquote>${render_inline(trimmed[2u64..trimmed.len()].clone())}</blockquote>\n")
+    } else {
+        out.push_str("<p>${render_inline(line)}</p>\n")
+    }
+    0u8
+}
+
+// ---------- Auto-HTML-Escaped Template Engine ----------
+
+priv fn is_truthy(vars: Map<str, str>, key: str) -> bool {
+    let v = vars.lookup_str(key) ?? return false
+    !v.is_empty()
+}
+
+// Finds matching `{{/if}}` (and optional top-level `{{else}}`) for an `{{#if ...}}` starting at `from`.
+priv fn find_if_bounds(tpl: str, from: u64) -> Option<(Option<u64>, u64)> {
+    let depth: u64 = 1u64
+    let else_pos: Option<u64> = .None
+    let at = from
+    while at < tpl.len() {
+        let open = std.text.find_from(tpl, "{{", at) ?? return .None
+        let close = std.text.find_from(tpl, "}}", open + 2u64) ?? return .None
+        let tag = std.text.trim(tpl[(open + 2u64)..close].clone())
+        if tag.starts_with("#if ") {
+            depth = depth + 1u64
+        } else if tag == "/if" {
+            depth = depth - 1u64
+            if depth == 0u64 { return .Some((else_pos, open)) }
+        } else if tag == "else" && depth == 1u64 && else_pos is .None {
+            else_pos = .Some(open)
+        }
+        at = close + 2u64
+    }
+    .None
+}
+
+// Auto-HTML-escaped template renderer supporting `{{key}}` and nested `{{#if key}}...[{{else}}...]{{/if}}`.
+pub fn render_template_html(tpl: str, vars: Map<str, str>) -> str {
+    let out = std.text.Builder.with_capacity(tpl.len() + 32u64)
+    let at: u64 = 0
+    while at < tpl.len() {
+        let open = std.text.find_from(tpl, "{{", at) ?? {
+            out.push_str(tpl[at..tpl.len()])
+            break
+        }
+        out.push_str(tpl[at..open])
+        let close = std.text.find_from(tpl, "}}", open + 2u64) ?? {
+            out.push_str(tpl[open..tpl.len()])
+            break
+        }
+        let tag = std.text.trim(tpl[(open + 2u64)..close].clone())
+        if tag.starts_with("#if ") {
+            let key = std.text.trim(tag[4u64..tag.len()].clone())
+            let body_start = close + 2u64
+            if find_if_bounds(tpl, body_start) is .Some((else_pos, end_open)) {
+                let end_close = (std.text.find_from(tpl, "}}", end_open + 2u64) ?? end_open) + 2u64
+                if is_truthy(vars, key) {
+                    let then_end = else_pos ?? end_open
+                    out.push_str(render_template_html(tpl[body_start..then_end].clone(), vars))
+                } else if else_pos is .Some(ep) {
+                    let else_body = (std.text.find_from(tpl, "}}", ep + 2u64) ?? ep) + 2u64
+                    out.push_str(render_template_html(tpl[else_body..end_open].clone(), vars))
+                }
+                at = end_close
+                continue
+            }
+        }
+        if vars.lookup_str(tag) is .Some(val) {
+            out.push_str(escape_html(val))
+        }
+        at = close + 2u64
+    }
+    out.finish()
+}

@@ -1,0 +1,153 @@
+namespace clot.lib.pathguard
+
+// Pure path, slug, git-ref, secret-path, and environment-key validation (caps: []).
+// Fail-closed against directory traversal, Windows paths, CLI option injection,
+// sensitive credential paths, and dangerous loader/runtime environment variables.
+
+priv fn has_ctl(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c < 32u8 || c == 127u8 { return true }
+    }
+    false
+}
+
+priv fn has_win_drive(s: str) -> bool {
+    let b: [u8] = s
+    b.len() >= 2u64 && std.text.is_ascii_alpha(b[0]) && b[1] == 58u8
+}
+
+// Normalizes a clean relative POSIX path. Rejects empty, NUL/control chars, leading `/`,
+// Windows `\` or drive letters (`C:`), and any `..` segment.
+pub fn normalize_rel_path(raw: str) -> Option<str> {
+    if raw.is_empty() || has_ctl(raw) || raw.starts_with("/") || raw.contains("\\") || has_win_drive(raw) {
+        return .None
+    }
+    let out: Vec<str> = []
+    for seg in std.text.split(raw, "/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." || has_win_drive(seg) { return .None }
+        out.push(seg.clone())
+    }
+    if out.is_empty() { return .None }
+    .Some(std.text.join(out, "/"))
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    while n > 0u64 && b[n - 1u64] == 47u8 { n = n - 1u64 }
+    s[0u64..n].clone()
+}
+
+// Safely joins `rel` under `base`, rejecting traversal, absolute paths, NULs, and Windows tricks.
+pub fn safe_join_under(base: str, rel: str) -> Option<str> {
+    if base.is_empty() || has_ctl(base) { return .None }
+    let clean = normalize_rel_path(rel) ?? return .None
+    let trimmed = if base == "/" { "/" } else { strip_trailing_slashes(base) }
+    if trimmed.is_empty() { return .Some("/$clean") }
+    if trimmed == "/" { return .Some("/$clean") }
+    .Some("$trimmed/$clean")
+}
+
+// Strict safe slug: 1..=64 chars, starts with lowercase ASCII alnum, followed by [a-z0-9_-].
+pub fn is_safe_slug(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 64u64 { return false }
+    if !is_lower_alnum(b[0]) { return false }
+    for c in b {
+        if !(is_lower_alnum(c) || c == 45u8 || c == 95u8) { return false }
+    }
+    b[b.len() - 1u64] != 45u8
+}
+
+priv fn is_lower_alnum(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+}
+
+// Safe git ref CLI argument: rejects leading `-`, `..`, `@{`, whitespace, controls, and shell/ref specials.
+pub fn is_safe_git_ref_arg(ref_name: str) -> bool {
+    let b: [u8] = ref_name
+    if b.is_empty() || b.len() > 256u64 { return false }
+    if b[0] == 45u8 || b[0] == 46u8 || b[0] == 47u8 { return false }
+    let last = b[b.len() - 1u64]
+    if last == 47u8 || last == 46u8 { return false }
+    if ref_name.contains("..") || ref_name.contains("@{") || ref_name.contains("//") || ref_name.ends_with(".lock") {
+        return false
+    }
+    for c in b {
+        if c <= 32u8 || c >= 127u8 { return false }
+        if is_bad_git_ref_byte(c) { return false }
+    }
+    true
+}
+
+priv fn is_bad_git_ref_byte(c: u8) -> bool {
+    c == 92u8 || c == 126u8 || c == 94u8 || c == 58u8 || c == 63u8 || c == 42u8 || c == 91u8
+}
+
+const SECRET_DIRS: [str; 10] = [
+    ".ssh", ".aws", ".gnupg", ".gemini", ".azure", ".docker", ".kube", ".openbot", ".gcloud", ".password-store"
+]
+
+const SECRET_FILES: [str; 16] = [
+    ".npmrc", ".pypirc", ".pgpass", ".netrc", ".git-credentials", ".env",
+    "credentials.json", "oauth_creds.json", "service-account.json",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "shadow", "gshadow", "master.passwd"
+]
+
+const SECRET_EXTS: [str; 6] = [".kdbx", ".pem", ".key", ".p12", ".pfx", ".jks"]
+
+priv fn list_has(list: [str], x: str) -> bool {
+    for item in list { if item == x { return true } }
+    false
+}
+
+priv fn has_secret_ext(name: str) -> bool {
+    for ext in SECRET_EXTS { if name.ends_with(ext) { return true } }
+    false
+}
+
+// True when `path` targets known credential stores, private keys, or OS password files.
+pub fn is_sensitive_secret_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    let norm = std.text.ascii_lower_str(std.text.replace(path, "\\", "/"))
+    if norm == "/etc/shadow" || norm == "/etc/gshadow" || norm == "/etc/master.passwd" { return true }
+    if norm.contains("/.config/openbot") || norm.starts_with(".config/openbot") { return true }
+    if norm.contains("/.config/gcloud") || norm.starts_with(".config/gcloud") { return true }
+    let segs = std.text.split(norm, "/")
+    for i in 0u64..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() { continue }
+        if list_has(SECRET_DIRS, seg) { return true }
+        if i + 1u64 == segs.len() {
+            if list_has(SECRET_FILES, seg) || seg.starts_with(".env.") || has_secret_ext(seg) { return true }
+        }
+    }
+    false
+}
+
+const BLOCKED_ENV_EXACT: [str; 17] = [
+    "PATH", "IFS", "ENV", "BASH_ENV", "PROMPT_COMMAND", "CDPATH",
+    "PYTHONPATH", "NODE_OPTIONS", "RUBYOPT", "PERL5OPT", "JAVA_TOOL_OPTIONS",
+    "GCONV_PATH", "OPENSSL_CONF", "GIT_SSH_COMMAND", "GIT_EXEC_PATH",
+    "HTTP_PROXY", "HTTPS_PROXY"
+]
+
+const BLOCKED_ENV_PREFIX: [str; 5] = ["LD_", "DYLD_", "BLOODBOT_", "FREEWILL_", "BASH_FUNC_"]
+
+// Validates an env var name and blocks loader, shell-hook, and internal runtime overrides.
+pub fn is_safe_env_key(key: str) -> bool {
+    let b: [u8] = key
+    if b.is_empty() || b.len() > 128u64 { return false }
+    if !(std.text.is_ascii_alpha(b[0]) || b[0] == 95u8) { return false }
+    for c in b {
+        if !(std.text.is_ascii_alnum(c) || c == 95u8) { return false }
+    }
+    let up = std.text.ascii_upper_str(key)
+    if list_has(BLOCKED_ENV_EXACT, up) { return false }
+    for pre in BLOCKED_ENV_PREFIX {
+        if up.starts_with(pre) { return false }
+    }
+    true
+}

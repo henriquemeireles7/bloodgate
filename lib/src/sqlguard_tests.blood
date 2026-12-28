@@ -1,0 +1,43 @@
+namespace clot.lib.sqlguard_tests
+
+test "is_safe_readonly_sql accepts clean SELECT/WITH/EXPLAIN queries" {
+    assert clot.lib.sqlguard.is_safe_readonly_sql("SELECT id, name FROM users WHERE active = 1 ORDER BY id LIMIT 10")
+    assert clot.lib.sqlguard.is_safe_readonly_sql("WITH top_users AS (SELECT id FROM users) SELECT * FROM top_users")
+    assert clot.lib.sqlguard.is_safe_readonly_sql("EXPLAIN QUERY PLAN SELECT count(*) FROM events")
+    // Keywords inside single-quoted string literals are safe data, not SQL tokens
+    assert clot.lib.sqlguard.is_safe_readonly_sql("SELECT 'DROP TABLE users; -- comment' AS note FROM logs")
+}
+
+test "is_safe_readonly_sql blocks multi-statement, comments, pragma_*, load_extension, attach, and writes" {
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT 1; DROP TABLE users")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT 1;")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT * FROM pragma_table_info('users')")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT * FROM \"pragma_database_list\"")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT load_extension('/tmp/evil.so')")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("ATTACH DATABASE '/tmp/pwn.db' AS pwn")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("DETACH DATABASE pwn")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("INSERT INTO users VALUES (1)")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("UPDATE users SET role = 'admin'")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("DELETE FROM users")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("DROP TABLE users")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("PRAGMA journal_mode=WAL")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT 1 -- comment smuggling")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT /* comment */ 1")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT 'unclosed string")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("WITH x AS (DELETE FROM users RETURNING id) SELECT * FROM x")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("EXPLAIN DELETE FROM users")
+}
+
+test "is_safe_ident and escape_like_pattern" {
+    assert clot.lib.sqlguard.is_safe_ident("users")
+    assert clot.lib.sqlguard.is_safe_ident("_col_1")
+    assert !clot.lib.sqlguard.is_safe_ident("")
+    assert !clot.lib.sqlguard.is_safe_ident("1col")
+    assert !clot.lib.sqlguard.is_safe_ident("users; DROP TABLE x")
+    assert !clot.lib.sqlguard.is_safe_ident("a.b")
+    assert !clot.lib.sqlguard.is_safe_ident("name DESC")
+
+    assert clot.lib.sqlguard.escape_like_pattern("100%_safe\\path") == "100\\%\\_safe\\\\path"
+    assert clot.lib.sqlguard.escape_like_pattern("plain") == "plain"
+}

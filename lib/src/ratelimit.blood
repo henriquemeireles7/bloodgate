@@ -1,0 +1,195 @@
+namespace clot.lib.ratelimit
+
+// Pure deterministic resilience state machines (caps: [], zero clock access):
+// TokenBucket, SlidingWindow, CircuitBreaker (Closed/Open/HalfOpen), and jittered backoff_ms.
+
+// ---------- TokenBucket ----------
+
+pub struct TokenBucket {
+    pub capacity: f64
+    pub refill_per_sec: f64
+    pub tokens: f64
+    pub last_ms: u64
+}
+
+pub fn TokenBucket.new(capacity: f64, refill_per_sec: f64, now_ms: u64) -> TokenBucket {
+    let cap = if !std.f64.is_finite(capacity) || capacity < 0.0 { 0.0 } else { capacity }
+    let rate = if !std.f64.is_finite(refill_per_sec) || refill_per_sec < 0.0 { 0.0 } else { refill_per_sec }
+    TokenBucket { capacity: cap, refill_per_sec: rate, tokens: cap, last_ms: now_ms }
+}
+
+priv fn TokenBucket.refill(mut b: TokenBucket, now_ms: u64) {
+    if now_ms <= b.last_ms { return }
+    let elapsed_s = (now_ms - b.last_ms).to_f64() / 1000.0
+    let added = elapsed_s * b.refill_per_sec
+    let next = b.tokens + added
+    b.tokens = if next > b.capacity { b.capacity } else { next }
+    b.last_ms = now_ms
+}
+
+pub fn TokenBucket.available(b: TokenBucket, now_ms: u64) -> f64 {
+    if now_ms <= b.last_ms { return b.tokens }
+    let elapsed_s = (now_ms - b.last_ms).to_f64() / 1000.0
+    let next = b.tokens + elapsed_s * b.refill_per_sec
+    if next > b.capacity { b.capacity } else { next }
+}
+
+pub fn TokenBucket.allow(mut b: TokenBucket, now_ms: u64, cost: f64) -> bool {
+    if !std.f64.is_finite(cost) || cost < 0.0 { return false }
+    b.refill(now_ms)
+    if b.tokens < cost { return false }
+    b.tokens = b.tokens - cost
+    true
+}
+
+// ---------- SlidingWindow ----------
+
+pub struct SlidingWindow {
+    pub max_requests: u64
+    pub window_ms: u64
+    priv timestamps: Vec<u64>
+    priv head: u64
+}
+
+pub fn SlidingWindow.new(max_requests: u64, window_ms: u64) -> SlidingWindow {
+    SlidingWindow { max_requests, window_ms, timestamps: [], head: 0u64 }
+}
+
+priv fn SlidingWindow.evict(mut w: SlidingWindow, now_ms: u64) {
+    while w.head < w.timestamps.len() {
+        let ts = w.timestamps[w.head]
+        if now_ms >= ts + w.window_ms {
+            w.head = w.head + 1u64
+        } else {
+            break
+        }
+    }
+    if w.head > 0u64 && w.head * 2u64 >= w.timestamps.len() {
+        let kept: Vec<u64> = []
+        for i in w.head..w.timestamps.len() { kept.push(w.timestamps[i]) }
+        w.timestamps = kept
+        w.head = 0u64
+    }
+}
+
+pub fn SlidingWindow.count(w: SlidingWindow, now_ms: u64) -> u64 {
+    let n: u64 = 0
+    for i in w.head..w.timestamps.len() {
+        if now_ms < w.timestamps[i] + w.window_ms { n = n + 1u64 }
+    }
+    n
+}
+
+pub fn SlidingWindow.check_and_record(mut w: SlidingWindow, now_ms: u64) -> bool {
+    if w.max_requests == 0u64 || w.window_ms == 0u64 { return false }
+    w.evict(now_ms)
+    if w.timestamps.len() - w.head >= w.max_requests { return false }
+    w.timestamps.push(now_ms)
+    true
+}
+
+// ---------- CircuitBreaker ----------
+
+@derive(Eq, Show)
+pub enum BreakerState { Closed, Open, HalfOpen }
+
+pub struct CircuitBreaker {
+    pub state: BreakerState
+    pub failure_threshold: u64
+    pub success_threshold: u64
+    pub open_timeout_ms: u64
+    pub failures: u64
+    pub half_open_successes: u64
+    pub opened_at_ms: u64
+}
+
+pub fn CircuitBreaker.new(failure_threshold: u64, success_threshold: u64, open_timeout_ms: u64) -> CircuitBreaker {
+    let ft = if failure_threshold == 0u64 { 1u64 } else { failure_threshold }
+    let st = if success_threshold == 0u64 { 1u64 } else { success_threshold }
+    CircuitBreaker {
+        state: BreakerState.Closed,
+        failure_threshold: ft,
+        success_threshold: st,
+        open_timeout_ms,
+        failures: 0u64,
+        half_open_successes: 0u64,
+        opened_at_ms: 0u64
+    }
+}
+
+pub fn CircuitBreaker.allow(mut cb: CircuitBreaker, now_ms: u64) -> bool {
+    match cb.state {
+        .Closed => true
+        .HalfOpen => true
+        .Open => {
+            if now_ms >= cb.opened_at_ms + cb.open_timeout_ms {
+                cb.state = BreakerState.HalfOpen
+                cb.half_open_successes = 0u64
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+pub fn CircuitBreaker.record_success(mut cb: CircuitBreaker) {
+    match cb.state {
+        .Closed => { cb.failures = 0u64 }
+        .HalfOpen => {
+            cb.half_open_successes = cb.half_open_successes + 1u64
+            if cb.half_open_successes >= cb.success_threshold {
+                cb.state = BreakerState.Closed
+                cb.failures = 0u64
+                cb.half_open_successes = 0u64
+            }
+        }
+        .Open => {}
+    }
+}
+
+pub fn CircuitBreaker.record_failure(mut cb: CircuitBreaker, now_ms: u64) {
+    match cb.state {
+        .Closed => {
+            cb.failures = cb.failures + 1u64
+            if cb.failures >= cb.failure_threshold {
+                cb.state = BreakerState.Open
+                cb.opened_at_ms = now_ms
+            }
+        }
+        .HalfOpen => {
+            cb.state = BreakerState.Open
+            cb.opened_at_ms = now_ms
+            cb.half_open_successes = 0u64
+        }
+        .Open => {
+            cb.opened_at_ms = now_ms
+        }
+    }
+}
+
+// ---------- Deterministic Exponential Backoff with Hash Jitter ----------
+
+priv fn splitmix64(x0: u64) -> u64 {
+    let z = std.u64.wrapping_add(x0, 0x9E3779B97F4A7C15u64)
+    let z1 = std.u64.wrapping_mul(z ^ (z >> 30u64), 0xBF58476D1CE4E5B9u64)
+    let z2 = std.u64.wrapping_mul(z1 ^ (z1 >> 27u64), 0x94D049BB133111EBu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+// Computes exponential backoff `base_ms * 2^attempt` capped at `max_ms`, with deterministic
+// equal jitter in `[cap/2, cap]` derived from `(seed, attempt)`.
+pub fn backoff_ms(attempt: u64, base_ms: u64, max_ms: u64, seed: u64) -> u64 {
+    if base_ms == 0u64 || max_ms == 0u64 { return 0u64 }
+    let cap = std.num.min(base_ms, max_ms)
+    let steps = std.num.min(attempt, 30u64)
+    for _ in 0u64..steps {
+        if cap >= max_ms / 2u64 { cap = max_ms; break }
+        cap = cap * 2u64
+    }
+    let half = cap / 2u64
+    let span = cap - half
+    if span == 0u64 { return cap }
+    let h = splitmix64(seed ^ std.u64.wrapping_mul(attempt + 1u64, 0x9E3779B97F4A7C15u64))
+    half + (h % (span + 1u64))
+}

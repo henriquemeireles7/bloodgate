@@ -1,0 +1,145 @@
+namespace clot.lib.sqlguard
+
+// Pure SQL security tokenizer, read-only query guard, strict identifier validator,
+// and LIKE-pattern escaper (caps: []).
+
+const BLOCKED_KEYWORDS: [str; 31] = [
+    "insert", "update", "delete", "replace", "upsert",
+    "create", "drop", "alter", "truncate", "rename",
+    "attach", "detach", "vacuum", "reindex", "pragma",
+    "begin", "commit", "rollback", "savepoint", "release",
+    "grant", "revoke", "copy", "merge", "call", "exec", "execute",
+    "into", "load_extension", "sqlite_load_extension", "fts3_tokenizer"
+]
+
+const BLOCKED_FUNCS: [str; 4] = ["readfile", "writefile", "edit", "fts5_source_id"]
+
+priv fn list_has(list: [str], x: str) -> bool {
+    for item in list { if item == x { return true } }
+    false
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || c == 95u8
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == 95u8
+}
+
+priv fn skip_single_quoted(b: [u8], start: u64) -> Option<u64> {
+    let i = start + 1u64
+    while i < b.len() {
+        if b[i] == 39u8 {
+            if i + 1u64 < b.len() && b[i + 1u64] == 39u8 {
+                i = i + 2u64
+                continue
+            }
+            return .Some(i + 1u64)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn skip_double_quoted(b: [u8], start: u64) -> Option<u64> {
+    let i = start + 1u64
+    while i < b.len() {
+        if b[i] == 34u8 {
+            if i + 1u64 < b.len() && b[i + 1u64] == 34u8 {
+                i = i + 2u64
+                continue
+            }
+            return .Some(i + 1u64)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn is_forbidden_at(b: [u8], i: u64) -> bool {
+    let c = b[i]
+    if c == 0u8 || c == 59u8 || (c < 32u8 && c != 9u8 && c != 10u8 && c != 13u8) { return true }
+    if i + 1u64 >= b.len() { return false }
+    let n = b[i + 1u64]
+    (c == 45u8 && n == 45u8) || (c == 47u8 && n == 42u8) || (c == 42u8 && n == 47u8)
+}
+
+priv fn read_ident_end(b: [u8], start: u64) -> u64 {
+    let j = start + 1u64
+    while j < b.len() && is_ident_cont(b[j]) { j = j + 1u64 }
+    j
+}
+
+priv fn extract_tokens(sql: str) -> Option<Vec<str>> {
+    let b: [u8] = sql
+    let toks: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if is_forbidden_at(b, i) { return .None }
+        let c = b[i]
+        if c == 39u8 { i = skip_single_quoted(b, i) ?? return .None; continue }
+        if c == 34u8 {
+            let end = skip_double_quoted(b, i) ?? return .None
+            toks.push(std.text.ascii_lower_str(sql[(i + 1u64)..(end - 1u64)].clone()))
+            i = end
+            continue
+        }
+        if is_ident_start(c) {
+            let j = read_ident_end(b, i)
+            toks.push(std.text.ascii_lower_str(sql[i..j].clone()))
+            i = j
+            continue
+        }
+        i = i + 1u64
+    }
+    .Some(toks)
+}
+
+priv fn is_allowed_start(toks: Vec<str>) -> bool {
+    if toks.is_empty() { return false }
+    let first = toks[0]
+    if first == "select" || first == "with" { return true }
+    if first == "explain" {
+        if toks.len() >= 4u64 && toks[1] == "query" && toks[2] == "plan" {
+            return toks[3] == "select" || toks[3] == "with"
+        }
+        if toks.len() >= 2u64 { return toks[1] == "select" || toks[1] == "with" }
+    }
+    false
+}
+
+// Fail-closed read-only SQL validator: requires SELECT/WITH/EXPLAIN SELECT, rejects
+// semicolons, SQL comments, unclosed quotes, pragma_* TVFs, load_extension, attach/detach,
+// and write DML/DDL.
+pub fn is_safe_readonly_sql(sql: str) -> bool {
+    let toks = extract_tokens(sql) ?? return false
+    if !is_allowed_start(toks) { return false }
+    for t in toks {
+        if t.starts_with("pragma_") { return false }
+        if list_has(BLOCKED_KEYWORDS, t) || list_has(BLOCKED_FUNCS, t) { return false }
+    }
+    true
+}
+
+// Strict SQL table/column/ORDER-BY identifier check: ^[A-Za-z_][A-Za-z0-9_]*$ (1..=128 chars).
+pub fn is_safe_ident(ident: str) -> bool {
+    let b: [u8] = ident
+    if b.is_empty() || b.len() > 128u64 { return false }
+    if !is_ident_start(b[0]) { return false }
+    for c in b {
+        if !is_ident_cont(c) { return false }
+    }
+    true
+}
+
+// Escapes `\`, `%`, and `_` for SQL LIKE queries using `ESCAPE '\'`.
+pub fn escape_like_pattern(s: str) -> str {
+    let b: [u8] = s
+    let out = std.text.Builder.with_capacity(b.len() + 8u64)
+    for c in b {
+        if c == 92u8 || c == 37u8 || c == 95u8 { out.push_byte(92u8) }
+        out.push_byte(c)
+    }
+    out.finish()
+}

@@ -1,0 +1,73 @@
+namespace clot.lib.ratelimit_tests
+
+test "TokenBucket enforces burst capacity, refills over time, and rejects negative cost" {
+    let b = clot.lib.ratelimit.TokenBucket.new(3.0, 1.0, 1000u64)
+    assert b.allow(1000u64, 1.0)
+    assert b.allow(1000u64, 2.0)
+    assert !b.allow(1000u64, 1.0)
+    assert !b.allow(1000u64, -1.0)
+
+    // After 1500ms at 1 token/sec -> 1.5 tokens available
+    assert b.available(2500u64) >= 1.49 && b.available(2500u64) <= 1.51
+    assert b.allow(2500u64, 1.0)
+    assert !b.allow(2500u64, 1.0)
+
+    // Clock rollback must not grant free tokens
+    assert !b.allow(2000u64, 1.0)
+    // Long wait caps at capacity
+    assert b.available(99000u64) == 3.0
+}
+
+test "SlidingWindow enforces rolling window limit and evicts expired timestamps" {
+    let w = clot.lib.ratelimit.SlidingWindow.new(2u64, 1000u64)
+    assert w.check_and_record(100u64)
+    assert w.check_and_record(500u64)
+    assert !w.check_and_record(900u64)
+    assert w.count(900u64) == 2u64
+
+    // At 1100ms, the 100ms request has expired (1100 >= 100 + 1000)
+    assert w.count(1100u64) == 1u64
+    assert w.check_and_record(1100u64)
+    assert !w.check_and_record(1200u64)
+    assert w.check_and_record(1500u64)
+}
+
+test "CircuitBreaker transitions Closed -> Open -> HalfOpen -> Closed and reopens on probe failure" {
+    let cb = clot.lib.ratelimit.CircuitBreaker.new(2u64, 2u64, 5000u64)
+    assert cb.state == .Closed && cb.allow(1000u64)
+    cb.record_failure(1000u64)
+    assert cb.state == .Closed
+    cb.record_failure(1100u64)
+    assert cb.state == .Open
+    assert !cb.allow(5000u64)
+
+    // After open_timeout_ms (1100 + 5000 = 6100), probe transitions to HalfOpen
+    assert cb.allow(6100u64)
+    assert cb.state == .HalfOpen
+    // Probe failure immediately reopens breaker
+    cb.record_failure(6150u64)
+    assert cb.state == .Open
+    assert !cb.allow(10000u64)
+
+    // After timeout again, 2 consecutive successes close the breaker
+    assert cb.allow(11150u64)
+    assert cb.state == .HalfOpen
+    cb.record_success()
+    assert cb.state == .HalfOpen
+    cb.record_success()
+    assert cb.state == .Closed
+}
+
+test "backoff_ms is deterministic, exponential, jittered, and capped" {
+    let d0 = clot.lib.ratelimit.backoff_ms(0u64, 100u64, 5000u64, 42u64)
+    let d0_again = clot.lib.ratelimit.backoff_ms(0u64, 100u64, 5000u64, 42u64)
+    assert d0 == d0_again
+    assert d0 >= 50u64 && d0 <= 100u64
+
+    let d3 = clot.lib.ratelimit.backoff_ms(3u64, 100u64, 5000u64, 42u64)
+    assert d3 >= 400u64 && d3 <= 800u64
+
+    let d_cap = clot.lib.ratelimit.backoff_ms(20u64, 100u64, 5000u64, 42u64)
+    assert d_cap >= 2500u64 && d_cap <= 5000u64
+    assert clot.lib.ratelimit.backoff_ms(0u64, 0u64, 5000u64, 1u64) == 0u64
+}

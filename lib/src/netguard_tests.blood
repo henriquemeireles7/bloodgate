@@ -1,0 +1,113 @@
+namespace clot.lib.netguard_tests
+
+test "parse_url parses valid http/https/ipv6 URLs and flags userinfo" {
+    let u = clot.lib.netguard.parse_url("HTTPS://Example.COM:8443/v1/items?a=1#top") ?? { assert false; return }
+    assert u.scheme == "https"
+    assert u.host == "example.com"
+    assert u.port == 8443u16
+    assert u.path == "/v1/items"
+    assert u.query == "a=1"
+    assert u.fragment == "top"
+    assert !u.has_userinfo
+
+    let u6 = clot.lib.netguard.parse_url("http://[2001:4860:4860::8888]/dns") ?? { assert false; return }
+    assert u6.host == "2001:4860:4860::8888"
+    assert u6.port == 80u16
+
+    let ui = clot.lib.netguard.parse_url("https://good.com@169.254.169.254/latest") ?? { assert false; return }
+    assert ui.has_userinfo
+    assert ui.host == "169.254.169.254"
+
+    assert clot.lib.netguard.parse_url("") is .None
+    assert clot.lib.netguard.parse_url("https://evil.com/\r\nX-Injected: 1") is .None
+    assert clot.lib.netguard.parse_url("https://evil.com\\@good.com/") is .None
+    assert clot.lib.netguard.parse_url("https://example.com:99999/") is .None
+}
+
+test "is_blocked_host blocks private IPv4 ranges and alternate encodings" {
+    assert !clot.lib.netguard.is_blocked_host("example.com")
+    assert !clot.lib.netguard.is_blocked_host("8.8.8.8")
+    assert !clot.lib.netguard.is_blocked_host("1.1.1.1")
+    assert !clot.lib.netguard.is_blocked_host("172.32.0.1")
+    assert !clot.lib.netguard.is_blocked_host("100.128.0.1")
+
+    // Standard private / loopback / link-local / CGNAT / multicast / reserved
+    assert clot.lib.netguard.is_blocked_host("0.0.0.0")
+    assert clot.lib.netguard.is_blocked_host("10.0.0.1")
+    assert clot.lib.netguard.is_blocked_host("100.64.0.1")
+    assert clot.lib.netguard.is_blocked_host("100.127.255.254")
+    assert clot.lib.netguard.is_blocked_host("127.0.0.1")
+    assert clot.lib.netguard.is_blocked_host("169.254.169.254")
+    assert clot.lib.netguard.is_blocked_host("172.16.0.1")
+    assert clot.lib.netguard.is_blocked_host("172.31.255.255")
+    assert clot.lib.netguard.is_blocked_host("192.168.1.1")
+    assert clot.lib.netguard.is_blocked_host("224.0.0.1")
+    assert clot.lib.netguard.is_blocked_host("240.0.0.1")
+    assert clot.lib.netguard.is_blocked_host("255.255.255.255")
+
+    // Adversarial alternate IPv4 encodings for 169.254.169.254 and 127.0.0.1
+    assert clot.lib.netguard.is_blocked_host("2852039166")
+    assert clot.lib.netguard.is_blocked_host("0xa9fea9fe")
+    assert clot.lib.netguard.is_blocked_host("0251.0376.0251.0376")
+    assert clot.lib.netguard.is_blocked_host("169.254.43518")
+    assert clot.lib.netguard.is_blocked_host("2130706433")
+    assert clot.lib.netguard.is_blocked_host("0x7f000001")
+    assert clot.lib.netguard.is_blocked_host("127.1")
+    assert clot.lib.netguard.is_loopback_host("localhost")
+    assert clot.lib.netguard.is_loopback_host("sub.localhost.")
+    assert clot.lib.netguard.is_loopback_host("2130706433")
+    assert clot.lib.netguard.is_loopback_host("[::1]")
+    assert clot.lib.netguard.is_loopback_host("[::ffff:127.0.0.1]")
+    assert !clot.lib.netguard.is_loopback_host("8.8.8.8")
+}
+
+test "is_blocked_host blocks IPv6 loopback, ULA, link-local, and IPv4-mapped SSRF" {
+    assert clot.lib.netguard.is_blocked_host("::1")
+    assert clot.lib.netguard.is_blocked_host("::")
+    assert clot.lib.netguard.is_blocked_host("[::1]")
+    assert clot.lib.netguard.is_blocked_host("fe80::1")
+    assert clot.lib.netguard.is_blocked_host("fc00::1")
+    assert clot.lib.netguard.is_blocked_host("fd12:3456:789a::1")
+    assert clot.lib.netguard.is_blocked_host("ff02::1")
+    assert clot.lib.netguard.is_blocked_host("[::ffff:169.254.169.254]")
+    assert clot.lib.netguard.is_blocked_host("[::ffff:a9fe:a9fe]")
+    assert clot.lib.netguard.is_blocked_host("[::ffff:127.0.0.1]")
+    assert clot.lib.netguard.is_blocked_host("[64:ff9b::10.0.0.1]")
+    assert clot.lib.netguard.is_blocked_host("metadata.google.internal")
+    assert clot.lib.netguard.is_blocked_host("printer.local")
+    assert !clot.lib.netguard.is_blocked_host("[2001:4860:4860::8888]")
+    assert !clot.lib.netguard.is_blocked_host("[::ffff:8.8.8.8]")
+}
+
+test "is_safe_http_url, is_clean_http_path, Host and Origin guards" {
+    assert clot.lib.netguard.is_safe_http_url("https://api.example.com/v1/health")
+    assert clot.lib.netguard.is_safe_http_url("http://93.184.216.34/page?ok=1")
+    assert !clot.lib.netguard.is_safe_http_url("file:///etc/passwd")
+    assert !clot.lib.netguard.is_safe_http_url("gopher://127.0.0.1:6379/_INFO")
+    assert !clot.lib.netguard.is_safe_http_url("data:text/html,<script>alert(1)</script>")
+    assert !clot.lib.netguard.is_safe_http_url("https://example.com@169.254.169.254/latest")
+    assert !clot.lib.netguard.is_safe_http_url("https://user:pass@example.com/")
+    assert !clot.lib.netguard.is_safe_http_url("https://example.com/a\r\nb")
+    assert !clot.lib.netguard.is_safe_http_url("https://example.com/../../etc/passwd")
+
+    assert clot.lib.netguard.is_clean_http_path("/api/v1/users")
+    assert !clot.lib.netguard.is_clean_http_path("relative/path")
+    assert !clot.lib.netguard.is_clean_http_path("/api/%0d%0aSet-Cookie:a=1")
+    assert !clot.lib.netguard.is_clean_http_path("/api/..%2fsecret")
+    assert !clot.lib.netguard.is_clean_http_path("/api\\admin")
+
+    let hosts = ["app.example.com", "*.trusted.dev"]
+    assert clot.lib.netguard.is_allowed_host_header("app.example.com:443", hosts)
+    assert clot.lib.netguard.is_allowed_host_header("sub.trusted.dev", hosts)
+    assert !clot.lib.netguard.is_allowed_host_header("evil.com", hosts)
+    assert !clot.lib.netguard.is_allowed_host_header("app.example.com, evil.com", hosts)
+    assert !clot.lib.netguard.is_allowed_host_header("app.example.com@evil.com", hosts)
+    assert !clot.lib.netguard.is_allowed_host_header("trusted.dev", ["*.trusted.dev"])
+
+    let origins = ["https://app.example.com", "http://localhost:3000"]
+    assert clot.lib.netguard.is_allowed_origin("https://app.example.com:443", origins)
+    assert clot.lib.netguard.is_allowed_origin("http://localhost:3000", origins)
+    assert !clot.lib.netguard.is_allowed_origin("http://app.example.com", origins)
+    assert !clot.lib.netguard.is_allowed_origin("null", origins)
+    assert !clot.lib.netguard.is_allowed_origin("https://app.example.com/path", origins)
+}

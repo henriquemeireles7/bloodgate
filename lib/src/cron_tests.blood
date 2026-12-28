@@ -1,0 +1,50 @@
+namespace clot.lib.cron_tests
+
+test "parse_cron parses wildcards, steps, ranges, lists, macros, and rejects invalid specs" {
+    let s1 = clot.lib.cron.parse_cron("*/15 9-17 * * 1-5") ?? { assert false; return }
+    assert clot.lib.cron.cron_matches_utc(s1, 2026i64, 12u64, 28u64, 9u64, 0u64, 1u64)
+    assert clot.lib.cron.cron_matches_utc(s1, 2026i64, 12u64, 28u64, 17u64, 45u64, 5u64)
+    assert !clot.lib.cron.cron_matches_utc(s1, 2026i64, 12u64, 28u64, 18u64, 0u64, 1u64)
+    assert !clot.lib.cron.cron_matches_utc(s1, 2026i64, 12u64, 27u64, 9u64, 0u64, 0u64)
+    assert !clot.lib.cron.cron_matches_utc(s1, 2026i64, 12u64, 28u64, 9u64, 10u64, 1u64)
+
+    let weekly = clot.lib.cron.parse_cron("@weekly") ?? { assert false; return }
+    assert clot.lib.cron.cron_matches_utc(weekly, 2026i64, 12u64, 27u64, 0u64, 0u64, 0u64)
+    assert clot.lib.cron.cron_matches_utc(weekly, 2026i64, 12u64, 27u64, 0u64, 0u64, 7u64)
+    assert !clot.lib.cron.cron_matches_utc(weekly, 2026i64, 12u64, 28u64, 0u64, 0u64, 1u64)
+
+    let hourly = clot.lib.cron.parse_cron("@hourly") ?? { assert false; return }
+    let daily = clot.lib.cron.parse_cron("@daily") ?? { assert false; return }
+    let monthly = clot.lib.cron.parse_cron("@monthly") ?? { assert false; return }
+    assert clot.lib.cron.cron_matches_utc(hourly, 2026i64, 5u64, 2u64, 14u64, 0u64, 6u64)
+    assert clot.lib.cron.cron_matches_utc(daily, 2026i64, 5u64, 2u64, 0u64, 0u64, 6u64)
+    assert clot.lib.cron.cron_matches_utc(monthly, 2026i64, 5u64, 1u64, 0u64, 0u64, 5u64)
+
+    // Invalid cron expressions
+    assert clot.lib.cron.parse_cron("") is .None
+    assert clot.lib.cron.parse_cron("* * * *") is .None
+    assert clot.lib.cron.parse_cron("60 * * * *") is .None
+    assert clot.lib.cron.parse_cron("*/0 * * * *") is .None
+    assert clot.lib.cron.parse_cron("10-5 * * * *") is .None
+    assert clot.lib.cron.parse_cron("0 0 0 * *") is .None
+    assert clot.lib.cron.parse_cron("0 0 * 13 *") is .None
+    assert clot.lib.cron.parse_cron("0 0 * * 8") is .None
+}
+
+test "next_cron_epoch_sec advances across minutes, days, months, and leap years" {
+    let every15 = clot.lib.cron.parse_cron("*/15 * * * *") ?? { assert false; return }
+    let t0 = clot.lib.datetime.utc_to_epoch(2026i64, 12u64, 28u64, 10u64, 15u64, 0u64) ?? { assert false; return }
+    let n1 = clot.lib.cron.next_cron_epoch_sec(every15, t0) ?? { assert false; return }
+    // Must be strictly greater than t0 -> 10:30:00Z
+    assert clot.lib.datetime.format_rfc3339(n1) == "2026-12-28T10:30:00Z"
+
+    // Leap day schedule: Feb 29 at 00:00 UTC starting from 2025-01-01 -> 2028-02-29T00:00:00Z
+    let leap = clot.lib.cron.parse_cron("0 0 29 2 *") ?? { assert false; return }
+    let start_2025 = clot.lib.datetime.utc_to_epoch(2025i64, 1u64, 1u64, 0u64, 0u64, 0u64) ?? { assert false; return }
+    let next_leap = clot.lib.cron.next_cron_epoch_sec(leap, start_2025) ?? { assert false; return }
+    assert clot.lib.datetime.format_rfc3339(next_leap) == "2028-02-29T00:00:00Z"
+
+    // Impossible date Feb 30 returns None
+    let impossible = clot.lib.cron.parse_cron("0 0 30 2 *") ?? { assert false; return }
+    assert clot.lib.cron.next_cron_epoch_sec(impossible, start_2025) is .None
+}

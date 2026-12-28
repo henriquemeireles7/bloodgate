@@ -1,0 +1,51 @@
+namespace clot.lib.structured_tests
+
+test "RFC 4180 CSV parse and encode round trip with quotes, commas, and embedded newlines" {
+    let raw = "name,note,qty\r\n\"Alice, B.\",\"He said \"\"hi\"\"\nline2\",42\r\nBob,plain,7\r\n"
+    let rows = clot.lib.structured.parse_csv(raw)
+    assert rows.len() == 3u64
+    assert rows[0][0] == "name" && rows[0][2] == "qty"
+    assert rows[1][0] == "Alice, B."
+    assert rows[1][1] == "He said \"hi\"\nline2"
+    assert rows[1][2] == "42"
+    assert rows[2][0] == "Bob" && rows[2][1] == "plain" && rows[2][2] == "7"
+
+    let encoded = clot.lib.structured.encode_csv(rows.view_of())
+    let round = clot.lib.structured.parse_csv(encoded)
+    assert round.len() == 3u64
+    assert round[1][0] == "Alice, B."
+    assert round[1][1] == "He said \"hi\"\nline2"
+}
+
+test "diff_lines computes minimal line and ARIA snapshot diffs with prefix/suffix trim" {
+    let before = "button \"Save\"\ntextbox \"Email\"\nstatus \"Idle\"\nlink \"Help\""
+    let after = "button \"Save\"\ntextbox \"Email\"\nstatus \"Saved\"\nalert \"Done\"\nlink \"Help\""
+    let ops = clot.lib.structured.diff_lines(before, after)
+    assert ops.len() == 6u64
+    assert ops[0].op == .Equal && ops[0].text == "button \"Save\""
+    assert ops[1].op == .Equal && ops[1].text == "textbox \"Email\""
+    assert ops[2].op == .Delete && ops[2].text == "status \"Idle\""
+    assert ops[3].op == .Insert && ops[3].text == "status \"Saved\""
+    assert ops[4].op == .Insert && ops[4].text == "alert \"Done\""
+    assert ops[5].op == .Equal && ops[5].text == "link \"Help\""
+
+    let unified = clot.lib.structured.format_unified_diff("a\nb", "a\nc")
+    assert unified == " a\n-b\n+c\n"
+}
+
+test "parse_toml_kv parses sections, strings, ints, bools, arrays, comments, and rejects malformed input" {
+    let src = "# header comment\ntitle = \"clot.lib\"\nport = 8_080\nenabled = true\n\n[db.pool]\nhost = '127.0.0.1' # inline comment\nmax_conns = -1\ntags = [\"pure\", \"caps-empty\", \"fast\"]\n"
+    let doc = clot.lib.structured.parse_toml_kv(src) ?? { assert false; return }
+    assert (clot.lib.structured.toml_get_str(doc, "title") ?? "") == "clot.lib"
+    assert (clot.lib.structured.toml_get_int(doc, "port") ?? 0i64) == 8080i64
+    assert (clot.lib.structured.toml_get_bool(doc, "enabled") ?? false) == true
+    assert (clot.lib.structured.toml_get_str(doc, "db.pool.host") ?? "") == "127.0.0.1"
+    assert (clot.lib.structured.toml_get_int(doc, "db.pool.max_conns") ?? 0i64) == -1i64
+    let tags = clot.lib.structured.toml_get_arr(doc, "db.pool.tags") ?? { assert false; return }
+    assert tags.len() == 3u64 && tags[0] == "pure" && tags[2] == "fast"
+    assert clot.lib.structured.toml_get(doc, "missing") is .None
+
+    assert clot.lib.structured.parse_toml_kv("broken line without equals") is .None
+    assert clot.lib.structured.parse_toml_kv("a = \"unclosed") is .None
+    assert clot.lib.structured.parse_toml_kv("[bad..section]\nx = 1") is .None
+}

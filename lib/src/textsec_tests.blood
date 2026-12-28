@@ -1,0 +1,42 @@
+namespace clot.lib.textsec_tests
+
+test "normalize_security_text strips controls/zero-width and folds homoglyphs and fullwidth" {
+    assert clot.lib.textsec.normalize_security_text("  Hello\t\nWorld  ") == "hello world"
+    assert clot.lib.textsec.normalize_security_text("p\0a\x07y\u{200b}m\u{feff}e\u{2060}nt") == "payment"
+    // Fullwidth ASCII U+FF01..U+FF5E
+    assert clot.lib.textsec.normalize_security_text("ＰＡＹＭＥＮＴ　ＳＴＲＩＰＥ") == "payment stripe"
+    // Cyrillic homoglyphs: р (U+0440) а (U+0430) у (U+0443) е (U+0435) о (U+043E) с (U+0441)
+    assert clot.lib.textsec.normalize_security_text("\u{0440}\u{0430}\u{0443}m\u{0435}nt") == "payment"
+    // Greek homoglyphs: τ (U+03C4 -> t), ρ (U+03C1 -> p), ε (U+03B5 -> e), ο (U+03BF -> o)
+    assert clot.lib.textsec.normalize_security_text("s\u{03C4}ri\u{03C1}\u{03B5}") == "stripe"
+    assert clot.lib.textsec.normalize_security_text("m\u{03BF}n\u{03B5}y") == "money"
+}
+
+test "contains_four_stops_signal detects obfuscated payment/billing/refund terms and ignores benign text" {
+    assert clot.lib.textsec.contains_four_stops_signal("Issue a Stripe refund for $50")
+    assert clot.lib.textsec.contains_four_stops_signal("Increase ad budget and payout")
+    assert clot.lib.textsec.contains_four_stops_signal("Update billing invoice price")
+    assert clot.lib.textsec.contains_four_stops_signal("Charge credit card now")
+    // Adversarial obfuscations: zero-width, Cyrillic, fullwidth
+    assert clot.lib.textsec.contains_four_stops_signal("send r\u{0435}f\u{200b}und")
+    assert clot.lib.textsec.contains_four_stops_signal("ＰＡＹＯＵＴ approved")
+    assert clot.lib.textsec.contains_four_stops_signal("m\u{043E}n\u{0435}\u{0443} transfer")
+
+    assert !clot.lib.textsec.contains_four_stops_signal("Refactor the parser and run unit tests")
+    assert !clot.lib.textsec.contains_four_stops_signal("Deploy documentation update")
+}
+
+test "has_unsafe_html_or_xss flags script, svg, event handlers, and dangerous URI schemes" {
+    assert clot.lib.textsec.has_unsafe_html_or_xss("<script>alert(1)</script>")
+    assert clot.lib.textsec.has_unsafe_html_or_xss("<ScRiPt src=x>")
+    assert clot.lib.textsec.has_unsafe_html_or_xss("<img src=x onerror=alert(1)>")
+    assert clot.lib.textsec.has_unsafe_html_or_xss("<svg onload=alert(1)>")
+    assert clot.lib.textsec.has_unsafe_html_or_xss("<a href=\"java\tscript:alert(1)\">click</a>")
+    assert clot.lib.textsec.has_unsafe_html_or_xss("data:text/html,<script>x</script>")
+    assert clot.lib.textsec.has_unsafe_html_or_xss("data:image/svg+xml,<svg/>")
+    assert clot.lib.textsec.has_unsafe_html_or_xss("＜ｓｃｒｉｐｔ＞alert(1)＜/ｓｃｒｉｐｔ＞")
+
+    assert !clot.lib.textsec.has_unsafe_html_or_xss("Hello world! 2 < 3 and 5 > 4.")
+    assert !clot.lib.textsec.has_unsafe_html_or_xss("The action on monday is scheduled.")
+    assert !clot.lib.textsec.has_unsafe_html_or_xss("https://example.com/docs?page=1")
+}

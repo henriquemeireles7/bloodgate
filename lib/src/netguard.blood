@@ -1,0 +1,367 @@
+namespace clot.lib.netguard
+
+// Pure strict URL parser, SSRF validator, and Host/Origin DNS-rebinding guard.
+// Zero I/O (caps: []): validates IPv4 (dotted, octal, hex, decimal, 2/3-part short),
+// IPv6 (loopback, unspecified, link-local, ULA, multicast, IPv4-mapped/compatible/NAT64/6to4),
+// userinfo tricks, CRLF smuggling, and Host/Origin allowlists.
+
+@derive(Eq, Show)
+pub struct ParsedUrl {
+    pub scheme: str = ""
+    pub host: str = ""
+    pub port: u16 = 0u16
+    pub path: str = ""
+    pub query: str = ""
+    pub fragment: str = ""
+    pub has_userinfo: bool = false
+}
+
+priv fn has_ctl_or_space(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c <= 32u8 || c == 127u8 { return true }
+    }
+    false
+}
+
+priv fn valid_scheme(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || !std.text.is_ascii_alpha(b[0]) { return false }
+    for c in b {
+        let ok = std.text.is_ascii_alnum(c) || c == 43u8 || c == 45u8 || c == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_port_str(s: str) -> Option<u16> {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 5u64 { return .None }
+    let v: u64 = 0
+    for c in b {
+        if !std.text.is_ascii_digit(c) { return .None }
+        v = v * 10u64 + (c - 48u8).to_u64()
+    }
+    if v == 0u64 || v > 65535u64 { return .None }
+    .Some(v.to_u16())
+}
+
+priv fn default_port(scheme: str) -> u16 {
+    if scheme == "http" { return 80u16 }
+    if scheme == "https" { return 443u16 }
+    0u16
+}
+
+priv fn split_host_port(hp: str, def_port: u16) -> Option<(str, u16)> {
+    let b: [u8] = hp
+    if b.is_empty() { return .None }
+    if b[0] == 91u8 {
+        let close = std.bytes.find_byte(b, 1u64, b.len(), 93u8)
+        if close >= b.len() || close <= 1u64 { return .None }
+        let host = std.text.ascii_lower_str(hp[1u64..close].clone())
+        if close + 1u64 == b.len() { return .Some((host, def_port)) }
+        if b[close + 1u64] != 58u8 { return .None }
+        let port = parse_port_str(hp[(close + 2u64)..b.len()].clone()) ?? return .None
+        return .Some((host, port))
+    }
+    let colon = std.bytes.find_byte(b, 0u64, b.len(), 58u8)
+    if colon >= b.len() {
+        return .Some((std.text.ascii_lower_str(hp), def_port))
+    }
+    if std.bytes.find_byte(b, colon + 1u64, b.len(), 58u8) < b.len() { return .None }
+    let host = std.text.ascii_lower_str(hp[0u64..colon].clone())
+    if host.is_empty() { return .None }
+    let port = parse_port_str(hp[(colon + 1u64)..b.len()].clone()) ?? return .None
+    .Some((host, port))
+}
+
+// Strict RFC 3986-style parser requiring `scheme://authority...`. Rejects controls, spaces, and `\`.
+pub fn parse_url(raw: str) -> Option<ParsedUrl> {
+    if raw.is_empty() || has_ctl_or_space(raw) { return .None }
+    let sep = std.text.find(raw, "://") ?? return .None
+    let scheme = std.text.ascii_lower_str(raw[0u64..sep].clone())
+    if !valid_scheme(scheme) { return .None }
+    let rest = raw[(sep + 3u64)..raw.len()].clone()
+    let rb: [u8] = rest
+    let auth_end = std.bytes.find_byte3(rb, 0u64, rb.len(), 47u8, 63u8, 35u8)
+    let auth = rest[0u64..auth_end].clone()
+    if auth.is_empty() || auth.contains("\\") { return .None }
+    let has_userinfo = auth.contains("@")
+    let hostport = if has_userinfo {
+        let at = std.text.rfind(auth, "@") ?? 0u64
+        auth[(at + 1u64)..auth.len()].clone()
+    } else { auth }
+    let (host, port) = split_host_port(hostport, default_port(scheme)) ?? return .None
+    let tail = rest[auth_end..rest.len()].clone()
+    let (before_frag, fragment) = split_once_byte(tail, 35u8)
+    let (path, query) = split_once_byte(before_frag, 63u8)
+    .Some(ParsedUrl { scheme, host, port, path, query, fragment, has_userinfo })
+}
+
+priv fn split_once_byte(s: str, ch: u8) -> (str, str) {
+    let b: [u8] = s
+    let i = std.bytes.find_byte(b, 0u64, b.len(), ch)
+    if i >= b.len() { return (s.clone(), "") }
+    (s[0u64..i].clone(), s[(i + 1u64)..b.len()].clone())
+}
+
+// Parses one IPv4 component in decimal, octal (leading 0), or hex (0x/0X).
+priv fn parse_ipv4_part(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 16u64 { return .None }
+    if b.len() >= 2u64 && b[0] == 48u8 && (b[1] == 120u8 || b[1] == 88u8) {
+        return parse_radix_u64(b[2u64..b.len()], 16u64)
+    }
+    if b.len() >= 2u64 && b[0] == 48u8 {
+        return parse_radix_u64(b[1u64..b.len()], 8u64)
+    }
+    parse_radix_u64(b, 10u64)
+}
+
+priv fn parse_radix_u64(b: [u8], radix: u64) -> Option<u64> {
+    if b.is_empty() { return .None }
+    let v: u64 = 0
+    for c in b {
+        let d = digit_in_radix(c, radix) ?? return .None
+        if v > 0xFFFFFFFFu64 { return .None }
+        v = v * radix + d
+    }
+    if v > 0xFFFFFFFFu64 { return .None }
+    .Some(v)
+}
+
+priv fn digit_in_radix(c: u8, radix: u64) -> Option<u64> {
+    let d: u64 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() } else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() } else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() } else { return .None }
+    if d < radix { .Some(d) } else { .None }
+}
+
+// Parses standard 4-part, short 2/3-part, decimal, hex, and octal IPv4 forms to a 32-bit value.
+priv fn parse_ipv4_any(host: str) -> Option<u32> {
+    let parts = std.text.split(host, ".")
+    let n = parts.len()
+    if n == 0u64 || n > 4u64 { return .None }
+    let vals: Vec<u64> = []
+    for p in parts {
+        vals.push(parse_ipv4_part(p) ?? return .None)
+    }
+    let ip: u64 = if n == 1u64 {
+        vals[0]
+    } else if n == 2u64 {
+        if vals[0] > 255u64 || vals[1] > 0xFFFFFFu64 { return .None }
+        (vals[0] << 24u64) | vals[1]
+    } else if n == 3u64 {
+        if vals[0] > 255u64 || vals[1] > 255u64 || vals[2] > 0xFFFFu64 { return .None }
+        (vals[0] << 24u64) | (vals[1] << 16u64) | vals[2]
+    } else {
+        if vals[0] > 255u64 || vals[1] > 255u64 || vals[2] > 255u64 || vals[3] > 255u64 { return .None }
+        (vals[0] << 24u64) | (vals[1] << 16u64) | (vals[2] << 8u64) | vals[3]
+    }
+    .Some(ip.to_u32())
+}
+
+priv fn is_blocked_ipv4(ip: u32) -> bool {
+    let o0 = (ip >> 24u32) & 0xFFu32
+    let o1 = (ip >> 16u32) & 0xFFu32
+    if o0 == 0u32 || o0 == 10u32 || o0 == 127u32 { return true }
+    if o0 == 100u32 && o1 >= 64u32 && o1 <= 127u32 { return true }
+    if o0 == 169u32 && o1 == 254u32 { return true }
+    if o0 == 172u32 && o1 >= 16u32 && o1 <= 31u32 { return true }
+    if o0 == 192u32 && o1 == 168u32 { return true }
+    if o0 >= 224u32 { return true }
+    false
+}
+
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 4u64 { return .None }
+    let v: u64 = 0
+    for c in b {
+        let d = digit_in_radix(c, 16u64) ?? return .None
+        v = v * 16u64 + d
+    }
+    .Some(v.to_u16())
+}
+
+priv fn parse_ipv6_half(side: str) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    if side.is_empty() { return .Some(out) }
+    let parts = std.text.split(side, ":")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if i + 1u64 == parts.len() && p.contains(".") {
+            let v4 = parse_ipv4_any(p) ?? return .None
+            out.push(((v4 >> 16u32) & 0xFFFFu32).to_u16())
+            out.push((v4 & 0xFFFFu32).to_u16())
+        } else {
+            out.push(parse_hex_u16(p) ?? return .None)
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_ipv6(raw: str) -> Option<[u16; 8]> {
+    let s = if raw.contains("%") { split_once_byte(raw, 37u8).0 } else { raw.clone() }
+    let w: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let pos = std.text.find(s, "::") ?? s.len()
+    if pos < s.len() {
+        let left_s = s[0u64..pos].clone()
+        let right_s = s[(pos + 2u64)..s.len()].clone()
+        if right_s.contains("::") { return .None }
+        let left = parse_ipv6_half(left_s) ?? return .None
+        let right = parse_ipv6_half(right_s) ?? return .None
+        if left.len() + right.len() >= 8u64 { return .None }
+        for i in 0u64..left.len() { w[i] = left[i] }
+        let base = 8u64 - right.len()
+        for i in 0u64..right.len() { w[base + i] = right[i] }
+        return .Some(w)
+    }
+    let all = parse_ipv6_half(s) ?? return .None
+    if all.len() != 8u64 { return .None }
+    for i in 0u64..8u64 { w[i] = all[i] }
+    .Some(w)
+}
+
+priv fn ipv6_is_zero_prefix(w: [u16; 8], count: u64) -> bool {
+    for i in 0u64..count { if w[i] != 0u16 { return false } }
+    true
+}
+
+priv fn is_blocked_ipv6(w: [u16; 8]) -> bool {
+    if ipv6_is_zero_prefix(w, 7u64) && (w[7] == 0u16 || w[7] == 1u16) { return true }
+    let w0 = w[0]
+    if (w0 & 0xFFC0u16) == 0xFE80u16 || (w0 & 0xFFC0u16) == 0xFEC0u16 { return true }
+    if (w0 & 0xFE00u16) == 0xFC00u16 || (w0 & 0xFF00u16) == 0xFF00u16 { return true }
+    let tail_v4 = (w[6].to_u32() << 16u32) | w[7].to_u32()
+    if ipv6_is_zero_prefix(w, 5u64) && w[5] == 0xFFFFu16 { return is_blocked_ipv4(tail_v4) }
+    if ipv6_is_zero_prefix(w, 6u64) { return is_blocked_ipv4(tail_v4) }
+    if w[0] == 0x0064u16 && w[1] == 0xFF9Bu16 && w[2] == 0u16 && w[3] == 0u16 && w[4] == 0u16 && w[5] == 0u16 {
+        return is_blocked_ipv4(tail_v4)
+    }
+    if w[0] == 0x2002u16 {
+        return is_blocked_ipv4((w[1].to_u32() << 16u32) | w[2].to_u32())
+    }
+    false
+}
+
+priv fn unwrap_host(raw: str) -> str {
+    let h = std.text.ascii_lower_str(std.text.trim(raw))
+    let h2 = if h.starts_with("[") && h.ends_with("]") && h.len() >= 2u64 {
+        h[1u64..(h.len() - 1u64)].clone()
+    } else { h }
+    if h2.ends_with(".") && h2.len() > 1u64 { h2[0u64..(h2.len() - 1u64)].clone() } else { h2 }
+}
+
+priv fn is_valid_hostname_chars(h: str) -> bool {
+    let b: [u8] = h
+    if b.is_empty() || b.len() > 253u64 { return false }
+    let label_len: u64 = 0
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 46u8 {
+            if label_len == 0u64 || b[i - 1u64] == 45u8 { return false }
+            label_len = 0u64
+        } else {
+            let ok = std.text.is_ascii_alnum(c) || c == 45u8
+            if !ok || (label_len == 0u64 && c == 45u8) { return false }
+            label_len = label_len + 1u64
+            if label_len > 63u64 { return false }
+        }
+    }
+    label_len > 0u64 && b[b.len() - 1u64] != 45u8
+}
+
+// True when `host` resolves syntactically to loopback (localhost, 127/8 in any encoding, ::1, ::ffff:127/8).
+pub fn is_loopback_host(host: str) -> bool {
+    let h = unwrap_host(host)
+    if h == "localhost" || h.ends_with(".localhost") { return true }
+    if h.contains(":") {
+        let w = parse_ipv6(h) ?? return false
+        if ipv6_is_zero_prefix(w, 7u64) && w[7] == 1u16 { return true }
+        if ipv6_is_zero_prefix(w, 5u64) && w[5] == 0xFFFFu16 {
+            return ((w[6].to_u32() >> 8u32) & 0xFFu32) == 127u32
+        }
+        return false
+    }
+    if parse_ipv4_any(h) is .Some(ip) { return ((ip >> 24u32) & 0xFFu32) == 127u32 }
+    false
+}
+
+// Fail-closed SSRF host check: blocks private/loopback/link-local/CGNAT/multicast/reserved IPs,
+// alternate IPv4 encodings, IPv6 private/mapped ranges, localhost/internal names, and invalid hosts.
+pub fn is_blocked_host(host: str) -> bool {
+    if host.is_empty() || has_ctl_or_space(host) { return true }
+    let h = unwrap_host(host)
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") || h == "metadata" {
+        return true
+    }
+    if h.contains(":") {
+        let w = parse_ipv6(h) ?? return true
+        return is_blocked_ipv6(w)
+    }
+    if parse_ipv4_any(h) is .Some(ip) { return is_blocked_ipv4(ip) }
+    !is_valid_hostname_chars(h)
+}
+
+// Validates an HTTP path against CRLF/NUL/backslash/traversal smuggling.
+pub fn is_clean_http_path(path: str) -> bool {
+    let b: [u8] = path
+    if b.is_empty() || b[0] != 47u8 { return false }
+    for c in b {
+        if c <= 32u8 || c == 127u8 || c == 92u8 { return false }
+    }
+    let lo = std.text.ascii_lower_str(path)
+    if lo.contains("%0d") || lo.contains("%0a") || lo.contains("%00") || lo.contains("%5c") { return false }
+    let norm = std.text.replace(lo, "%2f", "/")
+    for seg in std.text.split(norm, "/") {
+        if seg == ".." || seg == "%2e%2e" || seg == ".%2e" || seg == "%2e." { return false }
+    }
+    true
+}
+
+// Strict SSRF-safe HTTP/HTTPS URL check.
+pub fn is_safe_http_url(raw: str) -> bool {
+    let u = parse_url(raw) ?? return false
+    if (u.scheme != "http" && u.scheme != "https") || u.has_userinfo { return false }
+    if is_blocked_host(u.host) { return false }
+    let p = if u.path.is_empty() { "/" } else { u.path }
+    if !is_clean_http_path(p) { return false }
+    !has_ctl_or_space(u.query) && !has_ctl_or_space(u.fragment)
+}
+
+priv fn host_matches_pattern(host: str, pattern: str) -> bool {
+    let p = unwrap_host(pattern)
+    if p.is_empty() { return false }
+    if p.starts_with("*.") && p.len() > 2u64 {
+        let suf = p[1u64..p.len()].clone()
+        return host.len() > suf.len() && host.ends_with(suf)
+    }
+    host == p
+}
+
+// Validates an HTTP Host header against an explicit allowlist to prevent DNS rebinding.
+pub fn is_allowed_host_header(header: str, allowed_hosts: [str]) -> bool {
+    if header.is_empty() || allowed_hosts.is_empty() || has_ctl_or_space(header) { return false }
+    if header.contains("@") || header.contains("/") || header.contains("\\") || header.contains(",") { return false }
+    let (host, _) = split_host_port(header, 80u16) ?? return false
+    let clean = unwrap_host(host)
+    for pat in allowed_hosts {
+        if host_matches_pattern(clean, pat) { return true }
+    }
+    false
+}
+
+// Validates an HTTP Origin header (`scheme://host[:port]`) against an explicit allowlist.
+pub fn is_allowed_origin(origin: str, allowed_origins: [str]) -> bool {
+    if origin.is_empty() || origin == "null" || allowed_origins.is_empty() { return false }
+    let u = parse_url(origin) ?? return false
+    if (u.scheme != "http" && u.scheme != "https") || u.has_userinfo { return false }
+    if !u.path.is_empty() || !u.query.is_empty() || !u.fragment.is_empty() { return false }
+    for raw_allowed in allowed_origins {
+        if parse_url(raw_allowed) is .Some(a) {
+            if a.scheme == u.scheme && unwrap_host(a.host) == unwrap_host(u.host) && a.port == u.port {
+                return true
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,165 @@
+namespace clot.lib.cron
+
+// Pure 5-field UTC cron expression parser and next-occurrence scheduler (caps: []).
+// Supports `*`, `*/n`, `a-b`, `a-b/n`, `a,b,c`, Sunday as 0 or 7, and `@hourly`/`@daily`/`@weekly`/`@monthly`.
+
+@derive(Eq, Show)
+pub struct CronSpec {
+    pub minutes: u64 = 0u64
+    pub hours: u32 = 0u32
+    pub doms: u32 = 0u32
+    pub months: u16 = 0u16
+    pub dows: u8 = 0u8
+    pub dom_star: bool = false
+    pub dow_star: bool = false
+}
+
+priv fn parse_small_u64(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 2u64 { return .None }
+    let v: u64 = 0
+    for c in b {
+        if !std.text.is_ascii_digit(c) { return .None }
+        v = v * 10u64 + (c - 48u8).to_u64()
+    }
+    .Some(v)
+}
+
+priv fn parse_range(raw: str, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    if raw == "*" { return .Some((lo, hi)) }
+    let dash = std.text.find(raw, "-") ?? raw.len()
+    if dash < raw.len() {
+        let a = parse_small_u64(raw[0u64..dash].clone()) ?? return .None
+        let b = parse_small_u64(raw[(dash + 1u64)..raw.len()].clone()) ?? return .None
+        if a < lo || b > hi || a > b { return .None }
+        return .Some((a, b))
+    }
+    let v = parse_small_u64(raw) ?? return .None
+    if v < lo || v > hi { return .None }
+    .Some((v, v))
+}
+
+priv fn parse_field_mask(field: str, lo: u64, hi: u64, wrap_seven: bool) -> Option<u64> {
+    if field.is_empty() { return .None }
+    let mask: u64 = 0
+    for part in std.text.split(field, ",") {
+        if part.is_empty() { return .None }
+        let sl = std.text.find(part, "/") ?? part.len()
+        let (lhs, step) = if sl < part.len() {
+            let st = parse_small_u64(part[(sl + 1u64)..part.len()].clone()) ?? return .None
+            if st == 0u64 { return .None }
+            (part[0u64..sl].clone(), st)
+        } else { (part.clone(), 1u64) }
+        let (a, b0) = parse_range(lhs, lo, hi) ?? return .None
+        let b = if lhs != "*" && !lhs.contains("-") && part.contains("/") { hi } else { b0 }
+        let cur = a
+        while cur <= b {
+            let bit = if wrap_seven && cur == 7u64 { 0u64 } else { cur }
+            mask = mask | (1u64 << bit)
+            cur = cur + step
+        }
+    }
+    if mask == 0u64 { .None } else { .Some(mask) }
+}
+
+priv fn expand_macro(expr: str) -> str {
+    match expr {
+        "@hourly" => "0 * * * *"
+        "@daily" | "@midnight" => "0 0 * * *"
+        "@weekly" => "0 0 * * 0"
+        "@monthly" => "0 0 1 * *"
+        "@yearly" | "@annually" => "0 0 1 1 *"
+        _ => expr.clone()
+    }
+}
+
+// Parses a 5-field cron expression (`min hour dom month dow`) or `@hourly`/`@daily`/`@weekly`/`@monthly`.
+pub fn parse_cron(expr: str) -> Option<CronSpec> {
+    let expanded = expand_macro(std.text.trim(expr))
+    let fields = std.text.split_whitespace(expanded)
+    if fields.len() != 5u64 { return .None }
+    let minutes = parse_field_mask(fields[0], 0u64, 59u64, false) ?? return .None
+    let hours = (parse_field_mask(fields[1], 0u64, 23u64, false) ?? return .None).to_u32()
+    let doms = (parse_field_mask(fields[2], 1u64, 31u64, false) ?? return .None).to_u32()
+    let months = (parse_field_mask(fields[3], 1u64, 12u64, false) ?? return .None).to_u16()
+    let dows = (parse_field_mask(fields[4], 0u64, 7u64, true) ?? return .None).to_u8()
+    .Some(CronSpec {
+        minutes,
+        hours,
+        doms,
+        months,
+        dows,
+        dom_star: fields[2] == "*",
+        dow_star: fields[4] == "*"
+    })
+}
+
+priv fn day_matches(spec: CronSpec, day: u64, dow: u64) -> bool {
+    let dom_hit = ((spec.doms.to_u64() >> day) & 1u64) != 0u64
+    let dow_hit = ((spec.dows.to_u64() >> dow) & 1u64) != 0u64
+    if !spec.dom_star && !spec.dow_star { return dom_hit || dow_hit }
+    dom_hit && dow_hit
+}
+
+// Returns true when the given UTC calendar fields match `spec`.
+pub fn cron_matches_utc(spec: CronSpec, year: i64, month: u64, day: u64, hour: u64, minute: u64, dow: u64) -> bool {
+    let dim = clot.lib.datetime.days_in_month(year, month)
+    if dim == 0u64 || day == 0u64 || day > dim || hour >= 24u64 || minute >= 60u64 || dow > 7u64 {
+        return false
+    }
+    let norm_dow = if dow == 7u64 { 0u64 } else { dow }
+    if ((spec.months.to_u64() >> month) & 1u64) == 0u64 { return false }
+    if !day_matches(spec, day, norm_dow) { return false }
+    if ((spec.hours.to_u64() >> hour) & 1u64) == 0u64 { return false }
+    ((spec.minutes >> minute) & 1u64) != 0u64
+}
+
+priv fn next_set_bit(mask: u64, from: u64, hi: u64) -> Option<u64> {
+    let i = from
+    while i <= hi {
+        if ((mask >> i) & 1u64) != 0u64 { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+// Computes the next UTC epoch second strictly after `after_epoch_sec` that matches `spec`.
+// Searches up to 8 years forward to cover leap-year boundaries (e.g. Feb 29 across 2096->2104).
+pub fn next_cron_epoch_sec(spec: CronSpec, after_epoch_sec: i64) -> Option<i64> {
+    let rem = after_epoch_sec % 60i64
+    let start_sec = if rem < 0i64 { after_epoch_sec - rem } else { after_epoch_sec - rem + 60i64 }
+    let dt = clot.lib.datetime.epoch_to_utc(start_sec)
+    let y = dt.year
+    let mo = dt.month
+    let d = dt.day
+    let h = dt.hour
+    let mi = dt.minute
+    let max_year = y + 8i64
+    while y <= max_year {
+        if next_set_bit(spec.months.to_u64(), mo, 12u64) is .Some(nmo) {
+            if nmo != mo { mo = nmo; d = 1u64; h = 0u64; mi = 0u64 }
+        } else {
+            y = y + 1i64; mo = 1u64; d = 1u64; h = 0u64; mi = 0u64
+            continue
+        }
+        let dim = clot.lib.datetime.days_in_month(y, mo)
+        if d > dim { mo = mo + 1u64; d = 1u64; h = 0u64; mi = 0u64; continue }
+        let day_ep = clot.lib.datetime.utc_to_epoch(y, mo, d, 0u64, 0u64, 0u64) ?? return .None
+        let dow = clot.lib.datetime.epoch_to_utc(day_ep).dow
+        if !day_matches(spec, d, dow) {
+            d = d + 1u64; h = 0u64; mi = 0u64
+            continue
+        }
+        if next_set_bit(spec.hours.to_u64(), h, 23u64) is .Some(nh) {
+            if nh != h { h = nh; mi = 0u64 }
+        } else {
+            d = d + 1u64; h = 0u64; mi = 0u64
+            continue
+        }
+        if next_set_bit(spec.minutes, mi, 59u64) is .Some(nmi) {
+            return clot.lib.datetime.utc_to_epoch(y, mo, d, h, nmi, 0u64)
+        }
+        h = h + 1u64; mi = 0u64
+    }
+    .None
+}

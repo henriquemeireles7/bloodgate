@@ -1,0 +1,258 @@
+namespace clot.lib.datetime
+
+// Pure calendar, RFC 3339, RFC 7231 HTTP-date, and RFC 5545 ICS formatter (caps: []).
+// Uses Howard Hinnant's O(1) civil_from_days / days_from_civil algorithm; zero clock access.
+
+@derive(Eq, Show)
+pub struct UtcDateTime {
+    pub year: i64 = 1970i64
+    pub month: u64 = 1u64
+    pub day: u64 = 1u64
+    pub hour: u64 = 0u64
+    pub minute: u64 = 0u64
+    pub second: u64 = 0u64
+    // 0 = Sunday .. 6 = Saturday
+    pub dow: u64 = 4u64
+}
+
+pub struct IcsEvent {
+    pub uid: str
+    pub dtstamp_sec: i64
+    pub dtstart_sec: i64
+    pub dtend_sec: i64
+    pub summary: str
+    pub description: str = ""
+    pub location: str = ""
+}
+
+const WEEKDAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+pub fn is_leap_year(year: i64) -> bool {
+    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || year % 400i64 == 0i64
+}
+
+pub fn days_in_month(year: i64, month: u64) -> u64 {
+    match month {
+        1u64 | 3u64 | 5u64 | 7u64 | 8u64 | 10u64 | 12u64 => 31u64
+        4u64 | 6u64 | 9u64 | 11u64 => 30u64
+        2u64 => if is_leap_year(year) { 29u64 } else { 28u64 }
+        _ => 0u64
+    }
+}
+
+// Howard Hinnant's O(1) civil_from_days: converts Unix epoch seconds (signed) to UTC components.
+pub fn epoch_to_utc(epoch_sec: i64) -> UtcDateTime {
+    let rem0 = epoch_sec % 86400i64
+    let days = if rem0 < 0i64 { epoch_sec / 86400i64 - 1i64 } else { epoch_sec / 86400i64 }
+    let secs = (if rem0 < 0i64 { rem0 + 86400i64 } else { rem0 }).to_u64()
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = (doy - (153i64 * mp + 2i64) / 5i64 + 1i64).to_u64()
+    let month = (if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }).to_u64()
+    let year = if month <= 2u64 { y + 1i64 } else { y }
+    let dow_r = (days + 4i64) % 7i64
+    let dow = (if dow_r < 0i64 { dow_r + 7i64 } else { dow_r }).to_u64()
+    UtcDateTime {
+        year,
+        month,
+        day,
+        hour: secs / 3600u64,
+        minute: (secs % 3600u64) / 60u64,
+        second: secs % 60u64,
+        dow
+    }
+}
+
+// Howard Hinnant's O(1) days_from_civil: converts validated UTC components to Unix epoch seconds.
+pub fn utc_to_epoch(year: i64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> Option<i64> {
+    let dim = days_in_month(year, month)
+    if dim == 0u64 || day == 0u64 || day > dim || hour >= 24u64 || minute >= 60u64 || second >= 60u64 {
+        return .None
+    }
+    let y = if month <= 2u64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if month > 2u64 { month.to_i64() - 3i64 } else { month.to_i64() + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day.to_i64() - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146097i64 + doe - 719468i64
+    let secs = (hour * 3600u64 + minute * 60u64 + second).to_i64()
+    .Some(days * 86400i64 + secs)
+}
+
+priv fn push_2d(mut out: std.text.Builder, n: u64) {
+    out.push_byte((48u64 + (n / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + n % 10u64).to_u8())
+}
+
+priv fn push_4d(mut out: std.text.Builder, n: i64) {
+    let v = if n < 0i64 { out.push_byte(45u8); (-n).to_u64() } else { n.to_u64() }
+    out.push_byte((48u64 + (v / 1000u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (v / 100u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+// Formats Unix epoch seconds as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_rfc3339(epoch_sec: i64) -> str {
+    let dt = epoch_to_utc(epoch_sec)
+    let out = std.text.Builder.with_capacity(20u64)
+    push_4d(mut out, dt.year)
+    out.push_byte(45u8)
+    push_2d(mut out, dt.month)
+    out.push_byte(45u8)
+    push_2d(mut out, dt.day)
+    out.push_byte(84u8)
+    push_2d(mut out, dt.hour)
+    out.push_byte(58u8)
+    push_2d(mut out, dt.minute)
+    out.push_byte(58u8)
+    push_2d(mut out, dt.second)
+    out.push_byte(90u8)
+    out.finish()
+}
+
+priv fn parse_digits(b: [u8], from: u64, len: u64) -> Option<u64> {
+    if from + len > b.len() { return .None }
+    let v: u64 = 0
+    for i in from..(from + len) {
+        if !std.text.is_ascii_digit(b[i]) { return .None }
+        v = v * 10u64 + (b[i] - 48u8).to_u64()
+    }
+    .Some(v)
+}
+
+priv fn parse_tz_offset(b: [u8], at: u64) -> Option<i64> {
+    if at >= b.len() { return .None }
+    let c = b[at]
+    if c == 90u8 || c == 122u8 {
+        return if at + 1u64 == b.len() { .Some(0i64) } else { .None }
+    }
+    if (c != 43u8 && c != 45u8) || at + 6u64 != b.len() || b[at + 3u64] != 58u8 {
+        return .None
+    }
+    let oh = parse_digits(b, at + 1u64, 2u64) ?? return .None
+    let om = parse_digits(b, at + 4u64, 2u64) ?? return .None
+    if oh >= 24u64 || om >= 60u64 { return .None }
+    let delta = (oh * 3600u64 + om * 60u64).to_i64()
+    .Some(if c == 43u8 { delta } else { -delta })
+}
+
+// Parses RFC 3339 timestamps with `Z` or `+HH:MM`/`-HH:MM` offsets (and optional fractional seconds).
+pub fn parse_rfc3339(raw: str) -> Option<i64> {
+    let b: [u8] = raw
+    if b.len() < 20u64 { return .None }
+    if b[4] != 45u8 || b[7] != 45u8 || b[13] != 58u8 || b[16] != 58u8 { return .None }
+    if b[10] != 84u8 && b[10] != 116u8 && b[10] != 32u8 { return .None }
+    let year = (parse_digits(b, 0u64, 4u64) ?? return .None).to_i64()
+    let month = parse_digits(b, 5u64, 2u64) ?? return .None
+    let day = parse_digits(b, 8u64, 2u64) ?? return .None
+    let hour = parse_digits(b, 11u64, 2u64) ?? return .None
+    let minute = parse_digits(b, 14u64, 2u64) ?? return .None
+    let second = parse_digits(b, 17u64, 2u64) ?? return .None
+    let at: u64 = 19u64
+    if at < b.len() && b[at] == 46u8 {
+        at = at + 1u64
+        let frac_start = at
+        while at < b.len() && std.text.is_ascii_digit(b[at]) { at = at + 1u64 }
+        if at == frac_start { return .None }
+    }
+    let offset = parse_tz_offset(b, at) ?? return .None
+    let base = utc_to_epoch(year, month, day, hour, minute, second) ?? return .None
+    .Some(base - offset)
+}
+
+// Formats Unix epoch seconds as an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`).
+pub fn format_http_date(epoch_sec: i64) -> str {
+    let dt = epoch_to_utc(epoch_sec)
+    let out = std.text.Builder.with_capacity(29u64)
+    out.push_str(WEEKDAYS[dt.dow])
+    out.push_str(", ")
+    push_2d(mut out, dt.day)
+    out.push_byte(32u8)
+    out.push_str(MONTHS[dt.month - 1u64])
+    out.push_byte(32u8)
+    push_4d(mut out, dt.year)
+    out.push_byte(32u8)
+    push_2d(mut out, dt.hour)
+    out.push_byte(58u8)
+    push_2d(mut out, dt.minute)
+    out.push_byte(58u8)
+    push_2d(mut out, dt.second)
+    out.push_str(" GMT")
+    out.finish()
+}
+
+priv fn format_ics_utc(epoch_sec: i64) -> str {
+    let dt = epoch_to_utc(epoch_sec)
+    let out = std.text.Builder.with_capacity(16u64)
+    push_4d(mut out, dt.year)
+    push_2d(mut out, dt.month)
+    push_2d(mut out, dt.day)
+    out.push_byte(84u8)
+    push_2d(mut out, dt.hour)
+    push_2d(mut out, dt.minute)
+    push_2d(mut out, dt.second)
+    out.push_byte(90u8)
+    out.finish()
+}
+
+priv fn ics_escape(s: str) -> str {
+    let b: [u8] = s
+    let out = std.text.Builder.with_capacity(b.len() + 8u64)
+    for c in b {
+        if c == 13u8 { continue }
+        if c == 10u8 { out.push_str("\\n"); continue }
+        if c == 92u8 || c == 59u8 || c == 44u8 { out.push_byte(92u8) }
+        out.push_byte(c)
+    }
+    out.finish()
+}
+
+// RFC 5545 section 3.1 line folding at 75 octets without splitting UTF-8 codepoints.
+priv fn push_ics_folded(mut out: std.text.Builder, line: str) {
+    let b: [u8] = line
+    let at: u64 = 0
+    let first = true
+    while at < b.len() {
+        let limit: u64 = if first { 75u64 } else { 74u64 }
+        let take = std.num.min(at + limit, b.len())
+        while take < b.len() && take > at + 1u64 && (b[take] & 0xC0u8) == 0x80u8 {
+            take = take - 1u64
+        }
+        if !first { out.push_str("\r\n ") }
+        out.push_str(line[at..take])
+        at = take
+        first = false
+    }
+    out.push_str("\r\n")
+}
+
+// Formats an RFC 5545 `.ics` VCALENDAR containing one VEVENT with proper escaping and 75-octet folding.
+pub fn format_ics_event(ev: IcsEvent) -> str {
+    let out = std.text.Builder.with_capacity(256u64)
+    push_ics_folded(mut out, "BEGIN:VCALENDAR")
+    push_ics_folded(mut out, "VERSION:2.0")
+    push_ics_folded(mut out, "PRODID:-//clot.lib//datetime//EN")
+    push_ics_folded(mut out, "BEGIN:VEVENT")
+    push_ics_folded(mut out, "UID:${ics_escape(ev.uid)}")
+    push_ics_folded(mut out, "DTSTAMP:${format_ics_utc(ev.dtstamp_sec)}")
+    push_ics_folded(mut out, "DTSTART:${format_ics_utc(ev.dtstart_sec)}")
+    push_ics_folded(mut out, "DTEND:${format_ics_utc(ev.dtend_sec)}")
+    push_ics_folded(mut out, "SUMMARY:${ics_escape(ev.summary)}")
+    if !ev.description.is_empty() {
+        push_ics_folded(mut out, "DESCRIPTION:${ics_escape(ev.description)}")
+    }
+    if !ev.location.is_empty() {
+        push_ics_folded(mut out, "LOCATION:${ics_escape(ev.location)}")
+    }
+    push_ics_folded(mut out, "END:VEVENT")
+    push_ics_folded(mut out, "END:VCALENDAR")
+    out.finish()
+}

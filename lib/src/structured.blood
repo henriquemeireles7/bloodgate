@@ -1,0 +1,387 @@
+namespace clot.lib.structured
+
+// Pure structured-data helpers (caps: []):
+// 1. RFC 4180 CSV parser and encoder
+// 2. Prefix/suffix-trimmed Myers/LCS line & ARIA-snapshot diff
+// 3. Pure TOML section/key/value/array/bool/int parser
+
+// ---------- RFC 4180 CSV ----------
+
+priv fn read_quoted_field(s: str, b: [u8], start: u64) -> (str, u64) {
+    let out = std.text.Builder.new()
+    let i = start + 1u64
+    while i < b.len() {
+        if b[i] == 34u8 {
+            if i + 1u64 < b.len() && b[i + 1u64] == 34u8 {
+                out.push_byte(34u8)
+                i = i + 2u64
+                continue
+            }
+            return (out.finish(), i + 1u64)
+        }
+        out.push_byte(b[i])
+        i = i + 1u64
+    }
+    (out.finish(), b.len())
+}
+
+priv fn read_plain_field(s: str, b: [u8], start: u64) -> (str, u64) {
+    let i = start
+    while i < b.len() && b[i] != 44u8 && b[i] != 10u8 && b[i] != 13u8 { i = i + 1u64 }
+    (s[start..i].clone(), i)
+}
+
+// Parses RFC 4180 CSV into rows of fields (handles quoted fields, doubled quotes, embedded newlines/commas).
+pub fn parse_csv(input: str) -> Vec<Vec<str>> {
+    let b: [u8] = input
+    let rows: Vec<Vec<str>> = []
+    if b.is_empty() { return rows }
+    let i: u64 = 0
+    while i < b.len() {
+        let row: Vec<str> = []
+        loop {
+            let (val, next) = if i < b.len() && b[i] == 34u8 {
+                read_quoted_field(input, b, i)
+            } else {
+                read_plain_field(input, b, i)
+            }
+            row.push(val)
+            i = next
+            if i < b.len() && b[i] == 44u8 { i = i + 1u64; continue }
+            if i < b.len() && b[i] == 13u8 { i = i + 1u64 }
+            if i < b.len() && b[i] == 10u8 { i = i + 1u64 }
+            break
+        }
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn needs_csv_quote(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c == 44u8 || c == 34u8 || c == 10u8 || c == 13u8 { return true }
+    }
+    false
+}
+
+priv fn push_csv_field(mut out: std.text.Builder, s: str) {
+    if !needs_csv_quote(s) { out.push_str(s); return }
+    out.push_byte(34u8)
+    let b: [u8] = s
+    for c in b {
+        if c == 34u8 { out.push_byte(34u8) }
+        out.push_byte(c)
+    }
+    out.push_byte(34u8)
+}
+
+// Encodes rows into RFC 4180 CSV with CRLF record endings.
+pub fn encode_csv(rows: [Vec<str>]) -> str {
+    let out = std.text.Builder.new()
+    for r in 0u64..rows.len() {
+        let row = rows[r]
+        for c in 0u64..row.len() {
+            if c > 0u64 { out.push_byte(44u8) }
+            push_csv_field(mut out, row[c])
+        }
+        out.push_str("\r\n")
+    }
+    out.finish()
+}
+
+// ---------- Prefix/Suffix-Trimmed LCS Line Diff ----------
+
+@derive(Eq, Show)
+pub enum DiffOp { Equal, Insert, Delete }
+
+@derive(Eq, Show)
+pub struct DiffLine {
+    pub op: DiffOp
+    pub text: str
+}
+
+priv fn split_norm_lines(s: str) -> Vec<str> {
+    if s.is_empty() { return [] }
+    let out: Vec<str> = []
+    for line in std.text.lines(s) {
+        let clean = if line.ends_with("\r") { line[0u64..(line.len() - 1u64)].clone() } else { line.clone() }
+        out.push(clean)
+    }
+    out
+}
+
+priv fn lcs_middle(a: [str], b: [str]) -> Vec<DiffLine> {
+    let m = a.len()
+    let n = b.len()
+    if m * n > 250000u64 {
+        let fallback: Vec<DiffLine> = []
+        for s in a { fallback.push(DiffLine { op: DiffOp.Delete, text: s.clone() }) }
+        for s in b { fallback.push(DiffLine { op: DiffOp.Insert, text: s.clone() }) }
+        return fallback
+    }
+    let cols = n + 1u64
+    let dp: Vec<u32> = Vec.with_capacity((m + 1u64) * cols)
+    for _ in 0u64..((m + 1u64) * cols) { dp.push(0u32) }
+    let i = m
+    while i > 0u64 {
+        i = i - 1u64
+        let j = n
+        while j > 0u64 {
+            j = j - 1u64
+            let cell = if a[i] == b[j] {
+                dp[(i + 1u64) * cols + j + 1u64] + 1u32
+            } else {
+                let down = dp[(i + 1u64) * cols + j]
+                let right = dp[i * cols + j + 1u64]
+                if down >= right { down } else { right }
+            }
+            dp[i * cols + j] = cell
+        }
+    }
+    backtrack_lcs(a, b, dp, cols)
+}
+
+priv fn backtrack_lcs(a: [str], b: [str], dp: Vec<u32>, cols: u64) -> Vec<DiffLine> {
+    let out: Vec<DiffLine> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            out.push(DiffLine { op: DiffOp.Equal, text: a[i].clone() })
+            i = i + 1u64; j = j + 1u64
+        } else if dp[(i + 1u64) * cols + j] >= dp[i * cols + j + 1u64] {
+            out.push(DiffLine { op: DiffOp.Delete, text: a[i].clone() })
+            i = i + 1u64
+        } else {
+            out.push(DiffLine { op: DiffOp.Insert, text: b[j].clone() })
+            j = j + 1u64
+        }
+    }
+    while i < a.len() { out.push(DiffLine { op: DiffOp.Delete, text: a[i].clone() }); i = i + 1u64 }
+    while j < b.len() { out.push(DiffLine { op: DiffOp.Insert, text: b[j].clone() }); j = j + 1u64 }
+    out
+}
+
+// Fast prefix/suffix-trimmed line diff suitable for source code and ARIA snapshot diffs.
+pub fn diff_lines(old_text: str, new_text: str) -> Vec<DiffLine> {
+    let a = split_norm_lines(old_text)
+    let b = split_norm_lines(new_text)
+    let pre: u64 = 0
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] { pre = pre + 1u64 }
+    let a_end = a.len()
+    let b_end = b.len()
+    while a_end > pre && b_end > pre && a[a_end - 1u64] == b[b_end - 1u64] {
+        a_end = a_end - 1u64
+        b_end = b_end - 1u64
+    }
+    let out: Vec<DiffLine> = []
+    for k in 0u64..pre { out.push(DiffLine { op: DiffOp.Equal, text: a[k].clone() }) }
+    let mid_a: Vec<str> = []
+    for k in pre..a_end { mid_a.push(a[k].clone()) }
+    let mid_b: Vec<str> = []
+    for k in pre..b_end { mid_b.push(b[k].clone()) }
+    for item in lcs_middle(mid_a.view_of(), mid_b.view_of()) { out.push(item.clone()) }
+    for k in a_end..a.len() { out.push(DiffLine { op: DiffOp.Equal, text: a[k].clone() }) }
+    out
+}
+
+pub fn format_unified_diff(old_text: str, new_text: str) -> str {
+    let out = std.text.Builder.new()
+    for d in diff_lines(old_text, new_text) {
+        let prefix = match d.op {
+            .Equal => " "
+            .Insert => "+"
+            .Delete => "-"
+        }
+        out.push_str(prefix)
+        out.push_str(d.text)
+        out.push_byte(10u8)
+    }
+    out.finish()
+}
+
+// ---------- Pure TOML Parser ----------
+
+@derive(Eq, Show)
+pub enum TomlValue {
+    Str { value: str }
+    Int { value: i64 }
+    Bool { value: bool }
+    Arr { items: Vec<str> }
+}
+
+pub struct TomlDoc {
+    pub entries: Map<str, TomlValue>
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let b: [u8] = line
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if esc { esc = false; continue }
+        if in_dq && c == 92u8 { esc = true; continue }
+        if !in_sq && c == 34u8 { in_dq = !in_dq; continue }
+        if !in_dq && c == 39u8 { in_sq = !in_sq; continue }
+        if !in_dq && !in_sq && c == 35u8 { return std.text.trim(line[0u64..i].clone()) }
+    }
+    std.text.trim(line)
+}
+
+priv fn unescape_toml_basic(s: str) -> Option<str> {
+    let b: [u8] = s
+    if b.len() < 2u64 || b[0] != 34u8 || b[b.len() - 1u64] != 34u8 { return .None }
+    let out = std.text.Builder.with_capacity(b.len())
+    let i: u64 = 1u64
+    let end = b.len() - 1u64
+    while i < end {
+        if b[i] == 92u8 {
+            if i + 1u64 >= end { return .None }
+            let nxt = b[i + 1u64]
+            let ch: u8 = match nxt {
+                110u8 => 10u8
+                114u8 => 13u8
+                116u8 => 9u8
+                34u8 => 34u8
+                92u8 => 92u8
+                _ => return .None
+            }
+            out.push_byte(ch)
+            i = i + 2u64
+        } else {
+            out.push_byte(b[i])
+            i = i + 1u64
+        }
+    }
+    .Some(out.finish())
+}
+
+priv fn parse_toml_string_val(raw: str) -> Option<str> {
+    if raw.starts_with("\"") && raw.ends_with("\"") { return unescape_toml_basic(raw) }
+    if raw.starts_with("'") && raw.ends_with("'") && raw.len() >= 2u64 {
+        return .Some(raw[1u64..(raw.len() - 1u64)].clone())
+    }
+    .None
+}
+
+priv fn parse_toml_array(raw: str) -> Option<Vec<str>> {
+    let inner = std.text.trim(raw[1u64..(raw.len() - 1u64)].clone())
+    let items: Vec<str> = []
+    if inner.is_empty() { return .Some(items) }
+    let b: [u8] = inner
+    let start: u64 = 0
+    let in_q: u8 = 0u8
+    let esc = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if esc { esc = false; continue }
+        if in_q == 34u8 && c == 92u8 { esc = true; continue }
+        if in_q == 0u8 && (c == 34u8 || c == 39u8) { in_q = c; continue }
+        if in_q != 0u8 && c == in_q { in_q = 0u8; continue }
+        if in_q == 0u8 && c == 44u8 {
+            let elem = parse_toml_arr_elem(std.text.trim(inner[start..i].clone())) ?? return .None
+            items.push(elem)
+            start = i + 1u64
+        }
+    }
+    if in_q != 0u8 { return .None }
+    let tail = std.text.trim(inner[start..b.len()].clone())
+    if !tail.is_empty() {
+        items.push(parse_toml_arr_elem(tail) ?? return .None)
+    }
+    .Some(items)
+}
+
+priv fn parse_toml_arr_elem(s: str) -> Option<str> {
+    if s.is_empty() { return .None }
+    if parse_toml_string_val(s) is .Some(v) { return .Some(v) }
+    if s == "true" || s == "false" { return .Some(s.clone()) }
+    let clean = std.text.replace(s, "_", "")
+    let _ = try { std.num.parse_i64(clean)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(clean)
+}
+
+priv fn parse_toml_value(raw: str) -> Option<TomlValue> {
+    if raw.is_empty() { return .None }
+    if raw == "true" { return .Some(TomlValue.Bool { value: true }) }
+    if raw == "false" { return .Some(TomlValue.Bool { value: false }) }
+    if raw.starts_with("\"") || raw.starts_with("'") {
+        return .Some(TomlValue.Str { value: parse_toml_string_val(raw) ?? return .None })
+    }
+    if raw.starts_with("[") && raw.ends_with("]") && raw.len() >= 2u64 {
+        return .Some(TomlValue.Arr { items: parse_toml_array(raw) ?? return .None })
+    }
+    let clean = std.text.replace(raw, "_", "")
+    let n = try { std.num.parse_i64(clean)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(TomlValue.Int { value: n })
+}
+
+priv fn is_valid_toml_key(k: str) -> bool {
+    let b: [u8] = k
+    if b.is_empty() { return false }
+    for c in b {
+        let ok = std.text.is_ascii_alnum(c) || c == 95u8 || c == 45u8 || c == 46u8
+        if !ok { return false }
+    }
+    !k.starts_with(".") && !k.ends_with(".") && !k.contains("..")
+}
+
+// Parses pure TOML key/value/section/array/bool/int text into a dotted-key map.
+pub fn parse_toml_kv(input: str) -> Option<TomlDoc> {
+    let entries: Map<str, TomlValue> = Map.new()
+    let section = ""
+    for raw_line in std.text.lines(input) {
+        let line = strip_toml_comment(raw_line)
+        if line.is_empty() { continue }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 3u64 {
+            let sec = std.text.trim(line[1u64..(line.len() - 1u64)].clone())
+            if !is_valid_toml_key(sec) { return .None }
+            section = sec
+            continue
+        }
+        let eq = std.text.find(line, "=") ?? return .None
+        let key_part = std.text.trim(line[0u64..eq].clone())
+        let key = parse_toml_string_val(key_part) ?? key_part
+        if !is_valid_toml_key(key) { return .None }
+        let val_raw = std.text.trim(line[(eq + 1u64)..line.len()].clone())
+        let val = parse_toml_value(val_raw) ?? return .None
+        let full_key = if section.is_empty() { key } else { "$section.$key" }
+        entries.insert(full_key, val)
+    }
+    .Some(TomlDoc { entries })
+}
+
+pub fn toml_get(doc: TomlDoc, key: str) -> Option<TomlValue> {
+    doc.entries.lookup_str(key)
+}
+
+pub fn toml_get_str(doc: TomlDoc, key: str) -> Option<str> {
+    match doc.entries.lookup_str(key) {
+        .Some(.Str { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+pub fn toml_get_int(doc: TomlDoc, key: str) -> Option<i64> {
+    match doc.entries.lookup_str(key) {
+        .Some(.Int { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+pub fn toml_get_bool(doc: TomlDoc, key: str) -> Option<bool> {
+    match doc.entries.lookup_str(key) {
+        .Some(.Bool { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+pub fn toml_get_arr(doc: TomlDoc, key: str) -> Option<Vec<str>> {
+    match doc.entries.lookup_str(key) {
+        .Some(.Arr { items }) => .Some(items)
+        _ => .None
+    }
+}

@@ -1,0 +1,82 @@
+namespace clot.lib.pathguard_tests
+
+test "normalize_rel_path and safe_join_under block traversal, abs, NUL, and Windows paths" {
+    assert (clot.lib.pathguard.normalize_rel_path("a/./b//c.txt") ?? "") == "a/b/c.txt"
+    assert clot.lib.pathguard.normalize_rel_path("") is .None
+    assert clot.lib.pathguard.normalize_rel_path(".") is .None
+    assert clot.lib.pathguard.normalize_rel_path("..") is .None
+    assert clot.lib.pathguard.normalize_rel_path("a/../b") is .None
+    assert clot.lib.pathguard.normalize_rel_path("/etc/passwd") is .None
+    assert clot.lib.pathguard.normalize_rel_path("a\\b\\c") is .None
+    assert clot.lib.pathguard.normalize_rel_path("C:foo/bar") is .None
+    assert clot.lib.pathguard.normalize_rel_path("a\0b") is .None
+
+    assert (clot.lib.pathguard.safe_join_under("/srv/data/", "reports/2026.json") ?? "") == "/srv/data/reports/2026.json"
+    assert (clot.lib.pathguard.safe_join_under("/", "tmp/file") ?? "") == "/tmp/file"
+    assert clot.lib.pathguard.safe_join_under("/srv/data", "../etc/shadow") is .None
+    assert clot.lib.pathguard.safe_join_under("/srv/data", "/etc/passwd") is .None
+    assert clot.lib.pathguard.safe_join_under("/srv/data", "C:\\Windows\\win.ini") is .None
+    assert clot.lib.pathguard.safe_join_under("", "file.txt") is .None
+}
+
+test "is_safe_slug and is_safe_git_ref_arg block option injection and invalid chars" {
+    assert clot.lib.pathguard.is_safe_slug("my-app_01")
+    assert clot.lib.pathguard.is_safe_slug("a")
+    assert !clot.lib.pathguard.is_safe_slug("")
+    assert !clot.lib.pathguard.is_safe_slug("-leading-dash")
+    assert !clot.lib.pathguard.is_safe_slug("trailing-dash-")
+    assert !clot.lib.pathguard.is_safe_slug("UpperCase")
+    assert !clot.lib.pathguard.is_safe_slug("has/slash")
+    assert !clot.lib.pathguard.is_safe_slug("has..dots")
+
+    assert clot.lib.pathguard.is_safe_git_ref_arg("main")
+    assert clot.lib.pathguard.is_safe_git_ref_arg("feat/pure-lib-10")
+    assert clot.lib.pathguard.is_safe_git_ref_arg("v0.9.0")
+    assert !clot.lib.pathguard.is_safe_git_ref_arg("--upload-pack=sh")
+    assert !clot.lib.pathguard.is_safe_git_ref_arg("-f")
+    assert !clot.lib.pathguard.is_safe_git_ref_arg("main..evil")
+    assert !clot.lib.pathguard.is_safe_git_ref_arg("HEAD@{1}")
+    assert !clot.lib.pathguard.is_safe_git_ref_arg("branch with space")
+    assert !clot.lib.pathguard.is_safe_git_ref_arg("refs/heads/a.lock")
+    assert !clot.lib.pathguard.is_safe_git_ref_arg("a\nb")
+    assert !clot.lib.pathguard.is_safe_git_ref_arg("HEAD~1")
+}
+
+test "is_sensitive_secret_path flags credential stores and private keys" {
+    assert clot.lib.pathguard.is_sensitive_secret_path("/home/user/.ssh/id_ed25519")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/home/user/.aws/credentials")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/home/user/.gnupg/secring.gpg")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/home/user/.gemini/oauth_creds.json")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/home/user/.config/OpenBot/vault.db")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/home/user/.config/gcloud/adc.json")
+    assert clot.lib.pathguard.is_sensitive_secret_path("C:\\Users\\dev\\.azure\\tokens.json")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/home/user/.docker/config.json")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/etc/shadow")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/app/.npmrc")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/home/user/.pypirc")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/home/user/.pgpass")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/app/credentials.json")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/vault/personal.kdbx")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/certs/server.pem")
+    assert clot.lib.pathguard.is_sensitive_secret_path("/certs/tls.key")
+
+    assert !clot.lib.pathguard.is_sensitive_secret_path("/srv/app/README.md")
+    assert !clot.lib.pathguard.is_sensitive_secret_path("lib/src/pathguard.blood")
+}
+
+test "is_safe_env_key allows normal app keys and blocks loader/runtime overrides" {
+    assert clot.lib.pathguard.is_safe_env_key("APP_PORT")
+    assert clot.lib.pathguard.is_safe_env_key("LOG_LEVEL")
+    assert clot.lib.pathguard.is_safe_env_key("MY_CUSTOM_FLAG_2")
+
+    assert !clot.lib.pathguard.is_safe_env_key("LD_PRELOAD")
+    assert !clot.lib.pathguard.is_safe_env_key("LD_LIBRARY_PATH")
+    assert !clot.lib.pathguard.is_safe_env_key("DYLD_INSERT_LIBRARIES")
+    assert !clot.lib.pathguard.is_safe_env_key("PATH")
+    assert !clot.lib.pathguard.is_safe_env_key("BLOODBOT_API_KEY")
+    assert !clot.lib.pathguard.is_safe_env_key("FREEWILL_MASTER_TOKEN")
+    assert !clot.lib.pathguard.is_safe_env_key("ld_preload")
+    assert !clot.lib.pathguard.is_safe_env_key("1BAD_START")
+    assert !clot.lib.pathguard.is_safe_env_key("BAD=KEY")
+    assert !clot.lib.pathguard.is_safe_env_key("")
+}

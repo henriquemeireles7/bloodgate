@@ -1,0 +1,68 @@
+namespace clot.lib.datetime_tests
+
+test "epoch_to_utc and utc_to_epoch handle epoch, leap years, century rules, and pre-1970" {
+    let ep0 = clot.lib.datetime.epoch_to_utc(0i64)
+    assert ep0.year == 1970i64 && ep0.month == 1u64 && ep0.day == 1u64
+    assert ep0.hour == 0u64 && ep0.minute == 0u64 && ep0.second == 0u64 && ep0.dow == 4u64
+
+    // Leap day 2024-02-29T12:34:56Z (Thursday = 4)
+    let leap_sec = clot.lib.datetime.utc_to_epoch(2024i64, 2u64, 29u64, 12u64, 34u64, 56u64) ?? { assert false; return }
+    let leap_dt = clot.lib.datetime.epoch_to_utc(leap_sec)
+    assert leap_dt.year == 2024i64 && leap_dt.month == 2u64 && leap_dt.day == 29u64
+    assert leap_dt.hour == 12u64 && leap_dt.minute == 34u64 && leap_dt.second == 56u64 && leap_dt.dow == 4u64
+
+    // Century leap rules: 2000 leap, 1900 & 2100 not leap
+    assert clot.lib.datetime.is_leap_year(2000i64)
+    assert !clot.lib.datetime.is_leap_year(1900i64)
+    assert !clot.lib.datetime.is_leap_year(2100i64)
+    assert clot.lib.datetime.utc_to_epoch(2023i64, 2u64, 29u64, 0u64, 0u64, 0u64) is .None
+    assert clot.lib.datetime.utc_to_epoch(2100i64, 2u64, 29u64, 0u64, 0u64, 0u64) is .None
+    assert clot.lib.datetime.utc_to_epoch(2024i64, 13u64, 1u64, 0u64, 0u64, 0u64) is .None
+
+    // Pre-1970 negative timestamp: 1969-12-31T23:59:59Z (Wednesday = 3)
+    let neg = clot.lib.datetime.epoch_to_utc(-1i64)
+    assert neg.year == 1969i64 && neg.month == 12u64 && neg.day == 31u64
+    assert neg.hour == 23u64 && neg.minute == 59u64 && neg.second == 59u64 && neg.dow == 3u64
+    assert (clot.lib.datetime.utc_to_epoch(1969i64, 12u64, 31u64, 23u64, 59u64, 59u64) ?? 0i64) == -1i64
+}
+
+test "format_rfc3339, parse_rfc3339 with offsets, and format_http_date" {
+    // Sun, 06 Nov 1994 08:49:37 GMT -> 784111777
+    let rfc7231_ep = clot.lib.datetime.utc_to_epoch(1994i64, 11u64, 6u64, 8u64, 49u64, 37u64) ?? { assert false; return }
+    assert rfc7231_ep == 784111777i64
+    assert clot.lib.datetime.format_rfc3339(rfc7231_ep) == "1994-11-06T08:49:37Z"
+    assert clot.lib.datetime.format_http_date(rfc7231_ep) == "Sun, 06 Nov 1994 08:49:37 GMT"
+
+    assert (clot.lib.datetime.parse_rfc3339("1994-11-06T08:49:37Z") ?? 0i64) == rfc7231_ep
+    assert (clot.lib.datetime.parse_rfc3339("1994-11-06T10:49:37+02:00") ?? 0i64) == rfc7231_ep
+    assert (clot.lib.datetime.parse_rfc3339("1994-11-06T03:49:37.123-05:00") ?? 0i64) == rfc7231_ep
+    assert clot.lib.datetime.parse_rfc3339("not-a-date") is .None
+    assert clot.lib.datetime.parse_rfc3339("2024-02-30T00:00:00Z") is .None
+    assert clot.lib.datetime.parse_rfc3339("2024-01-01T00:00:00+25:00") is .None
+}
+
+test "format_ics_event escapes specials and folds lines over 75 octets with CRLF" {
+    let start = clot.lib.datetime.utc_to_epoch(2026i64, 12u64, 28u64, 15u64, 0u64, 0u64) ?? { assert false; return }
+    let end = start + 3600i64
+    let ev = clot.lib.datetime.IcsEvent {
+        uid: "evt-1@clot.lib",
+        dtstamp_sec: start,
+        dtstart_sec: start,
+        dtend_sec: end,
+        summary: "Review, Sync; Q4\\Release",
+        description: "Line one\nLine two with a very long description exceeding seventy five octets so folding triggers cleanly.",
+        location: "Room A, Floor 2"
+    }
+    let ics = clot.lib.datetime.format_ics_event(ev)
+    assert std.text.contains(ics, "BEGIN:VCALENDAR\r\n")
+    assert std.text.contains(ics, "DTSTART:20261228T150000Z\r\n")
+    assert std.text.contains(ics, "DTEND:20261228T160000Z\r\n")
+    assert std.text.contains(ics, "SUMMARY:Review\\, Sync\\; Q4\\\\Release\r\n")
+    assert std.text.contains(ics, "DESCRIPTION:Line one\\nLine two")
+    assert std.text.contains(ics, "\r\n ")
+    assert std.text.contains(ics, "END:VCALENDAR\r\n")
+    // Every folded line must be <= 75 bytes
+    for raw_line in std.text.split(ics, "\r\n") {
+        assert raw_line.len() <= 75u64
+    }
+}

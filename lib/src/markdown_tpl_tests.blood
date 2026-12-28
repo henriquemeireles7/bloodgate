@@ -1,0 +1,35 @@
+namespace clot.lib.markdown_tpl_tests
+
+test "render_markdown_safe renders headings, inline styles, code blocks, lists, and safe links" {
+    let md = "# Hello **World**\n\nVisit [Docs](https://example.com/docs) or [Home](/home) with *fast* `code`.\n\n- one\n- two\n\n1. first\n2. second\n\n```\nlet x = a < b && c > d\n```\n"
+    let html = clot.lib.markdown_tpl.render_markdown_safe(md)
+    assert std.text.contains(html, "<h1>Hello <strong>World</strong></h1>")
+    assert std.text.contains(html, "<a href=\"https://example.com/docs\" rel=\"noopener noreferrer\">Docs</a>")
+    assert std.text.contains(html, "<a href=\"/home\" rel=\"noopener noreferrer\">Home</a>")
+    assert std.text.contains(html, "<em>fast</em> <code>code</code>")
+    assert std.text.contains(html, "<ul>\n<li>one</li>\n<li>two</li>\n</ul>")
+    assert std.text.contains(html, "<ol>\n<li>first</li>\n<li>second</li>\n</ol>")
+    assert std.text.contains(html, "<pre><code>let x = a &lt; b &amp;&amp; c &gt; d\n</code></pre>")
+}
+
+test "render_markdown_safe neutralizes raw HTML and dangerous link schemes" {
+    let xss = "<script>alert(1)</script>\n\n[click](javascript:alert(1)) [svg](data:image/svg+xml,<svg/>) [proto](//evil.com/x)"
+    let html = clot.lib.markdown_tpl.render_markdown_safe(xss)
+    assert !std.text.contains(html, "<script>")
+    assert std.text.contains(html, "&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert !std.text.contains(html, "javascript:")
+    assert !std.text.contains(html, "data:image/svg")
+    assert !std.text.contains(html, "<a ")
+}
+
+test "render_template_html auto-escapes values and evaluates nested conditionals" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("name", "<img src=x onerror=alert(1)>")
+    vars.insert("show", "yes")
+    vars.insert("empty", "")
+
+    let tpl = "Hi {{ name }}!{{#if show}} [{{#if empty}}NO{{else}}OK{{/if}}]{{/if}} {{missing}}"
+    let out = clot.lib.markdown_tpl.render_template_html(tpl, vars)
+    assert out == "Hi &lt;img src=x onerror=alert(1)&gt;! [OK] "
+    assert !std.text.contains(out, "<img")
+}

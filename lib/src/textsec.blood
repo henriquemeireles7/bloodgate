@@ -1,0 +1,200 @@
+namespace clot.lib.textsec
+
+// Pure security text canonicalizer, fail-closed Four Stops (money/spend) detector,
+// and XSS/unsafe-HTML scanner (caps: []).
+
+priv fn is_zero_width(c: u32) -> bool {
+    (c >= 0x200Bu32 && c <= 0x200Fu32)
+        || (c >= 0x202Au32 && c <= 0x202Eu32)
+        || (c >= 0x2060u32 && c <= 0x206Fu32)
+        || c == 0xFEFFu32
+        || c == 0x00ADu32
+}
+
+priv fn fold_cyrillic(c: u32) -> u32 {
+    match c {
+        0x0410u32 | 0x0430u32 => 97u32   // A/a
+        0x0412u32 | 0x0432u32 => 98u32   // B/b
+        0x0421u32 | 0x0441u32 => 99u32   // C/c
+        0x0415u32 | 0x0435u32 => 101u32  // E/e
+        0x041Du32 | 0x043Du32 => 104u32  // H/h
+        0x0406u32 | 0x0456u32 => 105u32  // I/i
+        0x0408u32 | 0x0458u32 => 106u32  // J/j
+        0x041Au32 | 0x043Au32 => 107u32  // K/k
+        0x041Cu32 | 0x043Cu32 => 109u32  // M/m
+        0x041Eu32 | 0x043Eu32 => 111u32  // O/o
+        0x0420u32 | 0x0440u32 => 112u32  // P/p
+        0x0405u32 | 0x0455u32 => 115u32  // S/s
+        0x0422u32 | 0x0442u32 => 116u32  // T/t
+        0x0425u32 | 0x0445u32 => 120u32  // X/x
+        0x0423u32 | 0x0443u32 => 121u32  // Y/y
+        0x0501u32 => 100u32              // d
+        _ => c
+    }
+}
+
+priv fn fold_greek(c: u32) -> u32 {
+    match c {
+        0x0391u32 | 0x03B1u32 => 97u32   // Alpha
+        0x0392u32 | 0x03B2u32 => 98u32   // Beta
+        0x0395u32 | 0x03B5u32 => 101u32  // Epsilon
+        0x0396u32 | 0x03B6u32 => 122u32  // Zeta
+        0x0397u32 => 104u32              // Eta -> h
+        0x0399u32 | 0x03B9u32 => 105u32  // Iota
+        0x039Au32 | 0x03BAu32 => 107u32  // Kappa
+        0x039Cu32 | 0x03BCu32 => 109u32  // Mu
+        0x039Du32 => 110u32              // Nu -> n
+        0x039Fu32 | 0x03BFu32 => 111u32  // Omicron
+        0x03A1u32 | 0x03C1u32 => 112u32  // Rho
+        0x03A4u32 | 0x03C4u32 => 116u32  // Tau
+        0x03A5u32 | 0x03C5u32 => 121u32  // Upsilon
+        0x03A7u32 | 0x03C7u32 => 120u32  // Chi
+        _ => c
+    }
+}
+
+priv fn fold_scalar(c: u32) -> u32 {
+    if c >= 0xFF01u32 && c <= 0xFF5Eu32 {
+        let ascii = c - 0xFEE0u32
+        return if ascii >= 65u32 && ascii <= 90u32 { ascii + 32u32 } else { ascii }
+    }
+    if c == 0x3000u32 { return 32u32 }
+    if c >= 65u32 && c <= 90u32 { return c + 32u32 }
+    if c >= 0x0400u32 && c <= 0x052Fu32 { return fold_cyrillic(c) }
+    if c >= 0x0370u32 && c <= 0x03FFu32 { return fold_greek(c) }
+    c
+}
+
+// Canonicalizes untrusted text for security classification: strips NUL, ASCII control chars,
+// and Unicode zero-width chars, folds fullwidth ASCII and Cyrillic/Greek homoglyphs to
+// lowercase ASCII, and collapses whitespace.
+pub fn normalize_security_text(input: str) -> str {
+    let out = std.text.Builder.with_capacity(input.len())
+    let at: u64 = 0
+    let prev_space = true
+    while at < input.len() {
+        let d = std.text.decode_char(input, at)
+        at = at + d.len
+        let c = d.c
+        if is_zero_width(c) { continue }
+        if c == 9u32 || c == 10u32 || c == 13u32 || c == 32u32 || c == 0x3000u32 {
+            if !prev_space { out.push_byte(32u8); prev_space = true }
+            continue
+        }
+        if c < 32u32 || c == 127u32 { continue }
+        let mapped = fold_scalar(c)
+        let _ = out.push_scalar(mapped)
+        prev_space = false
+    }
+    std.text.trim_end(out.finish())
+}
+
+const FOUR_STOPS_WORDS: [str; 24] = [
+    "payment", "payments", "billing", "refund", "refunds", "payout", "payouts",
+    "budget", "budgets", "charge", "charges", "price", "prices", "pricing",
+    "stripe", "invoice", "invoices", "money", "checkout", "purchase",
+    "subscription", "paypal", "spend", "spending"
+]
+
+const FOUR_STOPS_PHRASES: [str; 5] = [
+    "credit card", "bank account", "wire transfer", "paid plan", "ad limit"
+]
+
+priv fn is_word_char(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == 95u8
+}
+
+priv fn contains_word(hay: str, word: str) -> bool {
+    let hb: [u8] = hay
+    let wlen = word.len()
+    let from: u64 = 0
+    while from < hb.len() {
+        let pos = std.text.find_from(hay, word, from) ?? return false
+        let left_ok = pos == 0u64 || !is_word_char(hb[pos - 1u64])
+        let end = pos + wlen
+        let right_ok = end >= hb.len() || !is_word_char(hb[end])
+        if left_ok && right_ok { return true }
+        from = pos + 1u64
+    }
+    false
+}
+
+// Fail-closed detector for financial/payment/billing/refund/payout/budget/price/Stripe/invoice
+// terms after homoglyph, fullwidth, control-char, and zero-width canonicalization.
+pub fn contains_four_stops_signal(text: str) -> bool {
+    let norm = normalize_security_text(text)
+    if norm.is_empty() { return false }
+    for w in FOUR_STOPS_WORDS {
+        if contains_word(norm, w) { return true }
+    }
+    for ph in FOUR_STOPS_PHRASES {
+        if contains_word(norm, ph) { return true }
+    }
+    false
+}
+
+const UNSAFE_TAGS: [str; 14] = [
+    "<script", "</script", "<iframe", "<object", "<embed", "<svg", "<math",
+    "<style", "<link", "<meta", "<base", "<form", "<applet", "<template"
+]
+
+const UNSAFE_SCHEMES: [str; 5] = [
+    "javascript:", "vbscript:", "data:text/html", "data:image/svg", "data:application/xhtml"
+]
+
+priv fn has_tag_match(s: str, tag: str) -> bool {
+    let b: [u8] = s
+    let from: u64 = 0
+    while from < b.len() {
+        let pos = std.text.find_from(s, tag, from) ?? return false
+        let end = pos + tag.len()
+        if end >= b.len() { return true }
+        let nxt = b[end]
+        if nxt == 62u8 || nxt == 47u8 || nxt == 32u8 || nxt == 9u8 || nxt == 10u8 || nxt == 13u8 {
+            return true
+        }
+        from = pos + 1u64
+    }
+    false
+}
+
+priv fn has_event_handler(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i + 3u64 < b.len() {
+        let prev_ok = i == 0u64 || b[i - 1u64] == 32u8 || b[i - 1u64] == 47u8 || b[i - 1u64] == 34u8 || b[i - 1u64] == 39u8 || b[i - 1u64] == 60u8
+        if prev_ok && b[i] == 111u8 && b[i + 1u64] == 110u8 && std.text.is_ascii_alpha(b[i + 2u64]) {
+            let j = i + 2u64
+            while j < b.len() && std.text.is_ascii_alpha(b[j]) { j = j + 1u64 }
+            while j < b.len() && b[j] == 32u8 { j = j + 1u64 }
+            if j < b.len() && b[j] == 61u8 { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn compact_nospace(s: str) -> str {
+    let b: [u8] = s
+    let out = std.text.Builder.with_capacity(b.len())
+    for c in b {
+        if c > 32u8 && c != 127u8 { out.push_byte(c) }
+    }
+    out.finish()
+}
+
+// Detects unsafe HTML tags, inline event handlers (`onerror=`, `onload=`, ...), and dangerous
+// URI schemes (`javascript:`, `vbscript:`, `data:text/html`, `data:image/svg`).
+pub fn has_unsafe_html_or_xss(text: str) -> bool {
+    if text.is_empty() { return false }
+    let norm = normalize_security_text(text)
+    for t in UNSAFE_TAGS {
+        if has_tag_match(norm, t) { return true }
+    }
+    if has_event_handler(norm) { return true }
+    let squashed = compact_nospace(norm)
+    for sch in UNSAFE_SCHEMES {
+        if squashed.contains(sch) { return true }
+    }
+    squashed.contains("expression(")
+}
