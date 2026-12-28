@@ -1,0 +1,236 @@
+namespace clot.lib.html_tests
+
+test "decode_html_entities handles named, decimal, hex, and malformed inputs" {
+    assert clot.lib.html.decode_html_entities("a &amp; b &lt; c &gt; d") == "a & b < c > d"
+    assert clot.lib.html.decode_html_entities("&quot;hi&quot; &apos;ok&apos; &#39;s&#39;") == "\"hi\" 'ok' 's'"
+    assert clot.lib.html.decode_html_entities("foo&nbsp;bar &mdash; baz &ndash; qux&hellip;") == "foo bar — baz – qux…"
+    assert clot.lib.html.decode_html_entities("&#65;&#x42;&#X63;") == "ABc"
+    assert clot.lib.html.decode_html_entities("&#x1F600;") == "😀"
+    // Malformed / unknown / out-of-range entities never panic and stay verbatim.
+    assert clot.lib.html.decode_html_entities("& &; &#; &#x; &#abc; &#xZZ; &unknown;") == "& &; &#; &#x; &#abc; &#xZZ; &unknown;"
+    assert clot.lib.html.decode_html_entities("&#0; &#999999999999; &#xD800; &#x110000;") == "&#0; &#999999999999; &#xD800; &#x110000;"
+    assert clot.lib.html.decode_html_entities("no entities here") == "no entities here"
+}
+
+test "html_to_markdown extracts metadata, clean markdown, links, and strips boilerplate" {
+    let pb = std.text.Builder.new()
+    pb.push_str("<!DOCTYPE html><html><head>")
+    pb.push_str("<title>  Blood   Crawler &amp; Docs  </title>")
+    pb.push_str("<meta name=\"description\" content=\"Fast &mdash; zero I/O HTML extractor.\">")
+    pb.push_str("<meta property=\"og:title\" content=\"Fallback Title\">")
+    pb.push_str("<meta property=\"og:description\" content=\"Fallback Desc\">")
+    pb.push_str("<link rel=\"canonical\" href=\"https://example.com/docs/crawl\">")
+    pb.push_str("<style>.nav { display: none; }</style>")
+    pb.push_str("<script src=\"/app.js\"></script>")
+    pb.push_str("</head><body>")
+    pb.push_str("<!-- secret comment should vanish -->")
+    pb.push_str("<nav><a href=\"/nav-only\">Menu</a><nav><a href=\"/nested\">Sub</a></nav></nav>")
+    pb.push_str("<aside><p>Sidebar promo</p></aside>")
+    pb.push_str("<main>")
+    pb.push_str("<h1>Getting Started</h1>")
+    pb.push_str("<p>Read the <strong>quick</strong> <em>guide</em> with <code>clot check</code> and <a href=\"https://example.com/api\">API Docs</a>.</p>")
+    pb.push_str("<ul><li>First <a href=\"/setup\">setup</a></li><li>Repeat <a href=\"/setup\">setup again</a></li></ul>")
+    pb.push_str("<blockquote><p>Keep parsers pure &amp; fast.</p></blockquote>")
+    pb.push_str("<pre><code>let x = 1 &lt; 2\nlet y = 3</code></pre>")
+    pb.push_str("<table><tr><th>Mode</th><th>Caps</th></tr><tr><td>Lib</td><td>None</td></tr></table>")
+    pb.push_str("<p><a href=\"javascript:alert(1)\">Bad JS</a> <a href=\"data:text/html,x\">Data</a> <a href=\"mailto:a@b.c\">Mail</a> <a href=\"tel:123\">Call</a> <a href=\"#\">Top</a> <a href=\"vbscript:x\">VB</a></p>")
+    pb.push_str("<svg><text>SVG text</text></svg>")
+    pb.push_str("<noscript>Enable JS</noscript>")
+    pb.push_str("<template><p>Hidden template</p></template>")
+    pb.push_str("<iframe src=\"https://ads.example\">Ad frame</iframe>")
+    pb.push_str("</main>")
+    pb.push_str("<footer>Copyright 2026</footer>")
+    pb.push_str("</body></html>")
+
+    let ex = clot.lib.html.html_to_markdown(pb.finish())
+    assert ex.title == "Blood Crawler & Docs"
+    assert ex.description == "Fast — zero I/O HTML extractor."
+    assert ex.canonical_url == "https://example.com/docs/crawl"
+    assert ex.script_count == 1u64
+    assert !ex.is_thin_js_shell
+    assert ex.text_bytes >= 120u64
+
+    assert ex.markdown.contains("# Getting Started")
+    assert ex.markdown.contains("Read the **quick** *guide* with `clot check` and [API Docs](https://example.com/api).")
+    assert ex.markdown.contains("- First [setup](/setup)")
+    assert ex.markdown.contains("> Keep parsers pure & fast.")
+    assert ex.markdown.contains("```\nlet x = 1 < 2\nlet y = 3\n```")
+    assert ex.markdown.contains("| Mode | Caps |")
+    assert ex.markdown.contains("| Lib | None |")
+
+    // Stripped boilerplate must not appear in markdown.
+    assert !ex.markdown.contains("Menu")
+    assert !ex.markdown.contains("Sidebar promo")
+    assert !ex.markdown.contains("Copyright 2026")
+    assert !ex.markdown.contains("SVG text")
+    assert !ex.markdown.contains("Enable JS")
+    assert !ex.markdown.contains("Hidden template")
+    assert !ex.markdown.contains("Ad frame")
+    assert !ex.markdown.contains("secret comment")
+    assert !ex.markdown.contains("display: none")
+    assert !ex.markdown.contains("javascript:")
+
+    // Deduplicated clean links only.
+    assert ex.links.len() == 2u64
+    assert ex.links[0] == "https://example.com/api"
+    assert ex.links[1] == "/setup"
+}
+
+test "html_to_markdown uses og:title and og:description fallbacks" {
+    let page = "<html><head><meta property=\"og:title\" content=\"OG Title &amp; Co\"><meta property=\"og:description\" content=\"OG summary\"></head><body><p>Short body.</p></body></html>"
+    let ex = clot.lib.html.html_to_markdown(page)
+    assert ex.title == "OG Title & Co"
+    assert ex.description == "OG summary"
+    assert ex.markdown == "Short body."
+    assert !ex.is_thin_js_shell
+}
+
+test "html_to_markdown handles headings h2..h6, br, b, i, and collapses excess whitespace" {
+    let page = "<h2>Two</h2><h3>Three</h3><h4>Four</h4><h5>Five</h5><h6>Six</h6><p>Line   one<br/>Line   two with <b>bold</b> and <i>italics</i>.</p><div>\n\n\n<p>Next   para</p></div>"
+    let ex = clot.lib.html.html_to_markdown(page)
+    assert ex.markdown.contains("## Two")
+    assert ex.markdown.contains("### Three")
+    assert ex.markdown.contains("#### Four")
+    assert ex.markdown.contains("##### Five")
+    assert ex.markdown.contains("###### Six")
+    assert ex.markdown.contains("Line one\nLine two with **bold** and *italics*.")
+    assert ex.markdown.contains("Next para")
+    assert !ex.markdown.contains("\n\n\n")
+}
+
+test "thin JS shell detection distinguishes unrendered SPA shells from real articles" {
+    let react_shell = "<!doctype html><html><head><title>App</title></head><body><div id=\"root\"></div><script src=\"/main.js\"></script></body></html>"
+    let ex_react = clot.lib.html.html_to_markdown(react_shell)
+    assert ex_react.is_thin_js_shell
+    assert ex_react.text_bytes == 0u64
+    assert ex_react.script_count == 1u64
+
+    let next_shell = "<html><body><div id=\"__next\">Loading...</div><script src=\"/a.js\"></script><script src=\"/b.js\"></script></body></html>"
+    let ex_next = clot.lib.html.html_to_markdown(next_shell)
+    assert ex_next.is_thin_js_shell
+    assert ex_next.script_count == 2u64
+    assert ex_next.text_bytes < 120u64
+
+    let app_shell = "<html><body><div id=\"app\"></div></body></html>"
+    let ex_app = clot.lib.html.html_to_markdown(app_shell)
+    assert ex_app.is_thin_js_shell
+
+    let two_scripts_thin = "<html><body><p>Please wait...</p><script>a()</script><script>b()</script></body></html>"
+    let ex_thin = clot.lib.html.html_to_markdown(two_scripts_thin)
+    assert ex_thin.is_thin_js_shell
+    assert ex_thin.script_count == 2u64
+
+    let sb = std.text.Builder.new()
+    sb.push_str("<html><body><div id=\"__next\"><article><h1>Real SSR Article</h1>")
+    sb.push_str("<p>This server-rendered article has plenty of real prose content so a crawler knows it does not need headless browser rendering to read the page.</p>")
+    sb.push_str("</article></div><script src=\"/hydrate.js\"></script><script src=\"/analytics.js\"></script></body></html>")
+    let ex_ssr = clot.lib.html.html_to_markdown(sb.finish())
+    assert !ex_ssr.is_thin_js_shell
+    assert ex_ssr.script_count == 2u64
+    assert ex_ssr.text_bytes >= 120u64
+}
+
+test "parse_robots_txt and robots_allows enforce RFC 9309 precedence" {
+    let rb = std.text.Builder.new()
+    rb.push_str("# Global rules\n")
+    rb.push_str("User-agent: *\n")
+    rb.push_str("Disallow: /admin\n")
+    rb.push_str("Allow: /admin/public\n")
+    rb.push_str("Disallow: /*.pdf$\n")
+    rb.push_str("Crawl-delay: 1.5\n\n")
+    rb.push_str("User-agent: BloodBot\n")
+    rb.push_str("Disallow: /private/\n")
+    rb.push_str("Allow: /private/docs/\n")
+    rb.push_str("Crawl-delay: 2\n\n")
+    rb.push_str("Sitemap: https://example.com/sitemap.xml\n")
+    rb.push_str("Sitemap: https://example.com/sitemap-blog.xml\n")
+    rb.push_str("Sitemap: https://example.com/sitemap.xml\n")
+    let txt = rb.finish()
+
+    let p_blood = clot.lib.html.parse_robots_txt(txt, "BloodBot/1.0")
+    assert p_blood.crawl_delay_ms == 2000u64
+    assert p_blood.sitemaps.len() == 2u64
+    assert p_blood.sitemaps[0] == "https://example.com/sitemap.xml"
+    assert p_blood.sitemaps[1] == "https://example.com/sitemap-blog.xml"
+    assert !clot.lib.html.robots_allows(p_blood, "/private/secret")
+    assert clot.lib.html.robots_allows(p_blood, "/private/docs/intro")
+    assert clot.lib.html.robots_allows(p_blood, "/admin/panel")
+
+    let p_other = clot.lib.html.parse_robots_txt(txt, "SomeOtherCrawler")
+    assert p_other.crawl_delay_ms == 1500u64
+    assert !clot.lib.html.robots_allows(p_other, "/admin/settings")
+    assert clot.lib.html.robots_allows(p_other, "/admin/public/status")
+    assert !clot.lib.html.robots_allows(p_other, "/files/whitepaper.pdf")
+    assert clot.lib.html.robots_allows(p_other, "/files/whitepaper.pdf?download=1")
+    assert clot.lib.html.robots_allows(p_other, "/blog")
+
+    // Equal-length Allow vs Disallow tie favors Allow per RFC 9309.
+    let tie_txt = "User-agent: *\nDisallow: /beta\nAllow: /beta\n"
+    let p_tie = clot.lib.html.parse_robots_txt(tie_txt, "AnyBot")
+    assert clot.lib.html.robots_allows(p_tie, "/beta/page")
+
+    // Empty Disallow allows everything.
+    let open_txt = "User-agent: *\nDisallow:\n"
+    let p_open = clot.lib.html.parse_robots_txt(open_txt, "AnyBot")
+    assert clot.lib.html.robots_allows(p_open, "/anything")
+}
+
+test "parse_sitemap_xml handles urlset and sitemapindex with entities and deduplication" {
+    let ub = std.text.Builder.new()
+    ub.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    ub.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
+    ub.push_str("  <url><loc>  https://example.com/a?x=1&amp;y=2  </loc></url>\n")
+    ub.push_str("  <url><loc><![CDATA[https://example.com/b]]></loc></url>\n")
+    ub.push_str("  <url><loc>https://example.com/a?x=1&amp;y=2</loc></url>\n")
+    ub.push_str("  <!-- <url><loc>https://example.com/commented</loc></url> -->\n")
+    ub.push_str("</urlset>")
+    let urls = clot.lib.html.parse_sitemap_xml(ub.finish())
+    assert urls.len() == 2u64
+    assert urls[0] == "https://example.com/a?x=1&y=2"
+    assert urls[1] == "https://example.com/b"
+
+    let ib = std.text.Builder.new()
+    ib.push_str("<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
+    ib.push_str("  <sitemap><loc>https://example.com/sitemap-1.xml</loc></sitemap>\n")
+    ib.push_str("  <sitemap><loc>https://example.com/sitemap-2.xml</loc></sitemap>\n")
+    ib.push_str("</sitemapindex>")
+    let maps = clot.lib.html.parse_sitemap_xml(ib.finish())
+    assert maps.len() == 2u64
+    assert maps[0] == "https://example.com/sitemap-1.xml"
+    assert maps[1] == "https://example.com/sitemap-2.xml"
+}
+
+test "resolve_url resolves relative, root, protocol-relative, and rejects unsafe schemes" {
+    let base = "https://example.com/docs/guide/intro.html?v=1"
+    assert clot.lib.html.resolve_url(base, "/pricing") == "https://example.com/pricing"
+    assert clot.lib.html.resolve_url(base, "bar/baz") == "https://example.com/docs/guide/bar/baz"
+    assert clot.lib.html.resolve_url(base, "../api/v1") == "https://example.com/docs/api/v1"
+    assert clot.lib.html.resolve_url(base, "./setup.html") == "https://example.com/docs/guide/setup.html"
+    assert clot.lib.html.resolve_url(base, "//cdn.example.com/app.js") == "https://cdn.example.com/app.js"
+    assert clot.lib.html.resolve_url(base, "HTTPS://other.org/x") == "https://other.org/x"
+    assert clot.lib.html.resolve_url(base, "?v=2") == "https://example.com/docs/guide/intro.html?v=2"
+    assert clot.lib.html.resolve_url("https://example.com", "bar/baz") == "https://example.com/bar/baz"
+    assert clot.lib.html.resolve_url("http://localhost:8080/a/b", "/c") == "http://localhost:8080/c"
+
+    // Unsafe schemes and malformed URLs return empty string.
+    assert clot.lib.html.resolve_url(base, "javascript:alert(1)") == ""
+    assert clot.lib.html.resolve_url(base, "JAVASCRIPT:void(0)") == ""
+    assert clot.lib.html.resolve_url(base, "java\tscript:alert(1)") == ""
+    assert clot.lib.html.resolve_url(base, "data:text/html,<h1>x</h1>") == ""
+    assert clot.lib.html.resolve_url(base, "vbscript:msgbox(1)") == ""
+    assert clot.lib.html.resolve_url(base, "mailto:hi@example.com") == ""
+    assert clot.lib.html.resolve_url(base, "tel:+15551234567") == ""
+    assert clot.lib.html.resolve_url(base, "") == ""
+    assert clot.lib.html.resolve_url(base, "///etc/passwd") == ""
+    assert clot.lib.html.resolve_url(base, "file:///etc/passwd") == ""
+    assert clot.lib.html.resolve_url("not-a-url", "/foo") == ""
+}
+
+test "html_to_markdown handles UTF-8, raw NBSP, unclosed links, and malformed HTML safely" {
+    let page = "<title>Café\u{00A0}—\u{00A0}Über</title><p>Hello\u{00A0}wörld 😀 &amp; <a href=\"/utf8\">unclosed link"
+    let ex = clot.lib.html.html_to_markdown(page)
+    assert ex.title == "Café — Über"
+    assert ex.markdown == "Hello wörld 😀 & [unclosed link](/utf8)"
+    assert ex.links.len() == 1u64
+    assert ex.links[0] == "/utf8"
+}

@@ -1,0 +1,705 @@
+namespace clot.lib.html
+
+// Pure zero-I/O (caps: []) HTML-to-Markdown converter, metadata and link extractor,
+// thin JS-shell detector, RFC 9309 robots.txt parser/evaluator, sitemap.xml extractor,
+// and safe relative URL resolver.
+
+pub struct HtmlExtract {
+    pub title: str
+    pub description: str
+    pub canonical_url: str
+    pub markdown: str
+    pub links: Vec<str>
+    pub text_bytes: u64
+    pub script_count: u64
+    pub is_thin_js_shell: bool
+}
+
+// ---------- HTML / XML Entity Decoding ----------
+
+priv fn lookup_named_entity(name: str) -> Option<u32> {
+    match name {
+        "amp" => .Some(38u32)
+        "lt" => .Some(60u32)
+        "gt" => .Some(62u32)
+        "quot" => .Some(34u32)
+        "apos" => .Some(39u32)
+        "nbsp" => .Some(32u32)
+        "mdash" => .Some(8212u32)
+        "ndash" => .Some(8211u32)
+        "hellip" => .Some(8230u32)
+        "lsquo" => .Some(8216u32)
+        "rsquo" => .Some(8217u32)
+        "ldquo" => .Some(8220u32)
+        "rdquo" => .Some(8221u32)
+        "copy" => .Some(169u32)
+        "reg" => .Some(174u32)
+        "trade" => .Some(8482u32)
+        "euro" => .Some(8364u32)
+        "laquo" => .Some(171u32)
+        "raquo" => .Some(187u32)
+        "bull" => .Some(8226u32)
+        "middot" => .Some(183u32)
+        "times" => .Some(215u32)
+        "divide" => .Some(247u32)
+        "plusmn" => .Some(177u32)
+        _ => .None
+    }
+}
+
+priv fn parse_entity_digits(bytes: [u8], base: u64) -> Option<u32> {
+    if bytes.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for c in bytes {
+        let d = digit_value(c, base) ?? return .None
+        acc = std.num.min(acc * base + d, 0x110000u64)
+    }
+    if acc == 0u64 || acc > 0x10FFFFu64 { return .None }
+    if acc >= 0xD800u64 && acc <= 0xDFFFu64 { return .None }
+    .Some(acc.to_u32())
+}
+
+priv fn digit_value(c: u8, base: u64) -> Option<u64> {
+    if std.text.is_ascii_digit(c) { return .Some((c - 48u8).to_u64()) }
+    if base == 16u64 && std.text.is_ascii_hexdigit(c) {
+        return .Some((std.text.ascii_lower(c) - 87u8).to_u64())
+    }
+    .None
+}
+
+priv fn decode_entity_token(tok: str) -> Option<u32> {
+    let b: [u8] = tok
+    if b.is_empty() { return .None }
+    if b[0] != 35u8 { return lookup_named_entity(tok) }
+    if b.len() >= 2u64 && (b[1] == 120u8 || b[1] == 88u8) {
+        return parse_entity_digits(b[2u64..b.len()], 16u64)
+    }
+    parse_entity_digits(b[1u64..b.len()], 10u64)
+}
+
+// Decodes common HTML/XML named entities plus decimal (`&#NNN;`) and hex (`&#xHHH;`)
+// character references. Malformed or unknown entities are preserved verbatim without panicking.
+pub fn decode_html_entities(s: str) -> str {
+    let b: [u8] = s
+    let first = std.text.find_byte_in(s, 0u64, b.len(), 38u8)
+    if first >= b.len() { return s.clone() }
+    let out = std.text.Builder.with_capacity(b.len())
+    let at: u64 = 0u64
+    let amp = first
+    while amp < b.len() {
+        out.push_str(s[at..amp])
+        let limit = std.num.min(amp + 16u64, b.len())
+        let semi = std.text.find_byte_in(s, amp + 1u64, limit, 59u8)
+        if semi < limit {
+            if decode_entity_token(s[(amp + 1u64)..semi]) is .Some(cp) {
+                let _ = out.push_scalar(cp)
+                at = semi + 1u64
+                amp = std.text.find_byte_in(s, at, b.len(), 38u8)
+                continue
+            }
+        }
+        out.push_byte(38u8)
+        at = amp + 1u64
+        amp = std.text.find_byte_in(s, at, b.len(), 38u8)
+    }
+    out.push_str(s[at..b.len()])
+    out.finish()
+}
+
+// ---------- HTML Scanner & Markdown Extractor ----------
+
+priv struct HtmlAttr {
+    name: str
+    value: str
+}
+
+priv struct HtmlTag {
+    name: str
+    attrs: Vec<HtmlAttr>
+    closing: bool
+    self_closing: bool
+    end: u64
+}
+
+priv struct MdState {
+    out: std.text.Builder
+    title_buf: std.text.Builder
+    link_buf: std.text.Builder
+    meta_desc: str
+    og_title: str
+    og_desc: str
+    canonical: str
+    links: Vec<str>
+    seen_links: Map<str, u8>
+    text_bytes: u64
+    script_count: u64
+    has_spa_root: bool
+    in_head: bool
+    in_title: bool
+    in_pre: bool
+    in_link: bool
+    link_href: str
+    in_blockquote: bool
+    tr_cell_count: u64
+    at_line_prefix: bool
+    pending_space: bool
+}
+
+priv fn new_md_state(cap: u64) -> MdState {
+    MdState {
+        out: std.text.Builder.with_capacity(cap)
+        title_buf: std.text.Builder.new()
+        link_buf: std.text.Builder.new()
+        meta_desc: ""
+        og_title: ""
+        og_desc: ""
+        canonical: ""
+        links: []
+        seen_links: Map.new()
+        text_bytes: 0u64
+        script_count: 0u64
+        has_spa_root: false
+        in_head: false
+        in_title: false
+        in_pre: false
+        in_link: false
+        link_href: ""
+        in_blockquote: false
+        tr_cell_count: 0u64
+        at_line_prefix: true
+        pending_space: false
+    }
+}
+
+priv fn is_raw_skip_tag(name: str) -> bool {
+    name == "script" || name == "style"
+}
+
+priv fn is_nested_skip_tag(name: str) -> bool {
+    match name {
+        "noscript" | "svg" | "nav" | "footer" | "aside" | "template" | "iframe" => true
+        _ => false
+    }
+}
+
+priv fn is_spa_root_id(id_val: str) -> bool {
+    match id_val {
+        "root" | "__next" | "app" | "__nuxt" | "react-root" | "svelte" | "gatsby" | "ember-application" => true
+        _ => false
+    }
+}
+
+priv fn heading_prefix(name: str) -> str {
+    match name {
+        "h1" => "# "
+        "h2" => "## "
+        "h3" => "### "
+        "h4" => "#### "
+        "h5" => "##### "
+        "h6" => "###### "
+        _ => ""
+    }
+}
+
+priv fn is_block_tag(name: str) -> bool {
+    match name {
+        "p" | "div" | "section" | "article" | "main" | "header" | "ul" | "ol" | "table" | "dl" | "figure" | "figcaption" => true
+        _ => false
+    }
+}
+
+priv fn skip_ws_idx(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && std.text.is_ascii_space(b[i]) { i = i + 1u64 }
+    i
+}
+
+priv fn scan_ident_end(b: [u8], from: u64, stop_eq: bool) -> u64 {
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if c == 62u8 || c == 47u8 || std.text.is_ascii_space(c) { break }
+        if stop_eq && c == 61u8 { break }
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn parse_attr(html: str, b: [u8], from: u64, mut attrs: Vec<HtmlAttr>) -> u64 {
+    let name_end = std.num.max(scan_ident_end(b, from, true), from + 1u64)
+    let name = std.text.ascii_lower_str(html[from..std.num.min(name_end, b.len())].clone())
+    let eq_idx = skip_ws_idx(b, name_end)
+    if eq_idx >= b.len() || b[eq_idx] != 61u8 {
+        attrs.push(HtmlAttr { name, value: "" })
+        return name_end
+    }
+    let val_start = skip_ws_idx(b, eq_idx + 1u64)
+    if val_start < b.len() && (b[val_start] == 34u8 || b[val_start] == 39u8) {
+        let close = std.text.find_byte_in(html, val_start + 1u64, b.len(), b[val_start])
+        let val = decode_html_entities(html[(val_start + 1u64)..close].clone())
+        attrs.push(HtmlAttr { name, value: val })
+        return std.num.min(close + 1u64, b.len())
+    }
+    let val_end = val_start
+    while val_end < b.len() && b[val_end] != 62u8 && !std.text.is_ascii_space(b[val_end]) {
+        val_end = val_end + 1u64
+    }
+    let val = decode_html_entities(html[val_start..val_end].clone())
+    attrs.push(HtmlAttr { name, value: val })
+    val_end
+}
+
+priv fn parse_tag(html: str, lt_pos: u64) -> HtmlTag {
+    let b: [u8] = html
+    let closing = lt_pos + 1u64 < b.len() && b[lt_pos + 1u64] == 47u8
+    let name_start = if closing { lt_pos + 2u64 } else { lt_pos + 1u64 }
+    let name_end = scan_ident_end(b, name_start, false)
+    let name = std.text.ascii_lower_str(html[name_start..name_end].clone())
+    if closing {
+        let gt = std.text.find_byte_in(html, name_end, b.len(), 62u8)
+        let end = std.num.min(gt + 1u64, b.len())
+        return HtmlTag { name, attrs: [], closing: true, self_closing: false, end }
+    }
+    let attrs: Vec<HtmlAttr> = []
+    let self_closing = false
+    let i = name_end
+    let end = b.len()
+    while i < b.len() {
+        i = skip_ws_idx(b, i)
+        if i >= b.len() { break }
+        if b[i] == 62u8 { end = i + 1u64; break }
+        if b[i] == 47u8 { self_closing = true; i = i + 1u64; continue }
+        i = parse_attr(html, b, i, mut attrs)
+    }
+    HtmlTag { name, attrs, closing, self_closing, end }
+}
+
+priv fn attr_value(attrs: Vec<HtmlAttr>, key: str) -> str {
+    for a in attrs.view_of() {
+        if a.name == key { return a.value.clone() }
+    }
+    ""
+}
+
+priv fn has_attr(attrs: Vec<HtmlAttr>, key: str) -> bool {
+    for a in attrs.view_of() {
+        if a.name == key { return true }
+    }
+    false
+}
+
+priv fn skip_until_marker(html: str, from: u64, marker: str) -> u64 {
+    let idx = std.text.find_from(html, marker, from) ?? return html.len()
+    idx + marker.len()
+}
+
+priv fn skip_raw_element(html: str, from: u64, name: str) -> u64 {
+    let close = std.text.find_fold_from(html, "</$name", from) ?? return html.len()
+    skip_until_marker(html, close, ">")
+}
+
+// Skips a boilerplate container subtree while handling nested tags of the same name.
+priv fn skip_nested_element(html: str, from: u64, name: str) -> u64 {
+    let b: [u8] = html
+    let at = from
+    let depth: u64 = 1u64
+    while at < b.len() && depth > 0u64 {
+        let lt = std.text.find_byte_in(html, at, b.len(), 60u8)
+        if lt >= b.len() { return b.len() }
+        if std.text.matches_at(html, lt, "<!--") {
+            at = skip_until_marker(html, lt + 4u64, "-->")
+            continue
+        }
+        let next = if lt + 1u64 < b.len() { b[lt + 1u64] } else { 0u8 }
+        if next == 47u8 || std.text.is_ascii_alpha(next) {
+            let tag = parse_tag(html, lt)
+            if tag.name == name {
+                if tag.closing { depth = depth - 1u64 } else if !tag.self_closing { depth = depth + 1u64 }
+            }
+            at = tag.end
+        } else {
+            at = lt + 1u64
+        }
+    }
+    at
+}
+
+priv fn has_rel_token(rel: str, target: str) -> bool {
+    let lower = std.text.ascii_lower_str(rel)
+    for part in std.text.split_whitespace(lower) {
+        if part == target { return true }
+    }
+    false
+}
+
+priv fn record_metadata(mut st: MdState, tag: HtmlTag) {
+    if tag.name == "meta" {
+        let mname = std.text.ascii_lower_str(std.text.trim(attr_value(tag.attrs, "name")))
+        let mprop = std.text.ascii_lower_str(std.text.trim(attr_value(tag.attrs, "property")))
+        let content = collapse_ws(attr_value(tag.attrs, "content"))
+        if content.is_empty() { return }
+        if mname == "description" && st.meta_desc.is_empty() { st.meta_desc = content; return }
+        if (mprop == "og:title" || mname == "og:title") && st.og_title.is_empty() { st.og_title = content; return }
+        if (mprop == "og:description" || mname == "og:description") && st.og_desc.is_empty() { st.og_desc = content }
+        return
+    }
+    if tag.name == "link" && st.canonical.is_empty() {
+        let rel = attr_value(tag.attrs, "rel")
+        if has_rel_token(rel, "canonical") {
+            let href = std.text.trim(attr_value(tag.attrs, "href"))
+            if !href.is_empty() { st.canonical = href }
+        }
+    }
+}
+
+priv fn check_spa_markers(mut st: MdState, tag: HtmlTag) {
+    if st.has_spa_root { return }
+    let id_val = std.text.ascii_lower_str(std.text.trim(attr_value(tag.attrs, "id")))
+    if is_spa_root_id(id_val) || has_attr(tag.attrs, "data-reactroot") {
+        st.has_spa_root = true
+    }
+}
+
+priv fn clean_link_href(raw: str) -> str {
+    let u = std.text.trim(raw)
+    if u.is_empty() || u == "#" { return "" }
+    if contains_ctl_char(u) { return "" }
+    let scheme = extract_scheme(u)
+    if !scheme.is_empty() && scheme != "http" && scheme != "https" { return "" }
+    u
+}
+
+priv fn record_link(mut st: MdState, href: str) {
+    if href.is_empty() { return }
+    if st.seen_links.lookup_str(href) is .None {
+        st.seen_links.insert(href.clone(), 1u8)
+        st.links.push(href.clone())
+    }
+}
+
+priv fn emit_block_break(mut st: MdState) {
+    if st.at_line_prefix { return }
+    st.pending_space = false
+    if st.in_blockquote {
+        st.out.push_str("\n> ")
+    } else {
+        st.out.push_str("\n\n")
+    }
+    st.at_line_prefix = true
+}
+
+priv fn emit_line_break(mut st: MdState) {
+    st.pending_space = false
+    if st.in_blockquote {
+        st.out.push_str("\n> ")
+    } else {
+        st.out.push_byte(10u8)
+    }
+    st.at_line_prefix = true
+}
+
+priv fn flush_link(mut st: MdState) {
+    if !st.in_link { return }
+    let label = collapse_ws(st.link_buf.finish())
+    st.link_buf = std.text.Builder.new()
+    st.in_link = false
+    let href = st.link_href.clone()
+    st.link_href = ""
+    if label.is_empty() { return }
+    if st.pending_space && !st.at_line_prefix { st.out.push_byte(32u8) }
+    st.pending_space = false
+    st.at_line_prefix = false
+    if href.is_empty() {
+        st.out.push_str(label)
+    } else {
+        st.out.push_str("[${label}](${href})")
+    }
+}
+
+priv fn push_inline_marker(mut st: MdState, marker: str) {
+    if st.in_head || st.in_pre { return }
+    if st.in_link {
+        st.link_buf.push_str(marker)
+        return
+    }
+    if st.pending_space && !st.at_line_prefix {
+        st.out.push_byte(32u8)
+        st.pending_space = false
+    }
+    st.out.push_str(marker)
+    st.at_line_prefix = false
+}
+
+priv fn is_ws_at(b: [u8], i: u64) -> (bool, u64) {
+    if std.text.is_ascii_space(b[i]) { return (true, i + 1u64) }
+    if b[i] == 0xC2u8 && i + 1u64 < b.len() && b[i + 1u64] == 0xA0u8 { return (true, i + 2u64) }
+    (false, i)
+}
+
+priv fn collapse_ws(s: str) -> str {
+    let b: [u8] = s
+    let out = std.text.Builder.with_capacity(b.len())
+    let i: u64 = 0u64
+    let need_space = false
+    let started = false
+    while i < b.len() {
+        let (ws, next) = is_ws_at(b, i)
+        if ws {
+            if started { need_space = true }
+            i = next
+            continue
+        }
+        let start = i
+        while i < b.len() {
+            let (ws2, _) = is_ws_at(b, i)
+            if ws2 { break }
+            i = i + 1u64
+        }
+        if need_space { out.push_byte(32u8); need_space = false }
+        out.push_str(s[start..i])
+        started = true
+    }
+    out.finish()
+}
+
+priv fn emit_text_chunk(mut st: MdState, raw: str) {
+    if raw.is_empty() { return }
+    let text = decode_html_entities(raw)
+    if st.in_title {
+        st.title_buf.push_str(text)
+        return
+    }
+    if st.in_head { return }
+    if st.in_pre {
+        st.out.push_str(text)
+        st.text_bytes = st.text_bytes + collapse_ws(text).len()
+        st.at_line_prefix = false
+        return
+    }
+    emit_flow_text(mut st, text)
+}
+
+priv fn emit_flow_text(mut st: MdState, text: str) {
+    let b: [u8] = text
+    let i: u64 = 0u64
+    while i < b.len() {
+        let (ws, next) = is_ws_at(b, i)
+        if ws {
+            if st.in_link { st.link_buf.push_byte(32u8) } else if !st.at_line_prefix { st.pending_space = true }
+            i = next
+            continue
+        }
+        let start = i
+        while i < b.len() {
+            let (ws2, _) = is_ws_at(b, i)
+            if ws2 { break }
+            i = i + 1u64
+        }
+        let word = text[start..i]
+        if st.in_link {
+            st.link_buf.push_str(word)
+        } else {
+            if st.pending_space && !st.at_line_prefix { st.out.push_byte(32u8); st.text_bytes = st.text_bytes + 1u64 }
+            st.pending_space = false
+            st.out.push_str(word)
+            st.at_line_prefix = false
+        }
+        st.text_bytes = st.text_bytes + (i - start)
+    }
+}
+
+priv fn handle_open_tag(mut st: MdState, html: str, tag: HtmlTag) -> u64 {
+    if tag.name == "script" { st.script_count = st.script_count + 1u64 }
+    if is_raw_skip_tag(tag.name) {
+        return if tag.self_closing { tag.end } else { skip_raw_element(html, tag.end, tag.name) }
+    }
+    if is_nested_skip_tag(tag.name) {
+        return if tag.self_closing { tag.end } else { skip_nested_element(html, tag.end, tag.name) }
+    }
+    check_spa_markers(mut st, tag)
+    if tag.name == "head" { st.in_head = true; return tag.end }
+    if tag.name == "body" { st.in_head = false; return tag.end }
+    if tag.name == "title" { st.in_title = true; return tag.end }
+    if tag.name == "meta" || tag.name == "link" { record_metadata(mut st, tag); return tag.end }
+    if st.in_head { return tag.end }
+    apply_open_md_tag(mut st, tag)
+    tag.end
+}
+
+priv fn apply_open_md_tag(mut st: MdState, tag: HtmlTag) {
+    let h_pre = heading_prefix(tag.name)
+    if !h_pre.is_empty() {
+        flush_link(mut st)
+        emit_block_break(mut st)
+        st.out.push_str(h_pre)
+        st.at_line_prefix = true
+        return
+    }
+    if tag.name == "br" { emit_line_break(mut st); return }
+    if tag.name == "hr" { emit_block_break(mut st); st.out.push_str("---\n\n"); st.at_line_prefix = true; return }
+    if tag.name == "li" {
+        flush_link(mut st)
+        emit_line_break(mut st)
+        st.out.push_str("- ")
+        st.at_line_prefix = true
+        return
+    }
+    if tag.name == "blockquote" {
+        flush_link(mut st)
+        st.out.push_str("\n\n> ")
+        st.in_blockquote = true
+        st.at_line_prefix = true
+        st.pending_space = false
+        return
+    }
+    if tag.name == "pre" {
+        flush_link(mut st)
+        st.out.push_str("\n\n```\n")
+        st.in_pre = true
+        st.at_line_prefix = false
+        st.pending_space = false
+        return
+    }
+    apply_open_inline_or_table_tag(mut st, tag)
+}
+
+priv fn apply_open_inline_or_table_tag(mut st: MdState, tag: HtmlTag) {
+    if tag.name == "a" {
+        flush_link(mut st)
+        let clean = clean_link_href(attr_value(tag.attrs, "href"))
+        record_link(mut st, clean.clone())
+        st.in_link = true
+        st.link_href = clean
+        st.link_buf = std.text.Builder.new()
+        return
+    }
+    if tag.name == "strong" || tag.name == "b" { push_inline_marker(mut st, "**"); return }
+    if tag.name == "em" || tag.name == "i" { push_inline_marker(mut st, "*"); return }
+    if tag.name == "code" { push_inline_marker(mut st, "`"); return }
+    if tag.name == "tr" {
+        flush_link(mut st)
+        emit_line_break(mut st)
+        st.tr_cell_count = 0u64
+        return
+    }
+    if tag.name == "td" || tag.name == "th" {
+        flush_link(mut st)
+        if st.tr_cell_count == 0u64 { st.out.push_str("| ") } else { st.out.push_str(" | ") }
+        st.tr_cell_count = st.tr_cell_count + 1u64
+        st.at_line_prefix = true
+        st.pending_space = false
+        return
+    }
+    if is_block_tag(tag.name) { emit_block_break(mut st) }
+}
+
+priv fn handle_close_tag(mut st: MdState, tag: HtmlTag) {
+    if tag.name == "head" { st.in_head = false; return }
+    if tag.name == "title" { st.in_title = false; return }
+    if st.in_head { return }
+    if tag.name == "a" { flush_link(mut st); return }
+    if tag.name == "strong" || tag.name == "b" { push_inline_marker(mut st, "**"); return }
+    if tag.name == "em" || tag.name == "i" { push_inline_marker(mut st, "*"); return }
+    if tag.name == "code" { push_inline_marker(mut st, "`"); return }
+    if tag.name == "pre" {
+        if st.in_pre { st.out.push_str("\n```\n\n"); st.in_pre = false; st.at_line_prefix = true }
+        return
+    }
+    if tag.name == "blockquote" {
+        st.in_blockquote = false
+        st.out.push_str("\n\n")
+        st.at_line_prefix = true
+        return
+    }
+    if tag.name == "tr" {
+        flush_link(mut st)
+        if st.tr_cell_count > 0u64 { st.out.push_str(" |\n"); st.tr_cell_count = 0u64; st.at_line_prefix = true }
+        return
+    }
+    if tag.name == "li" { flush_link(mut st); emit_line_break(mut st); return }
+    if !heading_prefix(tag.name).is_empty() || is_block_tag(tag.name) {
+        flush_link(mut st)
+        emit_block_break(mut st)
+    }
+}
+
+priv fn normalize_markdown(raw: str) -> str {
+    let out = std.text.Builder.with_capacity(raw.len())
+    let in_fence = false
+    let blanks: u64 = 0u64
+    let emitted = false
+    for line in std.text.lines(raw) {
+        let trimmed = std.text.trim(line)
+        if trimmed == "```" {
+            if !in_fence && emitted && blanks == 0u64 { out.push_byte(10u8) }
+            out.push_str("```\n")
+            in_fence = !in_fence
+            blanks = 0u64
+            emitted = true
+            continue
+        }
+        if in_fence {
+            out.push_str(line)
+            out.push_byte(10u8)
+            emitted = true
+            continue
+        }
+        if trimmed.is_empty() || trimmed == ">" {
+            if emitted { blanks = blanks + 1u64 }
+            continue
+        }
+        if emitted && blanks > 0u64 { out.push_byte(10u8) }
+        out.push_str(trimmed)
+        out.push_byte(10u8)
+        blanks = 0u64
+        emitted = true
+    }
+    std.text.trim(out.finish())
+}
+
+// Converts raw HTML into clean Markdown while extracting metadata, deduplicated links,
+// visible text byte count, script count, and thin JS-shell classification.
+pub fn html_to_markdown(html: str) -> HtmlExtract {
+    let b: [u8] = html
+    let st = new_md_state(b.len() + 64u64)
+    let at: u64 = 0u64
+    while at < b.len() {
+        let lt = std.text.find_byte_in(html, at, b.len(), 60u8)
+        if lt > at { emit_text_chunk(mut st, html[at..lt]) }
+        if lt >= b.len() { break }
+        at = step_markup(mut st, html, b, lt)
+    }
+    flush_link(mut st)
+    let raw_title = collapse_ws(st.title_buf.finish())
+    let title = if !raw_title.is_empty() { raw_title } else { st.og_title }
+    let description = if !st.meta_desc.is_empty() { st.meta_desc } else { st.og_desc }
+    let markdown = normalize_markdown(st.out.finish())
+    let is_thin_js_shell = (st.has_spa_root || st.script_count >= 2u64) && st.text_bytes < 120u64
+    HtmlExtract {
+        title
+        description
+        canonical_url: st.canonical
+        markdown
+        links: st.links
+        text_bytes: st.text_bytes
+        script_count: st.script_count
+        is_thin_js_shell
+    }
+}
+
+priv fn step_markup(mut st: MdState, html: str, b: [u8], lt: u64) -> u64 {
+    if std.text.matches_at(html, lt, "<!--") { return skip_until_marker(html, lt + 4u64, "-->") }
+    let next = if lt + 1u64 < b.len() { b[lt + 1u64] } else { 0u8 }
+    if next == 33u8 || next == 63u8 { return skip_until_marker(html, lt, ">") }
+    if next == 47u8 && lt + 2u64 < b.len() && std.text.is_ascii_alpha(b[lt + 2u64]) {
+        let tag = parse_tag(html, lt)
+        handle_close_tag(mut st, tag)
+        return tag.end
+    }
+    if std.text.is_ascii_alpha(next) {
+        let tag = parse_tag(html, lt)
+        return handle_open_tag(mut st, html, tag)
+    }
+    emit_text_chunk(mut st, "<")
+    lt + 1u64
+}

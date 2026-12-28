@@ -1,0 +1,366 @@
+namespace clot.lib.html
+
+// RFC 9309 robots.txt parser/evaluator, sitemap.xml `<loc>` extractor,
+// and safe relative URL resolver (pure caps: [], zero I/O).
+
+pub struct RobotsPolicy {
+    pub disallow: Vec<str>
+    pub allow: Vec<str>
+    pub sitemaps: Vec<str>
+    pub crawl_delay_ms: u64
+}
+
+// ---------- RFC 9309 robots.txt Parser & Evaluator ----------
+
+priv struct RobotsGroup {
+    agents: Vec<str>
+    allow: Vec<str>
+    disallow: Vec<str>
+    crawl_delay_ms: u64
+}
+
+priv fn empty_robots_group() -> RobotsGroup {
+    RobotsGroup { agents: [], allow: [], disallow: [], crawl_delay_ms: 0u64 }
+}
+
+priv fn strip_robots_comment(line: str) -> str {
+    let trimmed = if line.starts_with("\u{FEFF}") { line[3u64..line.len()].clone() } else { line.clone() }
+    let b: [u8] = trimmed
+    let hash = std.bytes.find_byte(b, 0u64, b.len(), 35u8)
+    std.text.trim(trimmed[0u64..hash].clone())
+}
+
+priv fn parse_crawl_delay_ms(raw: str) -> u64 {
+    let s = std.text.trim(raw)
+    let b: [u8] = s
+    if b.is_empty() { return 0u64 }
+    let whole: u64 = 0u64
+    let frac: u64 = 0u64
+    let frac_scale: u64 = 100u64
+    let in_frac = false
+    for c in b {
+        if c == 46u8 && !in_frac { in_frac = true; continue }
+        if !std.text.is_ascii_digit(c) { return 0u64 }
+        let d = (c - 48u8).to_u64()
+        if !in_frac {
+            whole = std.num.min(whole * 10u64 + d, 3600u64)
+        } else if frac_scale > 0u64 {
+            frac = frac + d * frac_scale
+            frac_scale = frac_scale / 10u64
+        }
+    }
+    whole * 1000u64 + frac
+}
+
+priv fn normalize_ua_token(ua: str) -> str {
+    let lower = std.text.ascii_lower_str(std.text.trim(ua))
+    let b: [u8] = lower
+    let slash = std.bytes.find_byte(b, 0u64, b.len(), 47u8)
+    std.text.trim(lower[0u64..slash].clone())
+}
+
+priv fn group_has_agent(g: RobotsGroup, target: str) -> bool {
+    for a in g.agents.view_of() {
+        if a == target { return true }
+    }
+    false
+}
+
+priv fn merge_group_into(mut policy: RobotsPolicy, g: RobotsGroup) {
+    for a in g.allow.view_of() { policy.allow.push(a.clone()) }
+    for d in g.disallow.view_of() { policy.disallow.push(d.clone()) }
+    if g.crawl_delay_ms > 0u64 { policy.crawl_delay_ms = g.crawl_delay_ms }
+}
+
+// Parses a `robots.txt` document for `user_agent` per RFC 9309: exact product-token groups
+// take precedence over `*`, and global `Sitemap:` directives are always collected.
+pub fn parse_robots_txt(robots: str, user_agent: str) -> RobotsPolicy {
+    let groups: Vec<RobotsGroup> = []
+    let sitemaps: Vec<str> = []
+    let seen_sitemaps: Map<str, u8> = Map.new()
+    let cur = empty_robots_group()
+    let has_rules = false
+    for raw_line in std.text.lines(robots) {
+        let clean = strip_robots_comment(raw_line)
+        if clean.is_empty() { continue }
+        let cb: [u8] = clean
+        let colon = std.bytes.find_byte(cb, 0u64, cb.len(), 58u8)
+        if colon >= cb.len() { continue }
+        let key = std.text.ascii_lower_str(std.text.trim(clean[0u64..colon].clone()))
+        let val = std.text.trim(clean[(colon + 1u64)..cb.len()].clone())
+        if key == "sitemap" {
+            if !val.is_empty() && seen_sitemaps.lookup_str(val) is .None {
+                seen_sitemaps.insert(val.clone(), 1u8)
+                sitemaps.push(val)
+            }
+            continue
+        }
+        if key == "user-agent" {
+            if has_rules && !cur.agents.is_empty() {
+                groups.push(cur)
+                cur = empty_robots_group()
+                has_rules = false
+            }
+            let tok = normalize_ua_token(val)
+            if !tok.is_empty() { cur.agents.push(tok) }
+            continue
+        }
+        if cur.agents.is_empty() { continue }
+        has_rules = apply_robots_rule(mut cur, key, val) || has_rules
+    }
+    if !cur.agents.is_empty() { groups.push(cur) }
+    select_robots_policy(groups, sitemaps, normalize_ua_token(user_agent))
+}
+
+priv fn apply_robots_rule(mut g: RobotsGroup, key: str, val: str) -> bool {
+    if key == "allow" {
+        if !val.is_empty() { g.allow.push(val.clone()) }
+        return true
+    }
+    if key == "disallow" {
+        if !val.is_empty() { g.disallow.push(val.clone()) }
+        return true
+    }
+    if key == "crawl-delay" {
+        g.crawl_delay_ms = parse_crawl_delay_ms(val)
+        return true
+    }
+    false
+}
+
+priv fn select_robots_policy(groups: Vec<RobotsGroup>, sitemaps: Vec<str>, target: str) -> RobotsPolicy {
+    let policy = RobotsPolicy { disallow: [], allow: [], sitemaps: sitemaps.clone(), crawl_delay_ms: 0u64 }
+    let matched_specific = false
+    if !target.is_empty() && target != "*" {
+        for g in groups.view_of() {
+            if group_has_agent(g, target) {
+                merge_group_into(mut policy, g)
+                matched_specific = true
+            }
+        }
+    }
+    if !matched_specific {
+        for g in groups.view_of() {
+            if group_has_agent(g, "*") { merge_group_into(mut policy, g) }
+        }
+    }
+    policy
+}
+
+priv fn robots_pattern_matches(pattern: str, path: str) -> bool {
+    if pattern.is_empty() { return false }
+    let anchored = pattern.ends_with("$")
+    let pat = if anchored { pattern[0u64..(pattern.len() - 1u64)].clone() } else { pattern.clone() }
+    let pb: [u8] = pat
+    let tb: [u8] = path
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0u64
+    while ti < tb.len() {
+        if pi < pb.len() && pb[pi] == 42u8 {
+            star_p = .Some(pi)
+            star_t = ti
+            pi = pi + 1u64
+        } else if pi < pb.len() && pb[pi] == tb[ti] {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if !anchored && pi >= pb.len() {
+            return true
+        } else if star_p is .Some(sp) {
+            star_t = star_t + 1u64
+            ti = star_t
+            pi = sp + 1u64
+        } else {
+            return false
+        }
+    }
+    while pi < pb.len() && pb[pi] == 42u8 { pi = pi + 1u64 }
+    pi >= pb.len()
+}
+
+// Evaluates whether `path` is allowed under `policy` using RFC 9309 longest-match precedence
+// (longest matching rule wins; Allow wins ties with Disallow).
+pub fn robots_allows(policy: RobotsPolicy, path: str) -> bool {
+    let target = if path.is_empty() { "/" } else { path }
+    let has_allow = false
+    let best_allow: u64 = 0u64
+    for pat in policy.allow.view_of() {
+        if robots_pattern_matches(pat, target) && (!has_allow || pat.len() > best_allow) {
+            has_allow = true
+            best_allow = pat.len()
+        }
+    }
+    let has_disallow = false
+    let best_disallow: u64 = 0u64
+    for pat in policy.disallow.view_of() {
+        if robots_pattern_matches(pat, target) && (!has_disallow || pat.len() > best_disallow) {
+            has_disallow = true
+            best_disallow = pat.len()
+        }
+    }
+    if !has_disallow { return true }
+    has_allow && best_allow >= best_disallow
+}
+
+// ---------- sitemap.xml Parser ----------
+
+priv fn is_loc_tag(name: str) -> bool {
+    name == "loc" || name.ends_with(":loc")
+}
+
+priv fn unwrap_cdata(s: str) -> str {
+    let t = std.text.trim(s)
+    if t.starts_with("<![CDATA[") && t.ends_with("]]>") && t.len() >= 12u64 {
+        return std.text.trim(t[9u64..(t.len() - 3u64)].clone())
+    }
+    t
+}
+
+// Extracts deduplicated `<loc>...</loc>` URLs from both `<urlset>` and `<sitemapindex>` XML.
+pub fn parse_sitemap_xml(xml: str) -> Vec<str> {
+    let b: [u8] = xml
+    let out: Vec<str> = []
+    let seen: Map<str, u8> = Map.new()
+    let at: u64 = 0u64
+    while at < b.len() {
+        let lt = std.text.find_byte_in(xml, at, b.len(), 60u8)
+        if lt >= b.len() { break }
+        if std.text.matches_at(xml, lt, "<!--") {
+            at = skip_until_marker(xml, lt + 4u64, "-->")
+            continue
+        }
+        let next = if lt + 1u64 < b.len() { b[lt + 1u64] } else { 0u8 }
+        if !std.text.is_ascii_alpha(next) { at = lt + 1u64; continue }
+        let tag = parse_tag(xml, lt)
+        if tag.closing || tag.self_closing || !is_loc_tag(tag.name) {
+            at = tag.end
+            continue
+        }
+        let close_marker = "</${tag.name}"
+        let close = std.text.find_fold_from(xml, close_marker, tag.end) ?? break
+        let raw_val = unwrap_cdata(xml[tag.end..close].clone())
+        let url = std.text.trim(decode_html_entities(raw_val))
+        if !url.is_empty() && seen.lookup_str(url) is .None {
+            seen.insert(url.clone(), 1u8)
+            out.push(url)
+        }
+        at = skip_until_marker(xml, close, ">")
+    }
+    out
+}
+
+// ---------- Safe Relative URL Resolver ----------
+
+priv fn contains_ctl_char(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c < 32u8 || c == 127u8 { return true }
+    }
+    false
+}
+
+priv fn extract_scheme(url: str) -> str {
+    let b: [u8] = url
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 47u8 || c == 63u8 || c == 35u8 { return "" }
+        if c == 58u8 {
+            if i == 0u64 { return "" }
+            return std.text.ascii_lower_str(url[0u64..i].clone())
+        }
+    }
+    ""
+}
+
+priv struct BaseParts {
+    scheme: str
+    origin: str
+    path: str
+    query: str
+}
+
+priv fn parse_base_url(base_url: str) -> Option<BaseParts> {
+    let u = std.text.trim(base_url)
+    if u.is_empty() || contains_ctl_char(u) { return .None }
+    let sep = std.text.find(u, "://") ?? return .None
+    let scheme = std.text.ascii_lower_str(u[0u64..sep].clone())
+    if scheme != "http" && scheme != "https" { return .None }
+    let rest = u[(sep + 3u64)..u.len()].clone()
+    let rb: [u8] = rest
+    let auth_end = std.bytes.find_byte3(rb, 0u64, rb.len(), 47u8, 63u8, 35u8)
+    let auth = rest[0u64..auth_end].clone()
+    if auth.is_empty() { return .None }
+    let tail = rest[auth_end..rest.len()].clone()
+    let tb: [u8] = tail
+    let hash = std.bytes.find_byte(tb, 0u64, tb.len(), 35u8)
+    let no_frag = tail[0u64..hash].clone()
+    let nb: [u8] = no_frag
+    let q = std.bytes.find_byte(nb, 0u64, nb.len(), 63u8)
+    let raw_path = no_frag[0u64..q].clone()
+    let path = if raw_path.is_empty() { "/" } else { raw_path }
+    let query = no_frag[q..nb.len()].clone()
+    .Some(BaseParts { scheme, origin: "${scheme}://${auth}", path, query })
+}
+
+priv fn split_path_tail(s: str) -> (str, str) {
+    let b: [u8] = s
+    let cut = std.num.min(std.bytes.find_byte(b, 0u64, b.len(), 63u8), std.bytes.find_byte(b, 0u64, b.len(), 35u8))
+    (s[0u64..cut].clone(), s[cut..b.len()].clone())
+}
+
+priv fn normalize_dot_segments(path: str) -> str {
+    let trailing = path.ends_with("/") || path.ends_with("/.") || path.ends_with("/..") || path == "." || path == ".."
+    let segs: Vec<str> = []
+    for seg in std.text.split(path, "/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if segs.len() > 0u64 { let _ = segs.pop() ?? "" }
+            continue
+        }
+        segs.push(seg.clone())
+    }
+    if segs.is_empty() { return "/" }
+    let out = std.text.Builder.with_capacity(path.len() + 2u64)
+    for seg in segs.view_of() {
+        out.push_byte(47u8)
+        out.push_str(seg)
+    }
+    if trailing { out.push_byte(47u8) }
+    out.finish()
+}
+
+priv fn base_dir_of(path: str) -> str {
+    let slash = std.text.rfind(path, "/") ?? return "/"
+    path[0u64..(slash + 1u64)].clone()
+}
+
+// Resolves `href` against `base_url` (`/foo`, `bar/baz`, `../up`, `//cdn/x`, `http(s)://...`).
+// Returns `""` for unsafe schemes (`javascript:`, `data:`, `vbscript:`, `mailto:`, `tel:`, etc.)
+// or invalid base URLs.
+pub fn resolve_url(base_url: str, href: str) -> str {
+    let h = std.text.trim(href)
+    if h.is_empty() || contains_ctl_char(h) { return "" }
+    let scheme = extract_scheme(h)
+    if !scheme.is_empty() {
+        if scheme != "http" && scheme != "https" { return "" }
+        let after = h[scheme.len()..h.len()].clone()
+        if !after.starts_with("://") || after.len() <= 3u64 { return "" }
+        return "${scheme}${after}"
+    }
+    let base = parse_base_url(base_url) ?? return ""
+    if h.starts_with("//") {
+        let hb: [u8] = h
+        if hb.len() <= 2u64 || hb[2] == 47u8 || hb[2] == 63u8 || hb[2] == 35u8 { return "" }
+        return "${base.scheme}:${h}"
+    }
+    if h.starts_with("/") {
+        let (p, tail) = split_path_tail(h)
+        return "${base.origin}${normalize_dot_segments(p)}${tail}"
+    }
+    if h.starts_with("?") { return "${base.origin}${base.path}${h}" }
+    if h.starts_with("#") { return "${base.origin}${base.path}${base.query}${h}" }
+    let (rel_p, tail) = split_path_tail(h)
+    let merged = "${base_dir_of(base.path)}${rel_p}"
+    "${base.origin}${normalize_dot_segments(merged)}${tail}"
+}
