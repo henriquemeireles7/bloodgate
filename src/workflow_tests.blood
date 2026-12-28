@@ -52,6 +52,67 @@ test "commit rules cap the message length and check the task format" {
     assert commit_message_findings("feat: x\n\nTask: soon\n", true, ["Task:"], rules, 0u64).len() == 1u64
 }
 
+test "optional Decision trailer validates dec_<id> format when present and is never required" {
+    let rules = CommitRulesCfg { ticket: "Task: j_[0-9a-f]{6,}" }
+    // Missing Decision: trailer is always allowed on routine and bugfix commits
+    assert commit_message_findings("fix: routine bug\n\nTask: j_abc123\n", true, ["Task:"], rules, 1500u64).is_empty()
+    // Valid Decision: dec_<id> trailers (alphanumeric, underscore, hyphen)
+    for ok_dec in ["dec_1", "dec_abc123", "dec_2026-12-28_A9", "dec_x_y-Z0"] {
+        let msg = "feat: ship\n\nTask: j_abc123\nDecision: $ok_dec\n"
+        assert commit_message_findings(msg, true, ["Task:"], rules, 1500u64).is_empty()
+        let (tid, did) = extract_commit_ids(msg)
+        assert tid == "j_abc123" && did == ok_dec
+        let ch = change_entry("abc1234", msg)
+        assert ch.task_id == "j_abc123" && ch.decision_id == ok_dec
+        assert std.json.encode(ch).contains("\"decision_id\":\"$ok_dec\"")
+    }
+    // Subject mentioning "Decision:" is not a trailer
+    assert commit_message_findings("docs: Decision: pick sqlite\n\nTask: j_abc123\n", true, ["Task:"], rules, 1500u64).is_empty()
+    // Merge/revert commits remain exempt
+    assert commit_message_findings("Merge branch 'main'\n\nDecision: bad", true, ["Task:"], rules, 1500u64).is_empty()
+    // Invalid Decision: formats are rejected with commit/decision-format
+    for bad_dec in ["", "dec_", "foo_123", "DEC_123", "dec_a b", "dec_a!b", "dec_1.2"] {
+        let fs = commit_message_findings("feat: ship\n\nTask: j_abc123\nDecision: $bad_dec\n", true, ["Task:"], rules, 1500u64)
+        assert fs.len() == 1u64 && fs[0].rule == "commit/decision-format"
+        let (_, bad_did) = extract_commit_ids("feat: ship\n\nTask: j_abc123\nDecision: $bad_dec\n")
+        assert bad_did.is_empty()
+    }
+    // A second invalid Decision: line after a valid one is still caught
+    let dup_bad = commit_message_findings("feat: ship\n\nTask: j_abc123\nDecision: dec_ok1\nDecision: nope\n", true, ["Task:"], rules, 1500u64)
+    assert dup_bad.len() == 1u64 && dup_bad[0].rule == "commit/decision-format"
+}
+
+test "land, train, and submit receipts expose decision_id and refuse invalid Decision trailers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-dec-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let alice = wf_fixture(std.test.TempDir.path(tmp), WF_RULES)
+        assert !alice.is_empty()
+        // Invalid Decision trailer is refused by land and train
+        assert sh_ok(alice, "printf 'bad\\n' > d1.txt && git add -A && git commit -qm 'feat: bad dec' -m 'Task: j_abcdef' -m 'Decision: wrong_1'")
+        let bad_land = run_land(alice, load_steps_at(alice), LandOptions {})
+        assert bad_land.status == "bad_commit" && bad_land.detail.contains("invalid Decision trailer")
+        assert sh_ok(alice, "git branch bad-dec && git reset -q --hard HEAD~1")
+        let bad_tr = run_train(alice, ["bad-dec"], TrainOptions {})
+        assert !bad_tr.ok && bad_tr.cars[0].status == "refused" && bad_tr.cars[0].detail.contains("invalid Decision trailer")
+        // Valid Decision trailer lands via clot land and records decision_id + task_id in lands.jsonl
+        assert sh_ok(alice, "printf 'ok\\n' > d2.txt && git add -A && git commit -qm 'feat: good dec' -m 'Task: j_abcdef' -m 'Decision: dec_2026_01'")
+        let ok_land = run_land(alice, load_steps_at(alice), LandOptions {})
+        assert ok_land.status == "landed" && ok_land.task_id == "j_abcdef" && ok_land.decision_id == "dec_2026_01"
+        let lands_log = read_text_or_empty(std.path.join(resolve_state_dir(alice), "lands.jsonl"))
+        assert lands_log.contains("\"decision_id\":\"dec_2026_01\"") && lands_log.contains("\"task_id\":\"j_abcdef\"")
+        // Valid Decision trailer lands via submit + train and records decision_id in train.jsonl + submit.json
+        assert sh_ok(alice, "git checkout -q -b dec-br origin/main && printf 't\\n' > d3.txt && git add -A && git commit -qm 'feat: train dec' -m 'Task: j_123456' -m 'Decision: dec_train-02' && git checkout -q main")
+        let state = resolve_state_dir(alice)
+        assert enqueue_submit(state, "dec-br", git_rev(alice, "refs/heads/dec-br"), "normal")
+        assert drain_submits(alice, state, TrainOptions {}) == 1u64
+        let q = load_submits(state)
+        assert q.items[0].status == "landed" && q.items[0].decision_id == "dec_train-02" && q.items[0].task_id == "j_123456"
+        let train_log = read_text_or_empty(std.path.join(state, "train.jsonl"))
+        assert train_log.contains("\"decision_id\":\"dec_train-02\"") && train_log.contains("\"task_id\":\"j_123456\"")
+    }
+}
+
 test "land and train refuse commits that skipped the commit-msg hook" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("bg-audit-")?

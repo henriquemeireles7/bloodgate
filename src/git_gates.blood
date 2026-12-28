@@ -47,43 +47,103 @@ priv fn is_merge_or_revert(subject: str) -> bool {
     starts_at_ci(b, 0u64, b"merge ") || starts_at_ci(b, 0u64, b"revert ")
 }
 
-priv fn check_commit_trailers(lines: [str], required_trailers: [str], mut out: Vec<Finding>) {
-    for tr in required_trailers {
-        let found = false
-        for ln in lines {
-            if ln.trim().starts_with(tr) {
-                found = true
-                break
-            }
-        }
-        if !found {
-            out.push(Finding {
-                rule: "commit/missing-trailer"
-                file: "COMMIT_EDITMSG"
-                line: 1
-                severity: severity_str(.Error)
-                violation: "missing required commit trailer '$tr'"
-                why: "Required trailers tie agent commits back to tracked tasks and verification."
-                fix: "Add a line starting with '$tr' to the commit message body."
-            })
-        }
+// Format for optional `Decision: dec_<id>` commit trailers (`dec_[0-9a-zA-Z_-]+`).
+pub fn is_valid_decision_id(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 5u64 || b[0] != 100u8 || b[1] != 101u8 || b[2] != 99u8 || b[3] != 95u8 { return false }
+    for i in 4u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
+        if !ok { return false }
     }
+    true
+}
+
+priv fn check_decision_line(msg: str, b: [u8], lo: u64, hi: u64, line_no: u64, mut out: Vec<Finding>) {
+    if hi - lo < 9u64 || !starts_at_ci(b, lo, b"decision:") { return }
+    let vlo = lo + 9u64
+    while vlo < hi && is_ascii_ws(b[vlo]) { vlo = vlo + 1u64 }
+    let vhi = hi
+    while vhi > vlo && is_ascii_ws(b[vhi - 1u64]) { vhi = vhi - 1u64 }
+    let val = if vlo < vhi { msg[vlo..vhi] } else { "" }
+    if is_valid_decision_id(val) { return }
+    out.push(Finding {
+        rule: "commit/decision-format"
+        file: "COMMIT_EDITMSG"
+        line: line_no
+        severity: severity_str(.Error)
+        violation: "invalid Decision trailer '${val}': expected dec_[0-9a-zA-Z_-]+"
+        why: "Optional Decision: trailers link commits to tracked decisions in lineage and receipts."
+        fix: "Use `Decision: dec_<id>` (matching dec_[0-9a-zA-Z_-]+) or omit the Decision: trailer."
+    })
+}
+
+priv fn mark_required_trailers(line: str, required_trailers: [str], mut seen: Vec<bool>) {
+    for k in 0u64..required_trailers.len() {
+        if !seen[k] && line.starts_with(required_trailers[k]) { seen[k] = true }
+    }
+}
+
+// Advance past one line in `b`, skipping `#` comments and returning `(trimmed_lo, trimmed_hi, next_pos, is_comment)`.
+priv fn next_commit_line(b: [u8], pos: u64) -> (u64, u64, u64, bool) {
+    let n = b.len()
+    let nl = std.bytes.find_byte(b, pos, n, 10u8)
+    let end = if nl > pos && b[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+    let next = if nl < n { nl + 1u64 } else { n }
+    if pos < end && b[pos] == 35u8 { return (pos, pos, next, true) }
+    let lo = pos
+    while lo < end && is_ascii_ws(b[lo]) { lo = lo + 1u64 }
+    let hi = end
+    while hi > lo && is_ascii_ws(b[hi - 1u64]) { hi = hi - 1u64 }
+    (lo, hi, next, false)
+}
+
+priv fn scan_commit_trailers_span(msg: str, b: [u8], required_trailers: [str], mut out: Vec<Finding>) {
+    let n = b.len()
+    let seen: Vec<bool> = Vec.filled(required_trailers.len(), false)
+    let pos = 0u64
+    let line_no = 0u64
+    let seen_subject = false
+    while pos < n {
+        let (lo, hi, next, is_comment) = next_commit_line(b, pos)
+        pos = next
+        if is_comment { continue }
+        line_no = line_no + 1u64
+        if lo >= hi { continue }
+        if !required_trailers.is_empty() { mark_required_trailers(msg[lo..hi], required_trailers, mut seen) }
+        if !seen_subject { seen_subject = true; continue }
+        check_decision_line(msg, b, lo, hi, line_no, mut out)
+    }
+    for k in 0u64..required_trailers.len() {
+        if seen[k] { continue }
+        let tr = required_trailers[k]
+        out.push(Finding {
+            rule: "commit/missing-trailer"
+            file: "COMMIT_EDITMSG"
+            line: 1
+            severity: severity_str(.Error)
+            violation: "missing required commit trailer '$tr'"
+            why: "Required trailers tie agent commits back to tracked tasks and verification."
+            fix: "Add a line starting with '$tr' to the commit message body."
+        })
+    }
+}
+
+priv fn first_commit_subject(msg: str, b: [u8]) -> str {
+    let n = b.len()
+    let pos = 0u64
+    while pos < n {
+        let (lo, hi, next, is_comment) = next_commit_line(b, pos)
+        pos = next
+        if !is_comment && lo < hi { return msg[lo..hi].clone() }
+    }
+    ""
 }
 
 pub fn validate_commit_message_opts(msg: str, conventional: bool, required_trailers: [str], max_chars: u64) -> Vec<Finding> {
     let out: Vec<Finding> = []
-    let lines: Vec<str> = []
-    for ln in move msg.lines() {
-        if !ln.starts_with("#") { lines.push(move ln) }
-    }
-    let subject = ""
-    for ln in lines {
-        let t = ln.trim()
-        if !t.is_empty() {
-            subject = t
-            break
-        }
-    }
+    let b: [u8] = msg
+    let subject = first_commit_subject(msg, b)
     if subject.is_empty() {
         out.push(Finding {
             rule: "commit/empty-subject"
@@ -141,7 +201,7 @@ pub fn validate_commit_message_opts(msg: str, conventional: bool, required_trail
             fix: "Prefix with feat:, fix:, chore:, docs:, refactor:, test:, perf:, or ci:."
         })
     }
-    check_commit_trailers(lines, required_trailers, mut out)
+    scan_commit_trailers_span(msg, b, required_trailers, mut out)
     out
 }
 

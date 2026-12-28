@@ -10,6 +10,7 @@ pub struct LineageNode {
     pub status: str = ""
     pub path_or_ref: str = ""
     pub ts_s: i64 = 0
+    pub decision_id: str = ""
     pub meta_json: str = "{}"
 }
 
@@ -30,6 +31,7 @@ pub struct LineageJsonlRow {
     pub status: str = ""
     pub path_or_ref: str = ""
     pub ts_s: i64 = 0
+    pub decision_id: str = ""
     pub meta_json: str = ""
     pub from_id: str = ""
     pub to_id: str = ""
@@ -55,6 +57,7 @@ pub struct LineageCounts {
     pub commits: u64 = 0
     pub briefs: u64 = 0
     pub experiments: u64 = 0
+    pub decisions: u64 = 0
     pub edges: u64 = 0
 }
 
@@ -124,7 +127,7 @@ pub fn lineage_default_jsonl_path(db_path: str) -> str {
 }
 
 pub fn lineage_valid_kind(kind: str) -> bool {
-    kind.is_empty() || kind == "task" || kind == "commit" || kind == "brief" || kind == "experiment"
+    kind.is_empty() || kind == "task" || kind == "commit" || kind == "brief" || kind == "experiment" || kind == "decision"
 }
 
 pub fn lineage_is_closed_status(status: str) -> bool {
@@ -186,6 +189,17 @@ pub fn lineage_is_issue_token(tok: str) -> bool {
     false
 }
 
+// Optional `Decision: dec_<id>` format (`dec_[0-9a-zA-Z_-]+`).
+pub fn lineage_is_decision_id(tok: str) -> bool {
+    let b: [u8] = tok
+    if b.len() < 5u64 || b[0] != 100u8 || b[1] != 101u8 || b[2] != 99u8 || b[3] != 95u8 { return false }
+    for i in 4u64..b.len() {
+        let c = b[i]
+        if !(is_alnum(c) || c == 95u8 || c == 45u8) { return false }
+    }
+    true
+}
+
 priv fn is_hex_tail(s: str, from: u64) -> bool {
     let b: [u8] = s
     if from >= b.len() { return false }
@@ -224,6 +238,7 @@ pub fn lineage_count_nodes(nodes: [LineageNode], edges: [LineageEdge]) -> Lineag
         else if n.kind == "commit" { c.commits = c.commits + 1u64 }
         else if n.kind == "brief" { c.briefs = c.briefs + 1u64 }
         else if n.kind == "experiment" { c.experiments = c.experiments + 1u64 }
+        else if n.kind == "decision" { c.decisions = c.decisions + 1u64 }
     }
     c
 }

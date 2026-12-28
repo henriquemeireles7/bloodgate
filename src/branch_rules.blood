@@ -110,13 +110,31 @@ priv fn header_violations(h: CommitHeader, r: CommitRulesCfg) -> Vec<str> {
     out
 }
 
+priv fn commit_rules_on(r: CommitRulesCfg) -> bool {
+    r.types.len() > 0u64 || r.scopes.len() > 0u64 || r.require_scope || r.subject_max > 0u64 || r.subject_lowercase || r.no_period || r.require_body || !r.ticket.is_empty()
+}
+
+priv fn first_non_comment_line(msg: str) -> str {
+    let b: [u8] = msg
+    let n = b.len()
+    let pos = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(b, pos, n, 10u8)
+        let end = if nl > pos && b[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let raw_lo = pos
+        pos = if nl < n { nl + 1u64 } else { n }
+        if raw_lo < end && b[raw_lo] == 35u8 { continue }
+        let t = msg[raw_lo..end].trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
 // Why `msg` breaks the commit rules; merge, revert, fixup! and squash! commits are exempt.
 pub fn commit_violations(msg: str, r: CommitRulesCfg) -> Vec<str> {
     let out: Vec<str> = []
-    let header = ""
-    for l in commit_lines(msg) {
-        if !std.text.trim(l).is_empty() { header = std.text.trim(l); break }
-    }
+    if !commit_rules_on(r) { return out }
+    let header = first_non_comment_line(msg)
     if header.is_empty() || header.starts_with("Merge ") || header.starts_with("Revert ") || header.starts_with("fixup!") || header.starts_with("squash!") { return out }
     if r.subject_max > 0u64 && header.len() > r.subject_max { out.push("the header is ${header.len()} chars; the limit is ${r.subject_max}") }
     let h = parse_commit_header(header)

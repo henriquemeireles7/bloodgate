@@ -15,6 +15,8 @@ pub struct TrainCar {
     pub status: str = "queued"
     pub detail: str = ""
     pub landed_sha: str = ""
+    pub task_id: str = ""
+    pub decision_id: str = ""
     // Queued cars this one is predicted to conflict with (git merge-tree).
     pub conflicts_with: Vec<str> = []
     // rebase | squash | merge, resolved from the car, the train, the target's policy and `merge_queue`.
@@ -213,13 +215,17 @@ priv fn tr_load_cars(root: str, state_dir: str, pol: BranchPolicyCfg, audit: Com
             car.detail = "no such branch or commit"
         } else {
             let hold = tr_hold_reason(root, state_dir, pol, base, car)
-            let bad = if hold.is_empty() { audit_commits_with(root, audit, "$base..${car.head}") } else { [] }
             if !hold.is_empty() {
                 car.status = "held"
                 car.detail = hold
-            } else if bad.len() > 0u64 {
-                car.status = "refused"
-                car.detail = format_audit_refusal(bad)
+            } else {
+                let (bad, task_id, decision_id) = audit_commits_and_ids(root, audit, "$base..${car.head}")
+                car.task_id = task_id
+                car.decision_id = decision_id
+                if bad.len() > 0u64 {
+                    car.status = "refused"
+                    car.detail = format_audit_refusal(bad)
+                }
             }
         }
         cars.push(move car)

@@ -2,9 +2,9 @@ namespace clot
 
 // Native bsqlite storage, BFS graph query, integrity audit, and canonical JSONL export/import for `clot lineage`.
 
-pub const LINEAGE_SCHEMA_VERSION: i64 = 1
+pub const LINEAGE_SCHEMA_VERSION: i64 = 2
 
-priv const LINEAGE_SCHEMA: str = """
+priv const LINEAGE_TABLES: str = """
 CREATE TABLE IF NOT EXISTS lineage_nodes (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -12,10 +12,9 @@ CREATE TABLE IF NOT EXISTS lineage_nodes (
   status TEXT NOT NULL DEFAULT '',
   path_or_ref TEXT NOT NULL DEFAULT '',
   ts_s INTEGER NOT NULL DEFAULT 0,
+  decision_id TEXT NOT NULL DEFAULT '',
   meta_json TEXT NOT NULL DEFAULT '{}'
 );
-CREATE INDEX IF NOT EXISTS lineage_nodes_kind ON lineage_nodes(kind);
-CREATE INDEX IF NOT EXISTS lineage_nodes_ref ON lineage_nodes(path_or_ref);
 CREATE TABLE IF NOT EXISTS lineage_edges (
   from_id TEXT NOT NULL,
   to_id TEXT NOT NULL,
@@ -23,13 +22,19 @@ CREATE TABLE IF NOT EXISTS lineage_edges (
   source TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (from_id, to_id, relation)
 );
-CREATE INDEX IF NOT EXISTS lineage_edges_from ON lineage_edges(from_id);
-CREATE INDEX IF NOT EXISTS lineage_edges_to ON lineage_edges(to_id);
-CREATE INDEX IF NOT EXISTS lineage_edges_rel ON lineage_edges(relation);
 CREATE TABLE IF NOT EXISTS lineage_meta (
   k TEXT PRIMARY KEY,
   v TEXT NOT NULL
 );
+"""
+
+priv const LINEAGE_INDEXES: str = """
+CREATE INDEX IF NOT EXISTS lineage_nodes_kind ON lineage_nodes(kind);
+CREATE INDEX IF NOT EXISTS lineage_nodes_ref ON lineage_nodes(path_or_ref);
+CREATE INDEX IF NOT EXISTS lineage_nodes_decision ON lineage_nodes(decision_id);
+CREATE INDEX IF NOT EXISTS lineage_edges_from ON lineage_edges(from_id);
+CREATE INDEX IF NOT EXISTS lineage_edges_to ON lineage_edges(to_id);
+CREATE INDEX IF NOT EXISTS lineage_edges_rel ON lineage_edges(relation);
 """
 
 priv fn lineage_ensure_parent(path: str) needs { std.sys.Fs } {
@@ -57,11 +62,13 @@ priv fn lineage_open_retry(path: str, init_schema: bool) -> bsqlite.Database nee
     fail bsqlite.Error.Busy
 }
 
-priv fn lineage_open_once(path: str, init_schema: bool) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn lineage_open_once(path: str, write_mode: bool) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw_trusted(path)?
     db.set_busy_timeout(std.time.millis(5000i64))
-    if !init_schema { return db }
-    let ready = try { let _ = db.exec("PRAGMA synchronous=NORMAL")?; lineage_schema_ready(mut db)? }
+    let ready = try {
+        if write_mode { let _ = db.exec("PRAGMA synchronous=NORMAL")? }
+        lineage_schema_ready(mut db)?
+    }
     if ready is .Err(e) {
         bsqlite.Database.close(move db)
         fail e
@@ -80,13 +87,17 @@ pub fn lineage_open_existing(path: str) -> Option<bsqlite.Database> needs { std.
 
 priv fn lineage_schema_ready(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let v = db.query("PRAGMA user_version")?
-    if !v.rows.is_empty() && iq_int(v.rows[0u64], 0u64) >= LINEAGE_SCHEMA_VERSION { return }
+    let ver = if v.rows.is_empty() { 0i64 } else { iq_int(v.rows[0u64], 0u64) }
+    if ver >= LINEAGE_SCHEMA_VERSION { return }
     let _ = db.exec("PRAGMA journal_mode=WAL")?
     issue_tx_begin(mut db)?
     let res = try {
         let v2 = db.query("PRAGMA user_version")?
-        if v2.rows.is_empty() || iq_int(v2.rows[0u64], 0u64) < LINEAGE_SCHEMA_VERSION {
-            let _ = db.exec("${LINEAGE_SCHEMA} PRAGMA user_version=${LINEAGE_SCHEMA_VERSION};")?
+        let cur = if v2.rows.is_empty() { 0i64 } else { iq_int(v2.rows[0u64], 0u64) }
+        if cur == 1i64 {
+            let _ = db.exec("ALTER TABLE lineage_nodes ADD COLUMN decision_id TEXT NOT NULL DEFAULT ''; CREATE INDEX IF NOT EXISTS lineage_nodes_decision ON lineage_nodes(decision_id); PRAGMA user_version=${LINEAGE_SCHEMA_VERSION};")?
+        } else if cur < LINEAGE_SCHEMA_VERSION {
+            let _ = db.exec("${LINEAGE_TABLES} ${LINEAGE_INDEXES} PRAGMA user_version=${LINEAGE_SCHEMA_VERSION};")?
         }
     }
     issue_tx_end(mut db, res is .Ok(_))?
@@ -107,7 +118,8 @@ priv fn lmeta_set(mut db: bsqlite.Database, key: str, val: str) needs { std.sys.
 priv fn row_to_node(r: bsqlite.OutRow) -> LineageNode {
     LineageNode {
         id: iq_str(r, 0u64), kind: iq_str(r, 1u64), title: iq_str(r, 2u64),
-        status: iq_str(r, 3u64), path_or_ref: iq_str(r, 4u64), ts_s: iq_int(r, 5u64), meta_json: iq_str(r, 6u64)
+        status: iq_str(r, 3u64), path_or_ref: iq_str(r, 4u64), ts_s: iq_int(r, 5u64),
+        decision_id: iq_str(r, 6u64), meta_json: iq_str(r, 7u64)
     }
 }
 
@@ -141,13 +153,14 @@ pub fn lineage_write_fresh_atomic(db_path: str, scan: LineageScanResult, stamp: 
     let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
     let db = bsqlite.Database.open_rw_trusted(tmp_path)?
     let res = try {
-        let _ = try { db.exec("PRAGMA synchronous=OFF")?; true } catch { _ => false }
-        let _ = db.exec("${LINEAGE_SCHEMA} PRAGMA user_version=${LINEAGE_SCHEMA_VERSION};")?
+        let _ = try { db.exec("PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY")?; true } catch { _ => false }
+        let _ = db.exec(LINEAGE_TABLES)?
         issue_tx_begin(mut db)?
         let w = try {
             batch_insert_nodes(mut db, scan.nodes, true)?
             batch_insert_edges(mut db, scan.edges)?
             lmeta_set(mut db, "work_board", if scan.work_board { "1" } else { "0" })?
+            let _ = db.exec("${LINEAGE_INDEXES} PRAGMA user_version=${LINEAGE_SCHEMA_VERSION};")?
         }
         issue_tx_end(mut db, w is .Ok(_))?
         if w is .Err(e) { fail e }
@@ -177,11 +190,11 @@ priv fn repeat_tuple_placeholders(cols: str, count: u64) -> str {
 priv fn batch_insert_nodes(mut db: bsqlite.Database, nodes: [LineageNode], replace_all: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     let total = nodes.len()
     let i = 0u64
-    let conflict = if replace_all { "" } else { " ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, title = excluded.title, status = excluded.status, path_or_ref = excluded.path_or_ref, ts_s = excluded.ts_s, meta_json = excluded.meta_json" }
+    let conflict = if replace_all { "" } else { " ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, title = excluded.title, status = excluded.status, path_or_ref = excluded.path_or_ref, ts_s = excluded.ts_s, decision_id = excluded.decision_id, meta_json = excluded.meta_json" }
     let full_batch = 128u64
     let full_sql = if total >= full_batch {
-        let vals = repeat_tuple_placeholders("(?,?,?,?,?,?,?)", full_batch)
-        "INSERT INTO lineage_nodes(id, kind, title, status, path_or_ref, ts_s, meta_json) VALUES ${vals}${conflict}"
+        let vals = repeat_tuple_placeholders("(?,?,?,?,?,?,?,?)", full_batch)
+        "INSERT INTO lineage_nodes(id, kind, title, status, path_or_ref, ts_s, decision_id, meta_json) VALUES ${vals}${conflict}"
     } else { "" }
     while i < total {
         let end = std.num.min(i + full_batch, total)
@@ -189,8 +202,8 @@ priv fn batch_insert_nodes(mut db: bsqlite.Database, nodes: [LineageNode], repla
         let sql = if n == full_batch {
             full_sql.clone()
         } else {
-            let vals = repeat_tuple_placeholders("(?,?,?,?,?,?,?)", n)
-            "INSERT INTO lineage_nodes(id, kind, title, status, path_or_ref, ts_s, meta_json) VALUES ${vals}${conflict}"
+            let vals = repeat_tuple_placeholders("(?,?,?,?,?,?,?,?)", n)
+            "INSERT INTO lineage_nodes(id, kind, title, status, path_or_ref, ts_s, decision_id, meta_json) VALUES ${vals}${conflict}"
         }
         let p: Vec<bsqlite.OwnedVal> = []
         for k in i..end {
@@ -201,6 +214,7 @@ priv fn batch_insert_nodes(mut db: bsqlite.Database, nodes: [LineageNode], repla
             p.push(iq_text(row.status))
             p.push(iq_text(row.path_or_ref))
             p.push(iq_i(row.ts_s))
+            p.push(iq_text(row.decision_id))
             p.push(iq_text(row.meta_json))
         }
         let _ = db.exec_params(sql, p.view_of())?
@@ -255,6 +269,13 @@ pub fn lineage_query(mut db: bsqlite.Database, term: str, kind: str, depth: u64)
 }
 
 priv fn query_seed_ids(mut db: bsqlite.Database, term: str, kind: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let is_dec = lineage_is_decision_id(term)
+    if is_dec && !kind.is_empty() && kind != "decision" {
+        let p2: Vec<bsqlite.OwnedVal> = [iq_text(term), iq_text(kind)]
+        let by_dec = db.query_params("SELECT id FROM lineage_nodes WHERE decision_id = ? AND kind = ?", p2.view_of())?
+        let dec_hits: Vec<str> = [iq_str(r, 0u64) for r in by_dec.rows]
+        if !dec_hits.is_empty() { return dec_hits }
+    }
     let p: Vec<bsqlite.OwnedVal> = [iq_text(term)]
     let exact = db.query_params("SELECT id, kind FROM lineage_nodes WHERE id = ?", p.view_of())?
     if !exact.rows.is_empty() {
@@ -267,6 +288,14 @@ priv fn query_seed_ids(mut db: bsqlite.Database, term: str, kind: str) -> Vec<st
         if kind.is_empty() || iq_str(r, 1u64) == kind { ref_hits.push(iq_str(r, 0u64)) }
     }
     if !ref_hits.is_empty() { return ref_hits }
+    if is_dec {
+        let by_dec = db.query_params("SELECT id, kind FROM lineage_nodes WHERE decision_id = ?", p.view_of())?
+        let dec_hits: Vec<str> = []
+        for r in by_dec.rows {
+            if kind.is_empty() || iq_str(r, 1u64) == kind { dec_hits.push(iq_str(r, 0u64)) }
+        }
+        if !dec_hits.is_empty() { return dec_hits }
+    }
     let sub_hits = query_substring_ids(mut db, term, kind)?
     if !sub_hits.is_empty() { return sub_hits }
     query_virtual_edge_seeds(mut db, term, kind)?
@@ -294,7 +323,7 @@ priv fn query_substring_ids(mut db: bsqlite.Database, term: str, kind: str) -> V
 
 // Allow querying a referenced task/brief/experiment ID even when no work board node exists yet.
 priv fn query_virtual_edge_seeds(mut db: bsqlite.Database, term: str, kind: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !kind.is_empty() && kind != "task" { return [] }
+    if !kind.is_empty() && kind != "task" && kind != "decision" { return [] }
     let p: Vec<bsqlite.OwnedVal> = [iq_text(term)]
     let exact = db.query_params("SELECT to_id FROM lineage_edges WHERE to_id = ? LIMIT 1", p.view_of())?
     if !exact.rows.is_empty() { return [iq_str(exact.rows[0u64], 0u64)] }
@@ -349,16 +378,17 @@ priv fn bfs_expand_level(
     while i < total {
         let end = std.num.min(i + 64u64, total)
         let ph = in_placeholders(end - i)
-        let p: Vec<bsqlite.OwnedVal> = [iq_text(frontier[k]) for k in i..end]
-        let out_rs = db.query_params("SELECT from_id, to_id, relation, source FROM lineage_edges WHERE from_id IN (${ph})", p.view_of())?
-        for r in out_rs.rows {
+        let p: Vec<bsqlite.OwnedVal> = []
+        for k in i..end { p.push(iq_text(frontier[k])) }
+        for k in i..end { p.push(iq_text(frontier[k])) }
+        let rs = db.query_params(
+            "SELECT from_id, to_id, relation, source, 1 FROM lineage_edges WHERE from_id IN (${ph}) UNION ALL SELECT from_id, to_id, relation, source, 0 FROM lineage_edges WHERE to_id IN (${ph})",
+            p.view_of()
+        )?
+        for r in rs.rows {
             let e = row_to_edge(r)
-            bfs_record_edge(e, e.to_id.clone(), mut visited, mut order, mut next_frontier, mut edge_seen, mut edges)
-        }
-        let in_rs = db.query_params("SELECT from_id, to_id, relation, source FROM lineage_edges WHERE to_id IN (${ph})", p.view_of())?
-        for r in in_rs.rows {
-            let e = row_to_edge(r)
-            bfs_record_edge(e, e.from_id.clone(), mut visited, mut order, mut next_frontier, mut edge_seen, mut edges)
+            let next_id = if iq_int(r, 4u64) == 1 { e.to_id.clone() } else { e.from_id.clone() }
+            bfs_record_edge(e, next_id, mut visited, mut order, mut next_frontier, mut edge_seen, mut edges)
         }
         i = end
     }
@@ -384,7 +414,7 @@ priv fn fetch_nodes_by_ids(mut db: bsqlite.Database, ids: [str]) -> Vec<LineageN
         let end = std.num.min(i + 64u64, total)
         let ph = in_placeholders(end - i)
         let p: Vec<bsqlite.OwnedVal> = [iq_text(ids[k]) for k in i..end]
-        let rs = db.query_params("SELECT id, kind, title, status, path_or_ref, ts_s, meta_json FROM lineage_nodes WHERE id IN (${ph})", p.view_of())?
+        let rs = db.query_params("SELECT id, kind, title, status, path_or_ref, ts_s, decision_id, meta_json FROM lineage_nodes WHERE id IN (${ph})", p.view_of())?
         for r in rs.rows { out.push(row_to_node(r)) }
         i = end
     }
@@ -501,7 +531,8 @@ pub fn lineage_format_jsonl_rows(nodes_in: [LineageNode], edges_in: [LineageEdge
     for n in nodes {
         let row = LineageJsonlRow {
             record: "node", id: n.id.clone(), kind: n.kind.clone(), title: n.title.clone(),
-            status: n.status.clone(), path_or_ref: n.path_or_ref.clone(), ts_s: n.ts_s, meta_json: n.meta_json.clone()
+            status: n.status.clone(), path_or_ref: n.path_or_ref.clone(), ts_s: n.ts_s,
+            decision_id: n.decision_id.clone(), meta_json: n.meta_json.clone()
         }
         out.push_line(std.json.encode(row))
     }
@@ -514,7 +545,7 @@ pub fn lineage_format_jsonl_rows(nodes_in: [LineageNode], edges_in: [LineageEdge
 
 pub fn lineage_export_jsonl(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let empty: Vec<bsqlite.OwnedVal> = []
-    let nrs = db.query_params("SELECT id, kind, title, status, path_or_ref, ts_s, meta_json FROM lineage_nodes ORDER BY kind, id", empty.view_of())?
+    let nrs = db.query_params("SELECT id, kind, title, status, path_or_ref, ts_s, decision_id, meta_json FROM lineage_nodes ORDER BY kind, id", empty.view_of())?
     let ers = db.query_params("SELECT from_id, to_id, relation, source FROM lineage_edges ORDER BY from_id, to_id, relation", empty.view_of())?
     let nodes = [row_to_node(r) for r in nrs.rows]
     let edges = [row_to_edge(r) for r in ers.rows]
@@ -531,7 +562,8 @@ pub fn lineage_import_jsonl(mut db: bsqlite.Database, text: str) -> (u64, u64) n
             if r.kind == "task" { scan.work_board = true }
             scan.nodes.push(LineageNode {
                 id: r.id, kind: r.kind, title: r.title, status: r.status,
-                path_or_ref: r.path_or_ref, ts_s: r.ts_s, meta_json: if r.meta_json.is_empty() { "{}" } else { r.meta_json }
+                path_or_ref: r.path_or_ref, ts_s: r.ts_s, decision_id: r.decision_id,
+                meta_json: if r.meta_json.is_empty() { "{}" } else { r.meta_json }
             })
         } else if r.record == "edge" && !r.from_id.is_empty() && !r.to_id.is_empty() && r.from_id != r.to_id && !r.relation.is_empty() {
             scan.edges.push(LineageEdge { from_id: r.from_id, to_id: r.to_id, relation: r.relation, source: r.source })

@@ -60,6 +60,71 @@ priv fn commit_records(root: str, range: str) -> Vec<std.text.Pair> needs { std.
     out
 }
 
+// Extract the first valid `Task:` token and optional `Decision: dec_<id>` from a commit message in one pass.
+pub fn extract_commit_ids(msg: str) -> (str, str) {
+    let b: [u8] = msg
+    let n = b.len()
+    let pos = 0u64
+    let seen_subject = false
+    let task_id = ""
+    let decision_id = ""
+    while pos < n {
+        let nl = std.bytes.find_byte(b, pos, n, 10u8)
+        let line_end = if nl > pos && b[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let lo = skip_ws(b, pos, line_end)
+        pos = if nl < n { nl + 1u64 } else { n }
+        if lo >= line_end || b[lo] == 35u8 { continue }
+        if !seen_subject { seen_subject = true; continue }
+        parse_id_line(msg, b, lo, rtrim_ws(b, lo, line_end), mut task_id, mut decision_id)
+        if !task_id.is_empty() && !decision_id.is_empty() { break }
+    }
+    (task_id, decision_id)
+}
+
+priv fn skip_ws(b: [u8], lo_in: u64, hi: u64) -> u64 {
+    let lo = lo_in
+    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8) { lo = lo + 1u64 }
+    lo
+}
+
+priv fn rtrim_ws(b: [u8], lo: u64, hi_in: u64) -> u64 {
+    let hi = hi_in
+    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8) { hi = hi - 1u64 }
+    hi
+}
+
+priv fn parse_id_line(msg: str, b: [u8], lo: u64, hi: u64, mut task_id: str, mut decision_id: str) {
+    let len = hi - lo
+    if task_id.is_empty() && len >= 5u64 && starts_at_ci(b, lo, b"task:") {
+        task_id = first_trailer_token(msg, b, lo + 5u64, hi)
+        return
+    }
+    if decision_id.is_empty() && len >= 9u64 && starts_at_ci(b, lo, b"decision:") {
+        let v = trim_slice_str(msg, b, lo + 9u64, hi)
+        if is_valid_decision_id(v) { decision_id = v }
+    }
+}
+
+priv fn trim_slice_str(s: str, b: [u8], lo_in: u64, hi_in: u64) -> str {
+    let lo = skip_ws(b, lo_in, hi_in)
+    let hi = rtrim_ws(b, lo, hi_in)
+    if lo >= hi { "" } else { s[lo..hi].clone() }
+}
+
+priv fn first_trailer_token(s: str, b: [u8], lo_in: u64, hi: u64) -> str {
+    let lo = skip_ws(b, lo_in, hi)
+    let end = lo
+    while end < hi && b[end] != 32u8 && b[end] != 9u8 && b[end] != 44u8 { end = end + 1u64 }
+    if end <= lo { "" } else { s[lo..end].clone() }
+}
+
+pub fn commit_ids_for_rev(root: str, rev: str) -> (str, str) needs { std.sys.Process, std.sys.Env } {
+    if rev.is_empty() { return ("", "") }
+    let (ok, raw) = run_git_ok(root, ["log", "-1", "--format=%B", "--end-of-options", rev.clone(), "--"])
+    if !ok || raw.is_empty() { return ("", "") }
+    extract_commit_ids(raw)
+}
+
 // Why commits in `range` break the commit rules written on `rev`: one line per bad commit, at most five.
 pub fn audit_commits(root: str, rev: str, range: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
     audit_commits_with(root, commit_policy_at(root, rev), range)
@@ -67,16 +132,28 @@ pub fn audit_commits(root: str, rev: str, range: str) -> Vec<str> needs { std.sy
 
 // The same audit under a policy already read, so a train reads the target's clot.json once, not per car.
 pub fn audit_commits_with(root: str, pol: CommitPolicy, range: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+    if !pol.on { return [] }
+    let (bad, _, _) = audit_commits_and_ids(root, pol, range)
+    bad
+}
+
+// Audit commits in `range` and also extract the latest non-empty `(task_id, decision_id)` in one git log pass.
+pub fn audit_commits_and_ids(root: str, pol: CommitPolicy, range: str) -> (Vec<str>, str, str) needs { std.sys.Process, std.sys.Env } {
     let out: Vec<str> = []
-    if !pol.on { return out }
-    for rec in commit_records(root, range) {
+    let task_id = ""
+    let decision_id = ""
+    let recs = commit_records(root, range)
+    for rec in recs {
+        let (tid, did) = extract_commit_ids(rec.after)
+        if !tid.is_empty() { task_id = tid }
+        if !did.is_empty() { decision_id = did }
+        if !pol.on || out.len() >= 5u64 { continue }
         let fs = commit_message_findings(rec.after, pol.cfg.commit_conventional, pol.cfg.required_trailers, pol.rules, pol.rules.max_chars)
         if fs.len() == 0u64 { continue }
         let why: Vec<str> = [f.violation.clone() for f in fs]
         out.push("${rec.before} '${short_subject(rec.after)}': ${std.text.join(why, "; ")}")
-        if out.len() >= 5u64 { break }
     }
-    out
+    (out, task_id, decision_id)
 }
 
 pub fn format_audit_refusal(bad: Vec<str>) -> str {
@@ -209,6 +286,8 @@ pub struct ChangeEntry {
     pub subject: str
     pub breaking: bool = false
     pub group: str = ""
+    pub task_id: str = ""
+    pub decision_id: str = ""
 }
 
 priv fn trailer_value(msg: str, key: str) -> str {
@@ -222,10 +301,11 @@ priv fn trailer_value(msg: str, key: str) -> str {
 
 pub fn change_entry(sha: str, msg: str) -> ChangeEntry {
     let header = short_subject_full(msg)
+    let (task_id, decision_id) = extract_commit_ids(msg)
     let h = parse_commit_header(header)
-    if !h.ok || !is_valid_conventional_subject(header) { return ChangeEntry { sha: sha.clone(), subject: header } }
+    if !h.ok || !is_valid_conventional_subject(header) { return ChangeEntry { sha: sha.clone(), subject: header, task_id, decision_id } }
     let head = try { std.text.split_once(header, ": ")?.before } catch { std.NotFound { .. } => "" }
-    ChangeEntry { sha: sha.clone(), kind: h.kind, scope: h.scope, subject: h.subject, breaking: head.ends_with("!") || msg.contains("BREAKING CHANGE:") }
+    ChangeEntry { sha: sha.clone(), kind: h.kind, scope: h.scope, subject: h.subject, breaking: head.ends_with("!") || msg.contains("BREAKING CHANGE:"), task_id, decision_id }
 }
 
 pub fn changelog_entries_grouped(root: str, range: str, group_by: str) -> Vec<ChangeEntry> needs { std.sys.Process, std.sys.Env } {

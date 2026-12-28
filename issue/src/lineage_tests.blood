@@ -230,3 +230,64 @@ test "lineage supports custom --briefs/--experiments dirs, ./ path normalization
         assert nc == 0u64 && ec == 0u64
     }
 }
+
+test "lineage indexes optional Decision trailers, exposes decision_id in JSON/JSONL, and upgrades v1 DBs" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-lin-dec-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        assert lt_sh_ok(std.test.TempDir.path(tmp), "mkdir repo") && lt_git_init(repo)
+        assert lt_write(repo, ".clot/tasks.jsonl", "{\"id\":\"j_dec00001\",\"title\":\"Ship decisions\",\"status\":\"closed\",\"decision_id\":\"dec_2026-01_a\"}\n")
+        assert lt_sh_ok(repo, "echo 1 > a.txt && git add a.txt && git commit -qm 'feat: with decision' -m 'Task: j_dec00001' -m 'Decision: dec_2026-01_a' -m 'Why: link lineage'")
+        let dec_sha = git_rev(repo, "HEAD")
+        assert lt_sh_ok(repo, "echo 2 > b.txt && git add b.txt && git commit -qm 'fix: routine no decision' -m 'Task: j_dec00001'")
+        let plain_sha = git_rev(repo, "HEAD")
+        assert !lineage_is_decision_id("bad") && !lineage_is_decision_id("dec_") && lineage_is_decision_id("dec_2026-01_a")
+
+        let db_path = lineage_default_db_path(repo)
+        let scan = lineage_scan_repo(LineageIndexOpts { root: repo.clone(), db_path: db_path.clone() })
+        let counts = lineage_count_nodes(scan.nodes, scan.edges)
+        assert counts.decisions == 1u64 && counts.commits == 2u64 && counts.tasks == 1u64
+        let db = lineage_open(db_path)?
+        defer { bsqlite.Database.close(move db) }
+        lineage_write_scan(mut db, scan, true)?
+
+        // Audit stays clean (decisions and routine commits without Decision: never trigger findings)
+        let aud = lineage_audit(mut db, db_path)?
+        assert aud.ok && aud.counts.total == 0u64
+
+        // Query by decision_id links decision <-> commit <-> task and exposes decision_id in JSON
+        let q = lineage_query(mut db, "dec_2026-01_a", "", 2u64)?
+        assert q.matched_ids == ["dec_2026-01_a"]
+        let q_json = std.json.encode(q)
+        assert q_json.contains("\"decision_id\":\"dec_2026-01_a\"")
+        let by_id: Map<str, LineageNode> = Map.new()
+        for n in q.nodes { by_id.insert(n.id.clone(), n.clone()) }
+        assert (by_id.get(dec_sha) ?? LineageNode {}).decision_id == "dec_2026-01_a"
+        assert (by_id.get(plain_sha) ?? LineageNode {}).decision_id.is_empty()
+        // Query filtered by --kind commit hits indexed decision_id column directly
+        let qc = lineage_query(mut db, "dec_2026-01_a", "commit", 1u64)?
+        assert qc.matched_ids == [dec_sha.clone()]
+
+        // JSONL export/import preserves decision_id deterministically
+        let exported = lineage_export_jsonl(mut db)?
+        assert exported.contains("\"decision_id\":\"dec_2026-01_a\"")
+        let db2_path = std.test.TempDir.join(tmp, "roundtrip.db")?
+        let db2 = lineage_open(db2_path)?
+        defer { bsqlite.Database.close(move db2) }
+        let (nc, ec) = lineage_import_jsonl(mut db2, exported)?
+        assert nc == 4u64 && ec >= 3u64 && lineage_export_jsonl(mut db2)? == exported
+
+        // Legacy v1 DB (no decision_id column) migrates automatically on lineage_open_existing
+        let v1_path = std.test.TempDir.join(tmp, "v1.db")?
+        {
+            let v1_raw = bsqlite.Database.open_rw_trusted(v1_path)?
+            defer { bsqlite.Database.close(move v1_raw) }
+            let _ = v1_raw.exec("CREATE TABLE lineage_nodes (id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', path_or_ref TEXT NOT NULL DEFAULT '', ts_s INTEGER NOT NULL DEFAULT 0, meta_json TEXT NOT NULL DEFAULT '{}'); CREATE TABLE lineage_edges (from_id TEXT NOT NULL, to_id TEXT NOT NULL, relation TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', PRIMARY KEY (from_id, to_id, relation)); CREATE TABLE lineage_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL); INSERT INTO lineage_nodes(id, kind, title) VALUES('j_old', 'task', 'Legacy'); PRAGMA user_version=1;")?
+        }
+        let .Some(v1_up) = lineage_open_existing(v1_path) else { assert false; return }
+        defer { bsqlite.Database.close(move v1_up) }
+        let qv1 = lineage_query(mut v1_up, "j_old", "", 1u64)?
+        assert qv1.matched_ids == ["j_old"] && qv1.nodes.len() == 1u64 && qv1.nodes[0].decision_id.is_empty()
+    }
+}

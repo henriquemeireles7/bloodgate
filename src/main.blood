@@ -213,14 +213,8 @@ priv fn cmd_commit_msg(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
         return 2u8
     }
     let cfg_path = if p.config_path.is_empty() { config_path_in(".") } else { p.config_path.clone() }
-    let cfg = try {
-        match load_config_if_exists(cfg_path)? {
-            .Some(v) => v
-            .None => default_config()
-        }
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => default_config()
-    }
+    let raw_cfg = read_text_or_empty(cfg_path)
+    let cfg = if raw_cfg.is_empty() { default_config() } else { try { std.json.decode<Config>(raw_cfg)? } catch { std.json.Bad { .. } => default_config() } }
     let msg = try {
         std.sys.Fs.read_text(p.root)?
     } catch {
@@ -230,10 +224,7 @@ priv fn cmd_commit_msg(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
         }
     }
     let conventional = cfg.commit_conventional && !p.no_conventional
-    let ext = match load_ext_config(std.path.parent(cfg_path) ?? ".") {
-        .Ok(c) => c
-        .Err(_) => ExtConfig {}
-    }
+    let ext = if raw_cfg.is_empty() { ExtConfig {} } else { try { std.json.decode<ExtConfig>(raw_cfg)? } catch { std.json.Bad { .. } => ExtConfig {} } }
     let max_chars = p.max_chars_override ?? ext.commit_rules.max_chars
     let findings = commit_message_findings(msg, conventional, build_required_trailers(cfg, p), ext.commit_rules, max_chars)
     if p.warn_only {

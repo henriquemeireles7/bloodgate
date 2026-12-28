@@ -9,6 +9,8 @@ priv const LINEAGE_MAX_FILE_BYTES: u64 = 1048576
 priv struct CommitMeta {
     pub short_sha: str = ""
     pub author: str = ""
+    pub task_id: str = ""
+    pub decision_id: str = ""
     pub why: str = ""
     pub verified: str = ""
     pub unchecked: str = ""
@@ -46,6 +48,8 @@ priv struct TaskJsonlRow {
     pub ts_s: i64 = 0
     pub brief: str = ""
     pub experiment: str = ""
+    pub decision: str = ""
+    pub decision_id: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -133,11 +137,12 @@ priv fn parse_commit_rec_span(raw: str, b: [u8], rec_lo: u64, rec_hi: u64, mut r
     let ts_s = try { std.num.parse_u64(raw[t_lo..t_hi])?.to_i64() } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
     let subject = raw[(s4 + 1u64)..s5].clone()
     let meta = CommitMeta { short_sha: short_sha.clone(), author, is_merge }
-    parse_commit_trailers_span(sha, raw, b, s5 + 1u64, hi, mut meta, mut res)
+    parse_commit_trailers_span(sha, ts_s, raw, b, s5 + 1u64, hi, mut meta, mut res)
+    let decision_id = meta.decision_id.clone()
     res.nodes.push(LineageNode {
         id: sha, kind: "commit", title: subject,
         status: if is_merge { "merge" } else { "commit" },
-        path_or_ref: short_sha, ts_s, meta_json: std.json.encode(meta)
+        path_or_ref: short_sha, ts_s, decision_id, meta_json: std.json.encode(meta)
     })
 }
 
@@ -146,7 +151,7 @@ priv fn find_trailer_colon_span(b: [u8], lo: u64, hi: u64) -> (u64, u64) {
     while i < hi && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
     if i >= hi { return (hi, hi) }
     let c0 = to_lower(b[i])
-    if c0 != 116u8 && c0 != 99u8 && c0 != 102u8 && c0 != 98u8 && c0 != 101u8 && c0 != 119u8 && c0 != 118u8 && c0 != 117u8 { return (hi, hi) }
+    if c0 != 116u8 && c0 != 99u8 && c0 != 102u8 && c0 != 98u8 && c0 != 101u8 && c0 != 119u8 && c0 != 118u8 && c0 != 117u8 && c0 != 100u8 { return (hi, hi) }
     let limit = std.num.min(hi, i + 12u64)
     let j = i + 1u64
     while j < limit {
@@ -167,10 +172,11 @@ priv fn trailer_key_id(b: [u8], lo: u64, hi: u64) -> u8 {
     if len == 3u64 && starts_at_ci(b, lo, b"why") { return 5u8 }
     if len == 8u64 && starts_at_ci(b, lo, b"verified") { return 6u8 }
     if len == 9u64 && starts_at_ci(b, lo, b"unchecked") { return 7u8 }
+    if len == 8u64 && starts_at_ci(b, lo, b"decision") { return 8u8 }
     0u8
 }
 
-priv fn parse_commit_trailers_span(sha: str, raw: str, b: [u8], from: u64, to: u64, mut meta: CommitMeta, mut res: LineageScanResult) {
+priv fn parse_commit_trailers_span(sha: str, ts_s: i64, raw: str, b: [u8], from: u64, to: u64, mut meta: CommitMeta, mut res: LineageScanResult) {
     let pos = from
     while pos < to {
         let nl = std.bytes.find_byte(b, pos, to, 10u8)
@@ -181,7 +187,7 @@ priv fn parse_commit_trailers_span(sha: str, raw: str, b: [u8], from: u64, to: u
             if kid != 0u8 {
                 let (v_lo, v_hi) = trim_span(b, colon + 1u64, line_end)
                 if v_lo < v_hi {
-                    apply_commit_trailer_id(sha, kid, move raw[v_lo..v_hi].clone(), mut meta, mut res)
+                    apply_commit_trailer_id(sha, ts_s, kid, move raw[v_lo..v_hi].clone(), mut meta, mut res)
                 }
             }
         }
@@ -189,28 +195,38 @@ priv fn parse_commit_trailers_span(sha: str, raw: str, b: [u8], from: u64, to: u
     }
 }
 
-priv fn apply_commit_trailer_id(sha: str, kid: u8, move val: str, mut meta: CommitMeta, mut res: LineageScanResult) {
-    if kid == 1u8 {
-        for id in lineage_split_refs(val) {
-            res.edges.push(LineageEdge { from_id: sha.clone(), to_id: id.clone(), relation: "implements", source: "git:task" })
+priv fn record_decision_link(from_id: str, dec_id: str, ts_s: i64, source: str, mut res: LineageScanResult) {
+    if !lineage_is_decision_id(dec_id) { return }
+    res.edges.push(LineageEdge { from_id: from_id.clone(), to_id: dec_id.clone(), relation: "decided_by", source: source.clone() })
+    res.nodes.push(LineageNode {
+        id: dec_id.clone(), kind: "decision", title: dec_id.clone(),
+        status: "referenced", path_or_ref: "", ts_s, decision_id: dec_id.clone(), meta_json: "{}"
+    })
+}
+
+priv fn push_commit_edges(sha: str, val: str, rel: str, src: str, only_issue: bool, mut meta: CommitMeta, mut res: LineageScanResult) {
+    for id in lineage_split_refs(val) {
+        if only_issue && !lineage_is_issue_token(id) { continue }
+        if rel == "implements" && meta.task_id.is_empty() { meta.task_id = id.clone() }
+        res.edges.push(LineageEdge { from_id: sha.clone(), to_id: id.clone(), relation: rel.clone(), source: src.clone() })
+    }
+}
+
+priv fn apply_commit_trailer_id(sha: str, ts_s: i64, kid: u8, move val: str, mut meta: CommitMeta, mut res: LineageScanResult) {
+    match kid {
+        1u8 => push_commit_edges(sha, val, "implements", "git:task", false, mut meta, mut res)
+        2u8 => push_commit_edges(sha, val, "implements", "git:task", true, mut meta, mut res)
+        3u8 => push_commit_edges(sha, val, "documents", "git:brief", false, mut meta, mut res)
+        4u8 => push_commit_edges(sha, val, "validates", "git:experiment", false, mut meta, mut res)
+        5u8 => if meta.why.is_empty() { meta.why = val }
+        6u8 => if meta.verified.is_empty() { meta.verified = val }
+        7u8 => if meta.unchecked.is_empty() { meta.unchecked = val }
+        8u8 => if lineage_is_decision_id(val) {
+            if meta.decision_id.is_empty() { meta.decision_id = val.clone() }
+            record_decision_link(sha, val, ts_s, "git:decision", mut res)
         }
-    } else if kid == 2u8 {
-        for id in lineage_split_refs(val) {
-            if lineage_is_issue_token(id) {
-                res.edges.push(LineageEdge { from_id: sha.clone(), to_id: id.clone(), relation: "implements", source: "git:task" })
-            }
-        }
-    } else if kid == 3u8 {
-        for id in lineage_split_refs(val) {
-            res.edges.push(LineageEdge { from_id: sha.clone(), to_id: id.clone(), relation: "documents", source: "git:brief" })
-        }
-    } else if kid == 4u8 {
-        for id in lineage_split_refs(val) {
-            res.edges.push(LineageEdge { from_id: sha.clone(), to_id: id.clone(), relation: "validates", source: "git:experiment" })
-        }
-    } else if kid == 5u8 && meta.why.is_empty() { meta.why = val }
-    else if kid == 6u8 && meta.verified.is_empty() { meta.verified = val }
-    else if kid == 7u8 && meta.unchecked.is_empty() { meta.unchecked = val }
+        _ => ()
+    }
 }
 
 // --- 2. Work board tasks ---
@@ -292,11 +308,15 @@ priv fn scan_tasks_jsonl_if_exists(path: str, label: str, mut res: LineageScanRe
         let title = if !row.title.is_empty() { row.title.clone() } else { row.name.clone() }
         let body = if !row.description.is_empty() { row.description.clone() } else { row.body.clone() }
         let ts_s = task_row_ts(row)
+        let dec_id = if lineage_is_decision_id(row.decision_id) { row.decision_id.clone() }
+            else if lineage_is_decision_id(row.decision) { row.decision.clone() }
+            else { "" }
         let meta = TaskMeta { priority: row.priority, labels: row.labels.clone(), assignee: row.assignee.clone(), issue_type: row.issue_type.clone() }
         res.nodes.push(LineageNode {
             id: row.id.clone(), kind: "task", title, status: row.status.clone(),
-            path_or_ref: label.clone(), ts_s, meta_json: std.json.encode(meta)
+            path_or_ref: label.clone(), ts_s, decision_id: dec_id.clone(), meta_json: std.json.encode(meta)
         })
+        if !dec_id.is_empty() { record_decision_link(row.id, dec_id, ts_s, "task:decision", mut res) }
         if !row.brief.is_empty() {
             res.edges.push(LineageEdge { from_id: row.id.clone(), to_id: row.brief.clone(), relation: "mentions", source: "task:brief" })
         }
@@ -328,6 +348,8 @@ priv fn extract_task_body_links(task_id: str, body: str, mut res: LineageScanRes
             for r in lineage_split_refs(val) {
                 res.edges.push(LineageEdge { from_id: task_id.clone(), to_id: r.clone(), relation: "mentions", source: "task:experiment" })
             }
+        } else if (key == "decision" || key == "decision_id") && !val.is_empty() {
+            for r in lineage_split_refs(val) { record_decision_link(task_id, r, 0i64, "task:decision", mut res) }
         } else {
             extract_inline_path_refs(task_id, t, mut res)
         }

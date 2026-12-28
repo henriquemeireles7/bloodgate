@@ -74,7 +74,17 @@ priv fn resolve_cmd_root_and_db(a: ExtArgs, allow_word_dir: bool) -> Option<(str
 }
 
 priv fn open_existing_lineage_cmd(a: ExtArgs, allow_word_dir: bool) -> Option<(str, bsqlite.Database)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
-    let .Some((_, db_path)) = resolve_cmd_root_and_db(a, allow_word_dir) else { return .None }
+    let given_db = a.get("db")
+    let db_path = if !given_db.is_empty() {
+        if !lineage_is_safe_path_arg(given_db) {
+            emit_cli_error(ext_format(a), "unsafe --db path '$given_db'", "Invalid database path.", "Pass a safe path to --db.")
+            return .None
+        }
+        given_db
+    } else {
+        let .Some((_, p)) = resolve_cmd_root_and_db(a, allow_word_dir) else { return .None }
+        p
+    }
     let .Some(db) = lineage_open_existing(db_path) else {
         emit_cli_error(ext_format(a), "no_lineage_db", "No lineage index found at $db_path.", "Run `clot lineage index` first.")
         return .None
@@ -155,7 +165,7 @@ priv fn cmd_lineage_query(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process,
     }
     let kind = a.get("kind")
     if !lineage_valid_kind(kind) {
-        emit_cli_error(ext_format(a), "invalid --kind '$kind'", "Expected task, commit, brief, or experiment.", "Run `clot lineage query <term> --kind task`.")
+        emit_cli_error(ext_format(a), "invalid --kind '$kind'", "Expected task, commit, brief, experiment, or decision.", "Run `clot lineage query <term> --kind task`.")
         return 2u8
     }
     let .Some((_, db)) = open_existing_lineage_cmd(a, false) else { return 2u8 }
@@ -235,6 +245,7 @@ priv fn format_lineage_index_text(rep: LineageIndexReport) -> str {
     b.push_line("  commits:     ${rep.counts.commits}")
     b.push_line("  briefs:      ${rep.counts.briefs}")
     b.push_line("  experiments: ${rep.counts.experiments}")
+    b.push_line("  decisions:   ${rep.counts.decisions}")
     b.push_line("  edges:       ${rep.counts.edges}")
     if !rep.jsonl_path.is_empty() { b.push_line("  jsonl:       ${rep.jsonl_path}") }
     b.finish()
@@ -328,7 +339,7 @@ clot lineage — local SQLite + JSONL lineage index (tasks, commits, briefs, exp
 
 Usage:
   clot lineage index [DIR] [--since REF] [--limit N] [--jsonl] [--db PATH] [--briefs DIR] [--experiments DIR] [--json]
-  clot lineage query <ID_OR_TERM> [--kind task|commit|brief|experiment] [--depth N] [--db PATH] [--json]
+  clot lineage query <ID_OR_TERM> [--kind task|commit|brief|experiment|decision] [--depth N] [--db PATH] [--json]
   clot lineage audit [DIR] [--strict] [--db PATH] [--json]
   clot lineage export [DIR] [--db PATH]
   clot lineage import <JSONL_FILE> [--db PATH]

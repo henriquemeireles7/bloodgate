@@ -17,6 +17,8 @@ pub struct LandReport {
     pub branch: str
     pub base: str
     pub sha: str
+    pub task_id: str = ""
+    pub decision_id: str = ""
     pub tries: u64
     pub seconds: f64
     pub queue_wait_s: f64
@@ -170,11 +172,11 @@ priv fn land_hold_reason(root: str, state_dir: str, opts: LandOptions) -> str ne
     tr_hold_reason(root, state_dir, tr_policy_at(root, base, opts.branch), base, car)
 }
 
-// The commits this land would push, checked against the target branch's commit rules.
-priv fn land_commit_audit(root: str, opts: LandOptions) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+// The commits this land would push, checked against the target branch's commit rules, plus (task_id, decision_id).
+priv fn land_commit_audit(root: str, opts: LandOptions) -> (Vec<str>, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let base = git_rev(root, "refs/remotes/${opts.remote}/${opts.branch}")
-    if base.is_empty() { return [] }
-    audit_commits(root, base, "$base..HEAD")
+    if base.is_empty() { return ([], "", "") }
+    audit_commits_and_ids(root, commit_policy_at(root, base), "$base..HEAD")
 }
 
 pub fn land_exit_code(status: str) -> u8 {
@@ -202,7 +204,9 @@ pub fn run_land(root: str, steps: [StepConfig], opts: LandOptions) -> LandReport
         tries: 0, seconds: 0.0, queue_wait_s: 0.0, gate_s: 0.0, detail: "", at_s: now_epoch_s()
     }
     let hold = land_hold_reason(root, state_dir, opts)
-    let bad = land_commit_audit(root, opts)
+    let (bad, task_id, decision_id) = land_commit_audit(root, opts)
+    rep.task_id = task_id
+    rep.decision_id = decision_id
     if !git_tree_clean(root) {
         rep.status = "dirty_tree"
         rep.detail = "commit or stash your changes first: land ships commits, not a working tree"
@@ -229,6 +233,11 @@ pub fn run_land(root: str, steps: [StepConfig], opts: LandOptions) -> LandReport
         rep.failed_steps = last.failed_steps.clone()
     }
     rep.ok = land_exit_code(rep.status) == 0u8
+    if rep.task_id.is_empty() && rep.decision_id.is_empty() && !rep.sha.is_empty() {
+        let (tid, did) = commit_ids_for_rev(root, rep.sha)
+        rep.task_id = tid
+        rep.decision_id = did
+    }
     maybe_run_post_land(root, opts, mut rep)
     rep.seconds = secs_since(t0)
     append_line(std.path.join(state_dir, "lands.jsonl"), std.json.encode(rep))
