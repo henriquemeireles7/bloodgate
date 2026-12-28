@@ -1,0 +1,104 @@
+namespace clot.lib
+
+// Pure zero-allocation & wasm32 arena-compatibility verification tests for clot.lib.
+// Every function exercised here requires zero host capabilities (`caps: []`).
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_zero_alloc_checks() -> bool {
+    let scratch = FixedScratch.new()
+    if scratch.remaining() != 256u64 { return false }
+    if !scratch.push_ascii_lower("Hello") { return false }
+    if !scratch.push_byte(45u8) { return false }
+    if !scratch.push_bytes("wasm32") { return false }
+    if !ascii_eq_ci_bytes(scratch.as_slice(), "hello-wasm32") { return false }
+    if !ascii_starts_ci_bytes(scratch.as_slice(), "hello") { return false }
+    if !ascii_ends_ci_bytes(scratch.as_slice(), "wasm32") { return false }
+    scratch.reset()
+    if scratch.len != 0u64 || scratch.remaining() != 256u64 { return false }
+
+    if version() != "0.9.0" || otel_schema() != "freewill.otel.v1" { return false }
+    if clot.lib.redact.has_secret("clean payload without tokens") { return false }
+
+    let png: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let pdf: [u8; 8] = [0x25u8, 0x50u8, 0x44u8, 0x46u8, 0x2Du8, 0x31u8, 0x2Eu8, 0x37u8]
+    let zip: [u8; 4] = [0x50u8, 0x4Bu8, 0x03u8, 0x04u8]
+    if !(clot.lib.filetype.detect(png) is .Some(_)) { return false }
+    if !(clot.lib.filetype.detect(pdf) is .Some(_)) { return false }
+    if !(clot.lib.filetype.detect(zip) is .Some(_)) { return false }
+
+    if !clot.lib.pathguard.is_safe_slug("wasm-arena-01") { return false }
+    if !clot.lib.pathguard.is_safe_env_key("CLOT_WASM_OK") { return false }
+    if !clot.lib.pathguard.is_safe_git_ref_arg("refs/heads/main") { return false }
+    if !clot.lib.pathguard.is_sensitive_secret_path(".env.production") { return false }
+    if !clot.lib.sqlguard.is_safe_ident("users_v2") { return false }
+    if !clot.lib.netguard.is_loopback_host("127.0.0.1") { return false }
+    if !clot.lib.netguard.is_clean_http_path("/api/v1/health") { return false }
+    if !clot.lib.authcrypto.ct_eq_bytes("digest", "digest") { return false }
+    if !clot.lib.jobq.is_final(clot.lib.jobq.JobState.Done) { return false }
+    if !(clot.lib.jobq.transition(clot.lib.jobq.JobState.Queued, clot.lib.jobq.Event.Start) is .Some(_)) { return false }
+    true
+}
+
+priv fn arena_request_fingerprint(psl: clot.lib.domain.Psl, iter: u64) -> u64 {
+    provide { std.mem.Arena } {
+        let acc: u64 = 0u64
+        let clean_ok = !clot.lib.redact.has_secret("safe request payload")
+        if clean_ok { acc += 1u64 }
+
+        let png: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+        if clot.lib.filetype.matches_ext(png, "png") { acc += 2u64 }
+
+        let part = clot.lib.mime.parse("Content-Type: text/plain; charset=utf-8\r\n\r\nok")
+        if clot.lib.mime.content_type(part) == "text/plain" { acc += 4u64 }
+
+        if clot.lib.pathguard.normalize_rel_path("a/./b/c.txt") == .Some("a/b/c.txt") { acc += 8u64 }
+        if clot.lib.sqlguard.is_safe_readonly_sql("SELECT id FROM items LIMIT 5") { acc += 16u64 }
+        if clot.lib.netguard.is_safe_http_url("https://example.com/status") { acc += 32u64 }
+        if clot.lib.sanitize.clean("<b>ok</b><script>bad()</script>") == "<b>ok</b>" { acc += 64u64 }
+        if psl.registrable("api.example.com") == "example.com" { acc += 128u64 }
+
+        let ex = clot.lib.html.html_to_markdown("<h1>Hi</h1><p>Body</p>")
+        if ex.markdown.len() > 0u64 { acc += 256u64 }
+
+        let vec_a = clot.lib.search.pack_f32_le([1.0, 0.0, 0.0, 0.0])
+        if clot.lib.search.validate_f32_le(vec_a, 4u64) { acc += 512u64 }
+
+        let tid = deterministic_trace_id("wasm-arena-seed")
+        if tid.len() == 32u64 && otel_schema() == "freewill.otel.v1" { acc += 1024u64 }
+
+        let mac = clot.lib.authcrypto.hmac_sha256_hex("k", "m")
+        if mac.len() == 64u64 { acc += 2048u64 }
+
+        let _ = iter
+        acc
+    }
+}
+
+test "wasm_compat: FixedScratch enforces bounded zero-alloc capacity" {
+    let s = FixedScratch.new()
+    assert s.len == 0u64 && s.remaining() == 256u64
+    let block: [u8; 128] = [0x61u8; 128]
+    assert s.push_bytes(block)
+    assert s.push_bytes(block)
+    assert s.len == 256u64 && s.remaining() == 0u64
+    assert !s.push_byte(0x62u8)
+    assert !s.push_bytes("x")
+    s.reset()
+    assert s.len == 0u64 && s.remaining() == 256u64
+    assert s.push_ascii_lower("WASM32")
+    assert ascii_eq_ci_bytes(s.as_slice(), "wasm32")
+}
+
+test "wasm_compat: zero-alloc budget holds on pure clot.lib predicates" {
+    assert run_zero_alloc_checks()
+}
+
+test "wasm_compat: deterministic & re-entrant across 100 arena-scoped iterations" {
+    let psl = clot.lib.domain.Psl.new()
+    let expected = arena_request_fingerprint(psl, 0u64)
+    assert expected == 4095u64
+    for i in 1u64..100u64 {
+        let got = arena_request_fingerprint(psl, i)
+        assert got == expected
+    }
+}

@@ -1,0 +1,401 @@
+namespace clot
+
+// `clot release audit <BIN...> [--allow-lib CSV] [--forbid-process] [--platform auto|linux|macos] [--json]`
+// Zero-network binary linkage & undefined symbol audit proving compiled binaries link only
+// approved system libraries and import zero network (and optionally zero process-spawn) symbols.
+
+@derive(std.Json, Eq, Show)
+pub struct BinaryAuditEntry {
+    pub path: str
+    pub platform: str = ""
+    pub ok: bool = false
+    pub libs: Vec<str> = []
+    pub unexpected_libs: Vec<str> = []
+    pub forbidden_symbols: Vec<str> = []
+    pub process_symbols: Vec<str> = []
+    pub tools_used: Vec<str> = []
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReleaseAuditReport {
+    pub ok: bool = false
+    pub platform: str = ""
+    pub forbid_process: bool = false
+    pub allowed_libs: Vec<str> = []
+    pub binaries: Vec<BinaryAuditEntry> = []
+    pub problems: Vec<str> = []
+}
+
+priv fn audit_basename(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if b[i] == 47u8 { return path[(i + 1u64)..path.len()].clone() }
+    }
+    path.clone()
+}
+
+priv fn audit_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+        let start = i
+        while i < n && b[i] != 32u8 && b[i] != 9u8 { i = i + 1u64 }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+priv fn audit_before_delim(s: str, delim: str) -> str {
+    let sp: Option<std.text.Pair> = try { Option.Some(std.text.split_once(s, delim)?) } catch { std.NotFound { .. } => Option.None }
+    match sp {
+        .Some(p) => std.text.trim(p.before)
+        .None => std.text.trim(s)
+    }
+}
+
+// Parses Linux `ldd` output into normalized library basenames (empty for static binaries).
+pub fn audit_parse_ldd(output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for line in std.text.lines(output) {
+        let t = std.text.trim(line)
+        if t.is_empty() || t.ends_with(":") || t.starts_with("ldd:") { continue }
+        if t == "statically linked" || t.contains("not a dynamic executable") || t.contains("statically linked") { continue }
+        let head = if t.contains(" => ") { audit_before_delim(t, " => ") } else { audit_before_delim(audit_before_delim(t, " ("), " ") }
+        let name = audit_basename(head)
+        if !name.is_empty() && seen.insert(name.clone()) { out.push(name) }
+    }
+    out
+}
+
+// Parses macOS `otool -L` output (skips header lines ending in `:`, trims version metadata).
+pub fn audit_parse_otool(output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for line in std.text.lines(output) {
+        let t = std.text.trim(line)
+        if t.is_empty() || t.ends_with(":") { continue }
+        let lib = audit_before_delim(t, " (")
+        if !lib.is_empty() && seen.insert(lib.clone()) { out.push(lib) }
+    }
+    out
+}
+
+priv fn audit_is_nm_type(tok: str) -> bool {
+    tok == "U" || tok == "w" || tok == "v"
+}
+
+priv fn audit_normalize_symbol(raw: str) -> str {
+    let at = std.bytes.find_byte(raw, 0u64, raw.len(), 64u8)
+    let s = if at < raw.len() { raw[0u64..at].clone() } else { raw.clone() }
+    if s.len() > 1u64 && s.starts_with("_") && !s.starts_with("__") {
+        s = s[1u64..s.len()].clone()
+    }
+    if s.starts_with("OBJC_CLASS_$$_") {
+        return s[13u64..s.len()].clone()
+    }
+    let dl = std.bytes.find_byte(s, 0u64, s.len(), 36u8)
+    if dl < s.len() { return s[0u64..dl].clone() }
+    s
+}
+
+// Parses `nm -u` and `nm -u -D` lines into normalized undefined symbol names.
+pub fn audit_parse_nm_undefined(output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for line in std.text.lines(output) {
+        let t = std.text.trim(line)
+        if t.is_empty() || t.ends_with(":") || t.starts_with("nm:") || t.starts_with("llvm-nm:") || t.contains(": no symbols") { continue }
+        let toks = audit_split_ws(t)
+        let raw = if toks.len() == 1u64 {
+            toks[0].clone()
+        } else if toks.len() == 2u64 && audit_is_nm_type(toks[0]) {
+            toks[1].clone()
+        } else if toks.len() == 3u64 && audit_is_nm_type(toks[1]) {
+            toks[2].clone()
+        } else {
+            ""
+        }
+        if raw.is_empty() { continue }
+        let sym = audit_normalize_symbol(raw)
+        if !sym.is_empty() && seen.insert(sym.clone()) { out.push(sym) }
+    }
+    out
+}
+
+priv fn audit_default_allowed_libs(platform: str) -> Vec<str> {
+    if platform == "macos" {
+        return [
+            "/usr/lib/libSystem.B.dylib",
+            "/usr/lib/libSystem.dylib",
+            "libSystem.B.dylib",
+            "libSystem.dylib"
+        ]
+    }
+    [
+        "libc.so.6",
+        "libm.so.6",
+        "libpthread.so.0",
+        "libdl.so.2",
+        "librt.so.1",
+        "libgcc_s.so.1",
+        "ld-linux-x86-64.so.2",
+        "ld-linux-aarch64.so.1",
+        "linux-vdso.so.1",
+        "libc.musl-x86_64.so.1",
+        "libc.musl-aarch64.so.1"
+    ]
+}
+
+priv fn audit_merged_allowed(platform: str, extra_allow: [str]) -> Vec<str> {
+    let out = audit_default_allowed_libs(platform)
+    for lib in extra_allow {
+        let t = std.text.trim(lib)
+        if !t.is_empty() && !list_has(out, t) { out.push(t) }
+    }
+    out
+}
+
+priv fn audit_make_set(items: [str]) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for it in items { let _ = s.insert(it.clone()) }
+    s
+}
+
+priv fn audit_forbidden_network_set() -> Set<str> {
+    audit_make_set([
+        "socket", "socketpair", "connect", "bind", "listen", "accept", "accept4",
+        "send", "sendto", "sendmsg", "sendmmsg", "recv", "recvfrom", "recvmsg", "recvmmsg",
+        "getaddrinfo", "freeaddrinfo", "getnameinfo", "gethostbyname", "gethostbyname2",
+        "gethostbyaddr", "getprotobyname", "getservbyname", "setsockopt", "getsockopt",
+        "shutdown", "inet_pton", "inet_ntop", "inet_addr",
+        "SSL_new", "SSL_connect", "SSL_CTX_new", "TLS_client_method",
+        "curl_easy_init", "curl_easy_perform", "curl_global_init",
+        "CFNetworkCopySystemProxySettings", "nw_connection_create", "NSURLSession"
+    ])
+}
+
+priv fn audit_forbidden_process_set() -> Set<str> {
+    audit_make_set([
+        "fork", "vfork", "execve", "execv", "execvp", "execvpe",
+        "execl", "execlp", "posix_spawn", "posix_spawnp", "system", "popen"
+    ])
+}
+
+priv fn audit_lib_allowed(platform: str, allowed: [str], lib: str) -> bool {
+    if list_has(allowed, lib) { return true }
+    if platform == "linux" { return list_has(allowed, audit_basename(lib)) }
+    false
+}
+
+// Pure evaluator checking linked libraries and undefined symbols against strict fail-closed lists.
+pub fn audit_evaluate(
+    path: str,
+    platform: str,
+    libs: [str],
+    syms: [str],
+    extra_allow: [str],
+    forbid_process: bool
+) -> BinaryAuditEntry {
+    let allowed = audit_merged_allowed(platform, extra_allow)
+    let net_set = audit_forbidden_network_set()
+    let proc_set = audit_forbidden_process_set()
+    let libs_out: Vec<str> = []
+    let unexpected: Vec<str> = []
+    let seen_lib: Set<str> = Set.new()
+    for lib in libs {
+        if !lib.is_empty() && seen_lib.insert(lib.clone()) {
+            libs_out.push(lib.clone())
+            if !audit_lib_allowed(platform, allowed, lib) { unexpected.push(lib.clone()) }
+        }
+    }
+    let forbidden: Vec<str> = []
+    let proc_hits: Vec<str> = []
+    let seen_net: Set<str> = Set.new()
+    let seen_proc: Set<str> = Set.new()
+    for raw in syms {
+        let sym = audit_normalize_symbol(raw)
+        if net_set.contains(sym) && seen_net.insert(sym.clone()) { forbidden.push(sym.clone()) }
+        if forbid_process && proc_set.contains(sym) && seen_proc.insert(sym.clone()) { proc_hits.push(sym) }
+    }
+    unexpected.sort()
+    forbidden.sort()
+    proc_hits.sort()
+    let ok = unexpected.len() == 0u64 && forbidden.len() == 0u64 && proc_hits.len() == 0u64
+    BinaryAuditEntry {
+        path: path.clone(),
+        platform: platform.clone(),
+        ok,
+        libs: libs_out,
+        unexpected_libs: unexpected,
+        forbidden_symbols: forbidden,
+        process_symbols: proc_hits
+    }
+}
+
+pub fn audit_resolve_platform(platform_opt: str) -> Result<str, str> {
+    if platform_opt.is_empty() || platform_opt == "auto" {
+        let tag = wt_platform_tag()
+        return .Ok(if tag.starts_with("macos") { "macos" } else { "linux" })
+    }
+    if platform_opt == "linux" || platform_opt == "macos" { return .Ok(platform_opt.clone()) }
+    .Err("unsupported platform '$platform_opt' (expected auto, linux, or macos)")
+}
+
+pub fn audit_validate_binary_path(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !is_safe_path_no_traversal(path) {
+        return .Err("unsafe binary path '$path' (path traversal or NUL byte rejected)")
+    }
+    if path.starts_with("-") {
+        return .Err("unsafe binary path '$path' (leading dash rejected)")
+    }
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return .Err("binary not found: $path") } }
+    if st.kind == .Symlink { return .Err("refusing symlinked binary path: $path") }
+    if st.kind == .Dir { return .Err("binary path is a directory: $path") }
+    if st.kind != .File { return .Err("binary path is not a regular file: $path") }
+    .Ok(path.clone())
+}
+
+priv fn audit_merge_unique(mut dst: Vec<str>, extra: [str]) {
+    let seen: Set<str> = audit_make_set(dst)
+    for item in extra {
+        if seen.insert(item.clone()) { dst.push(item.clone()) }
+    }
+}
+
+priv fn audit_nm_is_stripped(r: PxResult) -> bool {
+    r.err.contains("no symbols") || r.out.contains("no symbols")
+}
+
+priv fn audit_inspect_linux(path: str) -> Result<(Vec<str>, Vec<str>, Vec<str>), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let ldd_bin = x_which("ldd")
+    let nm_bin = x_which("nm")
+    if ldd_bin.is_empty() && nm_bin.is_empty() {
+        return .Err("required Linux audit tools missing: neither ldd nor nm found on PATH")
+    }
+    if ldd_bin.is_empty() { return .Err("required Linux audit tool 'ldd' not found on PATH") }
+    if nm_bin.is_empty() { return .Err("required Linux audit tool 'nm' not found on PATH") }
+    let tools: Vec<str> = ["ldd", "nm -u -D", "nm -u"]
+    let r_ldd = px_argv(".", ldd_bin, ["--", path.clone()])
+    let is_static = r_ldd.out.contains("statically linked") || r_ldd.err.contains("statically linked")
+    if !r_ldd.ok && !is_static {
+        return .Err("ldd failed for $path: ${std.text.trim("${r_ldd.out} ${r_ldd.err}")}")
+    }
+    let libs = if is_static { [] } else { audit_parse_ldd(r_ldd.out) }
+    let r_nmd = px_argv(".", nm_bin, ["-u", "-D", "--", path.clone()])
+    if !r_nmd.ok && !audit_nm_is_stripped(r_nmd) {
+        return .Err("nm -u -D failed for $path: ${std.text.trim("${r_nmd.out} ${r_nmd.err}")}")
+    }
+    let syms = audit_parse_nm_undefined(r_nmd.out)
+    let r_nm = px_argv(".", nm_bin, ["-u", "--", path.clone()])
+    if r_nm.ok { audit_merge_unique(mut syms, audit_parse_nm_undefined(r_nm.out)) }
+    .Ok((libs, syms, tools))
+}
+
+priv fn audit_inspect_macos(path: str) -> Result<(Vec<str>, Vec<str>, Vec<str>), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let otool_bin = x_which("otool")
+    let nm_bin = x_which("nm")
+    if otool_bin.is_empty() && nm_bin.is_empty() {
+        return .Err("required macOS audit tools missing: neither otool nor nm found on PATH")
+    }
+    if otool_bin.is_empty() { return .Err("required macOS audit tool 'otool' not found on PATH") }
+    if nm_bin.is_empty() { return .Err("required macOS audit tool 'nm' not found on PATH") }
+    let tools: Vec<str> = ["otool -L", "nm -u"]
+    // Apple cctools `otool` rejects `--`; `audit_validate_binary_path` already forbids leading `-`.
+    let r_ot = px_argv(".", otool_bin, ["-L", path.clone()])
+    if !r_ot.ok {
+        return .Err("otool -L failed for $path: ${std.text.trim("${r_ot.out} ${r_ot.err}")}")
+    }
+    let libs = audit_parse_otool(r_ot.out)
+    let r_nm = px_argv(".", nm_bin, ["-u", path.clone()])
+    if !r_nm.ok && !audit_nm_is_stripped(r_nm) {
+        return .Err("nm -u failed for $path: ${std.text.trim("${r_nm.out} ${r_nm.err}")}")
+    }
+    .Ok((libs, audit_parse_nm_undefined(r_nm.out), tools))
+}
+
+priv fn audit_inspect_one(path: str, platform: str, extra_allow: [str], forbid_process: bool) -> BinaryAuditEntry needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match audit_validate_binary_path(path) {
+        .Err(msg) => { return BinaryAuditEntry { path: path.clone(), platform: platform.clone(), ok: false, error: msg } }
+        .Ok(_) => {}
+    }
+    let inspected = if platform == "macos" { audit_inspect_macos(path) } else { audit_inspect_linux(path) }
+    match inspected {
+        .Err(msg) => BinaryAuditEntry { path: path.clone(), platform: platform.clone(), ok: false, error: msg }
+        .Ok((libs, syms, tools)) => {
+            let entry = audit_evaluate(path, platform, libs, syms, extra_allow, forbid_process)
+            entry.tools_used = tools
+            entry
+        }
+    }
+}
+
+priv fn audit_collect_problems(entry: BinaryAuditEntry, mut problems: Vec<str>) {
+    if !entry.error.is_empty() { problems.push("${entry.path}: ${entry.error}") }
+    if entry.unexpected_libs.len() > 0u64 {
+        problems.push("${entry.path}: unexpected shared libraries: ${std.text.join(entry.unexpected_libs, ", ")}")
+    }
+    if entry.forbidden_symbols.len() > 0u64 {
+        problems.push("${entry.path}: forbidden network symbols: ${std.text.join(entry.forbidden_symbols, ", ")}")
+    }
+    if entry.process_symbols.len() > 0u64 {
+        problems.push("${entry.path}: forbidden process symbols: ${std.text.join(entry.process_symbols, ", ")}")
+    }
+}
+
+pub fn run_release_audit(paths: [str], platform_opt: str, extra_allow: [str], forbid_process: bool) -> ReleaseAuditReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let platform = match audit_resolve_platform(platform_opt) {
+        .Ok(p) => p
+        .Err(msg) => {
+            return ReleaseAuditReport { ok: false, platform: platform_opt.clone(), forbid_process, problems: [msg] }
+        }
+    }
+    let allowed = audit_merged_allowed(platform, extra_allow)
+    if paths.len() == 0u64 {
+        return ReleaseAuditReport {
+            ok: false,
+            platform,
+            forbid_process,
+            allowed_libs: allowed,
+            problems: ["no binary paths provided to audit"]
+        }
+    }
+    let binaries: Vec<BinaryAuditEntry> = []
+    let problems: Vec<str> = []
+    for p in paths {
+        let entry = audit_inspect_one(p, platform, extra_allow, forbid_process)
+        audit_collect_problems(entry, mut problems)
+        binaries.push(entry)
+    }
+    ReleaseAuditReport {
+        ok: problems.len() == 0u64,
+        platform,
+        forbid_process,
+        allowed_libs: allowed,
+        binaries,
+        problems
+    }
+}
+
+pub fn format_release_audit(r: ReleaseAuditReport) -> str {
+    let b = std.text.Builder.new()
+    let status = if r.ok { "PASS" } else { "FAIL" }
+    b.push_line("clot release audit [$status] (platform=${r.platform}, forbid_process=${r.forbid_process}, binaries=${r.binaries.len()})")
+    for e in r.binaries {
+        let tag = if e.ok { "ok" } else { "FAIL" }
+        let tools = if e.tools_used.len() == 0u64 { "none" } else { std.text.join(e.tools_used, ", ") }
+        b.push_line("  [$tag] ${e.path} (libs=${e.libs.len()}, unexpected=${e.unexpected_libs.len()}, net_syms=${e.forbidden_symbols.len()}, proc_syms=${e.process_symbols.len()}, tools=$tools)")
+        if !e.error.is_empty() { b.push_line("    error: ${e.error}") }
+        if e.unexpected_libs.len() > 0u64 { b.push_line("    unexpected libs: ${std.text.join(e.unexpected_libs, ", ")}") }
+        if e.forbidden_symbols.len() > 0u64 { b.push_line("    forbidden network symbols: ${std.text.join(e.forbidden_symbols, ", ")}") }
+        if e.process_symbols.len() > 0u64 { b.push_line("    forbidden process symbols: ${std.text.join(e.process_symbols, ", ")}") }
+    }
+    for p in r.problems { b.push_line("  problem: $p") }
+    b.finish()
+}

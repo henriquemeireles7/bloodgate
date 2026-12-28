@@ -1,8 +1,9 @@
 namespace clot
 
-// `clot release <status|notes|package|verify> [TAG|DIR] [OPTS]`
+// `clot release <status|notes|package|audit|verify> [TAG|DIR|BIN...] [OPTS]`
 // Zero-network local release status, Conventional Commit release notes, cross-platform artifact
-// packaging with native AVX2 SHA-256 checksums, and hybrid SLH-DSA + Ed25519 verification.
+// packaging with native AVX2 SHA-256 checksums, binary linkage & zero-network symbol audit,
+// and hybrid SLH-DSA + Ed25519 verification.
 
 @derive(std.Json, Eq, Show)
 pub struct ReleaseToolState {
@@ -72,6 +73,8 @@ pub struct ReleasePackageReport {
     pub checksum_file: str = ""
     pub required_signatures: Vec<str> = []
     pub signing_status: str = "planned"
+    pub audit_requested: bool = false
+    pub audit_passed: bool = false
     pub targets: Vec<ReleaseTargetPlan> = []
     pub problems: Vec<str> = []
 }
@@ -382,6 +385,10 @@ priv fn rel_check_package_prereqs(targets: [str], dry_run: bool, force: bool, ve
 }
 
 pub fn run_release_package(root: str, tag: str, targets: [str], out_override: str, dry_run: bool, force: bool) -> ReleasePackageReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    run_release_package_with_audit(root, tag, targets, out_override, dry_run, force, false)
+}
+
+pub fn run_release_package_with_audit(root: str, tag: str, targets: [str], out_override: str, dry_run: bool, force: bool, audit: bool) -> ReleasePackageReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let ver = release_tag_version(tag)
     let pkg_ver = release_package_version(root)
     let ver_match = !pkg_ver.is_empty() && pkg_ver == ver
@@ -392,7 +399,8 @@ pub fn run_release_package(root: str, tag: str, targets: [str], out_override: st
         return ReleasePackageReport {
             ok: false, dry_run, force, root: root.clone(), tag: tag.clone(), version: ver,
             package_version: pkg_ver, version_match: ver_match, sha, ci_status,
-            out_dir: out_override.clone(), problems: ["unsafe --out directory '$out_override'"]
+            out_dir: out_override.clone(), audit_requested: audit,
+            problems: ["unsafe --out directory '$out_override'"]
         }
     }
     let out_dir = if out_override.is_empty() { std.path.join(std.path.join(root, "build/release"), tag) } else if out_override.starts_with("/") { out_override.clone() } else { std.path.join(root, out_override) }
@@ -419,6 +427,8 @@ pub fn run_release_package(root: str, tag: str, targets: [str], out_override: st
         checksum_file: sums_path.clone(),
         required_signatures: ["SHA256SUMS.slh.sig", "SHA256SUMS.ed25519.sig"],
         signing_status: "planned",
+        audit_requested: audit,
+        audit_passed: false,
         targets: plans,
         problems
     }
@@ -427,22 +437,53 @@ pub fn run_release_package(root: str, tag: str, targets: [str], out_override: st
     rep
 }
 
+priv fn rel_host_target_name() -> str {
+    if wt_platform_tag().starts_with("macos") { "macos-arm64" } else { "linux-x86_64" }
+}
+
+priv fn rel_audit_built_target(dist_dir: str, target_name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let plat = if target_name == "macos-arm64" { "macos" } else { "linux" }
+    let r_main = run_release_audit([std.path.join(dist_dir, "clot"), std.path.join(dist_dir, "clot-issue")], plat, [], false)
+    let r_scan = run_release_audit([std.path.join(dist_dir, "clot-scan")], plat, [], true)
+    let problems: Vec<str> = []
+    for p in r_main.problems { problems.push("audit: $p") }
+    for p in r_scan.problems { problems.push("audit(clot-scan): $p") }
+    problems
+}
+
+priv fn rel_maybe_audit_host_target(target_name: str, host_target: str, mut rep: ReleasePackageReport) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if !rep.audit_requested || target_name != host_target { return true }
+    let dist_dir = std.path.join(std.path.join(rep.out_dir, "dist"), target_name)
+    let aprobs = rel_audit_built_target(dist_dir, target_name)
+    if aprobs.len() == 0u64 {
+        rep.audit_passed = true
+        return true
+    }
+    for p in aprobs { rep.problems.push(p.clone()) }
+    rep.audit_passed = false
+    rep.ok = false
+    false
+}
+
 priv fn rel_execute_package(root: str, mut rep: ReleasePackageReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let blood_bin = x_blood()
     let tar_bin = x_which("tar")
+    let host_target = rel_host_target_name()
     let built_names: Vec<str> = []
     for i in 0u64..rep.targets.len() {
         match rel_build_target(root, rep.out_dir, rep.assets_dir, blood_bin, tar_bin, rep.targets[i]) {
             .Ok(_) => {
                 rep.targets[i].built = true
                 built_names.push(rep.targets[i].tarball.clone())
+                if !rel_maybe_audit_host_target(rep.targets[i].name, host_target, mut rep) { return }
             }
-            .Err(msg) => {
-                rep.problems.push(msg)
-                rep.ok = false
-                return
-            }
+            .Err(msg) => { rep.problems.push(msg); rep.ok = false; return }
         }
+    }
+    if rep.audit_requested && !rep.audit_passed {
+        rep.problems.push("binary audit requested (--audit) but host target '$host_target' was not built")
+        rep.ok = false
+        return
     }
     match release_compute_sha256sums(rep.assets_dir, built_names) {
         .Err(msg) => { rep.problems.push(msg); rep.ok = false; return }
@@ -467,6 +508,10 @@ pub fn format_release_package(r: ReleasePackageReport) -> str {
     b.push_line("  out:        ${r.assets_dir}")
     b.push_line("  checksums:  ${r.checksum_file} (native Blood AVX2 SHA-256)")
     b.push_line("  signatures: ${std.text.join(r.required_signatures, ", ")} [${r.signing_status}]")
+    if r.audit_requested {
+        let astate = if r.dry_run { "planned" } else if r.audit_passed { "pass" } else { "fail" }
+        b.push_line("  audit:      $astate (linkage + zero-network symbols)")
+    }
     for t in r.targets {
         let hash_note = if t.sha256.is_empty() { "" } else { " sha256=${t.sha256[0u64..16u64]}..." }
         b.push_line("  target ${t.name}: triple=${t.triple} cc=${t.cc} -> ${t.tarball}$hash_note")
@@ -533,22 +578,60 @@ priv fn cmd_release_package(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Proces
         return 2u8
     }
     let root = ext_root_plain(a)
-    let rep = run_release_package(root, tag, targets, out_arg, a.has("dry-run"), a.has("force"))
+    let rep = if a.has("audit") {
+        run_release_package_with_audit(root, tag, targets, out_arg, a.has("dry-run"), a.has("force"), true)
+    } else {
+        run_release_package(root, tag, targets, out_arg, a.has("dry-run"), a.has("force"))
+    }
     ext_emit(a, std.json.encode(rep), format_release_package(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_release_audit(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    if a.words.len() == 0u64 {
+        emit_cli_error(ext_format(a), "missing binary path(s) to audit", "Specify one or more compiled binaries.", "Run `clot release audit ./clot ./clot-scan [--forbid-process] [--json]`.")
+        return 2u8
+    }
+    let plat_arg = a.get("platform")
+    match audit_resolve_platform(plat_arg) {
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Invalid --platform value.", "Use `--platform auto`, `--platform linux`, or `--platform macos`.")
+            return 2u8
+        }
+        .Ok(_) => {}
+    }
+    for p in a.words {
+        match audit_validate_binary_path(p) {
+            .Err(msg) => {
+                emit_cli_error(ext_format(a), msg, "Invalid or inaccessible binary path.", "Pass existing regular binary files without '..' or symlinks.")
+                return 2u8
+            }
+            .Ok(_) => {}
+        }
+    }
+    let extra_allow: Vec<str> = []
+    for raw in a.all("allow-lib") {
+        for lib in parse_csv_list(raw) {
+            if !list_has(extra_allow, lib) { extra_allow.push(lib.clone()) }
+        }
+    }
+    let rep = run_release_audit(a.words, plat_arg, extra_allow, a.has("forbid-process"))
+    ext_emit(a, std.json.encode(rep), format_release_audit(rep))
     if rep.ok { 0u8 } else { 1u8 }
 }
 
 pub fn cmd_release(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let sub = if args.len() > 1u64 { args[1].clone() } else { "status" }
     if sub == "verify" { return cmd_issue_exec(release_verify_forward_args(args)) }
-    let a = parse_ext_args(args, if args.len() > 1u64 { 2u64 } else { 1u64 }, ["json", "dry-run", "force"])
+    let a = parse_ext_args(args, if args.len() > 1u64 { 2u64 } else { 1u64 }, ["json", "dry-run", "force", "forbid-process", "audit"])
     if !a.error.is_empty() {
-        emit_cli_error(ext_format(a), a.error, "Invalid release usage.", "Run `clot release <status|notes|package|verify> [OPTS]`.")
+        emit_cli_error(ext_format(a), a.error, "Invalid release usage.", "Run `clot release <status|notes|package|audit|verify> [OPTS]`.")
         return 2u8
     }
     if sub == "status" { return cmd_release_status(a) }
     if sub == "notes" { return cmd_release_notes(a) }
     if sub == "package" { return cmd_release_package(a) }
-    emit_cli_error(ext_format(a), "unknown release subcommand '$sub'", "Expected status, notes, package, or verify.", "Run `clot release status`.")
+    if sub == "audit" { return cmd_release_audit(a) }
+    emit_cli_error(ext_format(a), "unknown release subcommand '$sub'", "Expected status, notes, package, audit, or verify.", "Run `clot release status`.")
     2u8
 }

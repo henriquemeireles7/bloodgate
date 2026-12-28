@@ -1,0 +1,163 @@
+namespace clot
+
+// Unit and live integration tests for `clot release audit` (binary linkage & zero-network symbols).
+
+test "release audit parses Linux ldd output across glibc, musl, and static binaries" {
+    let glibc = "\tlinux-vdso.so.1 (0x00007fff12340000)\n\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000000000)\n\tlibm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f0000200000)\n\t/lib64/ld-linux-x86-64.so.2 (0x00007f0000400000)\n"
+    let libs = audit_parse_ldd(glibc)
+    assert libs == ["linux-vdso.so.1", "libc.so.6", "libm.so.6", "ld-linux-x86-64.so.2"]
+
+    let musl = "\tlibc.musl-x86_64.so.1 => /lib/ld-musl-x86_64.so.1 (0x7f1122334455)\n\tlibssl.so.3 => not found\n"
+    assert audit_parse_ldd(musl) == ["libc.musl-x86_64.so.1", "libssl.so.3"]
+
+    assert audit_parse_ldd("\tstatically linked\n").len() == 0u64
+    assert audit_parse_ldd("\tnot a dynamic executable\n").len() == 0u64
+}
+
+test "release audit parses macOS otool -L output and preserves full dylib paths" {
+    let sample = "/usr/local/bin/clot:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1336.61.1)\n\t/opt/homebrew/lib/libz.dylib (compatibility version 1.0.0, current version 1.3.1)\n"
+    let libs = audit_parse_otool(sample)
+    assert libs == ["/usr/lib/libSystem.B.dylib", "/opt/homebrew/lib/libz.dylib"]
+}
+
+test "release audit parses nm undefined symbols and normalizes ELF versions and Mach-O underscores" {
+    let sample = "                 U socket@GLIBC_2.2.5\n                 U memcpy@@GLIBC_2.14\nU _connect\n                 w __gmon_start__\n_getaddrinfo\n                 U _OBJC_CLASS_$$_NSURLSession\n                 U _sendto$$UNIX2003\nnm: ./clot-scan: no symbols\n"
+    let syms = audit_parse_nm_undefined(sample)
+    assert syms == ["socket", "memcpy", "connect", "__gmon_start__", "getaddrinfo", "NSURLSession", "sendto"]
+}
+
+test "release audit evaluator enforces strict allowlists, network blocklist, and --forbid-process" {
+    let ok_linux = audit_evaluate(
+        "./clot",
+        "linux",
+        ["linux-vdso.so.1", "libc.so.6", "libpthread.so.0", "libdl.so.2", "ld-linux-x86-64.so.2"],
+        ["malloc@GLIBC_2.2.5", "read@GLIBC_2.2.5", "execve@GLIBC_2.2.5", "__gmon_start__"],
+        [],
+        false
+    )
+    assert ok_linux.ok
+    assert ok_linux.unexpected_libs.len() == 0u64
+    assert ok_linux.forbidden_symbols.len() == 0u64
+    assert ok_linux.process_symbols.len() == 0u64
+
+    let ok_mac = audit_evaluate("./clot", "macos", ["/usr/lib/libSystem.B.dylib"], ["_malloc", "_write"], [], false)
+    assert ok_mac.ok
+
+    // Unexpected libraries fail closed on Linux and macOS.
+    let bad_ssl = audit_evaluate("./evil", "linux", ["libc.so.6", "libssl.so.3", "libcurl.so.4"], ["malloc"], [], false)
+    assert !bad_ssl.ok
+    assert bad_ssl.unexpected_libs == ["libcurl.so.4", "libssl.so.3"]
+
+    let bad_brew = audit_evaluate("./evil", "macos", ["/usr/lib/libSystem.B.dylib", "/opt/homebrew/lib/libz.dylib"], ["_malloc"], [], false)
+    assert !bad_brew.ok
+    assert bad_brew.unexpected_libs == ["/opt/homebrew/lib/libz.dylib"]
+
+    // Extra --allow-lib explicitly permits a specified shared library.
+    let allowed_sql = audit_evaluate("./tool", "linux", ["libc.so.6", "libsqlite3.so.0"], ["malloc"], ["libsqlite3.so.0"], false)
+    assert allowed_sql.ok && allowed_sql.unexpected_libs.len() == 0u64
+
+    // Forbidden network symbols fail closed (including ELF-versioned and Mach-O-prefixed forms).
+    let bad_net = audit_evaluate(
+        "./netbin",
+        "linux",
+        ["libc.so.6"],
+        ["socket@GLIBC_2.2.5", "_connect", "getaddrinfo", "SSL_connect", "curl_easy_perform"],
+        [],
+        false
+    )
+    assert !bad_net.ok
+    assert bad_net.forbidden_symbols == ["SSL_connect", "connect", "curl_easy_perform", "getaddrinfo", "socket"]
+
+    // --forbid-process catches process spawn symbols while default mode allows them.
+    let proc_allowed = audit_evaluate("./clot", "linux", ["libc.so.6"], ["execve@GLIBC_2.2.5", "_posix_spawn"], [], false)
+    assert proc_allowed.ok
+    let proc_blocked = audit_evaluate("./clot-scan", "linux", ["libc.so.6"], ["execve@GLIBC_2.2.5", "_posix_spawn"], [], true)
+    assert !proc_blocked.ok
+    assert proc_blocked.process_symbols == ["execve", "posix_spawn"]
+}
+
+test "release audit rejects path traversal, missing files, directories, symlinks, and invalid platforms" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-rel-audit-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.path.normalize(std.test.TempDir.path(tmp))
+        let missing = std.path.join(dir, "does-not-exist")
+        let dummy = std.path.join(dir, "plain.txt")
+        let sym = std.path.join(dir, "sym-bin")
+        std.sys.write_text(dummy, "not an elf binary\n")?
+        std.sys.Fs.symlink(dummy, sym)?
+
+        assert audit_resolve_platform("auto") is .Ok(_)
+        assert audit_resolve_platform("linux") is .Ok("linux")
+        assert audit_resolve_platform("macos") is .Ok("macos")
+        assert audit_resolve_platform("windows") is .Err(_)
+
+        // Programmatic API returns ok=false on traversal, missing, dir, and symlink paths.
+        assert !run_release_audit(["../evil"], "auto", [], false).ok
+        assert !run_release_audit([missing.clone()], "auto", [], false).ok
+        assert !run_release_audit([dir.clone()], "auto", [], false).ok
+        assert !run_release_audit([sym.clone()], "auto", [], false).ok
+        assert !run_release_audit([], "auto", [], false).ok
+
+        // CLI returns exit code 2 on traversal, missing, symlink, or invalid platform.
+        assert cmd_release(["release", "audit"]) == 2u8
+        assert cmd_release(["release", "audit", "../evil"]) == 2u8
+        assert cmd_release(["release", "audit", missing]) == 2u8
+        assert cmd_release(["release", "audit", sym]) == 2u8
+        assert cmd_release(["release", "audit", dummy, "--platform", "plan9"]) == 2u8
+
+        // Package --audit dry-run plan records audit_requested cleanly.
+        let plan = run_release_package_with_audit(dir, "v0.9.0", ["linux-x86_64"], "", true, true, true)
+        assert plan.ok && plan.audit_requested && !plan.audit_passed
+        assert format_release_package(plan).contains("audit:      planned")
+    }
+}
+
+priv fn audit_test_is_native_bin(path: str) -> bool needs { std.sys.Fs } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { return false } }
+    if raw.len() < 4u64 { return false }
+    let b = raw.view_of()
+    // ELF: 0x7F 'E' 'L' 'F'
+    if b[0] == 127u8 && b[1] == 69u8 && b[2] == 76u8 && b[3] == 70u8 { return true }
+    // Mach-O 64-bit / 32-bit / Universal (LE & BE)
+    let is_macho_64 = (b[0] == 207u8 && b[1] == 250u8 && b[2] == 237u8 && b[3] == 254u8) || (b[0] == 254u8 && b[1] == 237u8 && b[2] == 250u8 && b[3] == 207u8)
+    let is_macho_fat = (b[0] == 202u8 && b[1] == 254u8 && b[2] == 186u8 && b[3] == 190u8) || (b[0] == 190u8 && b[1] == 186u8 && b[2] == 254u8 && b[3] == 202u8)
+    is_macho_64 || is_macho_fat
+}
+
+priv fn audit_test_has_tools() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let plat = match audit_resolve_platform("auto") { .Ok(p) => p, .Err(_) => "linux" }
+    if plat == "macos" { return !x_which("otool").is_empty() && !x_which("nm").is_empty() }
+    !x_which("ldd").is_empty() && !x_which("nm").is_empty()
+}
+
+test "release audit passes live on installed clot and clot-scan binaries" {
+    provide { std.sys.Host } {
+        if !audit_test_has_tools() { return }
+        let clot_bin = x_which("clot")
+        if !clot_bin.is_empty() && !path_is_symlink(clot_bin) && audit_test_is_native_bin(clot_bin) {
+            let rep = run_release_audit([clot_bin.clone()], "auto", [], false)
+            assert rep.problems == []
+            assert rep.ok
+            assert rep.binaries.len() == 1u64
+            assert rep.binaries[0].libs.len() > 0u64
+            assert rep.binaries[0].unexpected_libs.len() == 0u64
+            assert rep.binaries[0].forbidden_symbols.len() == 0u64
+            assert format_release_audit(rep).contains("clot release audit [PASS]")
+            // Non-vacuous check: `clot` uses `.Process`, so --forbid-process must flag it.
+            let strict_clot = run_release_audit([clot_bin.clone()], "auto", [], true)
+            assert !strict_clot.ok && strict_clot.binaries[0].process_symbols.len() > 0u64
+        }
+        let scan_bin = x_which("clot-scan")
+        if !scan_bin.is_empty() && !path_is_symlink(scan_bin) && audit_test_is_native_bin(scan_bin) {
+            let rep = run_release_audit([scan_bin.clone()], "auto", [], true)
+            assert rep.problems == []
+            assert rep.ok
+            assert rep.binaries.len() == 1u64
+            assert rep.binaries[0].libs.len() > 0u64
+            assert rep.binaries[0].unexpected_libs.len() == 0u64
+            assert rep.binaries[0].forbidden_symbols.len() == 0u64
+            assert rep.binaries[0].process_symbols.len() == 0u64
+        }
+    }
+}

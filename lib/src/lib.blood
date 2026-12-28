@@ -34,3 +34,50 @@ pub fn ascii_ends_ci_bytes(b: [u8], suf: [u8]) -> bool {
     }
     true
 }
+
+// Fixed-capacity, zero-allocation byte scratch buffer for freestanding / wasm32 arena callers.
+pub struct FixedScratch {
+    pub buf: [u8; 256]
+    pub len: u64
+}
+
+pub fn FixedScratch.new() -> FixedScratch {
+    FixedScratch { buf: [0u8; 256], len: 0u64 }
+}
+
+pub fn FixedScratch.reset(mut s: FixedScratch) {
+    s.len = 0u64
+}
+
+pub fn FixedScratch.remaining(s: FixedScratch) -> u64 {
+    256u64 - s.len
+}
+
+pub fn FixedScratch.push_byte(mut s: FixedScratch, b: u8) -> bool {
+    if s.len >= 256u64 { return false }
+    s.buf[s.len] = b
+    s.len += 1u64
+    true
+}
+
+pub fn FixedScratch.push_bytes(mut s: FixedScratch, src: [u8]) -> bool {
+    if src.len() > 256u64 - s.len { return false }
+    for i in 0u64..src.len() {
+        s.buf[s.len + i] = src[i]
+    }
+    s.len += src.len()
+    true
+}
+
+pub fn FixedScratch.push_ascii_lower(mut s: FixedScratch, src: [u8]) -> bool {
+    if src.len() > 256u64 - s.len { return false }
+    for i in 0u64..src.len() {
+        s.buf[s.len + i] = ascii_lower_byte(src[i])
+    }
+    s.len += src.len()
+    true
+}
+
+pub fn FixedScratch.as_slice(s: FixedScratch) -> [u8] {
+    s.buf[0u64..s.len]
+}
