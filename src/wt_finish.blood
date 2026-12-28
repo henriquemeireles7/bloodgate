@@ -65,13 +65,18 @@ pub enum WtFinishMode {
     Auto(u64)
 }
 
-// The common git dir of the worktree at `wt`, read from its `.git` when `wt` is its top, else asked
-// of git (one spawn saved per finish); "" when `wt` is not in a git worktree.
-priv fn wt_finish_common_dir(wt: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let native = git_common_dir_native(git_dir_native(wt))
-    if !native.is_empty() { return canonical_or_self(native) }
-    let (ok, out) = run_git_ok(wt, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
-    if ok { out } else { "" }
+// The worktree's own git dir and the common one, resolved, when `wt` is the top folder of a worktree:
+// read from its `.git`, else asked of git, which must name `wt` as the top. ("", "") otherwise: a folder
+// inside the main checkout resolves to the main checkout's git dirs, and recycling it would detach,
+// reset and clean the main checkout.
+priv fn wt_finish_git_dirs(wt: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let gd = git_dir_native(wt)
+    let common = git_common_dir_native(gd)
+    if !common.is_empty() { return (canonical_or_self(gd), canonical_or_self(common)) }
+    let (ok, out) = run_git_ok(wt, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"])
+    let lines = out.lines()
+    if !ok || lines.len() != 3u64 || canonical_or_self(lines[0]) != wt { return ("", "") }
+    (canonical_or_self(lines[1]), canonical_or_self(lines[2]))
 }
 
 pub fn wt_finish(wt_path: str, pool_override: str, recycle: bool, force: bool, dry_run: bool) -> Result<WtFinishReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
@@ -107,8 +112,10 @@ priv fn wt_finish_as(wt_path: str, pool_override: str, mode: WtFinishMode, force
     let exists = try { std.sys.Fs.exists(wt_path)? } catch { std.sys.IoError { .. } => false }
     if !exists { return .Err("worktree path does not exist: $wt_path") }
     let wt_real = canonical_or_self(wt_path)
-    let common_dir = wt_finish_common_dir(wt_real)
-    if common_dir.is_empty() { return .Err("not a git worktree: $wt_real") }
+    let (own_dir, common_dir) = wt_finish_git_dirs(wt_real)
+    if common_dir.is_empty() { return .Err("not the top folder of a git worktree: $wt_real") }
+    // The main checkout's own git dir is the common one, wherever its `.git` points (a submodule, `--separate-git-dir`).
+    if own_dir == common_dir { return .Err("refusing to finish or delete the main checkout: $wt_real") }
     let repo_root = canonical_or_self(try { std.path.parent(common_dir)? } catch { std.NotFound { .. } => wt_real.clone() })
     if wt_real == repo_root { return .Err("refusing to finish or delete the main repository root: $repo_root") }
     if !force {

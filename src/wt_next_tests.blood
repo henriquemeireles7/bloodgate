@@ -100,6 +100,37 @@ test "wt finish keeps commits that no branch, remote or tag holds" {
     }
 }
 
+test "wt finish refuses a folder inside the main checkout and a main checkout whose .git is a file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-wtm-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        let pool = std.test.TempDir.join(tmp, "pool")?
+        // Every commit is on a remote, so nothing would be lost: only the guard stands in the way.
+        assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && mkdir sub && echo a > sub/a && git add -A && git commit -qm init && git update-ref refs/remotes/origin/main HEAD && git worktree add -q --detach ../ok")
+        let sub = std.path.join(dir, "sub")
+        let on_main = "test \"$$(git symbolic-ref -q HEAD)\" = refs/heads/main"
+        for recycle in [true, false] {
+            assert wt_finish(sub, pool, recycle, false, false) is .Err(_)
+            assert wt_finish_auto(sub, pool, 4u64, false, false) is .Err(_)
+        }
+        assert sh_ok(dir, "echo u > sub/u") && wt_finish(sub, pool, true, true, false) is .Err(_)
+        assert sh_ok(dir, "$on_main && test -f sub/u") && !std.sys.Fs.exists(std.path.join(pool, "pool.json"))?
+        // A linked worktree's subfolder is refused too, never joining the pool as a slot; its top is not.
+        let ok = std.path.join(std.path.parent(dir) ?? ".", "ok")
+        let ok_sub = std.path.join(ok, "s")
+        assert sh_ok(ok, "mkdir s") && wt_finish(ok_sub, pool, true, true, false) is .Err(_) && wt_finish(ok_sub, pool, false, true, false) is .Err(_)
+        assert !std.sys.Fs.exists(std.path.join(pool, "pool.json"))? && wt_finish(ok, pool, false, true, false) is .Ok(_)
+        // A main checkout whose .git is a file naming its git dir (`--separate-git-dir`, as submodules have).
+        let sep = std.test.TempDir.join(tmp, "sep")?
+        std.sys.Fs.make_dir_all(sep)?
+        assert sh_ok(sep, "mkdir .meta && git init -q -b main --separate-git-dir .meta/r.git . && git config user.name t && git config user.email t@example.invalid && echo a > a && git add a && git commit -qm init && git update-ref refs/remotes/origin/main HEAD && echo u > u")
+        assert wt_finish(sep, pool, true, true, false) is .Err(_) && wt_finish_auto(sep, pool, 4u64, false, false) is .Err(_)
+        assert sh_ok(sep, "$on_main && test -f u")
+    }
+}
+
 test "wt unpushed leaves out only HEAD's own branch, and auto finish removes a branch worktree it cannot recycle" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("bg-wtu-")?
