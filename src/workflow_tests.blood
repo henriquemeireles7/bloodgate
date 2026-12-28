@@ -256,6 +256,22 @@ test "submit takes a detached worktree commit as detached-<sha> and the drain la
     }
 }
 
+test "submit refuses a commit that carries leftover merge conflict markers, then takes the fixed one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-submit-mark-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let alice = wf_fixture(std.test.TempDir.path(tmp), WF_RULES)
+        assert !alice.is_empty()
+        assert sh_ok(alice, "git fetch -q origin && git checkout -q -b mark && printf 'a\\n<<<<<<< HEAD\\nb\\n>>>>>>> other\\n' > m.txt && git add -A && git commit -q --no-verify -m 'fix: resolve' -m 'Task: j_abcdef'")
+        let words: Vec<str> = ["submit", "mark", "--no-start", "--json"]
+        assert cmd_submit(parse_ext_args(words, 1u64, ext_bool_flags()), alice) == 1u8
+        assert load_submits(resolve_state_dir(alice)).items.is_empty()
+        assert sh_ok(alice, "printf 'a\\nb\\n' > m.txt && git add -A && git commit -q --amend --no-verify --no-edit")
+        assert cmd_submit(parse_ext_args(words, 1u64, ext_bool_flags()), alice) == 0u8
+        assert load_submits(resolve_state_dir(alice)).items.len() == 1u64
+    }
+}
+
 test "train runs post_land_cmd after full-gate landing and warns on error" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("bg-train-post-")?

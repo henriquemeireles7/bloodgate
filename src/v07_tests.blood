@@ -114,6 +114,37 @@ test "gate --explain says why a step ran; passing leaves a manifest, logs keep n
     }
 }
 
+test "gate keeps a failed step log per checkout; a later pass updates the latest log but not the failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-faillog-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo)
+        assert commit_file(repo, "a/x.txt", "one")
+        let steps: Vec<StepConfig> = [step("a", "if test -f ok; then echo green-run; else echo red-run; exit 1; fi", ["a/"])]
+        let r1 = run_gate(repo, steps, GateOptions {})
+        assert status_of(r1, "a") == "fail"
+        let logs = std.path.join(resolve_state_dir(repo), "logs")
+        let fail = step_fail_log(logs, repo, "a")
+        assert fail.ends_with("/fail/repo/a.log")
+        let kept = read_text_or_empty(fail)
+        assert kept.starts_with("# clot: a failed at ") && kept.contains("red-run")
+        assert sh_ok(repo, "touch ok")
+        let r2 = run_gate(repo, steps, GateOptions { use_receipts: false })
+        assert status_of(r2, "a") == "pass"
+        assert read_text_or_empty(std.path.join(logs, "a.log")).contains("green-run")
+        assert read_text_or_empty(fail).contains("red-run")
+    }
+}
+
+test "submit refuses a car that adds merge conflict markers; the diff reader names file and line" {
+    let d = "diff --git a/s.txt b/s.txt\n--- a/s.txt\n+++ b/s.txt\n@@ -1,0 +2,4 @@\n+<<<<<<< HEAD\n+a\n+=======\n+>>>>>>> fix\n@@ -9 +12 @@\n-x\n++++ not a header\n"
+    assert diff_conflict_adds(d) == ["s.txt:2", "s.txt:5"]
+    assert diff_conflict_adds("diff --git a/r.md b/r.md\n+++ b/r.md\n@@ -0,0 +1,2 @@\n+Title\n+=======\n+<<<<<<<<< wide\n").is_empty()
+    assert diff_conflict_adds("+++ b/z\n@@ -0,0 +1 @@\n+>>>>>>>\n") == ["z:1"]
+}
+
 test "lint --new-only keeps findings on added lines and in untracked files" {
     let diff = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -3,0 +4,2 @@ fn\n+x\n+y\n@@ -10 +12 @@\n-z\n+w\n@@ -20,3 +23,0 @@\n--- a/gone.ts\n+++ /dev/null\n@@ -1,2 +0,0 @@\n"
     let spans = diff_added_spans(diff)

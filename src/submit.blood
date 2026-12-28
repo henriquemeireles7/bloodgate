@@ -428,8 +428,11 @@ priv fn submit_refusal(root: str, target: str, branch: str, head: str, base: str
     if branch == target { return "submit a work branch, not $target itself" }
     if head.is_empty() { return "no branch '$branch'" }
     if !base.is_empty() && head == base { return "nothing to land: $branch is $target" }
-    let bad = if base.is_empty() { [] } else { audit_commits(root, base, "$base..$head") }
-    if bad.len() > 0u64 { format_audit_refusal(bad) } else { "" }
+    if base.is_empty() { return "" }
+    let bad = audit_commits(root, base, "$base..$head")
+    if bad.len() > 0u64 { return format_audit_refusal(bad) }
+    let marks = conflict_marker_adds(root, base, head)
+    if marks.len() > 0u64 { "merge conflict markers left in ${std.text.join(marks, ", ")}; resolve them, amend and submit again" } else { "" }
 }
 
 priv fn normalize_priority(raw: str) -> str {

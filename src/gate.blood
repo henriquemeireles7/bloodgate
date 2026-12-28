@@ -266,6 +266,20 @@ priv fn audit_failed(state_dir: str, step: StepConfig, key: str, now_s: u64) nee
     append_line(std.path.join(state_dir, "audit.jsonl"), "{\"at_s\":$now_s,\"step\":${std.json.encode(step.id)},\"key\":\"$key\",\"verdict\":\"receipt-did-not-reproduce\"}")
 }
 
+// logs/<step>.log is the latest run from any checkout (fleet doctor reads it). A failed run is also kept in
+// logs/fail/<checkout>/<step>.log: parallel train worktrees each get their own, and a later pass keeps it.
+pub fn step_fail_log(log_dir: str, root: str, id: str) -> str {
+    std.path.join(std.path.join(std.path.join(log_dir, "fail"), std.path.file_name(root) ?? "root"), "$id.log")
+}
+
+priv fn save_step_log(log_dir: str, root: str, id: str, text: str, passed: bool, now_s: u64) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(log_dir)?; std.sys.write_text(std.path.join(log_dir, "$id.log"), text)?; true } catch { std.sys.IoError { .. } => false }
+    if passed { return }
+    let fail = step_fail_log(log_dir, root, id)
+    let dir = std.path.parent(fail) ?? log_dir
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text(fail, "# clot: $id failed at $now_s in $root\n$text")?; true } catch { std.sys.IoError { .. } => false }
+}
+
 priv fn finish_step(root: str, state_dir: str, tk: [u8], pack: SecretPack, step: StepConfig, run: StepRun, key: str, now_s: u64, audited: bool) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let tests = parse_test_count(run.output)
     let floor_breached = run.ok && step.min_tests > 0u64 && tests < step.min_tests
@@ -284,10 +298,9 @@ priv fn finish_step(root: str, state_dir: str, tk: [u8], pack: SecretPack, step:
     } else {
         "exited non-zero"
     }
-    let log_dir = std.path.join(state_dir, "logs")
     // Stored logs outlive the run and are replayed on cache hits: secrets a step printed never reach disk.
     let kept = scrub_secrets(pack, run.output)
-    let _ = try { std.sys.Fs.make_dir_all(log_dir)?; std.sys.write_text(std.path.join(log_dir, "${step.id}.log"), kept)?; true } catch { std.sys.IoError { .. } => false }
+    save_step_log(std.path.join(state_dir, "logs"), root, step.id, kept, passed, now_s)
     if passed && !key.is_empty() {
         write_receipt(tk, state_dir, key, Receipt { at_s: now_s, tests, outputs: outdig.clone() })
         sc_save(root, state_dir, key, step.outputs, kept)

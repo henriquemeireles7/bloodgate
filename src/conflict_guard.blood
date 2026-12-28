@@ -1,0 +1,41 @@
+namespace clot
+
+// Merge-conflict markers a car adds. `git rebase --continue` makes its commits with no hooks, so a marker
+// left in a resolved file reaches a car unseen; `clot submit` refuses the car before the queue spends a
+// build on it. Only `<<<<<<<` and `>>>>>>>` count: a bare `=======` is also a Markdown heading rule.
+
+priv fn opens_or_closes_conflict(b: [u8]) -> bool {
+    if b.len() < 7u64 || !(std.bytes.starts_with(b, "<<<<<<<") || std.bytes.starts_with(b, ">>>>>>>")) { return false }
+    b.len() == 7u64 || b[7] == 32u8
+}
+
+// "file:line" for each added line of a `git diff -U0` that opens or closes a conflict, at most five.
+// Header lines are read only between hunks, so an added line that starts with "++" is still content.
+pub fn diff_conflict_adds(diff: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let file = ""
+    let at = 0u64
+    let in_hunk = false
+    for l in diff.lines() {
+        let b: [u8] = l
+        if l.starts_with("diff --git ") {
+            in_hunk = false
+        } else if !in_hunk && l.starts_with("+++ ") {
+            file = if l.starts_with("+++ b/") { std.text.from_utf8_lossy(b[6..b.len()]) } else { "" }
+        } else if l.starts_with("@@ ") {
+            in_hunk = true
+            let (start, _) = hunk_new_side(l)
+            at = start
+        } else if in_hunk && l.starts_with("+") {
+            if out.len() < 5u64 && opens_or_closes_conflict(b[1..b.len()]) { out.push("$file:$at") }
+            at = at + 1u64
+        }
+    }
+    out
+}
+
+// The markers `head` adds over its merge base with `base` ("" when git cannot diff them).
+pub fn conflict_marker_adds(root: str, base: str, head: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+    let (ok, raw) = run_git_ok(root, ["diff", "--no-color", "--no-ext-diff", "-U0", "$base...$head", "--"])
+    if ok { diff_conflict_adds(raw) } else { [] }
+}
