@@ -192,6 +192,48 @@ test "submit queues a branch and the watcher's drain lands it and records CI" {
     }
 }
 
+test "a head already on a train or landed is not queued again, so it never lands an empty twin" {
+    let items: Vec<SubmitItem> = [
+        SubmitItem { branch: "b", head: "h1", at_s: 1u64, status: "running" },
+        SubmitItem { branch: "b", head: "h0", at_s: 0u64, status: "landed" },
+        SubmitItem { branch: "c", head: "h1", at_s: 2u64, status: "landed" },
+    ]
+    assert submit_dup_status(items, "b", "h1") == "running"
+    assert submit_dup_status(items, "b", "h0") == "landed"
+    assert submit_dup_status(items, "b", "h2") == ""
+    assert submit_dup_status([SubmitItem { branch: "b", head: "h1", at_s: 1u64, status: "failed" }], "b", "h1") == ""
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-submit-dup-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let alice = wf_fixture(std.test.TempDir.path(tmp), WF_RULES)
+        assert !alice.is_empty()
+        assert sh_ok(alice, "git checkout -q -b good && printf 'g\\n' > g.txt && git add -A && git commit -qm 'feat: good' -m 'Task: j_abcdef' && git checkout -q main")
+        let state = resolve_state_dir(alice)
+        let head = git_rev(alice, "refs/heads/good")
+        assert submit_enqueue(state, "good", head, "normal", "") == .Some("")
+        // The watcher took it: a second submit of the same head while it rides the train only follows it.
+        let q = load_submits(state)
+        q.items[0].status = "running"
+        write_pretty_json_atomic(submit_queue_path(state), std.json.encode(q))?
+        assert submit_enqueue(state, "good", head, "normal", "") == .Some("running")
+        assert load_submits(state).items.len() == 1u64
+        q.items[0].status = "queued"
+        write_pretty_json_atomic(submit_queue_path(state), std.json.encode(q))?
+        assert drain_submits(alice, state, TrainOptions {}) == 1u64
+        let origin = std.path.join(std.test.TempDir.path(tmp), "origin.git")
+        let tip = git_rev(origin, "refs/heads/main")
+        // After it landed, the same head again queues nothing and the next drain lands nothing.
+        assert submit_enqueue(state, "good", head, "normal", "") == .Some("landed")
+        let after = load_submits(state)
+        assert after.items.len() == 1u64 && after.items[0].status == "landed" && after.items[0].landed_sha == tip
+        assert drain_submits(alice, state, TrainOptions {}) == 0u64
+        assert git_rev(origin, "refs/heads/main") == tip
+        // A new commit on the same branch still queues.
+        assert sh_ok(alice, "git checkout -q good && printf 'g2\\n' >> g.txt && git commit -qam 'feat: good two' -m 'Task: j_abcdef' && git checkout -q main")
+        assert submit_enqueue(state, "good", git_rev(alice, "refs/heads/good"), "normal", "") == .Some("")
+    }
+}
+
 test "a red tip is bisected to its first red commit and reverted through the train" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("bg-bisect-")?
@@ -290,7 +332,7 @@ test "train runs post_land_cmd after full-gate landing and warns on error" {
 
 // Test helpers: a branch queued with the target's merge method, and whether anything still waits.
 priv fn enqueue_submit(state_dir: str, branch: str, head: str, priority: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    enqueue_submit_with(state_dir, branch, head, priority, "")
+    submit_enqueue(state_dir, branch, head, priority, "").is_some()
 }
 
 priv fn submit_pending(state_dir: str) -> bool needs { std.sys.Fs } {

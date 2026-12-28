@@ -84,8 +84,20 @@ priv fn save_submits(state_dir: str, q: SubmitQueue) needs { std.sys.Fs } {
     try { write_pretty_json_atomic(submit_queue_path(state_dir), std.json.encode(q))? } catch { std.sys.IoError { .. } => () }
 }
 
-priv fn enqueue_locked(state_dir: str, branch: str, head: str, priority: str, method: str) needs { std.sys.Fs, std.sys.Clock } {
+// "running" or "landed" when this exact head of `branch` is already on a train or already on the target, else "".
+// Queuing it again would land a second, empty copy of the same commit.
+pub fn submit_dup_status(items: [SubmitItem], branch: str, head: str) -> str {
+    let res = ""
+    for it in items {
+        if it.branch == branch && it.head == head && (it.status == "running" || it.status == "landed") { res = it.status.clone() }
+    }
+    res
+}
+
+priv fn enqueue_locked(state_dir: str, branch: str, head: str, priority: str, method: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let q = load_submits(state_dir)
+    let dup = submit_dup_status(q.items, branch, head)
+    if !dup.is_empty() { return dup }
     let found = false
     for i in 0u64..q.items.len() {
         if q.items[i].branch == branch && q.items[i].status == "queued" {
@@ -97,17 +109,18 @@ priv fn enqueue_locked(state_dir: str, branch: str, head: str, priority: str, me
     }
     if !found { q.items.push(SubmitItem { branch: branch.clone(), head: head.clone(), at_s: now_epoch_s(), priority: priority.clone(), method: method.clone() }) }
     save_submits(state_dir, q)
+    ""
 }
 
 // Queue `branch` at `head` in lane `priority` (normal | high) with merge `method` ("" = the target's setting);
-// a branch already queued only moves to the new head.
-pub fn enqueue_submit_with(state_dir: str, branch: str, head: str, priority: str, method: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+// a branch already queued only moves to the new head. .Some("") when queued; .Some("running" | "landed") when
+// that head is already on a train or landed, so nothing new is queued; .None when the queue is not writable.
+pub fn submit_enqueue(state_dir: str, branch: str, head: str, priority: str, method: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     try {
         std.sys.Fs.make_dir_all(state_dir)?
-        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => enqueue_locked(state_dir, branch, head, priority, method) })?
-        true
+        .Some(std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => enqueue_locked(state_dir, branch, head, priority, method) })?)
     } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { .. } => .None
     }
 }
 
@@ -472,16 +485,45 @@ pub fn cmd_submit(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
         emit_cli_error(ext_format(a), why, "The merge queue would refuse this branch.", "Fix it and submit again.")
         return 1u8
     }
-    let (pinned, _) = run_git_ok(root, ["update-ref", pin_ref(branch), head.clone()])
-    if !pinned || !enqueue_submit_with(state_dir, branch, head, prio, method) {
-        emit_cli_error(ext_format(a), "could not queue $branch", "The submit queue in $state_dir is not writable.", "Check the git common dir.")
-        return 2u8
-    }
-    if !a.has("no-start") && !ci_watcher_running(state_dir) {
+    let .Some(dup) = submit_queue_head(a, root, state_dir, branch, head, prio, method) else { return 2u8 }
+    if dup == "landed" { return submit_already_landed(a, state_dir, branch, head) }
+    if dup.is_empty() && !a.has("no-start") && !ci_watcher_running(state_dir) {
         if ci_start_watcher(root, state_dir) is .Err(m) { write_stdout("clot submit: watcher not started: $m\n") }
     }
     if a.has("wait") { return wait_submit(a, state_dir, branch) }
     let it = last_for(state_dir, branch) ?? SubmitItem { branch: branch.clone(), head: head.clone(), at_s: 0u64 }
-    ext_emit(a, std.json.encode(it), "clot submit: queued $branch${if prio == "high" { " [high]" } else { "" }} at ${short_sha(head)}; the CI watcher lands it (clot submit --status, --wait)\n")
+    let text = if dup == "running" {
+        "clot submit: $branch at ${short_sha(head)} is already on a train; not queued again (clot submit --wait follows it)\n"
+    } else {
+        "clot submit: queued $branch${if prio == "high" { " [high]" } else { "" }} at ${short_sha(head)}; the CI watcher lands it (clot submit --status, --wait)\n"
+    }
+    ext_emit(a, std.json.encode(it), text)
+    0u8
+}
+
+// Pins and queues `head` unless that exact head is already on a train or landed (checked before the pin, so a
+// stale resubmit cannot move the pin off a newer queued head, and again under the queue lock).
+// .Some("" | "running" | "landed"); .None, already reported, when the queue is not writable.
+priv fn submit_queue_head(a: ExtArgs, root: str, state_dir: str, branch: str, head: str, prio: str, method: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let seen = submit_dup_status(load_submits(state_dir).items, branch, head)
+    if !seen.is_empty() { return .Some(seen) }
+    let (pinned, _) = run_git_ok(root, ["update-ref", pin_ref(branch), head.clone()])
+    let res: Option<str> = if pinned { submit_enqueue(state_dir, branch, head, prio, method) } else { .None }
+    let .Some(dup) = res else {
+        emit_cli_error(ext_format(a), "could not queue $branch", "The submit queue in $state_dir is not writable.", "Check the git common dir.")
+        return .None
+    }
+    // It landed between the read above and the lock: the drain already dropped its pin, so drop the one just made.
+    if dup == "landed" { let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(branch), head.clone()]) }
+    .Some(dup)
+}
+
+// A resubmit of a head the queue already landed: report that landing and queue nothing (exit 0).
+priv fn submit_already_landed(a: ExtArgs, state_dir: str, branch: str, head: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let found = SubmitItem { branch: branch.clone(), head: head.clone(), at_s: 0u64, status: "landed" }
+    for it in load_submits(state_dir).items {
+        if it.branch == branch && it.head == head && it.status == "landed" { found = it.clone() }
+    }
+    ext_emit(a, std.json.encode(found), "clot submit: $branch at ${short_sha(head)} already landed as ${short_sha(found.landed_sha)}; nothing queued\n")
     0u8
 }
