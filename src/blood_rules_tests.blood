@@ -1,0 +1,85 @@
+namespace clot
+
+// Positive and negative tests for the Blood Security & Performance Anti-Pattern Pack.
+
+test "blood/sql-interpolation catches interpolated SQL and ignores parameterized or non-SQL" {
+    let cfg = default_config()
+    let bad = "fn load(db: Db, id: str) {\n    let _ = db.query(\"SELECT * FROM users WHERE id = '$$id'\")\n    let _ = db.exec(\"DELETE FROM tokens WHERE k = '$${id}'\")\n    let _ = db.execute(\"INSERT INTO logs VALUES ('$$id')\")\n}\n"
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/store.blood", bad, cfg.clone(), mut out)
+    assert out.len() == 3u64
+    assert out[0].rule == "blood/sql-interpolation" && out[0].line == 2u64 && out[0].severity == "error"
+    assert out[1].rule == "blood/sql-interpolation" && out[1].line == 3u64
+    assert out[2].rule == "blood/sql-interpolation" && out[2].line == 4u64
+
+    // Clean: parameterized query, escaped $$, PRAGMA version, comments, string literals
+    let clean = "// db.query(\"SELECT * FROM users WHERE id = '$$id'\")\nfn ok(db: Db) {\n    let _ = db.query(\"SELECT * FROM users WHERE id = ?\")\n    let _ = db.query(\"SELECT '$$$$literal' FROM users\")\n    let _ = db.exec(\"PRAGMA user_version=$${VER};\")\n    let doc = \"db.exec(\\\"SELECT * FROM t WHERE x = '$$y'\\\")\"\n}\n"
+    let out_clean: Vec<Finding> = []
+    scan_file_bytes("src/store.blood", clean, cfg, mut out_clean)
+    assert out_clean.len() == 0u64
+}
+
+test "blood/unsafe-walk-dir catches std.fs_ops.walk_dir in code and skips comments/strings/tests" {
+    let cfg = default_config()
+    let bad = "fn scan(root: str) {\n    for e in std.fs_ops.walk_dir(root) {}\n}\n"
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/indexer.blood", bad, cfg.clone(), mut out)
+    assert out.len() == 1u64 && out[0].rule == "blood/unsafe-walk-dir" && out[0].line == 2u64 && out[0].severity == "warn"
+
+    // Clean: comment, string literal, clot-ok escape, and *_tests.blood
+    let clean = "// do not use std.fs_ops.walk_dir\nlet note = \"std.fs_ops.walk_dir\"\nlet _ = std.fs_ops.walk_dir(root) // clot-ok: trusted temp sandbox\n"
+    let out_c: Vec<Finding> = []
+    scan_file_bytes("src/indexer.blood", clean, cfg.clone(), mut out_c)
+    assert out_c.len() == 0u64
+
+    let out_t: Vec<Finding> = []
+    scan_file_bytes("src/indexer_tests.blood", bad, cfg, mut out_t)
+    assert out_t.len() == 0u64
+}
+
+test "blood/zero-sipkey catches all-zero SipKey and allows random or non-zero keys" {
+    let cfg = default_config()
+    let bad = "fn open() {\n    let k1 = SipKey { k0: 0, k1: 0 }\n    let k2 = SipKey { k0: 0u64, k1: 0x0u64 }\n    let k3 = SipKey {}\n}\n"
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/db.blood", bad, cfg.clone(), mut out)
+    assert out.len() == 3u64
+    assert out[0].rule == "blood/zero-sipkey" && out[0].line == 2u64 && out[0].severity == "error"
+    assert out[1].rule == "blood/zero-sipkey" && out[1].line == 3u64
+    assert out[2].rule == "blood/zero-sipkey" && out[2].line == 4u64
+
+    let clean = "// never SipKey { k0: 0, k1: 0 }\nlet k1 = SipKey { k0: 0x12345678u64, k1: 0x9abcdef0u64 }\nlet k2 = SipKey { k0: seed0, k1: seed1 }\nlet k3 = SipKey { k0: 0, k1: 42u64 }\n"
+    let out_c: Vec<Finding> = []
+    scan_file_bytes("src/db.blood", clean, cfg, mut out_c)
+    assert out_c.len() == 0u64
+}
+
+test "blood/unsafe-csp-inline catches unsafe-inline in script-src but allows style-src" {
+    let cfg = default_config()
+    let bad = "const H1: str = \"default-src 'self'; script-src 'self' 'unsafe-inline'\"\nconst H2: str = \"script-src 'unsafe-inline' https://cdn.example.com\"\n"
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/http.blood", bad, cfg.clone(), mut out)
+    assert out.len() == 2u64
+    assert out[0].rule == "blood/unsafe-csp-inline" && out[0].line == 1u64 && out[0].severity == "error"
+    assert out[1].rule == "blood/unsafe-csp-inline" && out[1].line == 2u64
+
+    // Clean: style-src has unsafe-inline, script-src is strict; comment; escaped
+    let clean = "const OK1: str = \"default-src 'self'; script-src 'self'; style-src 'unsafe-inline'\"\n// script-src 'unsafe-inline'\nconst OK2: str = \"script-src 'self' 'nonce-abc123'\"\n"
+    let out_c: Vec<Finding> = []
+    scan_file_bytes("src/http.blood", clean, cfg, mut out_c)
+    assert out_c.len() == 0u64
+}
+
+test "blood/unscrubbed-child-spawn catches sh -c and ignores direct argv or clot-ok" {
+    let cfg = default_config()
+    let bad = "fn run(x: str) {\n    let c = std.sys.command(\"sh\")\n    c.args = [\"-c\", x]\n    let d = std.sys.command(\"/bin/sh\"); d.args = [\"-c\", x]\n}\n"
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/runner.blood", bad, cfg.clone(), mut out)
+    assert out.len() == 2u64
+    assert out[0].rule == "blood/unscrubbed-child-spawn" && out[0].line == 2u64 && out[0].severity == "warn"
+    assert out[1].rule == "blood/unscrubbed-child-spawn" && out[1].line == 4u64
+
+    let clean = "fn run_ok() {\n    let c = std.sys.command(\"git\")\n    c.args = [\"status\"]\n    let s = std.sys.command(\"sh\") // clot-ok: vetted hook runner\n    s.args = [\"-c\", \"echo ok\"]\n}\n"
+    let out_c: Vec<Finding> = []
+    scan_file_bytes("src/runner.blood", clean, cfg, mut out_c)
+    assert out_c.len() == 0u64
+}

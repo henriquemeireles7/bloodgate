@@ -36,7 +36,7 @@ priv const NOTIFY: str = "T=; command -v timeout >/dev/null 2>&1 && T=\"timeout 
 
 pub fn ci_notify(root: str, hook: str, r: CiResult, culprit: str) needs { std.sys.Process } {
     if hook.is_empty() { return }
-    let cmd = std.sys.command("sh")
+    let cmd = std.sys.command("sh") // clot-ok: ci_on_result runs user-configured shell hook with positional args
     cmd.args = ["-c", NOTIFY, "clot-notify", hook.clone(), r.sha.clone(), r.status.clone(), std.text.fmt_f64_fixed(r.seconds, 1u64), std.text.join(r.failed_steps, ","), r.source.clone(), culprit.clone()]
     cmd.cwd = root.clone()
     cmd.timeout_ns = 10000000000u64
@@ -99,7 +99,7 @@ pub fn ci_start_watcher(root: str, state_dir: str) -> Result<(), str> needs { st
     if !shell_safe(exe) || !shell_safe(home) || !shell_safe(log) { return .Err("paths with quotes or \\$ are not supported for the watcher") }
     let lp = "while [ -d \"$home\" ] && [ -x \"$exe\" ]; do \"$exe\" ci watch \"$home\"; c=$$?; [ $$c -eq 3 ] && break; if [ $$c -eq 0 ]; then sleep 1; else sleep 30; fi; done"
     let line = "S=; command -v setsid >/dev/null 2>&1 && S=setsid; $$S nohup sh -c '$lp' >>\"$log\" 2>&1 </dev/null &"
-    let cmd = std.sys.command("sh")
+    let cmd = std.sys.command("sh") // clot-ok: detached watcher loop with shell_safe validated paths
     cmd.args = ["-c", line]
     cmd.cwd = home.clone()
     try {

@@ -10,7 +10,7 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" || b == "doctor" }
     if a == "queue" { return b == "approve" || b == "train" || b == "pause" || b == "resume" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" || b == "checkpoint" || b == "restore" || b == "lease" || b == "sync" || wt_admin_sub(b) }
-    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "layer-wall" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "lineage" || a == "arch" || a == "pulse" || a == "tools" || a == "coverage" || a == "gen" || a == "otel" || a == "verify" || a == "release" || a == "docs" || is_ws_command(a)
+    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "layer-wall" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "lineage" || a == "arch" || a == "pulse" || a == "tools" || a == "coverage" || a == "gen" || a == "bench" || a == "otel" || a == "verify" || a == "release" || a == "docs" || is_ws_command(a)
 }
 
 pub fn ext_bool_flags() -> Vec<str> {
@@ -533,6 +533,7 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
         return 2u8
     }
     if first == "gen" { return cmd_gen(a, "") }
+    if first == "bench" { return cmd_bench(a) }
     let root = if takes_plain_words(first) || (first == "wt" && wt_admin_sub(sub)) { ext_root_plain(a) } else { ext_root(mut a) }
     // `clot secrets --config FILE` names a gitleaks TOML (secrets_cfg.blood), not clot.json.
     let cfg_override = if first == "secrets" { "" } else { a.get("config") }

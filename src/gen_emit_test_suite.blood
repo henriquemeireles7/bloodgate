@@ -1,0 +1,231 @@
+namespace clot
+
+// Emitter 6: Auto-generated Blood contract + negative security test suite (`contract_security_tests.blood`).
+// Verifies every route path, round-trip JSON encode/decode for every contract struct,
+// hostile inputs (empty, oversized > 1 MiB, NUL-byte, path-traversal), and fail-closed
+// founder-approval gating on money-gated endpoints.
+
+priv fn gt_sample_path_val(kind: str) -> str {
+    if kind == "i64" || kind == "u64" { return "42" }
+    if kind == "f64" { return "1.5" }
+    if kind == "bool" { return "true" }
+    "item_1"
+}
+
+priv fn gt_sample_path(spec: ContractSpec, tidx: Map<str, u64>, op: ContractOp) -> str {
+    let full = gen_full_path(spec.base_path, op.path)
+    if full == "/" { return "/" }
+    let parts: Vec<str> = []
+    for seg in std.text.split(full[1u64..full.len()].clone(), "/") {
+        if seg.starts_with(":") && seg.len() > 1u64 {
+            let pname = seg[1u64..seg.len()].clone()
+            let pkind = "str"
+            if tidx.lookup(op.input) is .Some(ti) {
+                for f in spec.types[ti].fields {
+                    if f.name == pname { pkind = f.kind.clone() }
+                }
+            }
+            parts.push(gt_sample_path_val(pkind))
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+priv fn gt_traversal_path(spec: ContractSpec, op: ContractOp) -> str {
+    let full = gen_full_path(spec.base_path, op.path)
+    if full == "/" { return "/../etc/passwd" }
+    let parts: Vec<str> = []
+    let replaced = false
+    for seg in std.text.split(full[1u64..full.len()].clone(), "/") {
+        if seg.starts_with(":") && !replaced {
+            parts.push("..")
+            replaced = true
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    if replaced { "/${std.text.join(parts, "/")}" } else { "$full/../etc/passwd" }
+}
+
+priv fn gt_json_val(spec: ContractSpec, tidx: Map<str, u64>, kind: str, depth: u64) -> str {
+    if depth > 4u64 { return "{}" }
+    if kind == "str" { return "\"sample\"" }
+    if kind == "i64" || kind == "u64" { return "42" }
+    if kind == "f64" { return "3.5" }
+    if kind == "bool" { return "true" }
+    if kind.starts_with("Vec<") { return "[]" }
+    if gen_unwrap_generic(kind, "Option<") is .Some(inner) {
+        return gt_json_val(spec, tidx, inner, depth + 1u64)
+    }
+    gt_json_obj(spec, tidx, kind, depth + 1u64)
+}
+
+priv fn gt_json_obj(spec: ContractSpec, tidx: Map<str, u64>, type_name: str, depth: u64) -> str {
+    let .Some(ti) = tidx.lookup(type_name) else { return "{}" }
+    let parts: Vec<str> = []
+    for f in spec.types[ti].fields {
+        parts.push("\"${f.name}\":${gt_json_val(spec, tidx, f.kind, depth)}")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn gt_blood_val(spec: ContractSpec, tidx: Map<str, u64>, kind: str, required: bool, depth: u64) -> str {
+    let ns = "${spec.service}.api"
+    if depth > 4u64 { return "$ns.$kind {}" }
+    if kind == "str" { return "\"sample\"" }
+    if kind == "i64" { return "42i64" }
+    if kind == "u64" { return "7u64" }
+    if kind == "f64" { return "3.5" }
+    if kind == "bool" { return "true" }
+    if gen_unwrap_generic(kind, "Option<") is .Some(inner) {
+        return ".Some(${gt_blood_val(spec, tidx, inner, true, depth + 1u64)})"
+    }
+    if gen_unwrap_generic(kind, "Vec<") is .Some(inner) {
+        return "[${gt_blood_val(spec, tidx, inner, true, depth + 1u64)}]"
+    }
+    let lit = gt_blood_struct(spec, tidx, kind, depth + 1u64)
+    if !required { ".Some($lit)" } else { lit }
+}
+
+priv fn gt_blood_struct(spec: ContractSpec, tidx: Map<str, u64>, type_name: str, depth: u64) -> str {
+    let ns = "${spec.service}.api"
+    let .Some(ti) = tidx.lookup(type_name) else { return "$ns.$type_name {}" }
+    let t = spec.types[ti]
+    if t.fields.len() == 0u64 { return "$ns.$type_name {}" }
+    let parts: Vec<str> = []
+    for f in t.fields {
+        parts.push("${f.name}: ${gt_blood_val(spec, tidx, f.kind, f.required, depth)}")
+    }
+    "$ns.$type_name { ${std.text.join(parts, ", ")} }"
+}
+
+priv fn gt_op_has_required_body(spec: ContractSpec, tidx: Map<str, u64>, op: ContractOp) -> bool {
+    let params = gen_path_params(op.path)
+    let .Some(ti) = tidx.lookup(op.input) else { return false }
+    for f in spec.types[ti].fields {
+        if f.required && !list_has(params, f.name) { return true }
+    }
+    false
+}
+
+priv fn emit_tests_stubs(spec: ContractSpec, mut out: std.text.Builder) {
+    let ns = "${spec.service}.api"
+    for op in spec.ops {
+        out.push_line("priv fn sec_stub_${op.name}(_req: $ns.${op.input}) -> Result<$ns.${op.output}, str> {")
+        out.push_line("    .Ok($ns.${op.output} {})")
+        out.push_line("}")
+        out.push_line("")
+    }
+    out.push_line("priv fn sec_handlers() -> $ns.Handlers {")
+    if spec.ops.len() == 0u64 {
+        out.push_line("    $ns.Handlers {}")
+    } else {
+        let assigns: Vec<str> = ["${op.name}: sec_stub_${op.name}" for op in spec.ops]
+        out.push_line("    $ns.Handlers { ${std.text.join(assigns, ", ")} }")
+    }
+    out.push_line("}")
+    out.push_line("")
+}
+
+priv fn emit_tests_routes(spec: ContractSpec, mut out: std.text.Builder) {
+    let ns = "${spec.service}.api"
+    out.push_line("test \"contract routes match specification\" {")
+    out.push_line("    let rs = $ns.routes()")
+    out.push_line("    assert rs.len() == ${spec.ops.len()}u64")
+    for i in 0u64..spec.ops.len() {
+        let op = spec.ops[i]
+        let full = gen_escape_blood_str(gen_full_path(spec.base_path, op.path))
+        let mg = if op.money_gated { "true" } else { "false" }
+        out.push_line("    assert rs[${i}u64].method == \"${op.method}\" && rs[${i}u64].path == \"$full\" && rs[${i}u64].op == \"${op.name}\" && rs[${i}u64].money_gated == $mg")
+    }
+    out.push_line("}")
+    out.push_line("")
+}
+
+priv fn emit_tests_roundtrip(spec: ContractSpec, tidx: Map<str, u64>, mut out: std.text.Builder) {
+    let ns = "${spec.service}.api"
+    out.push_line("test \"contract structs round-trip JSON encode and decode\" {")
+    if spec.types.len() == 0u64 {
+        out.push_line("    assert $ns.routes().len() == ${spec.ops.len()}u64")
+    }
+    for i in 0u64..spec.types.len() {
+        let t = spec.types[i]
+        let lit = gt_blood_struct(spec, tidx, t.name, 0u64)
+        out.push_line("    let v$i = $lit")
+        out.push_line("    let j$i = std.json.encode(v$i)")
+        out.push_line("    let d$i = std.json.decode<$ns.${t.name}>(j$i)?")
+        out.push_line("    assert d$i == v$i")
+    }
+    out.push_line("}")
+    out.push_line("")
+}
+
+priv fn emit_tests_negative_security(spec: ContractSpec, tidx: Map<str, u64>, mut out: std.text.Builder) {
+    let ns = "${spec.service}.api"
+    out.push_line("test \"contract endpoints reject empty, oversized, NUL-byte, and traversal inputs\" {")
+    out.push_line("    let h = sec_handlers()")
+    out.push_line("    let nul = std.text.from_utf8_lossy([0u8])")
+    out.push_line("    let hb = std.bytes.Bytes.with_capacity(1048640u64)")
+    out.push_line("    for _i in 0u64..16385u64 { hb.push_str(\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\") }")
+    out.push_line("    let huge = std.text.from_utf8_lossy(hb.view_of())")
+    if spec.ops.len() == 0u64 {
+        out.push_line("    assert $ns.dispatch_http(h, \"GET\", \"/../etc/passwd\", \"\").status == 404u64")
+        out.push_line("    assert $ns.dispatch_http(h, \"GET\", \"/$$nul\", \"\").status == 400u64")
+        out.push_line("    assert $ns.dispatch_http(h, \"POST\", \"/\", huge).status == 413u64")
+    }
+    for op in spec.ops {
+        let valid_path = gen_escape_blood_str(gt_sample_path(spec, tidx, op))
+        let trav_path = gen_escape_blood_str(gt_traversal_path(spec, op))
+        let valid_body = gen_escape_blood_str(gt_json_obj(spec, tidx, op.input, 0u64))
+        let tok = if op.money_gated { "founder-test-token" } else { "" }
+        out.push_line("    // Security checks for ${op.name} (${op.method} $valid_path)")
+        out.push_line("    assert $ns.dispatch_http_with_token(h, \"${op.method}\", \"$trav_path\", \"$valid_body\", \"$tok\").status != 200u64")
+        out.push_line("    assert $ns.dispatch_http_with_token(h, \"${op.method}\", \"$valid_path$$nul\", \"$valid_body\", \"$tok\").status == 400u64")
+        out.push_line("    assert $ns.dispatch_http_with_token(h, \"${op.method}\", \"$valid_path\", \"{\\\"x\\\":\\\"$$nul\\\"}\", \"$tok\").status == 400u64")
+        out.push_line("    assert $ns.dispatch_http_with_token(h, \"${op.method}\", \"$valid_path\", huge, \"$tok\").status == 413u64")
+        if gt_op_has_required_body(spec, tidx, op) {
+            out.push_line("    assert $ns.dispatch_http_with_token(h, \"${op.method}\", \"$valid_path\", \"\", \"$tok\").status == 400u64")
+        }
+    }
+    out.push_line("}")
+    out.push_line("")
+}
+
+priv fn emit_tests_money_gated(spec: ContractSpec, tidx: Map<str, u64>, mut out: std.text.Builder) {
+    let ns = "${spec.service}.api"
+    out.push_line("test \"money-gated endpoints fail closed without founder approval token\" {")
+    let has_gated = false
+    for op in spec.ops {
+        if !op.money_gated { continue }
+        if !has_gated {
+            out.push_line("    let h = sec_handlers()")
+            has_gated = true
+        }
+        let valid_path = gen_escape_blood_str(gt_sample_path(spec, tidx, op))
+        let valid_body = gen_escape_blood_str(gt_json_obj(spec, tidx, op.input, 0u64))
+        out.push_line("    let denied_${op.name} = $ns.dispatch_http(h, \"${op.method}\", \"$valid_path\", \"$valid_body\")")
+        out.push_line("    assert denied_${op.name}.status == 403u64 && denied_${op.name}.body.contains(\"founder_approval_required\")")
+        out.push_line("    assert $ns.dispatch_http_with_token(h, \"${op.method}\", \"$valid_path\", \"$valid_body\", \"   \").status == 403u64")
+        out.push_line("    assert $ns.dispatch_http_with_token(h, \"${op.method}\", \"$valid_path\", \"$valid_body\", \"founder-approved-token\").status == 200u64")
+    }
+    if !has_gated {
+        out.push_line("    for r in $ns.routes() { assert !r.money_gated }")
+    }
+    out.push_line("}")
+}
+
+pub fn gen_emit_tests(spec: ContractSpec, tidx: Map<str, u64>) -> GenFile {
+    let out = std.text.Builder.new()
+    out.push_line("// Generated by clot gen — do not edit manually")
+    out.push_line("// Service: ${spec.service} v${spec.version}")
+    out.push_line("namespace ${spec.service}.contract_tests")
+    out.push_line("")
+    emit_tests_stubs(spec, mut out)
+    emit_tests_routes(spec, mut out)
+    emit_tests_roundtrip(spec, tidx, mut out)
+    emit_tests_negative_security(spec, tidx, mut out)
+    emit_tests_money_gated(spec, tidx, mut out)
+    GenFile { name: "contract_security_tests.blood", content: out.finish() }
+}

@@ -1,0 +1,299 @@
+namespace clot
+
+// Blood Security & Performance Anti-Pattern Pack for `clot check` (non-test `.blood` files):
+//   - blood/sql-interpolation:     string interpolation ($var / ${...}) inside SQL query strings
+//   - blood/unsafe-walk-dir:       std.fs_ops.walk_dir (follows symlink directories)
+//   - blood/zero-sipkey:           SipKey { k0: 0, ... } or SipKey {} (HashDoS vulnerability)
+//   - blood/unsafe-csp-inline:     script-src containing 'unsafe-inline' in HTTP header strings
+//   - blood/unscrubbed-child-spawn: std.sys.command("sh"|"/bin/sh") with "-c" (shell injection)
+// Zero heap allocations on clean files via SIMD byte prefiltering before any line scan.
+
+// End of executable code on a line (before `//` outside double-quoted strings).
+priv fn blood_code_end(line: [u8]) -> u64 {
+    let n = line.len()
+    let in_str = false
+    let i: u64 = 0u64
+    while i < n {
+        let c = line[i]
+        if in_str {
+            if c == 92u8 && i + 1u64 < n { i = i + 2u64; continue }
+            if c == 34u8 { in_str = false }
+            i = i + 1u64
+            continue
+        }
+        if c == 34u8 { in_str = true; i = i + 1u64; continue }
+        if c == 47u8 && i + 1u64 < n && line[i + 1u64] == 47u8 { return i }
+        i = i + 1u64
+    }
+    n
+}
+
+// Find `needle` in `line[from..code_end]` strictly outside double-quoted string literals.
+priv fn blood_find_in_code(line: [u8], from: u64, code_end: u64, needle: [u8]) -> u64 {
+    let m = needle.len()
+    if m == 0u64 || code_end < m { return code_end }
+    let in_str = false
+    let i = from
+    while i < code_end {
+        let c = line[i]
+        if in_str {
+            if c == 92u8 && i + 1u64 < code_end { i = i + 2u64; continue }
+            if c == 34u8 { in_str = false }
+            i = i + 1u64
+            continue
+        }
+        if c == 34u8 { in_str = true; i = i + 1u64; continue }
+        if c == needle[0u64] && i + m <= code_end && starts_at(line, i, needle) { return i }
+        i = i + 1u64
+    }
+    code_end
+}
+
+// Next double-quoted string literal `(content_start, content_end, next_pos)` in `line[from..code_end]`.
+priv fn blood_next_str_lit(line: [u8], from: u64, code_end: u64) -> (u64, u64, u64) {
+    let q = std.bytes.find_byte(line, from, code_end, 34u8)
+    if q >= code_end { return (code_end, code_end, code_end) }
+    let i = q + 1u64
+    while i < code_end {
+        let c = line[i]
+        if c == 92u8 && i + 1u64 < code_end { i = i + 2u64; continue }
+        if c == 34u8 { return (q + 1u64, i, i + 1u64) }
+        i = i + 1u64
+    }
+    (code_end, code_end, code_end)
+}
+
+// True when a Blood string literal contains unescaped `$ident` or `${...}` (ignoring `$$`).
+priv fn blood_has_interp(lit: [u8]) -> bool {
+    let n = lit.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if lit[i] == 36u8 {
+            let nxt = lit[i + 1u64]
+            if nxt == 36u8 { i = i + 2u64; continue }
+            if nxt == 123u8 || is_lower_alpha(nxt) || is_upper_alpha(nxt) || nxt == 95u8 { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn blood_has_word_ci(buf: [u8], kw: [u8]) -> bool {
+    let m = kw.len()
+    let n = buf.len()
+    if m == 0u64 || m > n { return false }
+    let f0 = to_lower(kw[0u64])
+    let f0_up = if f0 >= 97u8 && f0 <= 122u8 { f0 - 32u8 } else { f0 }
+    let i: u64 = 0u64
+    while i + m <= n {
+        let c = buf[i]
+        if (c == f0 || c == f0_up) && starts_at_ci(buf, i, kw) {
+            let left_ok = i == 0u64 || !is_word_byte(buf[i - 1u64])
+            let right_ok = i + m == n || !is_word_byte(buf[i + m])
+            if left_ok && right_ok { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn blood_looks_like_sql(lit: [u8]) -> bool {
+    blood_has_word_ci(lit, b"select")
+        || blood_has_word_ci(lit, b"insert")
+        || blood_has_word_ci(lit, b"update")
+        || blood_has_word_ci(lit, b"delete")
+        || blood_has_word_ci(lit, b"drop")
+        || blood_has_word_ci(lit, b"where")
+        || blood_has_word_ci(lit, b"values")
+}
+
+priv fn blood_call_arg_pos(line: [u8], code_end: u64) -> u64 {
+    let p1 = blood_find_in_code(line, 0u64, code_end, b".query(")
+    if p1 < code_end { return p1 + 7u64 }
+    let p2 = blood_find_in_code(line, 0u64, code_end, b".execute(")
+    if p2 < code_end { return p2 + 9u64 }
+    let p3 = blood_find_in_code(line, 0u64, code_end, b".exec(")
+    if p3 < code_end { return p3 + 6u64 }
+    code_end
+}
+
+pub fn has_blood_sql_interpolation(line: [u8]) -> bool {
+    let code_end = blood_code_end(line)
+    let arg_pos = blood_call_arg_pos(line, code_end)
+    if arg_pos >= code_end { return false }
+    let p = skip_ws(line, arg_pos)
+    if p >= code_end || line[p] != 34u8 { return false }
+    let (s0, s1, _) = blood_next_str_lit(line, p, code_end)
+    if s0 >= s1 { return false }
+    let lit = line[s0..s1]
+    blood_has_interp(lit) && blood_looks_like_sql(lit)
+}
+
+pub fn has_blood_unsafe_walk_dir(line: [u8]) -> bool {
+    let code_end = blood_code_end(line)
+    blood_find_in_code(line, 0u64, code_end, b"std.fs_ops.walk_dir") < code_end
+}
+
+// True when a numeric literal at `pos` is strictly zero (`0`, `0u64`, `0x0`, `0x00u64`, etc.).
+priv fn blood_is_zero_literal(line: [u8], pos: u64, limit: u64) -> bool {
+    let p = skip_ws(line, pos)
+    if p >= limit || line[p] != 48u8 { return false }
+    let i = p + 1u64
+    if i < limit && (line[i] == 120u8 || line[i] == 88u8) {
+        i = i + 1u64
+        if i >= limit || line[i] != 48u8 { return false }
+        while i < limit && line[i] == 48u8 { i = i + 1u64 }
+    } else {
+        while i < limit && line[i] == 48u8 { i = i + 1u64 }
+    }
+    if i < limit && is_digit(line[i]) { return false }
+    if i < limit && (line[i] == 117u8 || line[i] == 105u8) {
+        i = i + 1u64
+        while i < limit && is_digit(line[i]) { i = i + 1u64 }
+    }
+    i == limit || !is_word_byte(line[i])
+}
+
+pub fn has_blood_zero_sipkey(line: [u8]) -> bool {
+    let code_end = blood_code_end(line)
+    let pos = blood_find_in_code(line, 0u64, code_end, b"SipKey")
+    while pos < code_end {
+        let p = skip_ws(line, pos + 6u64)
+        if p < code_end && line[p] == 123u8 {
+            let inner = skip_ws(line, p + 1u64)
+            if inner < code_end && line[inner] == 125u8 { return true }
+            let k0 = std.bytes.find(line, inner, code_end, b"k0:")
+            if k0 < code_end && blood_is_zero_literal(line, k0 + 3u64, code_end) {
+                let k1 = std.bytes.find(line, inner, code_end, b"k1:")
+                if k1 >= code_end || blood_is_zero_literal(line, k1 + 3u64, code_end) { return true }
+            }
+        }
+        pos = blood_find_in_code(line, pos + 6u64, code_end, b"SipKey")
+    }
+    false
+}
+
+// True when a `script-src` CSP directive inside `lit` contains `'unsafe-inline'`.
+priv fn blood_csp_script_has_inline(lit: [u8]) -> bool {
+    let n = lit.len()
+    let i: u64 = 0u64
+    while i + 10u64 <= n {
+        if starts_at_ci(lit, i, b"script-src") {
+            let semi = std.bytes.find_byte(lit, i + 10u64, n, 59u8)
+            if contains_bytes(lit[(i + 10u64)..semi], b"'unsafe-inline'", true) { return true }
+            i = semi
+            continue
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn has_blood_unsafe_csp_inline(line: [u8]) -> bool {
+    let code_end = blood_code_end(line)
+    let pos: u64 = 0u64
+    while pos < code_end {
+        let (s0, s1, next) = blood_next_str_lit(line, pos, code_end)
+        if s0 >= code_end { break }
+        if s1 > s0 && blood_csp_script_has_inline(line[s0..s1]) { return true }
+        pos = next
+    }
+    false
+}
+
+priv fn blood_is_sh_command_line(line: [u8]) -> bool {
+    let code_end = blood_code_end(line)
+    let p = blood_find_in_code(line, 0u64, code_end, b"std.sys.command(")
+    if p >= code_end { return false }
+    let q = skip_ws(line, p + 16u64)
+    if q >= code_end || line[q] != 34u8 { return false }
+    let (s0, s1, _) = blood_next_str_lit(line, q, code_end)
+    if s0 >= s1 { return false }
+    let prog = line[s0..s1]
+    eq_bytes(prog, b"sh") || eq_bytes(prog, b"/bin/sh")
+}
+
+priv fn blood_line_has_dash_c(line: [u8]) -> bool {
+    let code_end = blood_code_end(line)
+    std.bytes.find(line, 0u64, code_end, b"\"-c\"") < code_end
+}
+
+priv fn push_blood_finding(rule: str, path: str, line_no: u64, sev: Severity, viol: str, why: str, fix: str, mut out: Vec<Finding>) {
+    out.push(Finding {
+        rule: rule.clone(), file: path.clone(), line: line_no,
+        severity: severity_str(sev), violation: viol.clone(), why: why.clone(), fix: fix.clone()
+    })
+}
+
+priv fn blood_check_line_rules(path: str, line_no: u64, line: [u8], want_sql: bool, want_walk: bool, want_sip: bool, want_csp: bool, mut out: Vec<Finding>) {
+    let hit_sql = want_sql && has_blood_sql_interpolation(line)
+    let hit_walk = want_walk && has_blood_unsafe_walk_dir(line)
+    let hit_sip = want_sip && has_blood_zero_sipkey(line)
+    let hit_csp = want_csp && has_blood_unsafe_csp_inline(line)
+    if !(hit_sql || hit_walk || hit_sip || hit_csp) || has_escape(line) { return }
+    if hit_sql {
+        push_blood_finding("blood/sql-interpolation", path, line_no, .Error,
+            "string interpolation inside SQL query string",
+            "Interpolating variables into SQL passed to .query/.execute/.exec enables SQL injection.",
+            "Use parameterized queries (? placeholders) instead of string interpolation, or justify with `clot-ok: <reason>`.", mut out)
+    }
+    if hit_walk {
+        push_blood_finding("blood/unsafe-walk-dir", path, line_no, .Warn,
+            "std.fs_ops.walk_dir follows symlink directories",
+            "Recursive symlink traversal can escape the repo root or loop infinitely on security-sensitive paths.",
+            "Walk explicitly with std.sys.Fs.read_dir + lstat (skip symlinks), or justify with `clot-ok: <reason>`.", mut out)
+    }
+    if hit_sip {
+        push_blood_finding("blood/zero-sipkey", path, line_no, .Error,
+            "all-zero SipKey enables HashDoS attacks",
+            "Passing a zero SipKey to bsqlite or hash tables lets attackers craft O(n^2) key collisions.",
+            "Generate a random non-zero SipKey from OS entropy, or justify with `clot-ok: <reason>`.", mut out)
+    }
+    if hit_csp {
+        push_blood_finding("blood/unsafe-csp-inline", path, line_no, .Error,
+            "Content-Security-Policy script-src allows 'unsafe-inline'", // clot-ok: rule diagnostic message literal
+            "Allowing inline scripts in script-src neutralizes XSS protection.",
+            "Remove 'unsafe-inline' from script-src and use nonces or external hashed scripts, or justify with `clot-ok: <reason>`.", mut out)
+    }
+}
+
+priv fn blood_has_dash_c_nearby(data: [u8], line: [u8], next_pos: u64, exotic: bool) -> bool {
+    if blood_line_has_dash_c(line) { return true }
+    let p = next_pos
+    for _step in 0u64..2u64 {
+        if p >= data.len() { break }
+        let (e, nxt) = next_line_fast(data, p, exotic)
+        if blood_line_has_dash_c(data[p..e]) { return true }
+        p = nxt
+    }
+    false
+}
+
+pub fn scan_blood_security_file(path: str, data: [u8], mut out: Vec<Finding>) {
+    let n = data.len()
+    let want_sql = std.bytes.find_byte(data, 0u64, n, 36u8) < n
+        && (std.bytes.find(data, 0u64, n, b".query(") < n
+            || std.bytes.find(data, 0u64, n, b".execute(") < n
+            || std.bytes.find(data, 0u64, n, b".exec(") < n)
+    let want_walk = std.bytes.find(data, 0u64, n, b"walk_dir") < n
+    let want_sip = std.bytes.find(data, 0u64, n, b"SipKey") < n
+    let want_csp = contains_bytes(data, b"unsafe-inline", true)
+    let want_sh = std.bytes.find(data, 0u64, n, b"std.sys.command(") < n
+    if !(want_sql || want_walk || want_sip || want_csp || want_sh) { return }
+    let exotic = has_exotic_line_breaks(data)
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+    while pos < n {
+        let (end, next) = next_line_fast(data, pos, exotic)
+        line_no = line_no + 1u64
+        let line = data[pos..end]
+        blood_check_line_rules(path, line_no, line, want_sql, want_walk, want_sip, want_csp, mut out)
+        if want_sh && blood_is_sh_command_line(line) && !has_escape(line) && blood_has_dash_c_nearby(data, line, next, exotic) {
+            push_blood_finding("blood/unscrubbed-child-spawn", path, line_no, .Warn,
+                "unscrubbed shell invocation std.sys.command(\"sh\") with \"-c\"",
+                "Spawning sh -c directly risks shell injection and inherits unscrubbed environment variables.",
+                "Invoke the binary directly with explicit argv (no sh -c) and scrubbed env, or justify with `clot-ok: <reason>`.", mut out)
+        }
+        pos = next
+    }
+}

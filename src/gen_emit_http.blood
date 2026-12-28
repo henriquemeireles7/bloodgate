@@ -44,6 +44,7 @@ priv fn emit_http_core_types(spec: ContractSpec, mut out: std.text.Builder) {
     out.push_line("    pub method: str")
     out.push_line("    pub path: str")
     out.push_line("    pub op: str")
+    out.push_line("    pub money_gated: bool = false")
     out.push_line("}")
     out.push_line("")
     out.push_line("pub struct Handlers {")
@@ -66,6 +67,11 @@ priv fn emit_http_helpers(mut out: std.text.Builder) {
     out.push_line("    HttpResponse { status, body: std.json.encode(ApiError { error: code.clone(), message: message.clone() }) }")
     out.push_line("}")
     out.push_line("")
+    out.push_line("priv fn has_nul_byte(s: str) -> bool {")
+    out.push_line("    let b: [u8] = s")
+    out.push_line("    std.bytes.find_byte(b, 0u64, b.len(), 0u8) < b.len()")
+    out.push_line("}")
+    out.push_line("")
     out.push_line("priv fn strip_query(path: str) -> str {")
     out.push_line("    let at = try { std.text.find(path, \"?\")? } catch { NotFound { .. } => path.len() }")
     out.push_line("    path[0u64..at].clone()")
@@ -81,6 +87,7 @@ priv fn emit_http_helpers(mut out: std.text.Builder) {
     out.push_line("    let params: Map<str, str> = Map.new()")
     out.push_line("    for i in 0u64..p_segs.len() {")
     out.push_line("        let ps = p_segs[i]")
+    out.push_line("        if a_segs[i] == \"..\" || a_segs[i] == \".\" { return .None }")
     out.push_line("        if ps.starts_with(\":\") {")
     out.push_line("            if a_segs[i].is_empty() { return .None }")
     out.push_line("            params.insert(ps[1u64..ps.len()].clone(), a_segs[i].clone())")
@@ -141,7 +148,14 @@ priv fn emit_http_req_fields_check(spec: ContractSpec, tidx: Map<str, u64>, op: 
 
 priv fn emit_http_op_handler(spec: ContractSpec, tidx: Map<str, u64>, op: ContractOp, mut out: std.text.Builder) {
     let params = gen_path_params(op.path)
-    out.push_line("priv fn handle_${op.name}(handlers: Handlers, params: Map<str, str>, body: str) -> HttpResponse {")
+    out.push_line("priv fn handle_${op.name}(handlers: Handlers, params: Map<str, str>, body: str, approval_token: str) -> HttpResponse {")
+    if op.money_gated {
+        out.push_line("    if std.text.trim(approval_token).is_empty() {")
+        out.push_line("        return http_err(403u64, \"founder_approval_required\", \"money-gated operation '${op.name}' requires a founder approval token\")")
+        out.push_line("    }")
+    } else {
+        out.push_line("    let _ = approval_token")
+    }
     out.push_line("    let trimmed = std.text.trim(body)")
     emit_http_req_fields_check(spec, tidx, op, params, mut out)
     out.push_line("    let req = if trimmed.is_empty() {")
@@ -165,26 +179,37 @@ priv fn emit_http_routes_and_dispatch(spec: ContractSpec, mut out: std.text.Buil
     for i in 0u64..spec.ops.len() {
         let op = spec.ops[i]
         let full = gen_escape_blood_str(gen_full_path(spec.base_path, op.path))
+        let mg = if op.money_gated { "true" } else { "false" }
         let comma = if i + 1u64 < spec.ops.len() { "," } else { "" }
-        out.push_line("        RouteInfo { method: \"${op.method}\", path: \"$full\", op: \"${op.name}\" }$comma")
+        out.push_line("        RouteInfo { method: \"${op.method}\", path: \"$full\", op: \"${op.name}\", money_gated: $mg }$comma")
     }
     out.push_line("    ]")
     out.push_line("}")
     out.push_line("")
-    out.push_line("pub fn dispatch_http(handlers: Handlers, method: str, path: str, body: str) -> HttpResponse {")
+    out.push_line("pub fn dispatch_http_with_token(handlers: Handlers, method: str, path: str, body: str, approval_token: str) -> HttpResponse {")
+    out.push_line("    if has_nul_byte(path) || has_nul_byte(body) {")
+    out.push_line("        return http_err(400u64, \"invalid_input\", \"NUL bytes are not permitted\")")
+    out.push_line("    }")
+    out.push_line("    if body.len() > 1048576u64 {")
+    out.push_line("        return http_err(413u64, \"payload_too_large\", \"request body exceeds 1 MiB limit\")")
+    out.push_line("    }")
     out.push_line("    let path_matched = false")
     for op in spec.ops {
         let full = gen_escape_blood_str(gen_full_path(spec.base_path, op.path))
         out.push_line("    if match_route(\"$full\", path) is .Some(params) {")
-        out.push_line("        if method == \"${op.method}\" { return handle_${op.name}(handlers, params, body) }")
+        out.push_line("        if method == \"${op.method}\" { return handle_${op.name}(handlers, params, body, approval_token) }")
         out.push_line("        path_matched = true")
         out.push_line("    }")
     }
     if spec.ops.len() == 0u64 {
-        out.push_line("    let _ = handlers; let _ = method; let _ = path; let _ = body")
+        out.push_line("    let _ = handlers; let _ = method; let _ = path; let _ = body; let _ = approval_token")
     }
     out.push_line("    if path_matched { return http_err(405u64, \"method_not_allowed\", \"method not allowed for path\") }")
     out.push_line("    http_err(404u64, \"not_found\", \"route not found\")")
+    out.push_line("}")
+    out.push_line("")
+    out.push_line("pub fn dispatch_http(handlers: Handlers, method: str, path: str, body: str) -> HttpResponse {")
+    out.push_line("    dispatch_http_with_token(handlers, method, path, body, \"\")")
     out.push_line("}")
 }
 

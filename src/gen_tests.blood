@@ -332,3 +332,107 @@ test "gen generated Blood files typecheck with real blood check" {
         }
     }
 }
+
+priv fn gen_sample_money_blood() -> str {
+    """
+    Contract {
+        service: "payouts"
+        version: "2.0.0"
+        base_path: "/api/v2"
+        description: "Payouts service with money-gated operations"
+        types: [
+            Type { name: "GetPayoutReq", fields: [
+                Field { name: "id", kind: "str", required: true, doc: "Payout ID" }
+                Field { name: "verbose", kind: "bool", required: false, doc: "Include details" }
+            ] }
+            Type { name: "SendPayoutReq", fields: [
+                Field { name: "recipient", kind: "str", required: true, doc: "Recipient ID" }
+                Field { name: "amount_cents", kind: "u64", required: true, doc: "Payout amount in cents" }
+                Field { name: "tags", kind: "Vec<str>", required: false, doc: "Audit tags" }
+            ] }
+            Type { name: "Payout", fields: [
+                Field { name: "id", kind: "str", required: true, doc: "Payout ID" }
+                Field { name: "amount_cents", kind: "u64", required: true, doc: "Payout amount in cents" }
+            ] }
+        ]
+        ops: [
+            Op { name: "get_payout", method: "GET", path: "/payouts/:id", input: "GetPayoutReq", output: "Payout", doc: "Fetch payout status" }
+            Op { name: "send_payout", method: "POST", path: "/payouts", input: "SendPayoutReq", output: "Payout", doc: "Send a live payout", money_gated: true }
+        ]
+    }
+    """
+}
+
+test "gen emits valid deterministic OpenAPI 3.1.0 JSON and contract security tests" {
+    let spec = match parse_contract("payouts.contract.blood", gen_sample_money_blood()) {
+        .Ok(s) => s
+        .Err(e) => { assert e == ""; ContractSpec {} }
+    }
+    assert !spec.ops[0].money_gated && spec.ops[1].money_gated
+    let sel = match gen_select_targets("tests,openapi") {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    assert sel == ["openapi", "tests"]
+
+    let f1 = gen_emit_selected(spec.clone(), ["openapi", "tests"])
+    let f2 = gen_emit_selected(spec, ["openapi", "tests"])
+    assert f1 == f2 && f1.len() == 2u64
+    assert f1[0].name == "openapi.json"
+    assert f1[1].name == "contract_security_tests.blood"
+
+    // Validate OpenAPI 3.1.0 JSON parses cleanly and contains required sections & extensions
+    let oa = f1[0].content
+    let oa_bytes: [u8] = oa
+    let cur = std.json.Cursor.new(oa_bytes)
+    let ver = try { cur.field("openapi")?.as_str()? } catch { std.json.Bad { .. } => "" }
+    assert ver == "3.1.0"
+    let title = try { cur.field("info")?.field("title")?.as_str()? } catch { std.json.Bad { .. } => "" }
+    assert title == "payouts"
+    assert oa.contains("\"/api/v2/payouts/{id}\"")
+    assert oa.contains("\"/api/v2/payouts\"")
+    assert oa.contains("\"x-mcp-tool\": \"send_payout\"")
+    assert oa.contains("\"x-money-gated\": true")
+    assert oa.contains("\"x-money-gated\": false")
+    assert oa.contains("\"ApiError\"") && oa.contains("\"SendPayoutReq\"") && oa.contains("\"403\"")
+
+    // Validate security tests emitter covers routes, round-trip, negative inputs, and money-gating
+    let st = f1[1].content
+    assert st.contains("namespace payouts.contract_tests")
+    assert st.contains("contract routes match specification")
+    assert st.contains("contract structs round-trip JSON encode and decode")
+    assert st.contains("founder_approval_required")
+    assert st.contains("403u64") && st.contains("413u64")
+}
+
+test "gen generated OpenAPI and contract_security_tests compile and pass blood test" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-gen-sec-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let pkg_dir = std.path.join(root, "pkg")
+        let src_dir = std.path.join(pkg_dir, "src")
+        std.sys.Fs.make_dir_all(src_dir)?
+        let cpath = std.path.join(root, "payouts.contract.blood")
+        std.sys.write_text(cpath, gen_sample_money_blood())?
+        std.sys.write_text(std.path.join(pkg_dir, "package.blood"), "Package {\n    name: \"payouts_sec_smoke\"\n    version: \"0.1.0\"\n    caps: [.Stdio]\n}\n")?
+
+        // Generate via CLI into pkg/src/ and verify --check zero-drift
+        let a_gen = parse_ext_args(["gen", cpath.clone(), "--out", src_dir.clone(), "--only", "http,openapi,tests"], 1u64, ext_bool_flags())
+        assert cmd_gen(a_gen, root) == 0u8
+        let a_chk = parse_ext_args(["gen", cpath.clone(), "--out", src_dir.clone(), "--only", "http,openapi,tests", "--check"], 1u64, ext_bool_flags())
+        assert cmd_gen(a_chk, root) == 0u8
+        assert (std.sys.Fs.exists(std.path.join(src_dir, "openapi.json")) ?? false)
+        assert (std.sys.Fs.exists(std.path.join(src_dir, "contract_security_tests.blood")) ?? false)
+
+        // Compile and run the auto-generated security & contract test suite!
+        let cmd_t = std.sys.command("blood")
+        cmd_t.args = ["test"]
+        cmd_t.cwd = pkg_dir.clone()
+        let res_t = std.sys.Process.run_status(cmd_t)?
+        let code_t = px_exit_code(res_t.status)
+        if code_t != 0u64 {
+            assert "$code_t:${res_t.stderr}:${res_t.stdout}" == ""
+        }
+    }
+}

@@ -2,7 +2,7 @@ namespace clot
 
 // CLI command & zero-drift CI mode for `clot gen`:
 // - `clot gen init [PATH] [--service NAME] [--json] [--force]`
-// - `clot gen <CONTRACT_FILE> [--out DIR] [--only http,cli,mcp,docs] [--check] [--json] [--dry-run]`
+// - `clot gen <CONTRACT_FILE> [--out DIR] [--only http,cli,mcp,docs,openapi,tests] [--check] [--json] [--dry-run]`
 
 pub fn gen_first_diff_line_bytes(ba: [u8], bb: [u8]) -> u64 {
     let limit = if ba.len() < bb.len() { ba.len() } else { bb.len() }
@@ -33,7 +33,7 @@ priv fn gen_parse_target_list(raw_only: str, all: [str]) -> Result<Vec<str>, str
     for tok in std.text.split(raw_only, ",") {
         let t = std.text.trim(tok)
         if t.is_empty() || !list_has(all, t) {
-            return .Err("invalid --only target '$t' (expected http, cli, mcp, docs)")
+            return .Err("invalid --only target '$t' (expected http, cli, mcp, docs, openapi, tests)")
         }
         if !list_has(wanted, t) { wanted.push(t) }
     }
@@ -41,7 +41,7 @@ priv fn gen_parse_target_list(raw_only: str, all: [str]) -> Result<Vec<str>, str
 }
 
 pub fn gen_select_targets(raw_only: str) -> Result<Vec<str>, str> {
-    let all: Vec<str> = ["http", "cli", "mcp", "docs"]
+    let all: Vec<str> = ["http", "cli", "mcp", "docs", "openapi", "tests"]
     if raw_only.is_empty() { return .Ok(all) }
     let wanted = gen_parse_target_list(raw_only, all)?
     let ordered: Vec<str> = []
@@ -59,6 +59,8 @@ pub fn gen_emit_selected(spec: ContractSpec, targets: [str]) -> Vec<GenFile> {
         else if t == "cli" { out.push(gen_emit_cli(spec, tidx)) }
         else if t == "mcp" { out.push(gen_emit_mcp(spec, tidx)) }
         else if t == "docs" { out.push(gen_emit_docs(spec, tidx)) }
+        else if t == "openapi" { out.push(gen_emit_openapi(spec, tidx)) }
+        else if t == "tests" { out.push(gen_emit_tests(spec, tidx)) }
     }
     out
 }
@@ -222,7 +224,7 @@ priv fn gen_resolve_contract_and_only(a: ExtArgs) -> Result<(str, str), str> nee
     let raw_only = a.get("only")
     if raw_only != "true" { return .Ok((a.word(0u64, ""), raw_only)) }
     if a.words.len() < 2u64 {
-        return .Err("--only requires a comma-separated list of targets (http,cli,mcp,docs)")
+        return .Err("--only requires a comma-separated list of targets (http,cli,mcp,docs,openapi,tests)")
     }
     if gen_looks_like_contract(a.words[0]) { return .Ok((a.words[0].clone(), a.words[1].clone())) }
     .Ok((a.words[1].clone(), a.words[0].clone()))
@@ -280,14 +282,14 @@ pub fn cmd_gen(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
     if a.word(0u64, "") == "init" { return cmd_gen_init(a) }
     let (contract_path, raw_only) = match gen_resolve_contract_and_only(a) {
         .Ok(pair) => pair
-        .Err(msg) => { return gen_emit_err(a, "gen", msg, "Run `clot gen <CONTRACT_FILE> [--only http,cli,mcp,docs]`.", 2u8) }
+        .Err(msg) => { return gen_emit_err(a, "gen", msg, "Run `clot gen <CONTRACT_FILE> [--only http,cli,mcp,docs,openapi,tests]`.", 2u8) }
     }
     if contract_path.is_empty() {
         return gen_emit_err(a, "gen", "missing contract file path", "Run `clot gen <CONTRACT_FILE> [--out DIR] [--check]` or `clot gen init`.", 2u8)
     }
     let targets = match gen_select_targets(raw_only) {
         .Ok(ts) => ts
-        .Err(msg) => { return gen_emit_err(a, "gen", msg, "Valid targets: http, cli, mcp, docs.", 2u8) }
+        .Err(msg) => { return gen_emit_err(a, "gen", msg, "Valid targets: http, cli, mcp, docs, openapi, tests.", 2u8) }
     }
     let spec = match gen_load_spec(contract_path) {
         .Ok(s) => s

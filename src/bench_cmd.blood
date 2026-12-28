@@ -1,0 +1,385 @@
+namespace clot
+
+// `clot bench` — Automated Latency & RSS Regression Ratchet:
+//   clot bench run --cmd "<cmd>" [--runs N] [--warmup W] [--name LABEL]
+//                  [--baseline FILE] [--max-regression-pct P] [--max-rss-regression-pct R]
+//                  [--save FILE] [--json]
+//   clot bench compare <baseline.json> <candidate.json>
+//                      [--max-regression-pct P] [--max-rss-regression-pct R] [--json]
+
+@derive(std.Json, Eq, Show)
+pub struct BenchSnapshot {
+    pub version: u64 = 1
+    pub name: str = ""
+    pub cmd: str = ""
+    pub runs: u64 = 0
+    pub warmup: u64 = 0
+    pub min_ms: f64 = 0.0
+    pub p50_ms: f64 = 0.0
+    pub p95_ms: f64 = 0.0
+    pub mean_ms: f64 = 0.0
+    pub max_ms: f64 = 0.0
+    pub peak_rss_kb: u64 = 0
+    pub samples_ms: Vec<f64> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BenchComparison {
+    pub ok: bool = true
+    pub baseline_name: str = ""
+    pub candidate_name: str = ""
+    pub baseline_p50_ms: f64 = 0.0
+    pub candidate_p50_ms: f64 = 0.0
+    pub p50_delta_pct: f64 = 0.0
+    pub max_regression_pct: f64 = 15.0
+    pub latency_regressed: bool = false
+    pub baseline_rss_kb: u64 = 0
+    pub candidate_rss_kb: u64 = 0
+    pub rss_delta_pct: f64 = 0.0
+    pub max_rss_regression_pct: f64 = 15.0
+    pub rss_regressed: bool = false
+    pub detail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BenchRunReport {
+    pub ok: bool = true
+    pub snapshot: BenchSnapshot = BenchSnapshot {}
+    pub saved_to: str = ""
+    pub comparison: Option<BenchComparison> = .None
+    pub error: str = ""
+}
+
+pub fn bench_is_safe_path(path: str) -> bool {
+    if path.is_empty() || path == "/" || path.len() > 512u64 { return false }
+    let b: [u8] = path
+    if std.bytes.find_byte(b, 0u64, b.len(), 0u8) < b.len() { return false }
+    for seg in std.text.split(path, "/") {
+        if seg == ".." { return false }
+    }
+    for seg in std.text.split(path, "\\") {
+        if seg == ".." { return false }
+    }
+    true
+}
+
+pub fn bench_validate_write_path(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if !bench_is_safe_path(path) { return .Err("unsafe output path '$path' (path traversal or NUL rejected)") }
+    if path_is_symlink(path) { return .Err("refusing to write through symlink '$path'") }
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() && path_is_symlink(parent) {
+        return .Err("refusing to write into symlinked directory '$parent'")
+    }
+    .Ok(true)
+}
+
+priv fn bench_flush_tok(mut cur: std.bytes.Bytes, mut has_tok: bool, mut out: Vec<str>) {
+    if !has_tok { return }
+    out.push(std.text.from_utf8_lossy(cur.view_of()))
+    cur.clear()
+    has_tok = false
+}
+
+// Direct argv tokenizer supporting single/double quotes and backslash escapes (no shell invocation).
+pub fn bench_split_argv(raw: str) -> Result<Vec<str>, str> {
+    let b: [u8] = raw
+    let n = b.len()
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.with_capacity(64u64)
+    let has_tok = false
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if quote == 0u8 && is_ascii_ws(c) {
+            bench_flush_tok(mut cur, mut has_tok, mut out)
+            i = i + 1u64
+            continue
+        }
+        if quote == 0u8 && (c == 34u8 || c == 39u8) {
+            quote = c
+            has_tok = true
+            i = i + 1u64
+            continue
+        }
+        if quote != 0u8 && c == quote {
+            quote = 0u8
+            i = i + 1u64
+            continue
+        }
+        if c == 92u8 && quote != 39u8 && i + 1u64 < n {
+            i = i + 1u64
+            cur.push_byte(b[i])
+            has_tok = true
+            i = i + 1u64
+            continue
+        }
+        cur.push_byte(c)
+        has_tok = true
+        i = i + 1u64
+    }
+    if quote != 0u8 { return .Err("unterminated quote in --cmd") }
+    bench_flush_tok(mut cur, mut has_tok, mut out)
+    if out.len() == 0u64 { return .Err("empty --cmd") }
+    .Ok(out)
+}
+
+pub fn bench_compute_stats(samples: [f64]) -> (f64, f64, f64, f64, f64) {
+    let n = samples.len()
+    if n == 0u64 { return (0.0, 0.0, 0.0, 0.0, 0.0) }
+    let sorted: Vec<f64> = [x for x in samples]
+    sorted.sort_by { (a: f64, b: f64) -> std.Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let sum = 0.0
+    for x in sorted { sum = sum + x }
+    let min_v = sorted[0u64]
+    let max_v = sorted[n - 1u64]
+    let mean_v = sum / n.to_f64()
+    let mid = n / 2u64
+    let p50_v = if (n % 2u64) == 1u64 { sorted[mid] } else { (sorted[mid - 1u64] + sorted[mid]) / 2.0 }
+    let p95_rank = (95u64 * n + 99u64) / 100u64
+    let p95_idx = if p95_rank == 0u64 { 0u64 } else if p95_rank > n { n - 1u64 } else { p95_rank - 1u64 }
+    (min_v, p50_v, sorted[p95_idx], mean_v, max_v)
+}
+
+pub fn bench_pct_delta(base: f64, cand: f64) -> f64 {
+    if base <= 0.0 { return 0.0 }
+    ((cand - base) / base) * 100.0
+}
+
+priv fn bench_compare_detail(lat_reg: bool, rss_reg: bool, p50_d: f64, rss_d: f64, max_lat: f64, max_rss: f64) -> str {
+    if !lat_reg && !rss_reg { return "within latency and RSS regression budgets" }
+    let parts: Vec<str> = []
+    if lat_reg {
+        parts.push("p50 latency regressed +${std.text.fmt_f64_fixed(p50_d, 2u64)}% (limit ${std.text.fmt_f64_fixed(max_lat, 2u64)}%)")
+    }
+    if rss_reg {
+        parts.push("peak RSS regressed +${std.text.fmt_f64_fixed(rss_d, 2u64)}% (limit ${std.text.fmt_f64_fixed(max_rss, 2u64)}%)")
+    }
+    std.text.join(parts, "; ")
+}
+
+pub fn bench_compare_snapshots(base: BenchSnapshot, cand: BenchSnapshot, max_lat_pct: f64, max_rss_pct: f64) -> BenchComparison {
+    let p50_delta = bench_pct_delta(base.p50_ms, cand.p50_ms)
+    let rss_delta = if base.peak_rss_kb > 0u64 && cand.peak_rss_kb > 0u64 {
+        bench_pct_delta(base.peak_rss_kb.to_f64(), cand.peak_rss_kb.to_f64())
+    } else { 0.0 }
+    let lat_reg = base.p50_ms > 0.0 && p50_delta > max_lat_pct
+    let rss_reg = base.peak_rss_kb > 0u64 && cand.peak_rss_kb > 0u64 && rss_delta > max_rss_pct
+    let detail = bench_compare_detail(lat_reg, rss_reg, p50_delta, rss_delta, max_lat_pct, max_rss_pct)
+    BenchComparison {
+        ok: !lat_reg && !rss_reg,
+        baseline_name: base.name.clone(),
+        candidate_name: cand.name.clone(),
+        baseline_p50_ms: base.p50_ms,
+        candidate_p50_ms: cand.p50_ms,
+        p50_delta_pct: p50_delta,
+        max_regression_pct: max_lat_pct,
+        latency_regressed: lat_reg,
+        baseline_rss_kb: base.peak_rss_kb,
+        candidate_rss_kb: cand.peak_rss_kb,
+        rss_delta_pct: rss_delta,
+        max_rss_regression_pct: max_rss_pct,
+        rss_regressed: rss_reg,
+        detail
+    }
+}
+
+priv fn bench_has_gnu_time() -> bool needs { std.sys.Fs } {
+    if !wt_platform_tag().starts_with("linux") { return false }
+    try { std.sys.Fs.stat("/usr/bin/time")?.kind == .File } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn bench_parse_rss_file(path: str) -> u64 needs { std.sys.Fs } {
+    let raw = std.text.trim(read_text_or_empty(path))
+    if raw.is_empty() { return 0u64 }
+    let lines = px_nonempty_lines(raw)
+    if lines.len() == 0u64 { return 0u64 }
+    let last = lines[lines.len() - 1u64]
+    try { std.num.parse_u64(last)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+priv fn bench_build_cmd(argv: [str], use_time: bool, rss_file: str, env: Option<Vec<str>>) -> std.sys.Command {
+    if use_time {
+        let cmd = px_command_env("/usr/bin/time", ".", env)
+        let args: Vec<str> = ["-f", "%M", "-o", rss_file.clone(), "--"]
+        for tok in argv { args.push(tok.clone()) }
+        cmd.args = move args
+        return cmd
+    }
+    let cmd = px_command_env(argv[0u64], ".", env)
+    let args: Vec<str> = []
+    for i in 1u64..argv.len() { args.push(argv[i].clone()) }
+    cmd.args = move args
+    cmd
+}
+
+priv fn bench_exec_once(argv: [str], use_time: bool, rss_file: str, env: Option<Vec<str>>) -> Result<(f64, u64), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cmd = bench_build_cmd(argv, use_time, rss_file, env)
+    let t0 = std.sys.Clock.now()
+    let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => {
+        return .Err("failed to execute '${argv[0u64]}'")
+    } }
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    let code = px_exit_code(res.status)
+    if code != 0u64 {
+        let tail = std.text.trim(px_tail(res.stderr, 3u64))
+        let extra = if tail.is_empty() { "" } else { ": $tail" }
+        return .Err("command '${argv[0u64]}' exited with status $code$extra")
+    }
+    let rss_kb = if use_time { bench_parse_rss_file(rss_file) } else { 0u64 }
+    .Ok((elapsed_ms, rss_kb))
+}
+
+priv fn bench_parse_f64_flag(a: ExtArgs, key: str, fallback: f64) -> Result<f64, str> {
+    let raw = a.get(key)
+    if raw.is_empty() { return .Ok(fallback) }
+    let v = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => {
+        return .Err("invalid --$key '$raw' (expected a non-negative number)")
+    } }
+    if v < 0.0 || v > 10000.0 { return .Err("--$key must be between 0 and 10000") }
+    .Ok(v)
+}
+
+pub fn bench_load_snapshot(path: str) -> Result<BenchSnapshot, str> needs { std.sys.Fs } {
+    if !bench_is_safe_path(path) { return .Err("unsafe benchmark file path '$path'") }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => {
+        return .Err("could not read benchmark snapshot '$path'")
+    } }
+    try { .Ok(std.json.decode<BenchSnapshot>(raw)?) } catch { std.json.Bad { .. } => .Err("invalid benchmark JSON in '$path'") }
+}
+
+pub fn bench_save_snapshot(path: str, snap: BenchSnapshot) -> Result<bool, str> needs { std.sys.Fs } {
+    let _ = bench_validate_write_path(path)?
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() && parent != "." {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => {
+            return .Err("could not create directory '$parent'")
+        } }
+    }
+    let raw = std.json.encode(snap)
+    let pretty = try { "${std.json.format_pretty(raw)?}\n" } catch { std.json.Bad { .. } => "$raw\n" }
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(pretty))?; .Ok(true) } catch { std.sys.IoError { .. } => .Err("could not write '$path'") }
+}
+
+priv fn bench_format_comparison(c: BenchComparison) -> str {
+    let tag = if c.ok { "PASS" } else { "REGRESSION" }
+    let p50_b = std.text.fmt_f64_fixed(c.baseline_p50_ms, 2u64)
+    let p50_c = std.text.fmt_f64_fixed(c.candidate_p50_ms, 2u64)
+    let p50_d = std.text.fmt_f64_fixed(c.p50_delta_pct, 2u64)
+    let rss_d = std.text.fmt_f64_fixed(c.rss_delta_pct, 2u64)
+    "bench compare: $tag (${c.detail})\n  p50_ms:   ${p50_b} -> ${p50_c} (${p50_d}%, limit ${std.text.fmt_f64_fixed(c.max_regression_pct, 1u64)}%)\n  peak_rss: ${c.baseline_rss_kb} KB -> ${c.candidate_rss_kb} KB (${rss_d}%, limit ${std.text.fmt_f64_fixed(c.max_rss_regression_pct, 1u64)}%)\n"
+}
+
+priv fn bench_format_run(rep: BenchRunReport) -> str {
+    let s = rep.snapshot
+    let b = std.text.Builder.new()
+    b.push_line("bench run [${s.name}]: runs=${s.runs} warmup=${s.warmup} min=${std.text.fmt_f64_fixed(s.min_ms, 2u64)}ms p50=${std.text.fmt_f64_fixed(s.p50_ms, 2u64)}ms p95=${std.text.fmt_f64_fixed(s.p95_ms, 2u64)}ms mean=${std.text.fmt_f64_fixed(s.mean_ms, 2u64)}ms peak_rss=${s.peak_rss_kb}KB")
+    if !rep.saved_to.is_empty() { b.push_line("  saved: ${rep.saved_to}") }
+    if rep.comparison is .Some(cmp) { b.push_str(bench_format_comparison(cmp)) }
+    b.finish()
+}
+
+priv fn bench_emit_err(a: ExtArgs, msg: str, fix: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    if a.is_json() {
+        let rep = BenchRunReport { ok: false, error: msg.clone() }
+        write_stdout("${std.json.encode(rep)}\n")
+    } else {
+        emit_cli_error(.Text, msg, "Benchmark failed.", fix)
+    }
+    code
+}
+
+priv fn bench_run_series(argv: [str], runs: u64, warmup: u64) -> Result<(Vec<f64>, u64), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let use_time = bench_has_gnu_time()
+    let env = px_child_env()
+    let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tmp_dir = std.path.join(tmp_base, "clot-bench-${std.sys.Clock.now()}")
+    let rss_file = std.path.join(tmp_dir, "rss.txt")
+    if use_time {
+        try { std.sys.Fs.make_dir_all(tmp_dir)? } catch { std.sys.IoError { .. } => { use_time = false } }
+    }
+    defer {
+        if use_time { let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false } }
+    }
+    for _w in 0u64..warmup {
+        let _ = bench_exec_once(argv, false, rss_file, env)?
+    }
+    let samples: Vec<f64> = []
+    let peak_rss = 0u64
+    for _r in 0u64..runs {
+        let (ms, rss) = bench_exec_once(argv, use_time, rss_file, env)?
+        samples.push(ms)
+        if rss > peak_rss { peak_rss = rss }
+    }
+    .Ok((samples, peak_rss))
+}
+
+priv fn cmd_bench_run(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let raw_cmd = a.get("cmd")
+    let argv = match bench_split_argv(raw_cmd) {
+        .Ok(v) => v
+        .Err(msg) => { return bench_emit_err(a, msg, "Run `clot bench run --cmd \"clot --version\" [--runs 5] [--warmup 1]`.", 2u8) }
+    }
+    let runs = a.num("runs", 5u64)
+    let warmup = a.num("warmup", 1u64)
+    if runs == 0u64 || runs > 1000u64 { return bench_emit_err(a, "--runs must be between 1 and 1000", "Pass `--runs 5`.", 2u8) }
+    if warmup > 100u64 { return bench_emit_err(a, "--warmup must be <= 100", "Pass `--warmup 1`.", 2u8) }
+    let max_lat = match bench_parse_f64_flag(a, "max-regression-pct", 15.0) { .Ok(v) => v, .Err(e) => { return bench_emit_err(a, e, "Pass e.g. `--max-regression-pct 15`.", 2u8) } }
+    let max_rss = match bench_parse_f64_flag(a, "max-rss-regression-pct", 15.0) { .Ok(v) => v, .Err(e) => { return bench_emit_err(a, e, "Pass e.g. `--max-rss-regression-pct 15`.", 2u8) } }
+    let save_path = a.get("save")
+    if !save_path.is_empty() {
+        if bench_validate_write_path(save_path) is .Err(e) { return bench_emit_err(a, e, "Pass a safe non-symlink path without '..'.", 2u8) }
+    }
+    let base_path = a.get("baseline")
+    let base_snap: Option<BenchSnapshot> = if base_path.is_empty() {
+        .None
+    } else {
+        match bench_load_snapshot(base_path) {
+            .Ok(s) => .Some(s)
+            .Err(e) => { return bench_emit_err(a, e, "Verify the --baseline JSON file exists and is valid.", 2u8) }
+        }
+    }
+    let (samples, peak_rss_kb) = match bench_run_series(argv, runs, warmup) {
+        .Ok(pair) => pair
+        .Err(e) => { return bench_emit_err(a, e, "Verify --cmd exits 0 cleanly.", 1u8) }
+    }
+    let (min_ms, p50_ms, p95_ms, mean_ms, max_ms) = bench_compute_stats(samples)
+    let label = a.get("name")
+    let snap = BenchSnapshot {
+        name: if label.is_empty() { raw_cmd.clone() } else { label },
+        cmd: raw_cmd, runs, warmup, min_ms, p50_ms, p95_ms, mean_ms, max_ms, peak_rss_kb, samples_ms: samples
+    }
+    if !save_path.is_empty() {
+        if bench_save_snapshot(save_path, snap) is .Err(e) { return bench_emit_err(a, e, "Check permissions on '$save_path'.", 1u8) }
+    }
+    let cmp_opt: Option<BenchComparison> = match base_snap {
+        .Some(b) => .Some(bench_compare_snapshots(b, snap, max_lat, max_rss))
+        .None => .None
+    }
+    let ok = match cmp_opt { .Some(c) => c.ok, .None => true }
+    let rep = BenchRunReport { ok, snapshot: snap, saved_to: save_path, comparison: cmp_opt }
+    ext_emit(a, std.json.encode(rep), bench_format_run(rep))
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_bench_compare(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let base_path = a.word(1u64, "")
+    let cand_path = a.word(2u64, "")
+    if base_path.is_empty() || cand_path.is_empty() {
+        return bench_emit_err(a, "bench compare needs <baseline.json> <candidate.json>", "Run `clot bench compare base.json cand.json [--max-regression-pct 15]`.", 2u8)
+    }
+    let max_lat = match bench_parse_f64_flag(a, "max-regression-pct", 15.0) { .Ok(v) => v, .Err(e) => { return bench_emit_err(a, e, "Pass e.g. `--max-regression-pct 15`.", 2u8) } }
+    let max_rss = match bench_parse_f64_flag(a, "max-rss-regression-pct", 15.0) { .Ok(v) => v, .Err(e) => { return bench_emit_err(a, e, "Pass e.g. `--max-rss-regression-pct 15`.", 2u8) } }
+    let base = match bench_load_snapshot(base_path) { .Ok(s) => s, .Err(e) => { return bench_emit_err(a, e, "Check the baseline JSON file.", 2u8) } }
+    let cand = match bench_load_snapshot(cand_path) { .Ok(s) => s, .Err(e) => { return bench_emit_err(a, e, "Check the candidate JSON file.", 2u8) } }
+    let cmp = bench_compare_snapshots(base, cand, max_lat, max_rss)
+    ext_emit(a, std.json.encode(cmp), bench_format_comparison(cmp))
+    if cmp.ok { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_bench(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let sub = a.word(0u64, "")
+    if sub == "run" { return cmd_bench_run(a) }
+    if sub == "compare" { return cmd_bench_compare(a) }
+    bench_emit_err(a, "unknown bench subcommand '$sub'", "Use `clot bench run --cmd \"...\"` or `clot bench compare <base.json> <cand.json>`.", 2u8)
+}

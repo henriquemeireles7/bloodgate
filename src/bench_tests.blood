@@ -1,0 +1,107 @@
+namespace clot
+
+// Unit and live tests for `clot bench` (stats math, argv splitting, regression ratchet,
+// path traversal & symlink rejection, atomic save/compare, and real live execution).
+
+test "bench_compute_stats computes exact min, p50, p95, mean, max" {
+    // Odd count (5 samples unsorted)
+    let (mn, p50, p95, mean, mx) = bench_compute_stats([50.0, 10.0, 30.0, 20.0, 40.0])
+    assert mn == 10.0 && p50 == 30.0 && p95 == 50.0 && mean == 30.0 && mx == 50.0
+
+    // Even count (4 samples -> median is average of middle two)
+    let (mn2, p50_2, p95_2, mean2, mx2) = bench_compute_stats([40.0, 10.0, 20.0, 30.0])
+    assert mn2 == 10.0 && p50_2 == 25.0 && p95_2 == 40.0 && mean2 == 25.0 && mx2 == 40.0
+
+    // 20 samples 1..20 -> p95 is 19.0
+    let twenty: Vec<f64> = [(i + 1u64).to_f64() for i in 0u64..20u64]
+    let (_, p50_3, p95_3, _, _) = bench_compute_stats(twenty)
+    assert p50_3 == 10.5 && p95_3 == 19.0
+}
+
+test "bench_split_argv handles quotes, escapes, and rejects broken commands" {
+    let a1 = match bench_split_argv("clot --version") { .Ok(v) => v, .Err(_) => [] }
+    assert a1 == ["clot", "--version"]
+    let a2 = match bench_split_argv("echo \"hello world\" 'a b'") { .Ok(v) => v, .Err(_) => [] }
+    assert a2 == ["echo", "hello world", "a b"]
+    assert bench_split_argv("").is_err()
+    assert bench_split_argv("   ").is_err()
+    assert bench_split_argv("echo \"unterminated").is_err()
+}
+
+test "bench_compare_snapshots passes within budget and fails on latency or RSS regression" {
+    let base = BenchSnapshot { name: "check", p50_ms: 20.0, peak_rss_kb: 8000u64 }
+    let ok_cand = BenchSnapshot { name: "check", p50_ms: 22.0, peak_rss_kb: 8500u64 }
+    let c_ok = bench_compare_snapshots(base.clone(), ok_cand, 15.0, 15.0)
+    assert c_ok.ok && !c_ok.latency_regressed && !c_ok.rss_regressed
+
+    // Latency regresses +25% > 15%
+    let slow = BenchSnapshot { name: "check", p50_ms: 25.0, peak_rss_kb: 8000u64 }
+    let c_lat = bench_compare_snapshots(base.clone(), slow, 15.0, 15.0)
+    assert !c_lat.ok && c_lat.latency_regressed && !c_lat.rss_regressed
+
+    // RSS regresses +25% > 15%
+    let heavy = BenchSnapshot { name: "check", p50_ms: 20.0, peak_rss_kb: 10000u64 }
+    let c_rss = bench_compare_snapshots(base, heavy, 15.0, 15.0)
+    assert !c_rss.ok && !c_rss.latency_regressed && c_rss.rss_regressed
+}
+
+test "bench rejects path traversal and symlink outputs" {
+    assert !bench_is_safe_path("")
+    assert !bench_is_safe_path("/")
+    assert !bench_is_safe_path("../escape.json")
+    assert !bench_is_safe_path("bench/../../evil.json")
+    assert !bench_is_safe_path("foo\\..\\bar.json")
+    assert bench_is_safe_path("benchmarks/baseline.json")
+
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-bench-sec-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let target = std.path.join(root, "real.json")
+        let link = std.path.join(root, "link.json")
+        std.sys.write_text(target, "{}\n")?
+        let _ = px_argv(root, "ln", ["-s", target.clone(), link.clone()])
+        assert bench_validate_write_path(link).is_err()
+        assert bench_validate_write_path("../bad.json").is_err()
+    }
+}
+
+test "bench run, save, and compare end-to-end on real command" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-bench-e2e-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let base_file = std.path.join(root, "base.json")
+        let cand_file = std.path.join(root, "cand.json")
+
+        // Real live execution of `true` (or `clot --version` when installed)
+        let clot_bin = x_which("clot")
+        let bench_cmd = if clot_bin.is_empty() { "/bin/true" } else { "$clot_bin --version" }
+        let a_run = parse_ext_args(["bench", "run", "--cmd", bench_cmd.clone(), "--runs", "3", "--warmup", "1", "--name", "smoke", "--save", base_file.clone(), "--json"], 1u64, ext_bool_flags())
+        assert cmd_bench(a_run) == 0u8
+        let saved = match bench_load_snapshot(base_file.clone()) {
+            .Ok(s) => s
+            .Err(e) => { assert e == ""; BenchSnapshot {} }
+        }
+        assert saved.name == "smoke" && saved.runs == 3u64 && saved.samples_ms.len() == 3u64
+        assert saved.min_ms >= 0.0 && saved.p50_ms >= saved.min_ms && saved.p95_ms >= saved.p50_ms
+
+        // Compare passing candidate (same snapshot) -> exit 0
+        let a_ok = parse_ext_args(["bench", "compare", base_file.clone(), base_file.clone(), "--json"], 1u64, ext_bool_flags())
+        assert cmd_bench(a_ok) == 0u8
+
+        // Write a regressed candidate (2x latency) -> exit 1
+        let slow = saved.clone()
+        slow.p50_ms = if saved.p50_ms > 0.0 { saved.p50_ms * 2.5 } else { 50.0 }
+        let base_fixed = saved.clone()
+        base_fixed.p50_ms = if saved.p50_ms > 0.0 { saved.p50_ms } else { 10.0 }
+        let _ = bench_save_snapshot(base_file.clone(), base_fixed)
+        let _ = bench_save_snapshot(cand_file.clone(), slow)
+        let a_fail = parse_ext_args(["bench", "compare", base_file.clone(), cand_file.clone(), "--max-regression-pct", "15", "--json"], 1u64, ext_bool_flags())
+        assert cmd_bench(a_fail) == 1u8
+
+        // Reject path traversal on --save -> exit 2
+        let a_trav = parse_ext_args(["bench", "run", "--cmd", "/bin/true", "--save", "../evil.json"], 1u64, ext_bool_flags())
+        assert cmd_bench(a_trav) == 2u8
+    }
+}
