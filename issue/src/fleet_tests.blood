@@ -12,7 +12,7 @@ priv fn ft_sh(cwd: str, script: str) -> bool needs { std.sys.Process, std.sys.En
 priv fn ft_init_repo_with_origin(parent: str, name: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let bare = std.path.join(parent, "${name}-origin.git")
     let repo = std.path.join(parent, name)
-    let ok = ft_sh(parent, "git init -q --bare '${bare}' && git init -q -b main '${repo}' && cd '${repo}' && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && git remote add origin '${bare}' && echo init > a.txt && git add -A && git commit -qm 'chore: init' && git push -q -u origin main")
+    let ok = ft_sh(parent, "git init -q --bare -b main '${bare}' && git init -q -b main '${repo}' && cd '${repo}' && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && git remote add origin '${bare}' && echo init > a.txt && git add -A && git commit -qm 'chore: init' && git push -q -u origin main")
     assert ok
     (repo, bare)
 }
@@ -180,6 +180,31 @@ test "fleet status detects synced, behind, dirty, detached, missing, issues, que
     }
 }
 
+priv fn ft_wt_counts_agree(repo: str, common: str, state: str, genv: Option<Vec<str>>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    fleet_count_worktrees(repo, common, state, genv) == fleet_count_worktrees_git(repo, state, genv)
+}
+
+test "fleet worktree count read from gitdir files matches git worktree list" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-fleet-wtc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let (repo, _) = ft_init_repo_with_origin(dir, "r")
+        let genv = px_git_env()
+        let (_, common) = fleet_repo_git_dirs(repo, genv)
+        let state = fleet_repo_state_dir(common)
+        assert fleet_count_worktrees(repo, common, state, genv) == 0u64 && ft_wt_counts_agree(repo, common, state, genv)
+        // A normal, a gone (prunable), a locked and an internal worktree, plus a stray id with no gitdir.
+        let wts = std.path.join(dir, "wts")
+        assert ft_sh(repo, "mkdir -p '${state}' && git worktree add -q --detach '${wts}/a' HEAD && git worktree add -q --detach '${wts}/gone' HEAD && rm -rf '${wts}/gone' && git worktree add -q --detach '${wts}/held' HEAD && git worktree lock '${wts}/held' && git worktree add -q --detach '${state}/train-wt' HEAD && mkdir -p '${common}/worktrees/stray'")
+        assert fleet_count_worktrees(repo, common, state, genv) == 3u64 && ft_wt_counts_agree(repo, common, state, genv)
+        // A relative gitdir (as `--relative-paths` writes, on git 2.48+) is left to git to resolve.
+        let id_dir = std.path.join(common, "worktrees/rel")
+        assert ft_sh(repo, "git worktree add -q --detach '${wts}/rel' HEAD && realpath --relative-to='${id_dir}' '${wts}/rel/.git' > '${id_dir}/gitdir' && ! grep -q '^/' '${id_dir}/gitdir'")
+        assert ft_wt_counts_agree(repo, common, state, genv)
+    }
+}
+
 test "fleet watchdogs reports down and missing without starting in check mode" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("clot-fleet-wd-")?
@@ -232,7 +257,7 @@ test "fleet wt-gc reaps idle merged old worktrees and protects dirty, unmerged, 
         let bare = std.path.join(dir, "app-origin.git")
 
         // Create repo with an old commit (year 2020) so freshly opened worktrees test gitdir_mtime protection!
-        assert ft_sh(dir, "git init -q --bare '${bare}' && git init -q -b main '${repo}' && cd '${repo}' && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && git remote add origin '${bare}' && echo old > a.txt && git add -A && GIT_AUTHOR_DATE='2020-01-01T00:00:00Z' GIT_COMMITTER_DATE='2020-01-01T00:00:00Z' git commit -qm 'chore: old' && git push -q -u origin main")
+        assert ft_sh(dir, "git init -q --bare -b main '${bare}' && git init -q -b main '${repo}' && cd '${repo}' && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && git remote add origin '${bare}' && echo old > a.txt && git add -A && GIT_AUTHOR_DATE='2020-01-01T00:00:00Z' GIT_COMMITTER_DATE='2020-01-01T00:00:00Z' git commit -qm 'chore: old' && git push -q -u origin main")
 
         let wt_old_merged = std.path.join(dir, "wt-old-merged")
         let wt_dirty = std.path.join(dir, "wt-dirty")

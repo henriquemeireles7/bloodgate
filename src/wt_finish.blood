@@ -1,0 +1,152 @@
+namespace clot
+
+// `clot wt finish`: recycle a worktree into the warm pool or remove it, refusing the main checkout,
+// worktrees in use or dirty, and commits that would be lost.
+
+priv fn mark_slot_recycled(store_path: str, lock_path: str, repo_root: str, wt_real: str, sha: str, now_s: u64) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.with_lock(lock_path, .Exclusive, { =>
+            let store = load_wt_store(store_path, repo_root)
+            let updated = false
+            for i in 0..store.slots.len() {
+                if canonical_or_self(store.slots[i].path) == wt_real {
+                    store.slots[i].state = wt_slot_state_str(.Warm)
+                    store.slots[i].name = ""
+                    store.slots[i].commit_sha = sha.clone()
+                    store.slots[i].updated_s = now_s
+                    updated = true
+                    break
+                }
+            }
+            if !updated {
+                store.slots.push(WtSlot {
+                    id: "recycled-${now_s}", path: wt_real.clone(), state: wt_slot_state_str(.Warm),
+                    name: "", commit_sha: sha.clone(), deps_linked: false, updated_s: now_s
+                })
+            }
+            save_wt_store(store_path, store)?
+        })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn drop_slot_from_store(store_path: str, lock_path: str, repo_root: str, wt_real: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.with_lock(lock_path, .Exclusive, { =>
+            let store = load_wt_store(store_path, repo_root)
+            let kept: Vec<WtSlot> = []
+            for s in move store.slots {
+                if canonical_or_self(s.path) != wt_real { kept.push(move s) }
+            }
+            store.slots = kept
+            save_wt_store(store_path, store)?
+        })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// Commits only this worktree holds, HEAD's ref already read. Removing a worktree on a branch keeps the
+// branch, but removing a detached one, or recycling either (`reset --hard`), drops them where only
+// `git fsck` finds them.
+priv fn wt_commits_held(wt: str, head_ref: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let n = wt_unpushed_at(wt, head_ref)
+    if n > 0u64 && submit_landed_head(wt, git_rev(wt, "HEAD")) { 0u64 } else { n }
+}
+
+// How `wt finish` ends a worktree. Auto(n) recycles while the pool holds fewer than n warm slots and
+// recycling loses no commit, else removes.
+pub enum WtFinishMode {
+    Recycle
+    Remove
+    Auto(u64)
+}
+
+// The common git dir of the worktree at `wt`, read from its `.git` when `wt` is its top, else asked
+// of git (one spawn saved per finish); "" when `wt` is not in a git worktree.
+priv fn wt_finish_common_dir(wt: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let native = git_common_dir_native(git_dir_native(wt))
+    if !native.is_empty() { return canonical_or_self(native) }
+    let (ok, out) = run_git_ok(wt, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if ok { out } else { "" }
+}
+
+pub fn wt_finish(wt_path: str, pool_override: str, recycle: bool, force: bool, dry_run: bool) -> Result<WtFinishReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    wt_finish_as(wt_path, pool_override, if recycle { WtFinishMode.Recycle } else { WtFinishMode.Remove }, force, dry_run)
+}
+
+// Recycle while the warm pool has room, else remove. A recycled slot keeps its folder, so Blood's
+// per-folder workspace cache (about 1 GB, about 60 CPU-seconds to rebuild) stays warm for the next
+// `wt open`. Removing is kept for a full pool, `--force`, and work a recycle would drop.
+pub fn wt_finish_auto(wt_path: str, pool_override: str, pool_size: u64, force: bool, dry_run: bool) -> Result<WtFinishReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    wt_finish_as(wt_path, pool_override, if force || pool_size == 0u64 { WtFinishMode.Remove } else { WtFinishMode.Auto(pool_size) }, force, dry_run)
+}
+
+// Recycle or remove, and the commits that way would lose. HEAD's ref and the held-commit count are
+// read once and reused whichever way Auto goes.
+priv fn finish_choose(wt_real: str, store_path: str, repo_root: str, mode: WtFinishMode) -> (bool, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let head_ref = wt_head_ref(wt_real)
+    let pool_size = match mode {
+        .Recycle => { return (true, wt_commits_held(wt_real, head_ref)) }
+        .Remove => { return (false, if head_ref.is_empty() { wt_commits_held(wt_real, head_ref) } else { 0u64 }) }
+        .Auto(n) => n
+    }
+    let held = wt_commits_held(wt_real, head_ref)
+    if held == 0u64 {
+        let (warm, _) = count_pool_states(load_wt_store(store_path, repo_root).slots)
+        if warm < pool_size { return (true, 0u64) }
+    }
+    (false, if head_ref.is_empty() { held } else { 0u64 })
+}
+
+priv fn wt_finish_as(wt_path: str, pool_override: str, mode: WtFinishMode, force: bool, dry_run: bool) -> Result<WtFinishReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let exists = try { std.sys.Fs.exists(wt_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .Err("worktree path does not exist: $wt_path") }
+    let wt_real = canonical_or_self(wt_path)
+    let common_dir = wt_finish_common_dir(wt_real)
+    if common_dir.is_empty() { return .Err("not a git worktree: $wt_real") }
+    let repo_root = canonical_or_self(try { std.path.parent(common_dir)? } catch { std.NotFound { .. } => wt_real.clone() })
+    if wt_real == repo_root { return .Err("refusing to finish or delete the main repository root: $repo_root") }
+    if !force {
+        let active = wt_active_pids_in(wt_real)
+        if active.len() > 0u64 {
+            return .Err("worktree is in use by active process(es): ${std.text.join(active, ", ")} (exit them or pass --force)")
+        }
+    }
+    let clean = !force && !git_is_dirty(wt_real)
+    if !force && !clean {
+        return .Err("worktree has uncommitted changes (commit, discard, or pass --force)")
+    }
+    let pool_dir = resolve_wt_pool_dir(repo_root, pool_override)
+    let store_path = std.path.join(pool_dir, "pool.json")
+    let lock_path = std.path.join(pool_dir, ".pool.lock")
+    let (recycle, lost) = if force { (mode is .Recycle, 0u64) } else { finish_choose(wt_real, store_path, repo_root, mode) }
+    if lost > 0u64 {
+        return .Err("worktree has $lost commit(s) on no branch, remote or tag (land them, `git branch <name>` them, or pass --force)")
+    }
+    if dry_run {
+        return .Ok(WtFinishReport { ok: true, action: "finish", recycled: recycle, removed: !recycle, path: wt_real, elapsed_ms: 0.0, dry_run: true })
+    }
+    if recycle {
+        let (_, sha) = git_toplevel_and_sha(repo_root, wt_default_open_base(repo_root))?
+        settle_slot(wt_real, sha, clean)?
+        // A worktree made outside the pool still joins it: without the dir the store lock fails and the slot is lost.
+        let _ = try { std.sys.Fs.make_dir_all(pool_dir)?; true } catch { std.sys.IoError { .. } => false }
+        mark_slot_recycled(store_path, lock_path, repo_root, wt_real, sha, now_epoch_s())
+    } else {
+        let rm_args: Vec<str> = if force { ["worktree", "remove", "--force", wt_real.clone()] } else { ["worktree", "remove", wt_real.clone()] }
+        let (ok_rm, err_rm) = run_git_retry(repo_root, rm_args)
+        if !ok_rm { return .Err("git worktree remove failed: $err_rm") }
+        drop_slot_from_store(store_path, lock_path, repo_root, wt_real)
+        // Blood's workspace cache for the removed folder (about 1 GB), plus any left by folders that
+        // are gone and idle for 10 minutes.
+        let _ = blood_ws_forget(wt_real)
+        let _ = blood_ws_sweep(600u64)
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    .Ok(WtFinishReport { ok: true, action: "finish", recycled: recycle, removed: !recycle, path: wt_real, elapsed_ms, dry_run: false })
+}

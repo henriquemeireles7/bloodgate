@@ -127,9 +127,15 @@ pub fn px_run_in(job: PxJob, base: Option<Vec<str>>) -> PxResult needs { std.sys
 }
 
 pub fn px_argv(cwd: str, program: str, move args: Vec<str>) -> PxResult needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    px_argv_within(cwd, program, move args, 0u64)
+}
+
+// px_argv killed after timeout_ms (0: no limit).
+pub fn px_argv_within(cwd: str, program: str, move args: Vec<str>, timeout_ms: u64) -> PxResult needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let cmd = px_command(program, cwd)
     cmd.args = move args
-    px_exec(cmd, program, 0u64)
+    if timeout_ms > 0u64 { std.sys.timeout(mut cmd, timeout_ms * 1000000u64) }
+    px_exec(cmd, program, timeout_ms)
 }
 
 pub fn px_git(cwd: str, move args: Vec<str>) -> PxResult needs { std.sys.Process, std.sys.Clock, std.sys.Env } {

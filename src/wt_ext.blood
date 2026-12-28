@@ -231,8 +231,25 @@ pub fn format_wt_env_text(rep: WtEnvReport) -> str {
 // Commits only this worktree holds: reachable from HEAD but from no remote ref, no tag and no
 // other local branch. Removing the worktree would make them hard to find.
 pub fn wt_unpushed(wt: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let script = "cur=$$(git symbolic-ref -q HEAD || true); git for-each-ref --format='^%(refname)' refs/heads refs/remotes refs/tags | grep -vxF \"^$$cur\" | git rev-list --count HEAD --stdin"
-    let r = px_run(PxJob { id: "unpushed", cwd: wt.clone(), script, timeout_ms: 30000u64 })
+    wt_unpushed_at(wt, wt_head_ref(wt))
+}
+
+// The branch ref HEAD is on ("refs/heads/x"), "" when detached.
+pub fn wt_head_ref(wt: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let (ok, r) = run_git_ok(wt, ["symbolic-ref", "-q", "HEAD"])
+    if ok { r } else { "" }
+}
+
+// wt_unpushed when HEAD's ref is already known: one git process. `--exclude` drops HEAD's own ref from
+// the namespace option that follows it (git wants the name without that namespace's prefix).
+pub fn wt_unpushed_at(wt: str, head_ref: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let args: Vec<str> = ["rev-list", "--count", "HEAD", "--not"]
+    for ns in [("--branches", "refs/heads/"), ("--remotes", "refs/remotes/"), ("--tags", "refs/tags/")] {
+        let (opt, prefix) = ns
+        if head_ref.starts_with(prefix) { args.push("--exclude=${glob.drop_bytes(head_ref, prefix.len())}") }
+        args.push(opt.clone())
+    }
+    let r = px_argv_within(wt, "git", move args, 30000u64)
     if !r.ok { return 1u64 }
     try { std.num.parse_u64(std.text.trim(r.out))? } catch { std.Malformed { .. } | std.Overflow { .. } => 1u64 }
 }

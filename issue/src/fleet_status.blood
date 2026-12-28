@@ -128,8 +128,25 @@ priv fn fleet_classify_git_state(detached: bool, dirty: u64, ahead: u64, behind:
     "synced"
 }
 
-priv fn fleet_count_worktrees(root: str, common: str, state_dir: str, genv: Option<Vec<str>>) -> u64 needs { std.sys.Fs, std.sys.Process } {
-    if !fleet_dir_exists(std.path.join(common, "worktrees")) { return 0u64 }
+// Linked worktrees, read from the `<common>/worktrees/<id>/gitdir` files `git worktree list` reads (an id
+// without a readable gitdir is skipped there too), minus clot's own checkouts. One git spawn less per
+// repo, and `worktree list` costs as much as `status` on a repo with many worktrees. A relative gitdir
+// (worktree.useRelativePaths) asks git, which resolves it.
+pub fn fleet_count_worktrees(root: str, common: str, state_dir: str, genv: Option<Vec<str>>) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.join(common, "worktrees")
+    let ids = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { return 0u64 } }
+    let count = 0u64
+    for id in ids {
+        let raw = std.text.trim(read_text_or_empty(std.path.join(std.path.join(dir, id.name), "gitdir")))
+        if raw.is_empty() { continue }
+        if !std.path.is_abs(raw) { return fleet_count_worktrees_git(root, state_dir, genv) }
+        let p = if raw.ends_with("/.git") { raw[0u64..raw.len() - 5u64].clone() } else { raw }
+        if !fleet_is_internal_wt(p, state_dir) { count = count + 1u64 }
+    }
+    count
+}
+
+pub fn fleet_count_worktrees_git(root: str, state_dir: str, genv: Option<Vec<str>>) -> u64 needs { std.sys.Process } {
     let (ok, out) = run_git_env(root, ["worktree", "list", "--porcelain"], genv)
     if !ok { return 0u64 }
     let count = 0u64

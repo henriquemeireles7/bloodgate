@@ -100,6 +100,28 @@ test "wt finish keeps commits that no branch, remote or tag holds" {
     }
 }
 
+test "wt unpushed leaves out only HEAD's own branch, and auto finish removes a branch worktree it cannot recycle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-wtu-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.join(tmp, "repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        let pool = std.test.TempDir.join(tmp, "pool")?
+        assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && echo a > a && git add a && git commit -qm init && git worktree add -q ../fe -b fe")
+        let fe = std.path.join(std.path.parent(dir) ?? ".", "fe")
+        assert sh_ok(fe, "echo b > b && git add b && git commit -qm b && echo c > c && git add c && git commit -qm c")
+        assert wt_head_ref(fe) == "refs/heads/fe" && wt_unpushed(fe) == 2u64
+        // A branch whose name only starts with HEAD's still holds the commits it reaches.
+        assert sh_ok(fe, "git branch fea HEAD~1") && wt_unpushed(fe) == 1u64
+        assert sh_ok(fe, "git tag t1 HEAD") && wt_unpushed(fe) == 0u64
+        assert sh_ok(fe, "git tag -d t1 && git update-ref refs/remotes/origin/fe HEAD") && wt_unpushed(fe) == 0u64
+        assert sh_ok(fe, "git update-ref -d refs/remotes/origin/fe") && wt_unpushed(fe) == 1u64
+        // Recycling would drop commit c, so auto removes the worktree and the branch keeps it.
+        assert wt_finish_auto(fe, pool, 4u64, false, false) is .Ok(r) && r.removed && !std.sys.Fs.exists(fe)?
+        assert sh_ok(dir, "test $$(git rev-list --count main..fe) -eq 2")
+    }
+}
+
 test "wt finish recycles a clean worktree while the warm pool has room, and removes it once the pool is full" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("bg-wtr-")?
