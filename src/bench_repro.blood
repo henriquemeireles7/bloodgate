@@ -59,7 +59,7 @@ priv fn bench_skip_input_dir(name: str) -> bool {
         || name == "node_modules" || name == "dist" || name == "target"
 }
 
-priv fn bench_collect_dir_files(dir: str, mut seen: Set<str>, mut files: Vec<str>) -> Result<bool, str> needs { std.sys.Fs } {
+priv fn bench_collect_dir_files(dir: str, mut files: Vec<str>) -> Result<bool, str> needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => {
         return .Err("could not list input directory '$dir'")
     } }
@@ -68,26 +68,16 @@ priv fn bench_collect_dir_files(dir: str, mut seen: Set<str>, mut files: Vec<str
         let p = std.path.join(dir, ent.name)
         if ent.kind == .Dir {
             if !bench_skip_input_dir(ent.name) {
-                let _ = bench_collect_dir_files(p, mut seen, mut files)?
+                let _ = bench_collect_dir_files(p, mut files)?
             }
         } else if ent.kind == .File {
-            if seen.insert(p.clone()) { files.push(move p) }
+            files.push(move p)
         }
     }
     .Ok(true)
 }
 
-priv fn bench_validate_read_path(path: str) -> Result<bool, str> needs { std.sys.Fs } {
-    if !bench_is_safe_path(path) { return .Err("unsafe input path '$path' (path traversal or NUL rejected)") }
-    if path_is_symlink(path) { return .Err("refusing to read symlink '$path'") }
-    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
-    if !parent.is_empty() && parent != "/tmp" && path_is_symlink(parent) {
-        return .Err("refusing to read through symlinked directory '$parent'")
-    }
-    .Ok(true)
-}
-
-priv fn bench_collect_input_entry(raw_p: str, mut seen: Set<str>, mut files: Vec<str>) -> Result<bool, str> needs { std.sys.Fs } {
+priv fn bench_collect_input_entry(raw_p: str, mut files: Vec<str>) -> Result<bool, str> needs { std.sys.Fs } {
     let p = std.text.trim(raw_p)
     if p.is_empty() { return .Ok(true) }
     let _ = bench_validate_read_path(p)?
@@ -95,46 +85,116 @@ priv fn bench_collect_input_entry(raw_p: str, mut seen: Set<str>, mut files: Vec
         return .Err("input path '$p' not found or unreadable")
     } }
     if st.kind == .File {
-        if seen.insert(p.clone()) { files.push(move p) }
+        files.push(move p)
         return .Ok(true)
     }
-    if st.kind == .Dir { return bench_collect_dir_files(p, mut seen, mut files) }
+    if st.kind == .Dir { return bench_collect_dir_files(p, mut files) }
     .Err("input path '$p' is not a regular file or directory")
 }
 
-pub fn bench_hash_inputs(csv: str) -> Result<(str, Vec<BenchInputHash>), str> needs { std.sys.Fs } {
+priv fn bench_dedup_sorted(move files: Vec<str>) -> Vec<str> {
+    let n = files.len()
+    if n <= 1u64 { return files }
+    let has_dup = false
+    for i in 1u64..n {
+        if files[i] == files[i - 1u64] { has_dup = true; break }
+    }
+    if !has_dup { return files }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if i == 0u64 || files[i] != files[i - 1u64] { out.push(files[i].clone()) }
+    }
+    out
+}
+
+priv struct BenchHashChunk {
+    entries: Vec<BenchInputHash> = []
+    err: str = ""
+}
+
+priv fn bench_hash_range(files: [str], start: u64, end: u64) -> BenchHashChunk needs { std.sys.Fs } {
+    let out: Vec<BenchInputHash> = Vec.with_capacity(end - start)
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    for i in start..end {
+        let p = files[i]
+        if !read_into_ok(p, mut buf) {
+            return BenchHashChunk { err: "could not read input file '$p'" }
+        }
+        let view = buf.view_of()
+        out.push(BenchInputHash { path: p.clone(), sha256: sha256_hex(view), bytes: view.len() })
+    }
+    BenchHashChunk { entries: move out }
+}
+
+priv fn bench_hash_files_parallel(files: [str]) -> Result<Vec<BenchInputHash>, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = files.len()
+    let width = std.tasks.Tasks.width()
+    if n < 8u64 || width <= 1u64 {
+        let single = bench_hash_range(files, 0u64, n)
+        if !single.err.is_empty() { return .Err(single.err) }
+        return .Ok(single.entries)
+    }
+    let max_w = n / 4u64
+    let w = if width > max_w { max_w } else { width }
+    let entries: Vec<BenchInputHash> = Vec.with_capacity(n)
+    let first_err = ""
+    scope {
+        let tasks: Vec<std.tasks.Task<BenchHashChunk, std.tasks.NoError>> = Vec.with_capacity(w)
+        for wi in 0u64..w {
+            let start = (wi * n) / w
+            let end = ((wi + 1u64) * n) / w
+            tasks.push(fork { bench_hash_range(files, start, end) })
+        }
+        for t in move tasks {
+            let chunk = std.tasks.Task.join_ok(move t)
+            if !chunk.err.is_empty() && first_err.is_empty() { first_err = chunk.err }
+            if first_err.is_empty() {
+                for e in move chunk.entries { entries.push(move e) }
+            }
+        }
+    }
+    if !first_err.is_empty() { return .Err(first_err) }
+    .Ok(entries)
+}
+
+pub fn bench_hash_inputs(csv: str) -> Result<(str, Vec<BenchInputHash>), str> needs { std.sys.Fs, std.tasks.Tasks } {
     if std.text.trim(csv).is_empty() { return .Ok(("", [])) }
-    let seen: Set<str> = Set.new()
-    let files: Vec<str> = []
+    let files: Vec<str> = Vec.with_capacity(64u64)
     for part in std.text.split(csv, ",") {
-        let _ = bench_collect_input_entry(part, mut seen, mut files)?
+        let _ = bench_collect_input_entry(part, mut files)?
     }
     if files.len() == 0u64 { return .Err("--inputs matched zero regular files") }
     files.sort()
-    let entries: Vec<BenchInputHash> = Vec.with_capacity(files.len())
-    let manifest = std.text.Builder.new()
-    for p in files {
-        let raw = try { std.sys.Fs.read(p)? } catch { std.sys.IoError { .. } => {
-            return .Err("could not read input file '$p'")
-        } }
-        let digest = sha256_hex(raw.view_of())
-        manifest.push_line("$digest  $p")
-        entries.push(BenchInputHash { path: p.clone(), sha256: digest, bytes: raw.len() })
+    let unique = bench_dedup_sorted(move files)
+    let entries = bench_hash_files_parallel(unique)?
+    let manifest = std.text.Builder.with_capacity(entries.len() * 96u64)
+    for e in entries {
+        manifest.push_str(e.sha256)
+        manifest.push_str("  ")
+        manifest.push_line(e.path)
     }
     let combined = sha256_hex(std.bytes.of_str(manifest.finish()))
     .Ok((combined, entries))
 }
 
+priv fn bench_run_ab_one(
+    plain: std.sys.Command, argv: [str], probe_rss: bool, rss_file: str, env: Option<Vec<str>>
+) -> Result<(f64, u64), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if probe_rss { return bench_exec_once(argv, true, rss_file, env) }
+    bench_exec_cmd(plain, argv[0u64], false, "")
+}
+
 priv fn bench_run_ab_pair(
+    base_plain: std.sys.Command, cand_plain: std.sys.Command,
     base_argv: [str], cand_argv: [str], base_first: bool, probe_rss: bool, rss_file: str, env: Option<Vec<str>>
 ) -> Result<(f64, u64, f64, u64), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if base_first {
-        let (b_ms, b_rss) = bench_exec_once(base_argv, probe_rss, rss_file, env)?
-        let (c_ms, c_rss) = bench_exec_once(cand_argv, probe_rss, rss_file, env)?
+        let (b_ms, b_rss) = bench_run_ab_one(base_plain, base_argv, probe_rss, rss_file, env)?
+        let (c_ms, c_rss) = bench_run_ab_one(cand_plain, cand_argv, probe_rss, rss_file, env)?
         return .Ok((b_ms, b_rss, c_ms, c_rss))
     }
-    let (c_ms, c_rss) = bench_exec_once(cand_argv, probe_rss, rss_file, env)?
-    let (b_ms, b_rss) = bench_exec_once(base_argv, probe_rss, rss_file, env)?
+    let (c_ms, c_rss) = bench_run_ab_one(cand_plain, cand_argv, probe_rss, rss_file, env)?
+    let (b_ms, b_rss) = bench_run_ab_one(base_plain, base_argv, probe_rss, rss_file, env)?
     .Ok((b_ms, b_rss, c_ms, c_rss))
 }
 
@@ -149,11 +209,13 @@ priv fn bench_run_ab_series(
     defer {
         if !rss_file.is_empty() { let _ = try { std.sys.Fs.remove(rss_file)?; true } catch { std.sys.IoError { .. } => false } }
     }
+    let base_plain = bench_build_cmd(base_argv, false, "", env)
+    let cand_plain = bench_build_cmd(cand_argv, false, "", env)
     let base_rss = 0u64
     let cand_rss = 0u64
     for w in 0u64..warmup {
         let probe = use_time && (w + 1u64 == warmup)
-        let (_, br, _, cr) = bench_run_ab_pair(base_argv, cand_argv, (w % 2u64) == 0u64, probe, rss_file, env)?
+        let (_, br, _, cr) = bench_run_ab_pair(base_plain, cand_plain, base_argv, cand_argv, (w % 2u64) == 0u64, probe, rss_file, env)?
         if br > base_rss { base_rss = br }
         if cr > cand_rss { cand_rss = cr }
     }
@@ -163,7 +225,7 @@ priv fn bench_run_ab_series(
     for r in 0u64..runs {
         let base_first = (r % 2u64) == 0u64
         let probe = use_time && warmup == 0u64 && r == 0u64
-        let (bm, br, cm, cr) = bench_run_ab_pair(base_argv, cand_argv, base_first, probe, rss_file, env)?
+        let (bm, br, cm, cr) = bench_run_ab_pair(base_plain, cand_plain, base_argv, cand_argv, base_first, probe, rss_file, env)?
         base_ms.push(bm)
         cand_ms.push(cm)
         if br > base_rss { base_rss = br }
@@ -178,12 +240,27 @@ priv fn bench_make_snapshot(name: str, cmd: str, runs: u64, warmup: u64, move sa
     BenchSnapshot { name: name.clone(), cmd: cmd.clone(), runs, warmup, min_ms, p50_ms, p95_ms, mean_ms, max_ms, peak_rss_kb, samples_ms: move samples }
 }
 
+priv fn bench_is_tsv_ctrl(c: u8) -> bool { c == 9u8 || c == 10u8 || c == 13u8 }
+
 priv fn bench_tsv_safe(s: str) -> str {
-    std.text.replace(std.text.replace(std.text.replace(s, "\t", " "), "\n", " "), "\r", " ")
+    let b: [u8] = s
+    let n = b.len()
+    let first = n
+    for i in 0u64..n {
+        if bench_is_tsv_ctrl(b[i]) { first = i; break }
+    }
+    if first == n { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..first { out.push_byte(b[i]) }
+    for i in first..n {
+        let c = b[i]
+        out.push_byte(if bench_is_tsv_ctrl(c) { 32u8 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 pub fn bench_format_ab_tsv(r: BenchAbReceipt) -> str {
-    let b = std.text.Builder.new()
+    let b = std.text.Builder.with_capacity(512u64 + r.pairs.len() * 48u64)
     let ok_s = if r.ok { "true" } else { "false" }
     b.push_line("# version=${r.version}\tname=${bench_tsv_safe(r.name)}\truns=${r.runs}\twarmup=${r.warmup}\tok=$ok_s")
     b.push_line("# base_cmd=${bench_tsv_safe(r.base_cmd)}\tcand_cmd=${bench_tsv_safe(r.cand_cmd)}")
@@ -209,10 +286,9 @@ priv fn bench_format_ab_text(r: BenchAbReceipt) -> str {
     b.finish()
 }
 
-priv fn bench_save_ab_receipts(out_json: str, out_tsv: str, r: BenchAbReceipt) -> Result<bool, str> needs { std.sys.Fs } {
+priv fn bench_save_ab_receipts(out_json: str, out_tsv: str, r: BenchAbReceipt, raw_json: str) -> Result<bool, str> needs { std.sys.Fs } {
     if !out_json.is_empty() {
-        let raw = std.json.encode(r)
-        let pretty = try { "${std.json.format_pretty(raw)?}\n" } catch { std.json.Bad { .. } => "$raw\n" }
+        let pretty = try { "${std.json.format_pretty(raw_json)?}\n" } catch { std.json.Bad { .. } => "$raw_json\n" }
         let _ = bench_write_atomic_text(out_json, pretty)?
     }
     if !out_tsv.is_empty() {
@@ -261,7 +337,7 @@ priv fn bench_parse_ab_cfg(a: ExtArgs) -> Result<BenchAbCfg, str> needs { std.sy
     .Ok(BenchAbCfg { base_cmd, cand_cmd, base_argv, cand_argv, runs, warmup, max_lat, max_rss, out_json, out_tsv, name, inputs_csv: a.get("inputs") })
 }
 
-pub fn cmd_bench_ab(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+pub fn cmd_bench_ab(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let cfg = match bench_parse_ab_cfg(a) {
         .Ok(c) => c
         .Err(e) => { return bench_emit_err(a, e, "Run `clot bench ab --base-cmd \"...\" --cand-cmd \"...\" [--runs 5] [--inputs a,b]`.", 2u8) }
@@ -276,17 +352,19 @@ pub fn cmd_bench_ab(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
     }
     let base_snap = bench_make_snapshot("${cfg.name}:base", cfg.base_cmd.clone(), cfg.runs, cfg.warmup, move b_samples, b_rss)
     let cand_snap = bench_make_snapshot("${cfg.name}:cand", cfg.cand_cmd.clone(), cfg.runs, cfg.warmup, move c_samples, c_rss)
-    let cmp = bench_compare_snapshots(base_snap.clone(), cand_snap.clone(), cfg.max_lat, cfg.max_rss)
+    let cmp = bench_compare_snapshots(base_snap, cand_snap, cfg.max_lat, cfg.max_rss)
     let speedup_x = if cand_snap.p50_ms > 0.0 { base_snap.p50_ms / cand_snap.p50_ms } else { 0.0 }
     let receipt = BenchAbReceipt {
         name: cfg.name, base_cmd: cfg.base_cmd, cand_cmd: cfg.cand_cmd, runs: cfg.runs, warmup: cfg.warmup,
         inputs_sha256, inputs, base: base_snap, cand: cand_snap, speedup_x,
         p50_delta_pct: cmp.p50_delta_pct, rss_delta_pct: cmp.rss_delta_pct, pairs, ok: cmp.ok, detail: cmp.detail
     }
-    if bench_save_ab_receipts(cfg.out_json, cfg.out_tsv, receipt.clone()) is .Err(e) {
+    let need_json = a.is_json() || !cfg.out_json.is_empty()
+    let raw_json = if need_json { std.json.encode(receipt) } else { "" }
+    if bench_save_ab_receipts(cfg.out_json, cfg.out_tsv, receipt, raw_json) is .Err(e) {
         return bench_emit_err(a, e, "Check permissions on --out-json / --out-tsv.", 1u8)
     }
-    ext_emit(a, std.json.encode(receipt), bench_format_ab_text(receipt))
+    if a.is_json() { write_stdout("$raw_json\n") } else { write_stdout(bench_format_ab_text(receipt)) }
     if receipt.ok { 0u8 } else { 1u8 }
 }
 
@@ -299,54 +377,65 @@ priv fn bench_alt_printable(b: u8) -> u8 {
     b ^ 1u8
 }
 
+priv fn bench_copy_bytes_with_edit(data: [u8], idx: u64, val: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data { out.push(b) }
+    out[idx] = val
+    out
+}
+
 priv fn bench_flip_byte(data: [u8], offset: u64) -> Vec<u8> {
-    let out: Vec<u8> = [b for b in data]
-    let n = out.len()
+    let n = data.len()
     let start = offset % n
     for k in 0u64..n {
         let idx = (start + k) % n
-        let c = out[idx]
+        let c = data[idx]
         if c >= 32u8 && c <= 126u8 {
-            out[idx] = bench_alt_printable(c)
-            return out
+            return bench_copy_bytes_with_edit(data, idx, bench_alt_printable(c))
         }
     }
-    out[start] = out[start] ^ 1u8
-    out
+    bench_copy_bytes_with_edit(data, start, data[start] ^ 1u8)
 }
 
 priv fn bench_flip_bit(data: [u8], offset: u64) -> Vec<u8> {
-    let out: Vec<u8> = [b for b in data]
-    let idx = offset % out.len()
-    out[idx] = out[idx] ^ 1u8
-    out
+    let idx = offset % data.len()
+    bench_copy_bytes_with_edit(data, idx, data[idx] ^ 1u8)
 }
 
-priv fn bench_line_spans(data: [u8]) -> Vec<(u64, u64)> {
-    let spans: Vec<(u64, u64)> = []
+priv fn bench_line_count(data: [u8]) -> u64 {
     let n = data.len()
+    if n == 0u64 { return 1u64 }
+    let count = 0u64
+    for i in 0u64..n {
+        if data[i] == 10u8 { count = count + 1u64 }
+    }
+    if data[n - 1u64] != 10u8 || count == 0u64 { count = count + 1u64 }
+    count
+}
+
+priv fn bench_line_span_at(data: [u8], offset: u64) -> (u64, u64) {
+    let n = data.len()
+    let target = offset % bench_line_count(data)
+    let cur = 0u64
     let start = 0u64
     for i in 0u64..n {
         if data[i] == 10u8 {
-            let end = if i > start && data[i - 1u64] == 13u8 { i - 1u64 } else { i }
-            spans.push((start, end))
+            if cur == target {
+                let end = if i > start && data[i - 1u64] == 13u8 { i - 1u64 } else { i }
+                return (start, end)
+            }
+            cur = cur + 1u64
             start = i + 1u64
         }
     }
-    if start < n || spans.len() == 0u64 {
-        let end = if n > start && data[n - 1u64] == 13u8 { n - 1u64 } else { n }
-        spans.push((start, end))
-    }
-    spans
+    let end = if n > start && data[n - 1u64] == 13u8 { n - 1u64 } else { n }
+    (start, end)
 }
 
 priv fn bench_flip_line(data: [u8], offset: u64) -> Vec<u8> {
-    let spans = bench_line_spans(data)
-    let (start, end) = spans[offset % spans.len()]
+    let (start, end) = bench_line_span_at(data, offset)
     if end > start {
-        let out: Vec<u8> = [b for b in data]
-        out[start] = bench_alt_printable(out[start])
-        return out
+        return bench_copy_bytes_with_edit(data, start, bench_alt_printable(data[start]))
     }
     bench_replace_slice(data, start, 0u64, b"X")
 }
@@ -369,19 +458,82 @@ priv fn bench_replace_slice(data: [u8], pos: u64, del_len: u64, repl: [u8]) -> V
     out
 }
 
-priv fn bench_flip_json_bool(data: [u8], offset: u64) -> Vec<u8> {
+priv fn bench_skip_json_string(data: [u8], quote_pos: u64) -> u64 {
     let n = data.len()
-    for i in 0u64..n {
-        if bench_match_word_at(data, i, b"true") { return bench_replace_slice(data, i, 4u64, b"false") }
-        if bench_match_word_at(data, i, b"false") { return bench_replace_slice(data, i, 5u64, b"true") }
-    }
-    for i in 0u64..n {
+    let i = quote_pos + 1u64
+    while i < n {
         let c = data[i]
-        if c >= 48u8 && c <= 57u8 {
-            let out: Vec<u8> = [b for b in data]
-            out[i] = if c == 57u8 { 48u8 } else { c + 1u8 }
-            return out
+        if c == 92u8 {
+            i = i + 2u64
+            continue
         }
+        if c == 34u8 { return i + 1u64 }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn bench_scan_json_bool(data: [u8], target: u64, count_only: bool) -> (u64, u64, bool) {
+    let n = data.len()
+    let i = 0u64
+    let found = 0u64
+    while i < n {
+        if data[i] == 34u8 {
+            i = bench_skip_json_string(data, i)
+            continue
+        }
+        if bench_match_word_at(data, i, b"true") {
+            if !count_only && found == target { return (found, i, true) }
+            found = found + 1u64
+            i = i + 4u64
+            continue
+        }
+        if bench_match_word_at(data, i, b"false") {
+            if !count_only && found == target { return (found, i, false) }
+            found = found + 1u64
+            i = i + 5u64
+            continue
+        }
+        i = i + 1u64
+    }
+    (found, n, false)
+}
+
+priv fn bench_scan_json_num(data: [u8], target: u64, count_only: bool) -> (u64, u64) {
+    let n = data.len()
+    let i = 0u64
+    let found = 0u64
+    while i < n {
+        if data[i] == 34u8 {
+            i = bench_skip_json_string(data, i)
+            continue
+        }
+        if data[i] >= 48u8 && data[i] <= 57u8 {
+            let j = i
+            while j < n && data[j] >= 48u8 && data[j] <= 57u8 { j = j + 1u64 }
+            if !count_only && found == target { return (found, j - 1u64) }
+            found = found + 1u64
+            i = j
+            continue
+        }
+        i = i + 1u64
+    }
+    (found, n)
+}
+
+priv fn bench_flip_json_bool(data: [u8], offset: u64) -> Vec<u8> {
+    let (bool_count, _, _) = bench_scan_json_bool(data, 0u64, true)
+    if bool_count > 0u64 {
+        let (_, pos, is_true) = bench_scan_json_bool(data, offset % bool_count, false)
+        if is_true { return bench_replace_slice(data, pos, 4u64, b"false") }
+        return bench_replace_slice(data, pos, 5u64, b"true")
+    }
+    let (num_count, _) = bench_scan_json_num(data, 0u64, true)
+    if num_count > 0u64 {
+        let (_, pos) = bench_scan_json_num(data, offset % num_count, false)
+        let c = data[pos]
+        let next_c = if c == 57u8 { 48u8 } else { c + 1u8 }
+        return bench_copy_bytes_with_edit(data, pos, next_c)
     }
     bench_flip_byte(data, offset)
 }
@@ -424,14 +576,18 @@ priv fn bench_is_valid_mutate_mode(mode: str) -> bool {
     mode == "byte" || mode == "bit" || mode == "line" || mode == "json-bool"
 }
 
-priv fn bench_mutate_detail(ctrl_ok: bool, killed: bool, ctrl_exit: u64, mut_exit: u64, mode: str) -> str {
-    if !ctrl_ok {
-        return "control run failed (exit $ctrl_exit); parity command must exit 0 on unmodified expected file"
+priv enum BenchMutateStage {
+    ControlFailed,
+    MutationKilled,
+    MutationSurvived,
+}
+
+priv fn bench_mutate_detail(stage: BenchMutateStage, ctrl_exit: u64, mut_exit: u64, mode: str) -> str {
+    match stage {
+        .ControlFailed => "control run failed (exit $ctrl_exit); parity command must exit 0 on unmodified expected file"
+        .MutationSurvived => "1-output-flip ($mode) SURVIVED (exit 0); parity check is a rubber stamp"
+        .MutationKilled => "control passed (exit 0) and 1-output-flip ($mode) killed (exit $mut_exit)"
     }
-    if !killed {
-        return "1-output-flip ($mode) SURVIVED (exit 0); parity check is a rubber stamp"
-    }
-    "control passed (exit 0) and 1-output-flip ($mode) killed (exit $mut_exit)"
 }
 
 priv fn bench_format_mutate_text(r: BenchMutateReport) -> str {
@@ -439,36 +595,61 @@ priv fn bench_format_mutate_text(r: BenchMutateReport) -> str {
     "bench mutate [${r.mode}]: $tag (${r.detail})\n  expected_sha256: ${r.expected_sha256}\n  mutated_sha256:  ${r.mutated_sha256}\n"
 }
 
+priv fn bench_make_private_run_dir(prefix: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let base = bench_rss_dir()
+    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+    let ts = std.sys.Clock.now()
+    for attempt in 0u64..32u64 {
+        let dir = std.path.join(base, "$prefix-$pid-$ts-$seed-$attempt")
+        let created = try {
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if created { return .Ok(dir) }
+    }
+    .Err("could not create isolated private temp directory under '$base'")
+}
+
+priv fn bench_write_temp_bytes(path: str, data: [u8], err_msg: str) -> Result<bool, str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+        .Ok(true)
+    } catch { std.sys.IoError { .. } => .Err(err_msg.clone()) }
+}
+
+priv fn bench_classify_mutate(control_exit: u64, mutant_exit: u64, changed: bool) -> BenchMutateStage {
+    if control_exit != 0u64 { return .ControlFailed }
+    if mutant_exit != 0u64 && changed { return .MutationKilled }
+    .MutationSurvived
+}
+
 pub fn bench_mutate_exec(
     argv: [str], expected_bytes: [u8], mode: str, offset: u64
 ) -> Result<BenchMutateReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let tmp_dir = bench_rss_dir()
-    let ts = std.sys.Clock.now()
-    let ctrl_path = std.path.join(tmp_dir, "clot-mutate-ctrl-${ts}.tmp")
-    let mut_path = std.path.join(tmp_dir, "clot-mutate-mut-${ts}.tmp")
+    let run_dir = bench_make_private_run_dir("clot-mutate")?
     defer {
-        let _ = try { std.sys.Fs.remove(ctrl_path)?; true } catch { std.sys.IoError { .. } => false }
-        let _ = try { std.sys.Fs.remove(mut_path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove_tree(run_dir)?; true } catch { std.sys.IoError { .. } => false }
     }
-    try { std.sys.Fs.write_atomic(ctrl_path, expected_bytes)? } catch { std.sys.IoError { .. } => {
-        return .Err("could not write control temp file")
-    } }
+    let ctrl_path = std.path.join(run_dir, "ctrl.tmp")
+    let mut_path = std.path.join(run_dir, "mut.tmp")
+    let _ = bench_write_temp_bytes(ctrl_path, expected_bytes, "could not write control temp file")?
     let mutated_bytes = bench_flip_one_output(expected_bytes, mode, offset)
     let expected_sha256 = sha256_hex(expected_bytes)
     let mutated_sha256 = sha256_hex(mutated_bytes.view_of())
-    try { std.sys.Fs.write_atomic(mut_path, mutated_bytes.view_of())? } catch { std.sys.IoError { .. } => {
-        return .Err("could not write mutant temp file")
-    } }
+    let _ = bench_write_temp_bytes(mut_path, mutated_bytes.view_of(), "could not write mutant temp file")?
     let env = px_child_env()
     let control_exit = bench_run_exit_code(bench_substitute_expected(argv, ctrl_path), env)?
-    let control_passed = control_exit == 0u64
-    let mutant_exit = if control_passed {
+    let mutant_exit = if control_exit == 0u64 {
         bench_run_exit_code(bench_substitute_expected(argv, mut_path), env)?
     } else { 0u64 }
-    let mutation_killed = control_passed && mutant_exit != 0u64
-    let mutation_survived = control_passed && mutant_exit == 0u64
-    let ok = control_passed && mutation_killed && expected_sha256 != mutated_sha256
-    let detail = bench_mutate_detail(control_passed, mutation_killed, control_exit, mutant_exit, mode)
+    let stage = bench_classify_mutate(control_exit, mutant_exit, expected_sha256 != mutated_sha256)
+    let ok = match stage { .MutationKilled => true, _ => false }
+    let control_passed = match stage { .ControlFailed => false, _ => true }
+    let mutation_killed = ok
+    let mutation_survived = match stage { .MutationSurvived => true, _ => false }
+    let detail = bench_mutate_detail(stage, control_exit, mutant_exit, mode)
     .Ok(BenchMutateReport {
         ok, mode: mode.clone(), expected_sha256, mutated_sha256, control_passed, mutation_killed,
         mutation_survived, control_exit, mutant_exit, detail
@@ -499,6 +680,6 @@ pub fn cmd_bench_mutate(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, s
         .Ok(r) => r
         .Err(e) => { return bench_emit_err(a, e, "Verify --cmd executable exists.", 1u8) }
     }
-    ext_emit(a, std.json.encode(rep), bench_format_mutate_text(rep))
+    if a.is_json() { write_stdout("${std.json.encode(rep)}\n") } else { write_stdout(bench_format_mutate_text(rep)) }
     if rep.ok { 0u8 } else { 1u8 }
 }

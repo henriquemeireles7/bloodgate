@@ -74,6 +74,94 @@ priv fn arena_request_fingerprint(psl: clot.lib.domain.Psl, iter: u64) -> u64 {
     }
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_scratch_boundary_checks() -> bool {
+    let s = FixedScratch.new()
+    let head200: [u8; 200] = [0x41u8; 200]
+    let over100: [u8; 100] = [0x5Au8; 100]
+    let over257: [u8; 257] = [0x42u8; 257]
+
+    // Single-shot 257-byte overflow must fail closed with zero partial writes.
+    if s.push_bytes(over257) || s.len != 0u64 || s.buf[0] != 0u8 { return false }
+    if s.push_ascii_lower(over257) || s.len != 0u64 || s.buf[0] != 0u8 { return false }
+
+    // Atomic overflow refusal: push 200 bytes then attempt 100 more -> false, exact 200 preserved, tail untouched.
+    if !s.push_bytes(head200) || s.len != 200u64 || s.remaining() != 56u64 { return false }
+    if s.push_bytes(over100) { return false }
+    if s.len != 200u64 || s.buf[199] != 0x41u8 || s.buf[200] != 0u8 { return false }
+    if s.push_ascii_lower(over100) { return false }
+    if s.len != 200u64 || s.buf[0] != 0x41u8 || s.buf[200] != 0u8 { return false }
+
+    // Exact capacity boundary: 200 + 55 = 255, +1 byte = 256, empty slice still ok, +1 fails.
+    let fill55: [u8; 55] = [0x63u8; 55]
+    if !s.push_bytes(fill55) || s.len != 255u64 || s.remaining() != 1u64 { return false }
+    if !s.push_byte(0x64u8) || s.len != 256u64 || s.remaining() != 0u64 { return false }
+    if !s.push_bytes("") || s.len != 256u64 { return false }
+    if s.push_byte(0x65u8) || s.push_bytes("x") || s.push_ascii_lower("X") { return false }
+
+    // Hostile out-of-range len must not underflow u64 or panic out of bounds.
+    s.len = 999u64
+    if s.remaining() != 0u64 { return false }
+    if s.push_byte(0x61u8) || s.push_bytes("a") || s.push_ascii_lower("A") { return false }
+    if s.as_slice().len() != 256u64 { return false }
+    true
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_truncated_filetype_checks() -> bool {
+    let empty: [u8] = ""
+    let b1_png: [u8; 1] = [0x89u8]
+    let b1_ff: [u8; 1] = [0xFFu8]
+    let b3_zip: [u8; 3] = [0x50u8, 0x4Bu8, 0x03u8]
+    let b3_gif: [u8; 3] = [0x47u8, 0x49u8, 0x46u8]
+    let b7_png: [u8; 7] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8]
+    let b7_ftyp: [u8; 7] = [0x00u8, 0x00u8, 0x00u8, 0x1Cu8, 0x66u8, 0x74u8, 0x79u8]
+    let b11_ftyp: [u8; 11] = [0x00u8, 0x00u8, 0x00u8, 0x1Cu8, 0x66u8, 0x74u8, 0x79u8, 0x70u8, 0x69u8, 0x73u8, 0x6Fu8]
+    let b11_riff: [u8; 11] = [0x52u8, 0x49u8, 0x46u8, 0x46u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x57u8, 0x45u8, 0x42u8]
+
+    if clot.lib.filetype.detect(empty) is .Some(_) { return false }
+    if clot.lib.filetype.detect(b1_png) is .Some(_) { return false }
+    if clot.lib.filetype.detect(b1_ff) is .Some(_) { return false }
+    if clot.lib.filetype.detect(b3_zip) is .Some(_) { return false }
+    if clot.lib.filetype.detect(b3_gif) is .Some(_) { return false }
+    if clot.lib.filetype.detect(b7_png) is .Some(_) { return false }
+    if clot.lib.filetype.detect(b7_ftyp) is .Some(_) { return false }
+    if clot.lib.filetype.detect(b11_ftyp) is .Some(_) { return false }
+    if clot.lib.filetype.detect(b11_riff) is .Some(_) { return false }
+    true
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_spoofed_filetype_checks() -> bool {
+    let ftyp_nul_brand: [u8; 12] = [0x00u8, 0x00u8, 0x00u8, 0x1Cu8, 0x66u8, 0x74u8, 0x79u8, 0x70u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let ftyp_ctrl_brand: [u8; 12] = [0x00u8, 0x00u8, 0x00u8, 0x1Cu8, 0x66u8, 0x74u8, 0x79u8, 0x70u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let ftyp_space_brand: [u8; 12] = [0x00u8, 0x00u8, 0x00u8, 0x1Cu8, 0x66u8, 0x74u8, 0x79u8, 0x70u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8]
+    let ftyp_tiny_box: [u8; 12] = [0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x66u8, 0x74u8, 0x79u8, 0x70u8, 0x69u8, 0x73u8, 0x6Fu8, 0x6Du8]
+    let ftyp_text_spoof: [u8] = "xxxxftypisom"
+    let bmp_ftyp_polyglot: [u8; 12] = [0x42u8, 0x4Du8, 0x00u8, 0x00u8, 0x66u8, 0x74u8, 0x79u8, 0x70u8, 0x69u8, 0x73u8, 0x6Fu8, 0x6Du8]
+    let png_zip_polyglot: [u8; 12] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x50u8, 0x4Bu8, 0x03u8, 0x04u8]
+    let valid_mp4: [u8; 12] = [0x00u8, 0x00u8, 0x00u8, 0x1Cu8, 0x66u8, 0x74u8, 0x79u8, 0x70u8, 0x69u8, 0x73u8, 0x6Fu8, 0x6Du8]
+
+    if clot.lib.filetype.detect(ftyp_nul_brand) is .Some(_) { return false }
+    if clot.lib.filetype.detect(ftyp_ctrl_brand) is .Some(_) { return false }
+    if clot.lib.filetype.detect(ftyp_space_brand) is .Some(_) { return false }
+    if clot.lib.filetype.detect(ftyp_tiny_box) is .Some(_) { return false }
+    if clot.lib.filetype.detect(ftyp_text_spoof) is .Some(_) { return false }
+    match clot.lib.filetype.detect(bmp_ftyp_polyglot) {
+        .Some(k) => if k.ext != "bmp" { return false }
+        .None => return false
+    }
+    match clot.lib.filetype.detect(png_zip_polyglot) {
+        .Some(k) => if k.ext != "png" { return false }
+        .None => return false
+    }
+    match clot.lib.filetype.detect(valid_mp4) {
+        .Some(k) => if k.ext != "mp4" { return false }
+        .None => return false
+    }
+    true
+}
+
 test "wasm_compat: FixedScratch enforces bounded zero-alloc capacity" {
     let s = FixedScratch.new()
     assert s.len == 0u64 && s.remaining() == 256u64
@@ -87,6 +175,15 @@ test "wasm_compat: FixedScratch enforces bounded zero-alloc capacity" {
     assert s.len == 0u64 && s.remaining() == 256u64
     assert s.push_ascii_lower("WASM32")
     assert ascii_eq_ci_bytes(s.as_slice(), "wasm32")
+}
+
+test "wasm_compat: FixedScratch atomic overflow refusal and boundary guards" {
+    assert run_scratch_boundary_checks()
+}
+
+test "wasm_compat: filetype rejects truncated, spoofed ftyp, and polyglot inputs under zero-alloc budget" {
+    assert run_truncated_filetype_checks()
+    assert run_spoofed_filetype_checks()
 }
 
 test "wasm_compat: zero-alloc budget holds on pure clot.lib predicates" {

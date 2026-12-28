@@ -8,7 +8,7 @@ test "release audit parses Linux ldd output across glibc, musl, and static binar
     assert libs == ["linux-vdso.so.1", "libc.so.6", "libm.so.6", "ld-linux-x86-64.so.2"]
 
     let musl = "\tlibc.musl-x86_64.so.1 => /lib/ld-musl-x86_64.so.1 (0x7f1122334455)\n\tlibssl.so.3 => not found\n"
-    assert audit_parse_ldd(musl) == ["libc.musl-x86_64.so.1", "libssl.so.3"]
+    assert audit_parse_ldd(musl) == ["libc.musl-x86_64.so.1", "libssl.so.3 (not found)"]
 
     assert audit_parse_ldd("\tstatically linked\n").len() == 0u64
     assert audit_parse_ldd("\tnot a dynamic executable\n").len() == 0u64
@@ -70,10 +70,85 @@ test "release audit evaluator enforces strict allowlists, network blocklist, and
 
     // --forbid-process catches process spawn symbols while default mode allows them.
     let proc_allowed = audit_evaluate("./clot", "linux", ["libc.so.6"], ["execve@GLIBC_2.2.5", "_posix_spawn"], [], false)
-    assert proc_allowed.ok
+    assert proc_allowed.ok && audit_entry_verdict(proc_allowed) == .Pass
     let proc_blocked = audit_evaluate("./clot-scan", "linux", ["libc.so.6"], ["execve@GLIBC_2.2.5", "_posix_spawn"], [], true)
-    assert !proc_blocked.ok
+    assert !proc_blocked.ok && audit_entry_verdict(proc_blocked) == .ForbiddenSymbols
     assert proc_blocked.process_symbols == ["execve", "posix_spawn"]
+    assert audit_entry_verdict(bad_ssl) == .UnexpectedLibs
+    assert audit_entry_verdict(bad_net) == .ForbiddenSymbols
+}
+
+test "release audit blocks trojaned Linux RPATH, unresolved libs, trojaned loaders, and macOS @rpath" {
+    // (a) Trojaned libc.so.6 via RPATH=/tmp/evil MUST FAIL closed and appear in unexpected_libs.
+    let trojan_ldd = "\tlinux-vdso.so.1 (0x00007fff12340000)\n\tlibc.so.6 => /tmp/evil/libc.so.6 (0x00007f0000000000)\n\t/lib64/ld-linux-x86-64.so.2 (0x00007f0000400000)\n"
+    let trojan_libs = audit_parse_ldd(trojan_ldd)
+    let trojan_res = audit_evaluate("./trojan", "linux", trojan_libs, ["malloc"], [], false)
+    assert !trojan_res.ok
+    assert audit_entry_verdict(trojan_res) == .UnexpectedLibs
+    assert trojan_res.unexpected_libs == ["/tmp/evil/libc.so.6"]
+
+    // Traversal disguise under /lib/../tmp/evil MUST ALSO FAIL closed.
+    let trav_ldd = "\tlibc.so.6 => /lib/../tmp/evil/libc.so.6 (0x00007f0000000000)\n"
+    let trav_res = audit_evaluate("./trav", "linux", audit_parse_ldd(trav_ldd), ["malloc"], [], false)
+    assert !trav_res.ok
+    assert trav_res.unexpected_libs == ["/lib/../tmp/evil/libc.so.6"]
+
+    // (b) Unresolved libc.so.6 => not found MUST FAIL closed even though libc.so.6 is allowlisted.
+    let missing_ldd = "\tlibc.so.6 => not found\n"
+    let missing_res = audit_evaluate("./broken", "linux", audit_parse_ldd(missing_ldd), ["malloc"], [], false)
+    assert !missing_res.ok
+    assert audit_entry_verdict(missing_res) == .UnexpectedLibs
+    assert missing_res.unexpected_libs == ["libc.so.6 (not found)"]
+
+    // (c) Trojaned ELF loader (both direct and PT_INTERP arrow form) MUST FAIL closed.
+    let loader_direct = "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000000000)\n\t/tmp/evil/ld-linux-x86-64.so.2 (0x00007f0000400000)\n"
+    let loader_direct_res = audit_evaluate("./badld", "linux", audit_parse_ldd(loader_direct), ["malloc"], [], false)
+    assert !loader_direct_res.ok
+    assert loader_direct_res.unexpected_libs == ["/tmp/evil/ld-linux-x86-64.so.2"]
+
+    let loader_arrow = "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000000000)\n\t/tmp/evil/ld-linux-x86-64.so.2 => /lib64/ld-linux-x86-64.so.2 (0x00007f0000400000)\n"
+    let loader_arrow_res = audit_evaluate("./badinterp", "linux", audit_parse_ldd(loader_arrow), ["malloc"], [], false)
+    assert !loader_arrow_res.ok
+    assert loader_arrow_res.unexpected_libs == ["/tmp/evil/ld-linux-x86-64.so.2"]
+
+    // (e) macOS @rpath / @loader_path / @executable_path rejected unless explicitly allowlisted.
+    let mac_rpath = "/usr/local/bin/evil:\n\t@rpath/libSystem.B.dylib (compatibility version 1.0.0, current version 1336.0.0)\n\t@loader_path/libfoo.dylib (compatibility version 1.0.0, current version 1.0.0)\n\t@executable_path/libbar.dylib (compatibility version 1.0.0, current version 1.0.0)\n"
+    let mac_libs = audit_parse_otool(mac_rpath)
+    let mac_blocked = audit_evaluate("./mac-evil", "macos", mac_libs, ["_malloc"], [], false)
+    assert !mac_blocked.ok
+    assert audit_entry_verdict(mac_blocked) == .UnexpectedLibs
+    assert mac_blocked.unexpected_libs == ["@executable_path/libbar.dylib", "@loader_path/libfoo.dylib", "@rpath/libSystem.B.dylib"]
+
+    let mac_explicit = audit_evaluate("./mac-ok", "macos", ["@rpath/libSystem.B.dylib"], ["_malloc"], ["@rpath/libSystem.B.dylib"], false)
+    assert mac_explicit.ok && audit_entry_verdict(mac_explicit) == .Pass
+}
+
+test "release audit blocks nested ancestor symlink traversal escape" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-rel-anc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.path.normalize(std.test.TempDir.path(tmp))
+        let real_root = std.path.join(base, "real")
+        let real_sub = std.path.join(real_root, "sub")
+        let entry_dir = std.path.join(base, "dir")
+        std.sys.Fs.make_dir_all(real_sub)?
+        std.sys.Fs.make_dir_all(entry_dir)?
+        let real_bin = std.path.join(real_sub, "bin")
+        std.sys.write_text(real_bin, "fake-binary-bytes")?
+        let sym_dir = std.path.join(entry_dir, "sym_dir")
+        std.sys.Fs.symlink(real_root, sym_dir)?
+
+        // Direct path passes validation (no symlink in ancestors or leaf).
+        assert audit_validate_binary_path(real_bin) is .Ok(_)
+
+        // (d) Nested ancestor symlink escape dir/sym_dir/sub/bin MUST be rejected!
+        let escaped = std.path.join(std.path.join(sym_dir, "sub"), "bin")
+        assert audit_validate_binary_path(escaped) is .Err(_)
+        let rep = run_release_audit([escaped.clone()], "auto", [], false)
+        assert !rep.ok && rep.binaries.len() == 1u64
+        assert audit_entry_verdict(rep.binaries[0]) == .ToolError
+        assert cmd_release(["release", "audit", escaped]) == 2u8
+    }
 }
 
 test "release audit rejects path traversal, missing files, directories, symlinks, and invalid platforms" {
@@ -132,7 +207,7 @@ priv fn audit_test_has_tools() -> bool needs { std.sys.Fs, std.sys.Env } {
 }
 
 test "release audit passes live on installed clot and clot-scan binaries" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         if !audit_test_has_tools() { return }
         let clot_bin = x_which("clot")
         if !clot_bin.is_empty() && !path_is_symlink(clot_bin) && audit_test_is_native_bin(clot_bin) {

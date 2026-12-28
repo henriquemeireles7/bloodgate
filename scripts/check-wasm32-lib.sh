@@ -58,8 +58,15 @@ fi
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/clot-wasm32-lib.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
-mkdir -p "$TMP/ws/probe/src" "$TMP/db" "$TMP/out"
-cp -R "$ROOT_ABS/lib" "$TMP/ws/lib"
+mkdir -p "$TMP/ws/lib/src" "$TMP/ws/probe/src" "$TMP/db" "$TMP/out"
+cp "$ROOT_ABS/lib/package.blood" "$TMP/ws/lib/package.blood"
+# Copy runtime modules only (skip *_tests.blood) so wasm32 probe compiles only production clot.lib code.
+for src in "$ROOT_ABS/lib/src"/*.blood; do
+  case "$(basename "$src")" in
+    *_tests.blood) ;;
+    *) cp "$src" "$TMP/ws/lib/src/" ;;
+  esac
+done
 
 # Keep only zero-cap transitive locks (omit bsqlite, which belongs to clot-issue)
 awk '
@@ -83,11 +90,14 @@ Workspace {
 }
 EOF
 
+# Write the complete probe manifest and sources once up front so BLOOD_DB stays warm
+# across both `--emit ir` and `--emit cdylib` without re-indexing or recompiling clot.lib.
 cat > "$TMP/ws/probe/package.blood" <<'EOF'
 Package {
     name: "wasm_probe"
     version: "0.1.0"
     caps: []
+    ffi: Ffi { symbols: ["clot_lib_wasm_probe"] }
     deps: [
         Dep { name: "clot.lib", source: .Workspace }
     ]
@@ -157,6 +167,15 @@ pub fn main() -> u8 {
 }
 EOF
 
+cat > "$TMP/ws/probe/src/export.blood" <<'EOF'
+namespace wasm_probe
+
+@export("clot_lib_wasm_probe")
+pub fn clot_lib_wasm_probe() -> i32 {
+    probe_all()
+}
+EOF
+
 # 3. Emit wasm32-unknown-unknown LLVM IR and verify freestanding arena symbols & zero host calls
 IR_DIR="$TMP/out/ir"
 (
@@ -174,40 +193,66 @@ if [ "$SHARD_COUNT" -eq 0 ]; then
   fail "no .ll IR shards emitted"
 fi
 
-BAD_TRIPLE=$(grep -h -m 1 '^target triple =' "$IR_DIR"/*.ll | grep -v 'target triple = "wasm32-unknown-unknown"' || true)
-if [ -n "$BAD_TRIPLE" ]; then
-  fail "unexpected LLVM target triple in IR: $BAD_TRIPLE"
-fi
+# Single-pass awk verification across all .ll shards (triple, freestanding arena symbols, forbidden host symbols)
+IR_AUDIT=$(awk '
+  FNR == 1 { seen_triple = 0 }
+  /^target triple =/ {
+    if (!seen_triple) {
+      seen_triple = 1
+      if ($0 == "target triple = \"wasm32-unknown-unknown\"") {
+        ok_triples++
+      } else if (bad_triple == "") {
+        bad_triple = $0
+      }
+    }
+  }
+  /__blood_arena_base/ { has_base = 1 }
+  /__blood_arena_wm/ { has_wm = 1 }
+  /__blood_arena_cap/ { has_cap = 1 }
+  /__blood_arena_restore/ { has_restore = 1 }
+  /^declare[[:space:]].*@(socket|connect|getaddrinfo|dlopen|execve|popen)\(/ {
+    if (forbidden == "") forbidden = $0
+  }
+  END {
+    if (bad_triple != "") { print "BAD_TRIPLE:" bad_triple; exit 0 }
+    if (ok_triples != ARGC - 1) { print "TRIPLE_COUNT:" ok_triples "/" (ARGC - 1); exit 0 }
+    if (!has_base) { print "MISSING_SYM:__blood_arena_base"; exit 0 }
+    if (!has_wm) { print "MISSING_SYM:__blood_arena_wm"; exit 0 }
+    if (!has_cap) { print "MISSING_SYM:__blood_arena_cap"; exit 0 }
+    if (!has_restore) { print "MISSING_SYM:__blood_arena_restore"; exit 0 }
+    if (forbidden != "") { print "FORBIDDEN:" forbidden; exit 0 }
+    print "OK"
+  }
+' "$IR_DIR"/*.ll)
 
-TRIPLE_COUNT=$(grep -l '^target triple = "wasm32-unknown-unknown"$' "$IR_DIR"/*.ll | wc -l | tr -d ' ')
-if [ "$TRIPLE_COUNT" -ne "$SHARD_COUNT" ]; then
-  fail "only $TRIPLE_COUNT/$SHARD_COUNT IR shards declared target triple = wasm32-unknown-unknown"
-fi
-
-for sym in __blood_arena_base __blood_arena_wm __blood_arena_cap __blood_arena_restore; do
-  if ! grep -q "$sym" "$IR_DIR"/*.ll; then
-    fail "missing Blood freestanding wasm32 arena symbol in IR: $sym"
-  fi
-done
-
-FORBIDDEN_IR=$(grep -E 'declare[[:space:]].*@(socket|connect|getaddrinfo|dlopen|execve|popen)\(' "$IR_DIR"/*.ll || true)
-if [ -n "$FORBIDDEN_IR" ]; then
-  fail "forbidden host/network symbol declared in wasm32 IR: $FORBIDDEN_IR"
-fi
+case "$IR_AUDIT" in
+  OK) ;;
+  BAD_TRIPLE:*) fail "unexpected LLVM target triple in IR: ${IR_AUDIT#BAD_TRIPLE:}" ;;
+  TRIPLE_COUNT:*) fail "only ${IR_AUDIT#TRIPLE_COUNT:} IR shards declared target triple = wasm32-unknown-unknown" ;;
+  MISSING_SYM:*) fail "missing Blood freestanding wasm32 arena symbol in IR: ${IR_AUDIT#MISSING_SYM:}" ;;
+  FORBIDDEN:*) fail "forbidden host/network symbol declared in wasm32 IR: ${IR_AUDIT#FORBIDDEN:}" ;;
+  *) fail "unexpected IR audit status: $IR_AUDIT" ;;
+esac
 
 printf 'wasm32-lib IR: OK (%s shards, triple=wasm32-unknown-unknown, arena runtime present, 0 forbidden host symbols)\n' "$SHARD_COUNT"
 
-# 4. If zig or wasm-ld is available, link a real .wasm cdylib binary and inspect header + imports
+# 4. If zig or wasm-ld is available, link a real .wasm cdylib binary reusing warm BLOOD_DB
 HAS_LINKER=0
+ZIG_RESOLVED="${ZIG:-}"
+if [ -n "$ZIG_RESOLVED" ] && [ ! -x "$ZIG_RESOLVED" ]; then
+  ZIG_RESOLVED=""
+fi
+if [ -z "$ZIG_RESOLVED" ] && command -v zig >/dev/null 2>&1; then
+  ZIG_RESOLVED="$(command -v zig)"
+elif [ -z "$ZIG_RESOLVED" ] && [ -x "${HOME:-}/.local/toolchains/zigenv/lib/python3.12/site-packages/ziglang/zig" ]; then
+  ZIG_RESOLVED="${HOME:-}/.local/toolchains/zigenv/lib/python3.12/site-packages/ziglang/zig"
+fi
+
 if [ -n "${BLOOD_WASM_LD_BIN:-}" ] && [ -x "${BLOOD_WASM_LD_BIN}" ]; then
   HAS_LINKER=1
 elif command -v wasm-ld >/dev/null 2>&1; then
   HAS_LINKER=1
-elif [ -n "${ZIG:-}" ] && [ -x "${ZIG}" ]; then
-  HAS_LINKER=1
-elif command -v zig >/dev/null 2>&1; then
-  HAS_LINKER=1
-elif [ -x "${HOME:-}/.local/toolchains/zigenv/lib/python3.12/site-packages/ziglang/zig" ]; then
+elif [ -n "$ZIG_RESOLVED" ]; then
   HAS_LINKER=1
 fi
 
@@ -216,32 +261,11 @@ if [ "$HAS_LINKER" -eq 0 ]; then
   exit 0
 fi
 
-# Add an exported entry symbol in the temp probe so wasm-ld links all 25 clot.lib modules live
-cat > "$TMP/ws/probe/package.blood" <<'EOF'
-Package {
-    name: "wasm_probe"
-    version: "0.1.0"
-    caps: []
-    ffi: Ffi { symbols: ["clot_lib_wasm_probe"] }
-    deps: [
-        Dep { name: "clot.lib", source: .Workspace }
-    ]
-}
-EOF
-
-cat > "$TMP/ws/probe/src/export.blood" <<'EOF'
-namespace wasm_probe
-
-@export("clot_lib_wasm_probe")
-pub fn clot_lib_wasm_probe() -> i32 {
-    probe_all()
-}
-EOF
-
 WASM_OUT="$TMP/out/clot-lib-probe.wasm"
 (
   cd "$TMP/ws"
-  BLOOD_DB="$TMP/db" \
+  ZIG="$ZIG_RESOLVED" \
+    BLOOD_DB="$TMP/db" \
     BLOOD_CC="$ROOT_ABS/scripts/zig-cc-wasm.sh" \
     BLOOD_WASM_LD="$ROOT_ABS/scripts/zig-wasm-ld.sh" \
     blood build wasm_probe --target wasm32-unknown-unknown --emit cdylib --opt z -o "$WASM_OUT"
@@ -257,8 +281,16 @@ if [ "$WASM_MAGIC" != "00 61 73 6d 01 00 00 00" ]; then
 fi
 
 WASM_BYTES=$(wc -c < "$WASM_OUT" | tr -d ' ')
+WASM_MAX_BYTES=${CLOT_WASM_MAX_BYTES:-2097152}
+if [ "$WASM_BYTES" -le 0 ]; then
+  fail ".wasm binary is empty ($WASM_BYTES bytes)"
+fi
+if [ "$WASM_BYTES" -gt "$WASM_MAX_BYTES" ]; then
+  fail ".wasm binary exceeds size ceiling ($WASM_BYTES > $WASM_MAX_BYTES bytes)"
+fi
 
 # Inspect WebAssembly binary sections for zero unexpected host imports and presence of our export
+IMPORTS_CHECKED=0
 if command -v python3 >/dev/null 2>&1; then
   python3 - "$WASM_OUT" <<'PY'
 import sys
@@ -330,6 +362,7 @@ if "clot_lib_wasm_probe" not in exports:
     sys.stderr.write(f"wasm32-lib FAIL: missing exported probe in .wasm (exports={exports})\n")
     sys.exit(1)
 PY
+  IMPORTS_CHECKED=1
 fi
 
 # Opportunistically execute the .wasm module live with empty host imports ({}) when bun or node is available
@@ -340,12 +373,18 @@ if command -v bun >/dev/null 2>&1; then
     fail "live wasm32 execution returned unexpected score '$SCORE' (expected 31)"
   fi
   LIVE_NOTE="0 host imports, live VM score=${SCORE}/31"
+  IMPORTS_CHECKED=1
 elif command -v node >/dev/null 2>&1; then
   SCORE=$(node -e "const fs = require('fs'); const b = fs.readFileSync(process.argv[1]); WebAssembly.instantiate(b, {}).then(({instance}) => { if (instance.exports.__wasm_call_ctors) instance.exports.__wasm_call_ctors(); console.log(instance.exports.clot_lib_wasm_probe()); });" "$WASM_OUT")
   if [ "$SCORE" != "31" ]; then
     fail "live wasm32 execution returned unexpected score '$SCORE' (expected 31)"
   fi
   LIVE_NOTE="0 host imports, live VM score=${SCORE}/31"
+  IMPORTS_CHECKED=1
+fi
+
+if [ "$IMPORTS_CHECKED" -eq 0 ]; then
+  fail "unable to verify 0 host imports (python3, bun, and node are all unavailable)"
 fi
 
 printf 'wasm32-lib cdylib: OK (%s bytes, magic=%s, %s)\n' "$WASM_BYTES" "$WASM_MAGIC" "$LIVE_NOTE"

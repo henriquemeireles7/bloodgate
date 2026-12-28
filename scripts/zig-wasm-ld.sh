@@ -1,6 +1,7 @@
 #!/bin/sh
 # wasm-ld stand-in for `blood build --target wasm32-unknown-unknown --emit cdylib`.
 # Uses $BLOOD_WASM_LD_BIN, wasm-ld on PATH, or `zig wasm-ld`.
+# Safe for paths and arguments containing spaces.
 set -eu
 
 if [ -n "${BLOOD_WASM_LD_BIN:-}" ] && [ -x "${BLOOD_WASM_LD_BIN}" ]; then

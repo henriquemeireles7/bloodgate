@@ -8,7 +8,7 @@ namespace clot
 //   broken control (false fails control), and path traversal / symlink rejection.
 
 test "bench_hash_inputs is deterministic across order and rejects unsafe paths" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("clot-bench-inputs-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let root = std.path.normalize(std.test.TempDir.path(tmp))
@@ -38,7 +38,7 @@ test "bench_hash_inputs is deterministic across order and rejects unsafe paths" 
 }
 
 test "bench ab alternates AB/BA order, writes JSON+TSV receipts, and refuses symlinks" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("clot-bench-ab-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let root = std.path.normalize(std.test.TempDir.path(tmp))
@@ -122,7 +122,7 @@ test "bench_flip_one_output flips deterministically across byte, bit, line, and 
 }
 
 test "bench mutate E2E: kills 1-output-flip, flags rubber-stamp, catches broken control, rejects unsafe paths" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("clot-bench-mutate-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let root = std.path.normalize(std.test.TempDir.path(tmp))
@@ -174,4 +174,66 @@ test "bench mutate E2E: kills 1-output-flip, flags rubber-stamp, catches broken 
         let a_mode = parse_ext_args(["bench", "mutate", "--cmd", "true", "--expected", ref_file, "--mode", "bogus"], 1u64, ext_bool_flags())
         assert cmd_bench(a_mode) == 2u8
     }
+}
+
+test "bench security: nested ancestor symlink escape rejected on both read and write" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-bench-anc-sym-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.normalize(std.test.TempDir.path(tmp))
+        let real_dir = std.path.join(root, "real")
+        let real_sub = std.path.join(real_dir, "sub")
+        let real_file = std.path.join(real_sub, "secret.json")
+        std.sys.Fs.make_dir_all(real_sub)?
+        std.sys.write_text(real_file, "{\"ok\": true}\n")?
+
+        let holder = std.path.join(root, "dir")
+        std.sys.Fs.make_dir_all(holder)?
+        let sym_dir = std.path.join(holder, "sym_dir")
+        let _ = px_argv(root, "ln", ["-s", real_dir.clone(), sym_dir.clone()])
+
+        // Nested path `dir/sym_dir/sub/file`: immediate parent `sub` is a real dir,
+        // so only full ancestor walking catches `sym_dir`!
+        let nested_read = std.path.join(std.path.join(sym_dir, "sub"), "secret.json")
+        let nested_out_json = std.path.join(std.path.join(sym_dir, "sub"), "out.json")
+        let nested_out_tsv = std.path.join(std.path.join(sym_dir, "sub"), "out.tsv")
+
+        assert bench_validate_read_path(nested_read.clone()).is_err()
+        assert bench_validate_write_path(nested_out_json.clone()).is_err()
+        assert bench_hash_inputs(nested_read.clone()).is_err()
+
+        // CLI rejection: --inputs, --expected, --out-json, --out-tsv all exit 2
+        let a_in = parse_ext_args(["bench", "ab", "--base-cmd", "true", "--cand-cmd", "true", "--inputs", nested_read.clone()], 1u64, ext_bool_flags())
+        assert cmd_bench(a_in) == 2u8
+        let a_exp = parse_ext_args(["bench", "mutate", "--cmd", "true", "--expected", nested_read], 1u64, ext_bool_flags())
+        assert cmd_bench(a_exp) == 2u8
+        let a_oj = parse_ext_args(["bench", "ab", "--base-cmd", "true", "--cand-cmd", "true", "--out-json", nested_out_json], 1u64, ext_bool_flags())
+        assert cmd_bench(a_oj) == 2u8
+        let a_ot = parse_ext_args(["bench", "ab", "--base-cmd", "true", "--cand-cmd", "true", "--out-tsv", nested_out_tsv], 1u64, ext_bool_flags())
+        assert cmd_bench(a_ot) == 2u8
+    }
+}
+
+test "bench_flip_json_bool ignores string literals, handles escapes, and honors offset" {
+    let payload = b"{\"note\": \"true story\", \"esc\": \"say \\\"false\\\" \\\\\", \"ok\": true, \"flag\": false}\n"
+    let m0 = bench_flip_one_output(payload, "json-bool", 0u64)
+    let s0 = std.text.from_utf8_lossy(m0.view_of())
+    assert std.text.contains(s0, "\"note\": \"true story\"")
+    assert std.text.contains(s0, "\"esc\": \"say \\\"false\\\" \\\\\"")
+    assert std.text.contains(s0, "\"ok\": false")
+    assert std.text.contains(s0, "\"flag\": false")
+
+    // Offset 1 skips first bool ("ok": true) and flips second bool ("flag": false -> true)
+    let m1 = bench_flip_one_output(payload, "json-bool", 1u64)
+    let s1 = std.text.from_utf8_lossy(m1.view_of())
+    assert std.text.contains(s1, "\"note\": \"true story\"")
+    assert std.text.contains(s1, "\"ok\": true")
+    assert std.text.contains(s1, "\"flag\": true")
+
+    // Number fallback skips digits inside strings and honors offset
+    let nums = b"{\"tag\": \"v1\", \"a\": 12, \"b\": 9}\n"
+    let n0 = std.text.from_utf8_lossy(bench_flip_one_output(nums, "json-bool", 0u64).view_of())
+    assert n0 == "{\"tag\": \"v1\", \"a\": 13, \"b\": 9}\n"
+    let n1 = std.text.from_utf8_lossy(bench_flip_one_output(nums, "json-bool", 1u64).view_of())
+    assert n1 == "{\"tag\": \"v1\", \"a\": 12, \"b\": 0}\n"
 }

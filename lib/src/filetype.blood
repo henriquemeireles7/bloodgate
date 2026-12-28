@@ -9,74 +9,174 @@ pub struct Kind {
     pub mime: str = ""
 }
 
+priv fn kind(move ext: str, move mime: str) -> Option<Kind> {
+    .Some(Kind { ext, mime })
+}
+
+priv fn eq1(b: [u8], c1: u8) -> bool {
+    b.len() >= 2u64 && b[1] == c1
+}
+
+priv fn eq2(b: [u8], c1: u8, c2: u8) -> bool {
+    b.len() >= 3u64 && b[1] == c1 && b[2] == c2
+}
+
+priv fn eq3(b: [u8], c1: u8, c2: u8, c3: u8) -> bool {
+    b.len() >= 4u64 && b[1] == c1 && b[2] == c2 && b[3] == c3
+}
+
+priv fn eq4(b: [u8], c1: u8, c2: u8, c3: u8, c4: u8) -> bool {
+    b.len() >= 5u64 && b[1] == c1 && b[2] == c2 && b[3] == c3 && b[4] == c4
+}
+
+priv fn match_at4(b: [u8], at: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    b[at] == c0 && b[at + 1u64] == c1 && b[at + 2u64] == c2 && b[at + 3u64] == c3
+}
+
+priv fn opt_sig(ok: bool, move ext: str, move mime: str) -> Option<Kind> {
+    if ok { .Some(Kind { ext, mime }) } else { .None }
+}
+
 priv fn match_sig(b: [u8], sig: [u8], move ext: str, move mime: str) -> Option<Kind> {
     if has_at(b, 0u64, sig) { .Some(Kind { ext, mime }) } else { .None }
 }
 
-priv fn match_pair(b: [u8], s1: [u8], move e1: str, move m1: str, s2: [u8], move e2: str, move m2: str) -> Option<Kind> {
-    if has_at(b, 0u64, s1) { return .Some(Kind { ext: e1, mime: m1 }) }
-    if has_at(b, 0u64, s2) { return .Some(Kind { ext: e2, mime: m2 }) }
-    .None
+priv fn match_late_sig(b: [u8], is_tar: bool, sig: [u8], move ext: str, move mime: str) -> Option<Kind> {
+    if !is_tar && has_at(b, 0u64, sig) { .Some(Kind { ext, mime }) } else { .None }
 }
 
-// Fixed signatures, picked by first byte with zero heap allocations. `early_match` runs before
-// the tar header at 257, `late_match` after it, keeping the canonical priority order.
-priv fn early_match(b: [u8]) -> Option<Kind> {
-    match b[0] {
-        0x89u8 => match_sig(b, [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A], "png", "image/png")
-        0xFFu8 => match_sig(b, [0xFFu8, 0xD8, 0xFF], "jpg", "image/jpeg")
-        0x47u8 => match_sig(b, [0x47u8, 0x49, 0x46, 0x38], "gif", "image/gif")
-        0x42u8 => match_pair(b, [0x42u8, 0x4D], "bmp", "image/bmp", [0x42u8, 0x5A, 0x68], "bz2", "application/x-bzip2")
-        0x00u8 => match_sig(b, [0x00u8, 0x00, 0x01, 0x00], "ico", "image/x-icon")
-        0x49u8 => match_sig(b, [0x49u8, 0x49, 0x2A, 0x00], "tif", "image/tiff")
-        0x4Du8 => match_sig(b, [0x4Du8, 0x4D, 0x00, 0x2A], "tif", "image/tiff")
-        0x38u8 => match_sig(b, [0x38u8, 0x42, 0x50, 0x53], "psd", "image/vnd.adobe.photoshop")
-        0x25u8 => match_pair(b, [0x25u8, 0x50, 0x44, 0x46, 0x2D], "pdf", "application/pdf", [0x25u8, 0x21, 0x50, 0x53], "ps", "application/postscript")
-        0x7Bu8 => match_sig(b, [0x7Bu8, 0x5C, 0x72, 0x74, 0x66], "rtf", "application/rtf")
-        0x1Fu8 => match_sig(b, [0x1Fu8, 0x8B], "gz", "application/gzip")
-        0xFDu8 => match_sig(b, [0xFDu8, 0x37, 0x7A, 0x58, 0x5A, 0x00], "xz", "application/x-xz")
-        0x28u8 => match_sig(b, [0x28u8, 0xB5, 0x2F, 0xFD], "zst", "application/zstd")
-        0x37u8 => match_sig(b, [0x37u8, 0x7A, 0xBC, 0xAF, 0x27, 0x1C], "7z", "application/x-7z-compressed")
-        0x52u8 => match_sig(b, [0x52u8, 0x61, 0x72, 0x21, 0x1A, 0x07], "rar", "application/vnd.rar")
-        _ => .None
-    }
+priv fn mkv_or_webm(b: [u8], is_tar: bool) -> Option<Kind> {
+    if is_tar || !eq3(b, 0x45u8, 0xDFu8, 0xA3u8) { return .None }
+    if contains(b, 64u64, "webm") { return kind("webm", "video/webm") }
+    kind("mkv", "video/x-matroska")
 }
 
-priv fn mkv_or_webm(b: [u8]) -> Option<Kind> {
-    if !has_at(b, 0u64, [0x1Au8, 0x45, 0xDF, 0xA3]) { return .None }
-    if contains(b, 64u64, "webm") { return .Some(Kind { ext: "webm", mime: "video/webm" }) }
-    .Some(Kind { ext: "mkv", mime: "video/x-matroska" })
-}
-
-priv fn zip_sig_match(b: [u8]) -> Option<Kind> {
-    if has_at(b, 0u64, [0x50u8, 0x4B, 0x03, 0x04]) || has_at(b, 0u64, [0x50u8, 0x4B, 0x05, 0x06]) {
+priv fn zip_sig_match(b: [u8], is_tar: bool) -> Option<Kind> {
+    if !is_tar && b.len() >= 4u64 && b[1] == 0x4Bu8 && ((b[2] == 0x03u8 && b[3] == 0x04u8) || (b[2] == 0x05u8 && b[3] == 0x06u8)) {
         return .Some(zip_kind(b))
     }
     .None
 }
 
-priv fn late_match(b: [u8]) -> Option<Kind> {
-    match b[0] {
-        0x00u8 => match_pair(b, [0x00u8, 0x61, 0x73, 0x6D], "wasm", "application/wasm", [0x00u8, 0x01, 0x00, 0x00, 0x00], "ttf", "font/ttf")
-        0x7Fu8 => match_sig(b, [0x7Fu8, 0x45, 0x4C, 0x46], "elf", "application/x-elf")
-        0xCFu8 => match_sig(b, [0xCFu8, 0xFA, 0xED, 0xFE], "macho", "application/x-mach-binary")
-        0xCEu8 => match_sig(b, [0xCEu8, 0xFA, 0xED, 0xFE], "macho", "application/x-mach-binary")
-        0xCAu8 => match_sig(b, [0xCAu8, 0xFE, 0xBA, 0xBE], "class", "application/java-vm")
-        0x4Du8 => match_pair(b, [0x4Du8, 0x5A], "exe", "application/vnd.microsoft.portable-executable", [0x4Du8, 0x54, 0x68, 0x64], "mid", "audio/midi")
-        0x53u8 => match_sig(b, [0x53u8, 0x51, 0x4C, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6F, 0x72, 0x6D, 0x61, 0x74, 0x20, 0x33, 0x00], "sqlite", "application/vnd.sqlite3")
-        0xD0u8 => match_sig(b, [0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1], "cfb", "application/x-cfb")
-        0x49u8 => match_sig(b, [0x49u8, 0x44, 0x33], "mp3", "audio/mpeg")
-        0x66u8 => match_sig(b, [0x66u8, 0x4C, 0x61, 0x43], "flac", "audio/flac")
-        0x4Fu8 => match_pair(b, [0x4Fu8, 0x67, 0x67, 0x53], "ogg", "audio/ogg", [0x4Fu8, 0x54, 0x54, 0x4F], "otf", "font/otf")
-        0x1Au8 => mkv_or_webm(b)
-        0x77u8 => match_pair(b, [0x77u8, 0x4F, 0x46, 0x46], "woff", "font/woff", [0x77u8, 0x4F, 0x46, 0x32], "woff2", "font/woff2")
-        0x50u8 => zip_sig_match(b)
+priv fn is_ascii_brand(b: [u8]) -> bool {
+    let c8 = b[8]
+    let c9 = b[9]
+    let c10 = b[10]
+    let c11 = b[11]
+    c8 >= 0x21u8 && c8 <= 0x7Eu8
+        && c9 >= 0x20u8 && c9 <= 0x7Eu8
+        && c10 >= 0x20u8 && c10 <= 0x7Eu8
+        && c11 >= 0x20u8 && c11 <= 0x7Eu8
+}
+
+priv fn match_zero(b: [u8], is_tar: bool) -> Option<Kind> {
+    if b.len() >= 12u64 && b[1] == 0x00u8 && b[4] == 0x66u8 && b[5] == 0x74u8 && b[6] == 0x79u8 && b[7] == 0x70u8 {
+        if ftyp_kind(b) is .Some(k) { return .Some(k) }
+    }
+    if eq3(b, 0x00u8, 0x01u8, 0x00u8) { return kind("ico", "image/x-icon") }
+    if is_tar { return .None }
+    if eq3(b, 0x61u8, 0x73u8, 0x6Du8) { return kind("wasm", "application/wasm") }
+    if eq4(b, 0x01u8, 0x00u8, 0x00u8, 0x00u8) { return kind("ttf", "font/ttf") }
+    .None
+}
+
+priv fn match_0x25(b: [u8]) -> Option<Kind> {
+    if eq4(b, 0x50u8, 0x44u8, 0x46u8, 0x2Du8) { return kind("pdf", "application/pdf") }
+    if eq3(b, 0x21u8, 0x50u8, 0x53u8) { return kind("ps", "application/postscript") }
+    .None
+}
+
+priv fn match_0x42(b: [u8]) -> Option<Kind> {
+    if eq1(b, 0x4Du8) { return kind("bmp", "image/bmp") }
+    if eq2(b, 0x5Au8, 0x68u8) { return kind("bz2", "application/x-bzip2") }
+    .None
+}
+
+priv fn match_0x49(b: [u8], is_tar: bool) -> Option<Kind> {
+    if eq3(b, 0x49u8, 0x2Au8, 0x00u8) { return kind("tif", "image/tiff") }
+    if !is_tar && eq2(b, 0x44u8, 0x33u8) { return kind("mp3", "audio/mpeg") }
+    .None
+}
+
+priv fn match_0x4d(b: [u8], is_tar: bool) -> Option<Kind> {
+    if eq3(b, 0x4Du8, 0x00u8, 0x2Au8) { return kind("tif", "image/tiff") }
+    if is_tar { return .None }
+    if eq1(b, 0x5Au8) { return kind("exe", "application/vnd.microsoft.portable-executable") }
+    if eq3(b, 0x54u8, 0x68u8, 0x64u8) { return kind("mid", "audio/midi") }
+    .None
+}
+
+priv fn match_0x4f(b: [u8], is_tar: bool) -> Option<Kind> {
+    if is_tar { return .None }
+    if eq3(b, 0x67u8, 0x67u8, 0x53u8) { return kind("ogg", "audio/ogg") }
+    if eq3(b, 0x54u8, 0x54u8, 0x4Fu8) { return kind("otf", "font/otf") }
+    .None
+}
+
+priv fn match_0x77(b: [u8], is_tar: bool) -> Option<Kind> {
+    if is_tar { return .None }
+    if eq3(b, 0x4Fu8, 0x46u8, 0x46u8) { return kind("woff", "font/woff") }
+    if eq3(b, 0x4Fu8, 0x46u8, 0x32u8) { return kind("woff2", "font/woff2") }
+    .None
+}
+
+priv fn match_0xff(b: [u8], is_tar: bool) -> Option<Kind> {
+    if eq2(b, 0xD8u8, 0xFFu8) { return kind("jpg", "image/jpeg") }
+    if !is_tar && b.len() >= 2u64 && (b[1] & 0xE0u8) == 0xE0u8 && (b[1] & 0x06u8) != 0u8 {
+        return kind("mp3", "audio/mpeg")
+    }
+    .None
+}
+
+priv fn match_png(b: [u8]) -> Option<Kind> {
+    if b.len() >= 8u64 && b[1] == 0x50u8 && b[2] == 0x4Eu8 && b[3] == 0x47u8 && b[4] == 0x0Du8 && b[5] == 0x0Au8 && b[6] == 0x1Au8 && b[7] == 0x0Au8 {
+        return kind("png", "image/png")
+    }
+    .None
+}
+
+// Single-pass first-byte dispatch (split <0x50 / >=0x50 to keep cognitive complexity low).
+// When `is_tar` is true, only early signatures (canonical priority above tar) may match.
+priv fn dispatch_lo(b: [u8], b0: u8, is_tar: bool) -> Option<Kind> {
+    match b0 {
+        0x00u8 => match_zero(b, is_tar)
+        0x1Au8 => mkv_or_webm(b, is_tar)
+        0x1Fu8 => opt_sig(eq1(b, 0x8Bu8), "gz", "application/gzip")
+        0x25u8 => match_0x25(b)
+        0x28u8 => opt_sig(eq3(b, 0xB5u8, 0x2Fu8, 0xFDu8), "zst", "application/zstd")
+        0x37u8 => match_sig(b, [0x37u8, 0x7A, 0xBC, 0xAF, 0x27, 0x1C], "7z", "application/x-7z-compressed")
+        0x38u8 => opt_sig(eq3(b, 0x42u8, 0x50u8, 0x53u8), "psd", "image/vnd.adobe.photoshop")
+        0x42u8 => match_0x42(b)
+        0x47u8 => opt_sig(eq3(b, 0x49u8, 0x46u8, 0x38u8), "gif", "image/gif")
+        0x49u8 => match_0x49(b, is_tar)
+        0x4Du8 => match_0x4d(b, is_tar)
+        0x4Fu8 => match_0x4f(b, is_tar)
+        _ => .None
+    }
+}
+
+priv fn dispatch_hi(b: [u8], b0: u8, is_tar: bool) -> Option<Kind> {
+    match b0 {
+        0x50u8 => zip_sig_match(b, is_tar)
+        0x52u8 => match_sig(b, [0x52u8, 0x61, 0x72, 0x21, 0x1A, 0x07], "rar", "application/vnd.rar")
+        0x53u8 => match_late_sig(b, is_tar, [0x53u8, 0x51, 0x4C, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6F, 0x72, 0x6D, 0x61, 0x74, 0x20, 0x33, 0x00], "sqlite", "application/vnd.sqlite3")
+        0x66u8 => opt_sig(!is_tar && eq3(b, 0x4Cu8, 0x61u8, 0x43u8), "flac", "audio/flac")
+        0x77u8 => match_0x77(b, is_tar)
+        0x7Bu8 => opt_sig(eq4(b, 0x5Cu8, 0x72u8, 0x74u8, 0x66u8), "rtf", "application/rtf")
+        0x7Fu8 => opt_sig(!is_tar && eq3(b, 0x45u8, 0x4Cu8, 0x46u8), "elf", "application/x-elf")
+        0x89u8 => match_png(b)
+        0xCAu8 => opt_sig(!is_tar && eq3(b, 0xFEu8, 0xBAu8, 0xBEu8), "class", "application/java-vm")
+        0xCEu8 => opt_sig(!is_tar && eq3(b, 0xFAu8, 0xEDu8, 0xFEu8), "macho", "application/x-mach-binary")
+        0xCFu8 => opt_sig(!is_tar && eq3(b, 0xFAu8, 0xEDu8, 0xFEu8), "macho", "application/x-mach-binary")
+        0xD0u8 => match_late_sig(b, is_tar, [0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1], "cfb", "application/x-cfb")
+        0xFDu8 => match_sig(b, [0xFDu8, 0x37, 0x7A, 0x58, 0x5A, 0x00], "xz", "application/x-xz")
+        0xFFu8 => match_0xff(b, is_tar)
         _ => .None
     }
 }
 
 priv fn has_at(b: [u8], at: u64, sig: [u8]) -> bool {
-    if b.len() < at + sig.len() { return false }
+    if b.len() < at || b.len() - at < sig.len() { return false }
     for i in 0u64..sig.len() {
         if b[at + i] != sig[i] { return false }
     }
@@ -88,50 +188,80 @@ priv fn has_str_at(b: [u8], at: u64, s: str) -> bool {
     has_at(b, at, sb)
 }
 
+priv fn is_ustar(b: [u8]) -> bool {
+    b.len() >= 262u64
+        && b[257] == 0x75u8
+        && b[258] == 0x73u8
+        && b[259] == 0x74u8
+        && b[260] == 0x61u8
+        && b[261] == 0x72u8
+}
+
 // The kind of a file from its first bytes (pass at least 4100 for zip-based office files).
 // .None when nothing matches; text is not guessed here.
 pub fn detect(b: [u8]) -> Option<Kind> {
-    let riff = riff_kind(b)
-    if riff is .Some(_) { return riff }
-    let ftyp = ftyp_kind(b)
-    if ftyp is .Some(_) { return ftyp }
-    if b.is_empty() { return .None }
-    if early_match(b) is .Some(k) { return .Some(k) }
-    if has_str_at(b, 257u64, "ustar") { return .Some(Kind { ext: "tar", mime: "application/x-tar" }) }
-    if late_match(b) is .Some(k) { return .Some(k) }
-    if b.len() >= 2u64 && b[0] == 0xFFu8 && (b[1] & 0xE0u8) == 0xE0u8 && (b[1] & 0x06u8) != 0u8 {
-        return .Some(Kind { ext: "mp3", mime: "audio/mpeg" })
+    let n = b.len()
+    if n == 0u64 { return .None }
+    let b0 = b[0]
+    if b0 == 0x52u8 && n >= 12u64 {
+        if riff_kind(b) is .Some(k) { return .Some(k) }
     }
+    let tar = is_ustar(b)
+    let hit = if b0 < 0x50u8 { dispatch_lo(b, b0, tar) } else { dispatch_hi(b, b0, tar) }
+    if hit is .Some(k) { return .Some(k) }
+    if tar { return kind("tar", "application/x-tar") }
     .None
 }
 
 priv fn riff_kind(b: [u8]) -> Option<Kind> {
-    if !has_str_at(b, 0u64, "RIFF") { return .None }
-    if has_str_at(b, 8u64, "WEBP") { return .Some(Kind { ext: "webp", mime: "image/webp" }) }
-    if has_str_at(b, 8u64, "WAVE") { return .Some(Kind { ext: "wav", mime: "audio/wav" }) }
-    if has_str_at(b, 8u64, "AVI ") { return .Some(Kind { ext: "avi", mime: "video/x-msvideo" }) }
+    if b[1] != 0x49u8 || b[2] != 0x46u8 || b[3] != 0x46u8 { return .None }
+    if match_at4(b, 8u64, 0x57u8, 0x45u8, 0x42u8, 0x50u8) { return kind("webp", "image/webp") }
+    if match_at4(b, 8u64, 0x57u8, 0x41u8, 0x56u8, 0x45u8) { return kind("wav", "audio/wav") }
+    if match_at4(b, 8u64, 0x41u8, 0x56u8, 0x49u8, 0x20u8) { return kind("avi", "video/x-msvideo") }
     .None
 }
 
-// ISO base media files: the brand after "ftyp" names the format.
+// ISO base media files: box size >= 12 (< 65536), "ftyp" at offset 4, printable 4-byte brand at offset 8.
 priv fn ftyp_kind(b: [u8]) -> Option<Kind> {
-    if !has_str_at(b, 4u64, "ftyp") || b.len() < 12u64 { return .None }
-    if has_str_at(b, 8u64, "avif") || has_str_at(b, 8u64, "avis") { return .Some(Kind { ext: "avif", mime: "image/avif" }) }
-    if has_str_at(b, 8u64, "heic") || has_str_at(b, 8u64, "heix") || has_str_at(b, 8u64, "mif1") || has_str_at(b, 8u64, "msf1") {
-        return .Some(Kind { ext: "heic", mime: "image/heic" })
+    if (b[2] == 0u8 && b[3] < 12u8) || !is_ascii_brand(b) { return .None }
+    let c8 = b[8]
+    if c8 == 0x61u8 && b[9] == 0x76u8 && b[10] == 0x69u8 && (b[11] == 0x66u8 || b[11] == 0x73u8) {
+        return kind("avif", "image/avif")
     }
-    if has_str_at(b, 8u64, "qt  ") { return .Some(Kind { ext: "mov", mime: "video/quicktime" }) }
-    if has_str_at(b, 8u64, "M4A") { return .Some(Kind { ext: "m4a", mime: "audio/mp4" }) }
-    if has_str_at(b, 8u64, "3g") { return .Some(Kind { ext: "3gp", mime: "video/3gpp" }) }
-    .Some(Kind { ext: "mp4", mime: "video/mp4" })
+    if (c8 == 0x68u8 && b[9] == 0x65u8 && b[10] == 0x69u8 && (b[11] == 0x63u8 || b[11] == 0x78u8))
+        || (c8 == 0x6Du8 && (b[9] == 0x69u8 || b[9] == 0x73u8) && b[10] == 0x66u8 && b[11] == 0x31u8) {
+        return kind("heic", "image/heic")
+    }
+    if c8 == 0x71u8 && b[9] == 0x74u8 && b[10] == 0x20u8 && b[11] == 0x20u8 {
+        return kind("mov", "video/quicktime")
+    }
+    if c8 == 0x4Du8 && b[9] == 0x34u8 && b[10] == 0x41u8 {
+        return kind("m4a", "audio/mp4")
+    }
+    if c8 == 0x33u8 && b[9] == 0x67u8 {
+        return kind("3gp", "video/3gpp")
+    }
+    kind("mp4", "video/mp4")
 }
 
 priv fn contains(b: [u8], limit: u64, s: str) -> bool {
+    let sb: [u8] = s
+    let n = sb.len()
+    if n == 0u64 { return true }
     let end = if b.len() < limit { b.len() } else { limit }
-    let n = s.len()
     if n > end { return false }
-    for i in 0u64..(end - n + 1u64) {
-        if has_str_at(b, i, s) { return true }
+    let first = sb[0]
+    let last_start = end - n
+    let i: u64 = 0u64
+    while i <= last_start {
+        if b[i] == first {
+            let j: u64 = 1u64
+            while j < n && b[i + j] == sb[j] {
+                j += 1u64
+            }
+            if j == n { return true }
+        }
+        i += 1u64
     }
     false
 }

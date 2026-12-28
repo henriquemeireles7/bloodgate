@@ -7,32 +7,36 @@ pub fn otel_schema() -> str { "freewill.otel.v1" }
 
 // Shared zero-allocation ASCII case-insensitive byte helpers used across clot.lib modules.
 pub fn ascii_lower_byte(c: u8) -> u8 {
-    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+    if c >= 65u8 && c <= 90u8 { c | 32u8 } else { c }
+}
+
+priv fn ascii_eq_ci_at(b: [u8], off: u64, lit: [u8]) -> bool {
+    let n = lit.len()
+    let i: u64 = 0u64
+    while i < n {
+        let a = b[off + i]
+        let t = lit[i]
+        if a != t && (a < 65u8 || a > 90u8 || (a | 32u8) != t) {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 pub fn ascii_eq_ci_bytes(b: [u8], lit: [u8]) -> bool {
     if b.len() != lit.len() { return false }
-    for i in 0u64..b.len() {
-        if ascii_lower_byte(b[i]) != lit[i] { return false }
-    }
-    true
+    ascii_eq_ci_at(b, 0u64, lit)
 }
 
 pub fn ascii_starts_ci_bytes(b: [u8], lit: [u8]) -> bool {
     if b.len() < lit.len() { return false }
-    for i in 0u64..lit.len() {
-        if ascii_lower_byte(b[i]) != lit[i] { return false }
-    }
-    true
+    ascii_eq_ci_at(b, 0u64, lit)
 }
 
 pub fn ascii_ends_ci_bytes(b: [u8], suf: [u8]) -> bool {
     if b.len() < suf.len() { return false }
-    let off = b.len() - suf.len()
-    for i in 0u64..suf.len() {
-        if ascii_lower_byte(b[off + i]) != suf[i] { return false }
-    }
-    true
+    ascii_eq_ci_at(b, b.len() - suf.len(), suf)
 }
 
 // Fixed-capacity, zero-allocation byte scratch buffer for freestanding / wasm32 arena callers.
@@ -50,34 +54,45 @@ pub fn FixedScratch.reset(mut s: FixedScratch) {
 }
 
 pub fn FixedScratch.remaining(s: FixedScratch) -> u64 {
-    256u64 - s.len
+    if s.len >= 256u64 { 0u64 } else { 256u64 - s.len }
 }
 
 pub fn FixedScratch.push_byte(mut s: FixedScratch, b: u8) -> bool {
-    if s.len >= 256u64 { return false }
-    s.buf[s.len] = b
-    s.len += 1u64
+    let base = s.len
+    if base >= 256u64 { return false }
+    s.buf[base] = b
+    s.len = base + 1u64
     true
 }
 
 pub fn FixedScratch.push_bytes(mut s: FixedScratch, src: [u8]) -> bool {
-    if src.len() > 256u64 - s.len { return false }
-    for i in 0u64..src.len() {
-        s.buf[s.len + i] = src[i]
+    let base = s.len
+    let n = src.len()
+    if base > 256u64 || n > 256u64 - base { return false }
+    let i: u64 = 0u64
+    while i < n {
+        s.buf[base + i] = src[i]
+        i += 1u64
     }
-    s.len += src.len()
+    s.len = base + n
     true
 }
 
 pub fn FixedScratch.push_ascii_lower(mut s: FixedScratch, src: [u8]) -> bool {
-    if src.len() > 256u64 - s.len { return false }
-    for i in 0u64..src.len() {
-        s.buf[s.len + i] = ascii_lower_byte(src[i])
+    let base = s.len
+    let n = src.len()
+    if base > 256u64 || n > 256u64 - base { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let c = src[i]
+        s.buf[base + i] = if c >= 65u8 && c <= 90u8 { c | 32u8 } else { c }
+        i += 1u64
     }
-    s.len += src.len()
+    s.len = base + n
     true
 }
 
 pub fn FixedScratch.as_slice(s: FixedScratch) -> [u8] {
-    s.buf[0u64..s.len]
+    let end = if s.len > 256u64 { 256u64 } else { s.len }
+    s.buf[0u64..end]
 }

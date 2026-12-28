@@ -384,11 +384,11 @@ priv fn rel_check_package_prereqs(targets: [str], dry_run: bool, force: bool, ve
     problems
 }
 
-pub fn run_release_package(root: str, tag: str, targets: [str], out_override: str, dry_run: bool, force: bool) -> ReleasePackageReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn run_release_package(root: str, tag: str, targets: [str], out_override: str, dry_run: bool, force: bool) -> ReleasePackageReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     run_release_package_with_audit(root, tag, targets, out_override, dry_run, force, false)
 }
 
-pub fn run_release_package_with_audit(root: str, tag: str, targets: [str], out_override: str, dry_run: bool, force: bool, audit: bool) -> ReleasePackageReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn run_release_package_with_audit(root: str, tag: str, targets: [str], out_override: str, dry_run: bool, force: bool, audit: bool) -> ReleasePackageReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let ver = release_tag_version(tag)
     let pkg_ver = release_package_version(root)
     let ver_match = !pkg_ver.is_empty() && pkg_ver == ver
@@ -441,7 +441,7 @@ priv fn rel_host_target_name() -> str {
     if wt_platform_tag().starts_with("macos") { "macos-arm64" } else { "linux-x86_64" }
 }
 
-priv fn rel_audit_built_target(dist_dir: str, target_name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn rel_audit_built_target(dist_dir: str, target_name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let plat = if target_name == "macos-arm64" { "macos" } else { "linux" }
     let r_main = run_release_audit([std.path.join(dist_dir, "clot"), std.path.join(dist_dir, "clot-issue")], plat, [], false)
     let r_scan = run_release_audit([std.path.join(dist_dir, "clot-scan")], plat, [], true)
@@ -451,7 +451,7 @@ priv fn rel_audit_built_target(dist_dir: str, target_name: str) -> Vec<str> need
     problems
 }
 
-priv fn rel_maybe_audit_host_target(target_name: str, host_target: str, mut rep: ReleasePackageReport) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn rel_maybe_audit_host_target(target_name: str, host_target: str, mut rep: ReleasePackageReport) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     if !rep.audit_requested || target_name != host_target { return true }
     let dist_dir = std.path.join(std.path.join(rep.out_dir, "dist"), target_name)
     let aprobs = rel_audit_built_target(dist_dir, target_name)
@@ -465,7 +465,7 @@ priv fn rel_maybe_audit_host_target(target_name: str, host_target: str, mut rep:
     false
 }
 
-priv fn rel_execute_package(root: str, mut rep: ReleasePackageReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn rel_execute_package(root: str, mut rep: ReleasePackageReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let blood_bin = x_blood()
     let tar_bin = x_which("tar")
     let host_target = rel_host_target_name()
@@ -559,7 +559,7 @@ priv fn cmd_release_notes(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process,
     0u8
 }
 
-priv fn cmd_release_package(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+priv fn cmd_release_package(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let tag = a.word(0u64, "")
     if !release_valid_tag(tag) {
         emit_cli_error(ext_format(a), "invalid or missing tag '$tag'", "Release tag must match vX.Y.Z (optional -prerelease).", "Run `clot release package v0.9.0 --dry-run`.")
@@ -587,7 +587,7 @@ priv fn cmd_release_package(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Proces
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_release_audit(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+priv fn cmd_release_audit(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     if a.words.len() == 0u64 {
         emit_cli_error(ext_format(a), "missing binary path(s) to audit", "Specify one or more compiled binaries.", "Run `clot release audit ./clot ./clot-scan [--forbid-process] [--json]`.")
         return 2u8

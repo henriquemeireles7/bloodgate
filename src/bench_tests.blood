@@ -53,7 +53,7 @@ test "bench rejects path traversal and symlink outputs" {
     assert !bench_is_safe_path("foo\\..\\bar.json")
     assert bench_is_safe_path("benchmarks/baseline.json")
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("clot-bench-sec-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let root = std.path.normalize(std.test.TempDir.path(tmp))
@@ -67,7 +67,7 @@ test "bench rejects path traversal and symlink outputs" {
 }
 
 test "bench run, save, and compare end-to-end on real command" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("clot-bench-e2e-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let root = std.path.normalize(std.test.TempDir.path(tmp))

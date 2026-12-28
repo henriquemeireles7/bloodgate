@@ -68,14 +68,43 @@ pub fn bench_is_safe_path(path: str) -> bool {
     true
 }
 
-pub fn bench_validate_write_path(path: str) -> Result<bool, str> needs { std.sys.Fs } {
-    if !bench_is_safe_path(path) { return .Err("unsafe output path '$path' (path traversal or NUL rejected)") }
-    if path_is_symlink(path) { return .Err("refusing to write through symlink '$path'") }
-    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
-    if !parent.is_empty() && path_is_symlink(parent) {
-        return .Err("refusing to write into symlinked directory '$parent'")
+priv fn bench_strip_trailing_slashes(path: str) -> str {
+    let b: [u8] = path
+    let end = b.len()
+    while end > 1u64 && b[end - 1u64] == 47u8 { end = end - 1u64 }
+    if end == b.len() { return path.clone() }
+    std.text.from_utf8_lossy(b[0u64..end])
+}
+
+priv fn bench_is_macos_sys_link(p: str) -> bool {
+    wt_platform_tag().starts_with("darwin") && (p == "/tmp" || p == "/var" || p == "/etc")
+}
+
+pub fn bench_check_ancestor_symlinks(path: str, action: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let cur = bench_strip_trailing_slashes(path)
+    loop {
+        let parent = try { std.path.parent(cur)? } catch { std.NotFound { .. } => { break } }
+        if parent.is_empty() || parent == "/" || parent == "." || parent == cur { break }
+        if !bench_is_macos_sys_link(parent) && path_is_symlink(parent) {
+            return .Err("refusing to $action through symlinked directory '$parent'")
+        }
+        cur = parent
     }
     .Ok(true)
+}
+
+pub fn bench_validate_read_path(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if !bench_is_safe_path(path) { return .Err("unsafe input path '$path' (path traversal or NUL rejected)") }
+    let clean = bench_strip_trailing_slashes(path)
+    if path_is_symlink(clean) { return .Err("refusing to read symlink '$path'") }
+    bench_check_ancestor_symlinks(clean, "read")
+}
+
+pub fn bench_validate_write_path(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if !bench_is_safe_path(path) { return .Err("unsafe output path '$path' (path traversal or NUL rejected)") }
+    let clean = bench_strip_trailing_slashes(path)
+    if path_is_symlink(clean) { return .Err("refusing to write through symlink '$path'") }
+    bench_check_ancestor_symlinks(clean, "write")
 }
 
 priv fn bench_flush_tok(mut cur: std.bytes.Bytes, mut has_tok: bool, mut out: Vec<str>) {
@@ -207,36 +236,45 @@ priv fn bench_parse_rss_file(path: str) -> u64 needs { std.sys.Fs } {
     v
 }
 
-priv fn bench_build_cmd(argv: [str], use_time: bool, rss_file: str, env: Option<Vec<str>>) -> std.sys.Command {
+pub fn bench_build_cmd(argv: [str], use_time: bool, rss_file: str, env: Option<Vec<str>>) -> std.sys.Command {
     if use_time {
         let cmd = px_command_env("/usr/bin/time", ".", env)
-        let args: Vec<str> = ["-f", "%M", "-o", rss_file.clone(), "--"]
+        let args: Vec<str> = Vec.with_capacity(argv.len() + 5u64)
+        args.push("-f")
+        args.push("%M")
+        args.push("-o")
+        args.push(rss_file.clone())
+        args.push("--")
         for tok in argv { args.push(tok.clone()) }
         cmd.args = move args
         return cmd
     }
     let cmd = px_command_env(argv[0u64], ".", env)
-    let args: Vec<str> = []
+    let args: Vec<str> = Vec.with_capacity(if argv.len() > 0u64 { argv.len() - 1u64 } else { 0u64 })
     for i in 1u64..argv.len() { args.push(argv[i].clone()) }
     cmd.args = move args
     cmd
 }
 
-pub fn bench_exec_once(argv: [str], use_time: bool, rss_file: str, env: Option<Vec<str>>) -> Result<(f64, u64), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let cmd = bench_build_cmd(argv, use_time, rss_file, env)
+pub fn bench_exec_cmd(cmd: std.sys.Command, prog: str, use_time: bool, rss_file: str) -> Result<(f64, u64), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
     let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => {
-        return .Err("failed to execute '${argv[0u64]}'")
+        return .Err("failed to execute '$prog'")
     } }
     let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
     let code = px_exit_code(res.status)
     if code != 0u64 {
         let tail = std.text.trim(px_tail(res.stderr, 3u64))
         let extra = if tail.is_empty() { "" } else { ": $tail" }
-        return .Err("command '${argv[0u64]}' exited with status $code$extra")
+        return .Err("command '$prog' exited with status $code$extra")
     }
     let rss_kb = if use_time { bench_parse_rss_file(rss_file) } else { 0u64 }
     .Ok((elapsed_ms, rss_kb))
+}
+
+pub fn bench_exec_once(argv: [str], use_time: bool, rss_file: str, env: Option<Vec<str>>) -> Result<(f64, u64), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cmd = bench_build_cmd(argv, use_time, rss_file, env)
+    bench_exec_cmd(cmd, argv[0u64], use_time, rss_file)
 }
 
 pub fn bench_parse_f64_flag(a: ExtArgs, key: str, fallback: f64) -> Result<f64, str> {
@@ -250,7 +288,7 @@ pub fn bench_parse_f64_flag(a: ExtArgs, key: str, fallback: f64) -> Result<f64, 
 }
 
 pub fn bench_load_snapshot(path: str) -> Result<BenchSnapshot, str> needs { std.sys.Fs } {
-    if !bench_is_safe_path(path) { return .Err("unsafe benchmark file path '$path'") }
+    let _ = bench_validate_read_path(path)?
     let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => {
         return .Err("could not read benchmark snapshot '$path'")
     } }
@@ -317,18 +355,28 @@ priv fn bench_run_series(argv: [str], runs: u64, warmup: u64) -> Result<(Vec<f64
     defer {
         if !rss_file.is_empty() { let _ = try { std.sys.Fs.remove(rss_file)?; true } catch { std.sys.IoError { .. } => false } }
     }
+    let plain_cmd = bench_build_cmd(argv, false, "", env)
+    let prog = argv[0u64]
     let peak_rss = 0u64
     // Capture peak RSS on the final warmup run (when warmup >= 1) so timed runs measure pure
     // child latency without `/usr/bin/time` fork/exec overhead; fall back to run 0 if warmup == 0.
     for w in 0u64..warmup {
         let probe_rss = use_time && (w + 1u64 == warmup)
-        let (_, rss) = bench_exec_once(argv, probe_rss, rss_file, env)?
+        let (_, rss) = if probe_rss {
+            bench_exec_once(argv, true, rss_file, env)?
+        } else {
+            bench_exec_cmd(plain_cmd, prog, false, "")?
+        }
         if rss > peak_rss { peak_rss = rss }
     }
     let samples: Vec<f64> = Vec.with_capacity(runs)
     for r in 0u64..runs {
         let probe_rss = use_time && warmup == 0u64 && r == 0u64
-        let (ms, rss) = bench_exec_once(argv, probe_rss, rss_file, env)?
+        let (ms, rss) = if probe_rss {
+            bench_exec_once(argv, true, rss_file, env)?
+        } else {
+            bench_exec_cmd(plain_cmd, prog, false, "")?
+        }
         samples.push(ms)
         if rss > peak_rss { peak_rss = rss }
     }
@@ -379,7 +427,7 @@ priv fn cmd_bench_run(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std
     }
     let ok = match cmp_opt { .Some(c) => c.ok, .None => true }
     let rep = BenchRunReport { ok, snapshot: snap, saved_to: save_path, comparison: cmp_opt }
-    ext_emit(a, std.json.encode(rep), bench_format_run(rep))
+    if a.is_json() { write_stdout("${std.json.encode(rep)}\n") } else { write_stdout(bench_format_run(rep)) }
     if ok { 0u8 } else { 1u8 }
 }
 
@@ -394,11 +442,11 @@ priv fn cmd_bench_compare(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
     let base = match bench_load_snapshot(base_path) { .Ok(s) => s, .Err(e) => { return bench_emit_err(a, e, "Check the baseline JSON file.", 2u8) } }
     let cand = match bench_load_snapshot(cand_path) { .Ok(s) => s, .Err(e) => { return bench_emit_err(a, e, "Check the candidate JSON file.", 2u8) } }
     let cmp = bench_compare_snapshots(base, cand, max_lat, max_rss)
-    ext_emit(a, std.json.encode(cmp), bench_format_comparison(cmp))
+    if a.is_json() { write_stdout("${std.json.encode(cmp)}\n") } else { write_stdout(bench_format_comparison(cmp)) }
     if cmp.ok { 0u8 } else { 1u8 }
 }
 
-pub fn cmd_bench(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+pub fn cmd_bench(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let sub = a.word(0u64, "")
     if sub == "run" { return cmd_bench_run(a) }
     if sub == "compare" { return cmd_bench_compare(a) }
