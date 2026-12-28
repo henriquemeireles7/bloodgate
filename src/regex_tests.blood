@@ -107,3 +107,47 @@ test "regex: counts past 256 are honoured and counts past 1000 are refused like 
     assert !big.ok
     assert big.error == "pattern too large"
 }
+
+test "regex: leading literal scan and captures_at_starts match captures_from identically" {
+    let r1 = compile("(?i)(?:adobe|jira)(?:[ \\t\\w.-]{0,20})[\\s'\"]{0,3}(?:=|:)[\\x60'\"\\s=]{0,5}([a-f0-9]{16})(?:[\\x60'\"\\s;]|$$)")
+    let pad = std.text.repeat("adobe.jp|jira.io|example|", 200u64)
+    let line = "ADOBE=0123456789abcdef ${pad}jira:fedcba9876543210;${pad}adobe=a1b2c3d4e5f60718"
+    let starts: Vec<u64> = []
+    let lb: [u8] = std.text.lower(line)
+    for kw in ["adobe", "jira"] {
+        let k: [u8] = kw
+        let p = std.bytes.find(lb, 0u64, lb.len(), k)
+        while p < lb.len() { starts.push(p); p = std.bytes.find(lb, p + 1u64, lb.len(), k) }
+    }
+    starts.sort()
+    // Every match found via captures_from must be found with identical bounds by captures_at_starts.
+    let from = 0u64
+    let seen = 0u64
+    while from <= line.len() {
+        let a = r1.captures_from(line, from)
+        let b = r1.captures_at_starts(line, starts.view_of(), from)
+        assert a == b
+        match a {
+            .Some(c) => {
+                seen = seen + 1u64
+                from = if c[1] > c[0] { c[1] } else { c[0] + 1u64 }
+            }
+            .None => { break }
+        }
+    }
+    assert seen == 3u64
+    // Leading literals across word boundary, case-insensitive, anchored, and capture-group prefixes.
+    let r_cs = compile("\\bdapi([a-f0-9]{8})\\b")
+    let big_line = "${std.text.repeat("d_dx_da_", 500u64)} dapi0123abcd tail"
+    let c_cs = r_cs.captures_from(big_line, 0u64) ?? []
+    assert c_cs.len() == 4u64 && c_cs[0] == 4001u64 && c_cs[1] == 4013u64 && c_cs[2] == 4005u64 && c_cs[3] == 4013u64
+    let r_ci = compile("(?i)\\b(EZAK[a-z0-9]{8})\\b")
+    let c_ci = r_ci.captures_from("${std.text.repeat("e_ez_eza_", 400u64)} eZaK1234abcd!", 0u64) ?? []
+    assert c_ci.len() == 4u64 && c_ci[0] == 3601u64 && c_ci[1] == 3613u64
+    assert compile("^abc([0-9]+)$$").captures_from("abc42", 0u64) == .Some([0u64, 5u64, 3u64, 5u64])
+    assert compile("^abc([0-9]+)$$").captures_from("xabc42", 0u64).is_none()
+    // Named groups delegate cleanly through captures_from.
+    let rn = compile("(?P<k>[a-z]+)=(?P<v>[0-9]+)(?::(?P<opt>[a-z]+))?")
+    let m1 = rn.named("... foo=123 ...") ?? Map.new()
+    assert m1.get_cloned("k") == .Some("foo") && m1.get_cloned("v") == .Some("123") && m1.get_cloned("opt").is_none()
+}

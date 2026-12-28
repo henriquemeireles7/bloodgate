@@ -123,6 +123,136 @@ pub fn issue_import(mut db: bsqlite.Database, ctx: IssueCtx, text: str) -> Impor
     }
 }
 
+// Batch caps stay strictly below SQLite's 999-parameter ceiling:
+// 50 issues * 19 params = 950; 128 deps * 4 params = 512; 128 comments * 4 params = 512.
+priv const IMPORT_ISSUE_BATCH: u64 = 50u64
+priv const IMPORT_DEP_BATCH: u64 = 128u64
+priv const IMPORT_COMMENT_BATCH: u64 = 128u64
+
+priv fn issue_repeat_tuples(tuple: str, count: u64) -> str {
+    let out = std.text.Builder.with_capacity(count * (tuple.len() + 2u64))
+    for i in 0u64..count {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(tuple)
+    }
+    out.finish()
+}
+
+priv fn issue_push_bead_params(ctx: IssueCtx, b: Bead, mut p: Vec<bsqlite.OwnedVal>) {
+    let created = issue_parse_time(b.created_at)
+    let updated = std.num.max(issue_parse_time(b.updated_at), created)
+    let status = bead_status(b.status)
+    p.push(iq_text(b.id))
+    p.push(iq_text(if b.repo.is_empty() { ctx.repo.clone() } else { b.repo.clone() }))
+    p.push(iq_text(b.title))
+    p.push(iq_text(b.description))
+    p.push(iq_text(if b.issue_type.is_empty() { "task" } else { b.issue_type.clone() }))
+    p.push(iq_text(status))
+    p.push(iq_i(std.num.min(std.num.max(b.priority, 0), 4)))
+    p.push(iq_text(b.assignee))
+    p.push(iq_i(issue_parse_time(b.lease_until)))
+    p.push(iq_text(issue_labels_text(b.labels)))
+    p.push(iq_text(if b.created_by.is_empty() { ctx.actor.clone() } else { b.created_by.clone() }))
+    p.push(iq_i(created))
+    p.push(iq_i(updated))
+    p.push(iq_i(if status == "closed" { std.num.max(issue_parse_time(b.closed_at), updated) } else { 0 }))
+    p.push(iq_text(b.close_reason))
+    p.push(iq_i(std.num.max(b.tries, 0)))
+    p.push(iq_i(std.num.min(std.num.max(b.max_tries, 1), 100)))
+    p.push(iq_text(b.wait_on))
+    p.push(iq_text(b.proof))
+}
+
+priv fn issue_flush_beads(mut db: bsqlite.Database, ctx: IssueCtx, batch: [Bead], mut rep: ImportReport) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if batch.is_empty() { return }
+    let p: Vec<bsqlite.OwnedVal> = Vec.with_capacity(batch.len() * 19u64)
+    for b in batch { issue_push_bead_params(ctx, b, mut p) }
+    let vals = issue_repeat_tuples("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", batch.len())
+    let sql = "INSERT INTO issues(id, repo, title, body, kind, status, priority, assignee, lease_ms, labels, created_by, created_ms, updated_ms, closed_ms, reason, tries, max_tries, wait_on, proof) VALUES ${vals} ON CONFLICT(id) DO UPDATE SET repo = excluded.repo, title = excluded.title, body = excluded.body, kind = excluded.kind, status = excluded.status, priority = excluded.priority, assignee = excluded.assignee, lease_ms = excluded.lease_ms, labels = excluded.labels, updated_ms = excluded.updated_ms, closed_ms = excluded.closed_ms, reason = excluded.reason, tries = excluded.tries, max_tries = excluded.max_tries, wait_on = excluded.wait_on, proof = excluded.proof WHERE excluded.updated_ms >= issues.updated_ms"
+    let changed = db.exec_params(sql, p.view_of())?.to_u64()
+    rep.issues = rep.issues + changed
+    if batch.len() > changed { rep.skipped = rep.skipped + (batch.len() - changed) }
+}
+
+priv fn issue_flush_deps(mut db: bsqlite.Database, mut p: Vec<bsqlite.OwnedVal>, mut count: u64, mut rep: ImportReport) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if count == 0u64 { return }
+    let vals = issue_repeat_tuples("(?, ?, ?, ?)", count)
+    let sql = "INSERT OR IGNORE INTO deps(issue, on_id, kind, created_ms) VALUES ${vals}"
+    rep.deps = rep.deps + db.exec_params(sql, p.view_of())?.to_u64()
+    p.clear()
+    count = 0u64
+}
+
+priv fn issue_import_deps(mut db: bsqlite.Database, beads: [Bead], mut rep: ImportReport) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dp: Vec<bsqlite.OwnedVal> = Vec.with_capacity(IMPORT_DEP_BATCH * 4u64)
+    let dc = 0u64
+    for b in beads {
+        for d in b.dependencies {
+            let child = if d.issue_id.is_empty() { b.id.clone() } else { d.issue_id.clone() }
+            if d.r#type == "parent-child" {
+                let p: Vec<bsqlite.OwnedVal> = [iq_text(d.depends_on_id), iq_text(child)]
+                let _ = db.exec_params("UPDATE issues SET parent = ? WHERE id = ?", p.view_of())?
+            } else if !d.depends_on_id.is_empty() && child != d.depends_on_id {
+                dp.push(iq_text(child))
+                dp.push(iq_text(d.depends_on_id))
+                dp.push(iq_text(d.r#type))
+                dp.push(iq_i(issue_parse_time(d.created_at)))
+                dc = dc + 1u64
+                if dc >= IMPORT_DEP_BATCH { issue_flush_deps(mut db, mut dp, mut dc, mut rep)? }
+            }
+        }
+    }
+    issue_flush_deps(mut db, mut dp, mut dc, mut rep)?
+}
+
+// Injective length-prefixed dedup key for `(issue, at_ms, detail)` comments.
+priv fn issue_comment_key(issue_id: str, at_ms: i64, detail: str) -> str {
+    "${issue_id.len()}:${issue_id}:${at_ms}:${detail}"
+}
+
+priv fn issue_load_comment_keys(mut db: bsqlite.Database) -> Set<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seen: Set<str> = Set.new()
+    let rs = db.query("SELECT issue, at_ms, detail FROM events WHERE kind = 'comment'")?
+    for r in rs.rows { seen.insert(issue_comment_key(iq_str(r, 0u64), iq_int(r, 1u64), iq_str(r, 2u64))) }
+    seen
+}
+
+priv fn issue_flush_comments(mut db: bsqlite.Database, mut p: Vec<bsqlite.OwnedVal>, mut count: u64, mut rep: ImportReport) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if count == 0u64 { return }
+    let vals = issue_repeat_tuples("(?, ?, ?, 'comment', ?)", count)
+    let sql = "INSERT INTO events(issue, at_ms, actor, kind, detail) VALUES ${vals}"
+    rep.comments = rep.comments + db.exec_params(sql, p.view_of())?.to_u64()
+    p.clear()
+    count = 0u64
+}
+
+priv fn issue_has_comments(beads: [Bead]) -> bool {
+    for b in beads { if !b.comments.is_empty() { return true } }
+    false
+}
+
+priv fn issue_import_comments(mut db: bsqlite.Database, beads: [Bead], mut rep: ImportReport) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !issue_has_comments(beads) { return }
+    let seen = issue_load_comment_keys(mut db)?
+    let cp: Vec<bsqlite.OwnedVal> = Vec.with_capacity(IMPORT_COMMENT_BATCH * 4u64)
+    let cc = 0u64
+    for b in beads {
+        for c in b.comments {
+            let at_ms = issue_parse_time(c.created_at)
+            let key = issue_comment_key(b.id, at_ms, c.text)
+            if seen.contains(key) { continue }
+            seen.insert(move key)
+            cp.push(iq_text(b.id))
+            cp.push(iq_i(at_ms))
+            cp.push(iq_text(c.author))
+            cp.push(iq_text(c.text))
+            cc = cc + 1u64
+            if cc >= IMPORT_COMMENT_BATCH { issue_flush_comments(mut db, mut cp, mut cc, mut rep)? }
+        }
+    }
+    issue_flush_comments(mut db, mut cp, mut cc, mut rep)?
+}
+
 priv fn issue_import_in(mut db: bsqlite.Database, ctx: IssueCtx, text: str) -> ImportReport needs { std.sys.Fs } fails { bsqlite.Error } {
     let rep = ImportReport {}
     let beads: Vec<Bead> = []
@@ -133,41 +263,17 @@ priv fn issue_import_in(mut db: bsqlite.Database, ctx: IssueCtx, text: str) -> I
         if t.is_empty() { continue }
         let b = try { std.json.decode<Bead>(t)? } catch { _ => { rep.bad_lines.push(line_no); continue } }
         if b.id.is_empty() || b.title.is_empty() || bead_status(b.status).is_empty() { rep.skipped = rep.skipped + 1u64; continue }
-        if issue_put_bead(mut db, ctx, b)? { rep.issues = rep.issues + 1u64 } else { rep.skipped = rep.skipped + 1u64 }
-        beads.push(b)
+        beads.push(move b)
+    }
+    let off = 0u64
+    let all_beads = beads.view_of()
+    while off < all_beads.len() {
+        let stop = std.num.min(off + IMPORT_ISSUE_BATCH, all_beads.len())
+        issue_flush_beads(mut db, ctx, all_beads[off..stop], mut rep)?
+        off = stop
     }
     // Links after every issue exists, so a line may point at one further down.
-    for b in beads {
-        for d in b.dependencies {
-            let child = if d.issue_id.is_empty() { b.id.clone() } else { d.issue_id.clone() }
-            if d.r#type == "parent-child" {
-                let p: Vec<bsqlite.OwnedVal> = [iq_text(d.depends_on_id), iq_text(child)]
-                let _ = db.exec_params("UPDATE issues SET parent = ? WHERE id = ?", p.view_of())?
-            } else if !d.depends_on_id.is_empty() && child != d.depends_on_id {
-                let p: Vec<bsqlite.OwnedVal> = [iq_text(child), iq_text(d.depends_on_id), iq_text(d.r#type), iq_i(issue_parse_time(d.created_at))]
-                rep.deps = rep.deps + db.exec_params("INSERT OR IGNORE INTO deps(issue, on_id, kind, created_ms) VALUES(?, ?, ?, ?)", p.view_of())?.to_u64()
-            }
-        }
-        for c in b.comments {
-            let p: Vec<bsqlite.OwnedVal> = [iq_text(b.id), iq_i(issue_parse_time(c.created_at)), iq_text(c.author), iq_text(c.text), iq_text(b.id), iq_i(issue_parse_time(c.created_at)), iq_text(c.text)]
-            rep.comments = rep.comments + db.exec_params("INSERT INTO events(issue, at_ms, actor, kind, detail) SELECT ?, ?, ?, 'comment', ? WHERE NOT EXISTS (SELECT 1 FROM events WHERE issue = ? AND at_ms = ? AND kind = 'comment' AND detail = ?)", p.view_of())?.to_u64()
-        }
-    }
+    issue_import_deps(mut db, all_beads, mut rep)?
+    issue_import_comments(mut db, all_beads, mut rep)?
     rep
-}
-
-priv fn issue_put_bead(mut db: bsqlite.Database, ctx: IssueCtx, b: Bead) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let created = issue_parse_time(b.created_at)
-    let updated = std.num.max(issue_parse_time(b.updated_at), created)
-    let status = bead_status(b.status)
-    let p: Vec<bsqlite.OwnedVal> = [
-        iq_text(b.id), iq_text(if b.repo.is_empty() { ctx.repo.clone() } else { b.repo.clone() }), iq_text(b.title), iq_text(b.description),
-        iq_text(if b.issue_type.is_empty() { "task" } else { b.issue_type.clone() }), iq_text(status), iq_i(std.num.min(std.num.max(b.priority, 0), 4)),
-        iq_text(b.assignee), iq_i(issue_parse_time(b.lease_until)), iq_text(issue_labels_text(b.labels)),
-        iq_text(if b.created_by.is_empty() { ctx.actor.clone() } else { b.created_by.clone() }), iq_i(created), iq_i(updated),
-        iq_i(if status == "closed" { std.num.max(issue_parse_time(b.closed_at), updated) } else { 0 }), iq_text(b.close_reason),
-        iq_i(std.num.max(b.tries, 0)), iq_i(std.num.min(std.num.max(b.max_tries, 1), 100)), iq_text(b.wait_on), iq_text(b.proof)
-    ]
-    let sql = "INSERT INTO issues(id, repo, title, body, kind, status, priority, assignee, lease_ms, labels, created_by, created_ms, updated_ms, closed_ms, reason, tries, max_tries, wait_on, proof) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET repo = excluded.repo, title = excluded.title, body = excluded.body, kind = excluded.kind, status = excluded.status, priority = excluded.priority, assignee = excluded.assignee, lease_ms = excluded.lease_ms, labels = excluded.labels, updated_ms = excluded.updated_ms, closed_ms = excluded.closed_ms, reason = excluded.reason, tries = excluded.tries, max_tries = excluded.max_tries, wait_on = excluded.wait_on, proof = excluded.proof WHERE excluded.updated_ms >= issues.updated_ms"
-    db.exec_params(sql, p.view_of())? > 0
 }

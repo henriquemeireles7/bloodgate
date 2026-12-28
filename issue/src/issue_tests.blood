@@ -322,3 +322,78 @@ test "issue_deps_of merges both directions in created_ms order and ready skips d
         assert r.len() == 2u64 && r[0u64].id == free && r[1u64].id == leaf
     }
 }
+
+priv fn it_batch_jsonl(n_issues: u64) -> str {
+    let out = std.text.Builder.new()
+    for i in 0u64..n_issues {
+        let id = "cl-b${i}"
+        let deps: Vec<BeadDep> = []
+        if i > 0u64 { deps.push(BeadDep { issue_id: id.clone(), depends_on_id: "cl-b${i - 1u64}", r#type: "blocks", created_at: "2026-12-27T01:00:00Z" }) }
+        if i > 1u64 && i % 2u64 == 0u64 { deps.push(BeadDep { issue_id: id.clone(), depends_on_id: "cl-b0", r#type: "related", created_at: "2026-12-27T01:05:00Z" }) }
+        if i == 5u64 { deps.push(BeadDep { issue_id: id.clone(), depends_on_id: "cl-b0", r#type: "parent-child" }) }
+        let comments: Vec<BeadComment> = [
+            BeadComment { author: "ann", text: "note:${i}:a\nline2", created_at: "2026-12-27T02:00:00Z" },
+            BeadComment { author: "bob", text: "note:${i}:b", created_at: "2026-12-27T02:01:00Z" }
+        ]
+        // Include an intra-batch duplicate comment on issue 0 to prove dedup within one import.
+        if i == 0u64 { comments.push(BeadComment { author: "ann", text: "note:0:a\nline2", created_at: "2026-12-27T02:00:00Z" }) }
+        let b = Bead {
+            id, repo: "app", title: "batch issue $i", description: "body $i", issue_type: "task",
+            status: if i % 10u64 == 0u64 { "closed" } else { "open" }, priority: (i % 5u64).to_i64(),
+            labels: ["batch"], created_by: "ann", created_at: "2026-12-27T00:00:00Z",
+            updated_at: "2026-12-27T03:00:00Z", closed_at: if i % 10u64 == 0u64 { "2026-12-27T03:00:00Z" } else { "" },
+            dependencies: deps, comments
+        }
+        out.push_line(std.json.encode(b))
+    }
+    out.finish()
+}
+
+test "batched issue import spans multiple batches, preserves counts, stays idempotent and rolls back on failure" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-batch-imp-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.test.TempDir.join(tmp, "batch.db")?
+        let ctx = it_ctx(path, "ann", 1798337030000)
+        let db = issue_open(path)?
+        defer { bsqlite.Database.close(move db) }
+
+        // 120 issues (> 2x 50-issue batch), 178 non-parent deps (> 128-dep batch), 240 unique comments (> 128-comment batch, +1 dup in input).
+        let text = it_batch_jsonl(120u64)
+        let r1 = issue_import(mut db, ctx, text)?
+        assert r1.issues == 120u64 && r1.deps == 178u64 && r1.comments == 240u64 && r1.skipped == 0u64 && r1.bad_lines.is_empty()
+        assert (issue_get(mut db, "cl-b5")? ?? Issue { id: "", title: "" }).parent == "cl-b0"
+        let exp1 = issue_export(mut db, ctx, false)?
+
+        // Idempotent re-import: 0 new deps, 0 duplicate comments, byte-for-byte identical export.
+        let r2 = issue_import(mut db, ctx, text)?
+        assert r2.issues == 120u64 && r2.deps == 0u64 && r2.comments == 0u64 && r2.skipped == 0u64
+        assert issue_export(mut db, ctx, false)? == exp1
+
+        // Older updated_at is skipped while newer updated_at updates, preserving exact rep.issues / rep.skipped.
+        let mixed = "${std.json.encode(Bead { id: "cl-b1", repo: "app", title: "stale", updated_at: "2026-12-26T00:00:00Z" })}\n${std.json.encode(Bead { id: "cl-b2", repo: "app", title: "fresh", updated_at: "2026-12-28T00:00:00Z" })}\nnot-json\n"
+        let r3 = issue_import(mut db, ctx, mixed)?
+        assert r3.issues == 1u64 && r3.skipped == 1u64 && r3.bad_lines == [3u64]
+        assert (issue_get(mut db, "cl-b1")? ?? Issue { id: "", title: "" }).title == "batch issue 1"
+        assert (issue_get(mut db, "cl-b2")? ?? Issue { id: "", title: "" }).title == "fresh"
+
+        // Invalid-only JSONL leaves DB completely unchanged.
+        let before_bad = issue_export(mut db, ctx, false)?
+        let r_bad = issue_import(mut db, ctx, "{bad json\nnot json either\n")?
+        assert r_bad.issues == 0u64 && r_bad.deps == 0u64 && r_bad.comments == 0u64 && r_bad.bad_lines == [1u64, 2u64]
+        assert issue_export(mut db, ctx, false)? == before_bad
+
+        // Atomic rollback across multiple batches: drop events table so comment batch fails after 2+ issue batches ran.
+        let path2 = std.test.TempDir.join(tmp, "rollback.db")?
+        let ctx2 = it_ctx(path2, "ann", 1798337030000)
+        let db2 = issue_open(path2)?
+        defer { bsqlite.Database.close(move db2) }
+        let _ = db2.exec("DROP TABLE events")?
+        let failed = try { let _ = issue_import(mut db2, ctx2, text)?; false } catch { _ => true }
+        assert failed
+        // Every single issue batch (all 120 issues) and dep batch must have rolled back cleanly.
+        assert issue_list(mut db2, ctx2, IssueFilter { status: "all", limit: 500u64 })?.is_empty()
+        let dep_rows = db2.query("SELECT COUNT(*) FROM deps")?
+        assert iq_int(dep_rows.rows[0u64], 0u64) == 0
+    }
+}
