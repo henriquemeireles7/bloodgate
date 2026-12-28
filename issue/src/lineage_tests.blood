@@ -291,3 +291,88 @@ test "lineage indexes optional Decision trailers, exposes decision_id in JSON/JS
         assert qv1.matched_ids == ["j_old"] && qv1.nodes.len() == 1u64 && qv1.nodes[0].decision_id.is_empty()
     }
 }
+
+test "incremental lineage index stores under .git/clot, uses watermark delta, and falls back on corrupt or rewritten history" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-lin-inc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        assert lt_sh_ok(std.test.TempDir.path(tmp), "mkdir repo") && lt_git_init(repo)
+        assert lt_sh_ok(repo, "echo 1 > a.txt && git add a.txt && git commit -qm 'feat: c1' -m 'Task: cl-1111'")
+        assert lt_sh_ok(repo, "echo 2 > b.txt && git add b.txt && git commit -qm 'feat: c2' -m 'Task: cl-2222'")
+        let sha2 = git_rev(repo, "HEAD")
+
+        // Default DB path lives under <git-common-dir>/clot/lineage.db
+        let def_db = lineage_default_db_path(repo)
+        assert def_db.ends_with("/.git/clot/lineage.db")
+
+        // 1. Cold build: full mode scans both commits and records last_sha watermark
+        let (r1, _) = match lineage_index_sync(LineageIndexOpts { root: repo.clone(), db_path: def_db.clone() }, 0) {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        assert r1.mode == "full" && r1.commits_scanned == 2u64 && r1.counts.commits == 2u64 && r1.head_sha == sha2
+
+        // 2. Unchanged repo: cached fast-path scans 0 commits
+        let (r2, _) = match lineage_index_sync(LineageIndexOpts { root: repo.clone(), db_path: def_db.clone() }, 0) {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        assert r2.mode == "cached" && r2.commits_scanned == 0u64 && r2.counts.commits == 2u64
+
+        // 3. New commit added: incremental delta scans ONLY the 1 new commit
+        assert lt_sh_ok(repo, "echo 3 > c.txt && git add c.txt && git commit -qm 'feat: c3' -m 'Task: cl-3333'")
+        let sha3 = git_rev(repo, "HEAD")
+        let (r3, _) = match lineage_index_sync(LineageIndexOpts { root: repo.clone(), db_path: def_db.clone() }, 0) {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        assert r3.mode == "incremental" && r3.commits_scanned == 1u64 && r3.counts.commits == 3u64 && r3.head_sha == sha3
+
+        // 4. Query auto-refreshes when HEAD moves ahead of last_sha
+        assert lt_sh_ok(repo, "echo 4 > d.txt && git add d.txt && git commit -qm 'feat: c4' -m 'Task: cl-4444'")
+        let sha4 = git_rev(repo, "HEAD")
+        let .Some(db_raw) = lineage_open_existing(def_db) else { assert false; return }
+        let .Some(db_fresh) = lineage_refresh_if_stale(def_db, move db_raw) else { assert false; return }
+        let q4 = {
+            defer { bsqlite.Database.close(move db_fresh) }
+            lineage_query(mut db_fresh, "cl-4444", "", 1u64)?
+        }
+        assert q4.matched_ids == ["cl-4444"] && [n.id.clone() for n in q4.nodes].contains(sha4)
+
+        // 5. Rewritten history (git commit --amend) makes last_sha non-ancestor -> safe full rebuild
+        assert lt_sh_ok(repo, "echo 4b > d.txt && git add d.txt && git commit -q --amend -m 'feat: c4 amended' -m 'Task: cl-4444'")
+        let sha4b = git_rev(repo, "HEAD")
+        assert sha4b != sha4
+        let (r5, _) = match lineage_index_sync(LineageIndexOpts { root: repo.clone(), db_path: def_db.clone() }, 0) {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        assert r5.mode == "full" && r5.counts.commits == 4u64 && r5.head_sha == sha4b
+        let .Some(db_chk) = lineage_open_existing(def_db) else { assert false; return }
+        let (q_old, q_new) = {
+            defer { bsqlite.Database.close(move db_chk) }
+            (lineage_query(mut db_chk, sha4, "commit", 0u64)?, lineage_query(mut db_chk, sha4b, "commit", 0u64)?)
+        }
+        assert q_old.nodes.is_empty() && q_new.nodes.len() == 1u64
+
+        // 6. Corrupt DB file -> safe fallback to full rebuild
+        std.sys.write_text(def_db, "NOT_A_VALID_SQLITE_DATABASE_HEADER_CORRUPTED!!!")?
+        let (r6, _) = match lineage_index_sync(LineageIndexOpts { root: repo.clone(), db_path: def_db.clone() }, 0) {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        assert r6.mode == "full" && r6.counts.commits == 4u64 && r6.head_sha == sha4b
+
+        // 7. Source change (brief added) refreshes non-commit nodes with 0 git commits scanned
+        assert lt_write(repo, "docs/briefs/b.md", "brief: br-inc\n# Incremental Brief\nTask: cl-4444\n")
+        let (r7, _) = match lineage_index_sync(LineageIndexOpts { root: repo.clone(), db_path: def_db.clone() }, 0) {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        assert r7.mode == "incremental" && r7.commits_scanned == 0u64 && r7.counts.briefs == 1u64
+
+        // 8. Forced --full rebuild works via CLI
+        assert cmd_lineage_entry(["lineage", "index", repo.clone(), "--full", "--json"]) == 0u8
+    }
+}

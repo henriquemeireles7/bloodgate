@@ -74,33 +74,56 @@ priv struct ExpJsonRow {
 pub fn lineage_scan_repo(opts: LineageIndexOpts) -> LineageScanResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let res = LineageScanResult {}
     scan_git_commits(opts, mut res)
+    lineage_scan_non_commits(opts, mut res)
+    lineage_resolve_graph(mut res)
+    res
+}
+
+pub fn lineage_scan_non_commits(opts: LineageIndexOpts, mut res: LineageScanResult) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     scan_work_board(opts.root, mut res)
     scan_briefs(opts, mut res)
     scan_experiments(opts, mut res)
-    resolve_lineage_graph(mut res)
-    res
 }
 
 // --- 1. Git commits ---
 
 priv fn scan_git_commits(opts: LineageIndexOpts, mut res: LineageScanResult) needs { std.sys.Process, std.sys.Env } {
-    let limit = if opts.limit == 0u64 { 500u64 } else { std.num.min(opts.limit, 100000u64) }
-    let args: Vec<str> = ["log", "-n", std.text.show(limit), LINEAGE_LOG_FMT.clone()]
-    if !opts.since.is_empty() {
-        if !lineage_is_safe_git_ref(opts.since) { return }
-        let range = if opts.since.contains("..") { opts.since.clone() } else { "${opts.since}..HEAD" }
-        args.push(range)
+    let range = if opts.since.is_empty() {
+        ""
+    } else if !lineage_is_safe_git_ref(opts.since) {
+        return
+    } else if opts.since.contains("..") {
+        opts.since.clone()
+    } else {
+        "${opts.since}..HEAD"
     }
-    let (ok, raw) = run_git_ok(opts.root, move args)
-    if !ok || raw.is_empty() { return }
+    let _ = lineage_scan_commits_range(opts.root, range, opts.limit, mut res)
+}
+
+// Scan git commits in `range` (empty = HEAD) up to `limit`, returning the number of commit nodes added.
+pub fn lineage_scan_commits_range(root: str, range: str, limit_in: u64, mut res: LineageScanResult) -> u64 needs { std.sys.Process, std.sys.Env } {
+    let limit = if limit_in == 0u64 { 500u64 } else { std.num.min(limit_in, 100000u64) }
+    let args: Vec<str> = ["log", "-n", std.text.show(limit), LINEAGE_LOG_FMT.clone()]
+    if !range.is_empty() {
+        if !lineage_is_safe_git_ref(range) { return 0u64 }
+        args.push(range.clone())
+    }
+    let (ok, raw) = run_git_ok(root, move args)
+    if !ok || raw.is_empty() { return 0u64 }
     let rb: [u8] = raw
     let n = rb.len()
     let pos = 0u64
+    let before = res.nodes.len()
     while pos < n {
         let end = std.bytes.find_byte(rb, pos, n, 30u8)
         parse_commit_rec_span(raw, rb, pos, end, mut res)
         pos = if end < n { end + 1u64 } else { n }
     }
+    let count = 0u64
+    for i in before..res.nodes.len() {
+        if res.nodes[i].kind == "commit" { count = count + 1u64 }
+    }
+    count
 }
 
 priv fn trim_span(b: [u8], lo_in: u64, hi_in: u64) -> (u64, u64) {
@@ -576,7 +599,7 @@ priv fn strip_dot_slash(s: str) -> str {
     if s.starts_with("./") && s.len() > 2u64 { s[2u64..s.len()].clone() } else { s.clone() }
 }
 
-priv fn resolve_lineage_graph(mut res: LineageScanResult) {
+pub fn lineage_resolve_graph(mut res: LineageScanResult) {
     let ref_to_id: Map<str, str> = Map.with_capacity(res.nodes.len() / 2u64 + 16u64)
     let seen_nodes: Map<str, u64> = Map.with_capacity(res.nodes.len())
     let dedup_nodes: Vec<LineageNode> = []
@@ -615,23 +638,31 @@ priv fn resolve_lineage_graph(mut res: LineageScanResult) {
     res.edges = dedup_edges
 }
 
-priv fn walk_lineage_files(abs_dir: str, rel_prefix: str, skip_subdirs: [str], exts: [str], mut out: Vec<str>) needs { std.sys.Fs } {
+pub fn lineage_walk_files(abs_dir: str, rel_prefix: str, skip_subdirs: [str], exts: [str], mut out: Vec<str>) needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(abs_dir)? } catch { std.sys.IoError { .. } => { return } }
     for ent in entries {
         if ent.kind == .Symlink || ent.kind == .Other { continue }
         let next_rel = if rel_prefix.is_empty() { ent.name.clone() } else { "${rel_prefix}/${ent.name}" }
         if ent.kind == .Dir {
             if ent.name.starts_with(".") || list_has(skip_subdirs, ent.name) { continue }
-            walk_lineage_files(std.path.join(abs_dir, ent.name), next_rel, [], exts, mut out)
+            lineage_walk_files(std.path.join(abs_dir, ent.name), next_rel, [], exts, mut out)
         } else if ent.kind == .File && has_any_suffix(ent.name, exts) {
             out.push(next_rel)
         }
     }
 }
 
+priv fn walk_lineage_files(abs_dir: str, rel_prefix: str, skip_subdirs: [str], exts: [str], mut out: Vec<str>) needs { std.sys.Fs } {
+    lineage_walk_files(abs_dir, rel_prefix, skip_subdirs, exts, mut out)
+}
+
 priv fn has_any_suffix(name: str, exts: [str]) -> bool {
     for e in exts { if name.ends_with(e) { return true } }
     false
+}
+
+pub fn lineage_file_exists_regular(path: str) -> bool needs { std.sys.Fs } {
+    file_exists_regular(path)
 }
 
 priv fn file_exists_regular(path: str) -> bool needs { std.sys.Fs } {

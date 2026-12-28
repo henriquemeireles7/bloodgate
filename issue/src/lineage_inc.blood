@@ -1,0 +1,326 @@
+namespace clot
+
+// Incremental lineage index engine for `clot lineage`:
+// Stores `last_sha` watermark, `sources_sig`, `index_limit`, `repo_root`, and cached `counts_json`
+// in `lineage_meta` (inside `<git-common-dir>/clot/lineage.db`).
+// - `HEAD == last_sha` and `sources_sig` unchanged -> cached fast-path (0 git spawns, 0 DB writes).
+// - `last_sha` is an ancestor of `HEAD` -> delta `git log <last_sha>..HEAD` scan only.
+// - Missing/corrupt DB, missing/invalid watermark, higher `--limit`, or rewritten history
+//   (non-ancestor `last_sha`) -> safe fallback to atomic full rebuild.
+
+pub fn lineage_is_ancestor(root: str, old_sha: str, new_sha: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    if old_sha.is_empty() || new_sha.is_empty() { return false }
+    if old_sha == new_sha { return true }
+    if !lineage_is_full_sha(old_sha) || !lineage_is_full_sha(new_sha) { return false }
+    let (ok, _) = run_git_ok(root, ["merge-base", "--is-ancestor", old_sha.clone(), new_sha.clone()])
+    ok
+}
+
+// --- Source fingerprinting (work board, briefs, experiments) ---
+
+priv fn append_file_sig(path: str, tag: str, hash_small: bool, mut b: std.text.Builder) needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return } }
+    if st.kind != .File { return }
+    b.push_str("${tag}:${st.len}:${st.modified.ns}:${st.inode}")
+    if hash_small && st.len > 0u64 && st.len <= 262144u64 {
+        let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+        if !bytes.is_empty() { b.push_str(":${sha256_hex(bytes.view_of())}") }
+    }
+    b.push_line("")
+}
+
+priv fn append_sqlite_sig(path: str, tag: str, mut b: std.text.Builder) needs { std.sys.Fs } {
+    append_file_sig(path, tag, true, mut b)
+    append_file_sig("${path}-wal", "${tag}-wal", true, mut b)
+    append_file_sig("${path}-shm", "${tag}-shm", false, mut b)
+}
+
+priv fn append_dir_files_sig(root: str, dir_arg: str, skip_subdirs: [str], exts: [str], mut b: std.text.Builder) needs { std.sys.Fs } {
+    if !lineage_is_safe_path_arg(dir_arg) { return }
+    let abs = if dir_arg.starts_with("/") { dir_arg.clone() } else { std.path.join(root, dir_arg) }
+    let prefix = if dir_arg.starts_with("/") { "" } else { dir_arg.clone() }
+    let files: Vec<str> = []
+    lineage_walk_files(abs, prefix, skip_subdirs, exts, mut files)
+    files.sort()
+    for rel in files {
+        let full = if dir_arg.starts_with("/") { std.path.join(abs, rel) } else { std.path.join(root, rel) }
+        append_file_sig(full, rel, false, mut b)
+    }
+}
+
+priv fn append_briefs_sig(opts: LineageIndexOpts, mut b: std.text.Builder) needs { std.sys.Fs } {
+    if !opts.briefs_dirs.is_empty() {
+        for d in opts.briefs_dirs {
+            b.push_line("bdir:${d}")
+            append_dir_files_sig(opts.root, d, [], [".md"], mut b)
+        }
+        return
+    }
+    append_dir_files_sig(opts.root, "docs/briefs", [], [".md"], mut b)
+    append_dir_files_sig(opts.root, "briefs", [], [".md"], mut b)
+    append_dir_files_sig(opts.root, "docs", ["briefs", "experiments"], [".md"], mut b)
+}
+
+priv fn append_exps_sig(opts: LineageIndexOpts, mut b: std.text.Builder) needs { std.sys.Fs } {
+    if !opts.experiments_dirs.is_empty() {
+        for p in opts.experiments_dirs {
+            b.push_line("edir:${p}")
+            let abs = if p.starts_with("/") { p.clone() } else { std.path.join(opts.root, p) }
+            if lineage_file_exists_regular(abs) { append_file_sig(abs, p, false, mut b) }
+            else { append_dir_files_sig(opts.root, p, [], [".json", ".jsonl", ".md"], mut b) }
+        }
+        return
+    }
+    append_file_sig(std.path.join(std.path.join(opts.root, ".clot"), "experiments.jsonl"), ".clot/experiments.jsonl", false, mut b)
+    append_dir_files_sig(opts.root, "experiments", [], [".json", ".jsonl", ".md"], mut b)
+    append_dir_files_sig(opts.root, "docs/experiments", [], [".json", ".jsonl", ".md"], mut b)
+}
+
+pub fn lineage_sources_fingerprint(opts: LineageIndexOpts) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let b = std.text.Builder.new()
+    append_sqlite_sig(std.path.join(std.path.join(opts.root, ".clot"), "issues.db"), ".clot/issues.db", mut b)
+    append_sqlite_sig(issue_db_path(opts.root), "git/issues.db", mut b)
+    append_file_sig(std.path.join(std.path.join(opts.root, ".clot"), "issues.jsonl"), ".clot/issues.jsonl", false, mut b)
+    append_file_sig(std.path.join(std.path.join(opts.root, ".clot"), "tasks.jsonl"), ".clot/tasks.jsonl", false, mut b)
+    append_file_sig(std.path.join(opts.root, "tasks.jsonl"), "tasks.jsonl", false, mut b)
+    append_briefs_sig(opts, mut b)
+    append_exps_sig(opts, mut b)
+    let raw = b.finish()
+    sha256_hex(std.bytes.of_str(raw).view_of())
+}
+
+// --- Metadata helpers ---
+
+priv struct StoredMeta {
+    last_sha: str = ""
+    sources_sig: str = ""
+    repo_root: str = ""
+    work_board: bool = false
+    index_limit: u64 = 0
+    counts: Option<LineageCounts> = .None
+}
+
+priv fn read_stored_meta(mut db: bsqlite.Database) -> StoredMeta needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim_s = lineage_meta_get(mut db, "index_limit")?
+    let lim = try { std.num.parse_u64(lim_s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    let cj = lineage_meta_get(mut db, "counts_json")?
+    let counts: Option<LineageCounts> = if cj.is_empty() {
+        .None
+    } else {
+        try { Option.Some(std.json.decode<LineageCounts>(cj)?) } catch { std.json.Bad { .. } => Option.None }
+    }
+    StoredMeta {
+        last_sha: lineage_meta_get(mut db, "last_sha")?,
+        sources_sig: lineage_meta_get(mut db, "sources_sig")?,
+        repo_root: lineage_meta_get(mut db, "repo_root")?,
+        work_board: lineage_meta_get(mut db, "work_board")? == "1",
+        index_limit: lim,
+        counts
+    }
+}
+
+priv fn build_meta_pairs(root: str, head_sha: str, sig: str, limit: u64, counts: LineageCounts) -> Vec<(str, str)> {
+    [
+        ("last_sha", head_sha.clone()),
+        ("sources_sig", sig.clone()),
+        ("index_limit", std.text.show(limit)),
+        ("repo_root", root.clone()),
+        ("counts_json", std.json.encode(counts))
+    ]
+}
+
+priv fn effective_limit(limit: u64) -> u64 {
+    if limit == 0u64 { 500u64 } else { std.num.min(limit, 100000u64) }
+}
+
+priv fn cleanup_corrupt_db(db_path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(db_path)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove("${db_path}-wal")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove("${db_path}-shm")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// --- Delta edge target normalization ---
+
+priv fn needs_ref_resolution(edges: [LineageEdge]) -> bool {
+    for e in edges {
+        if e.source == "git:brief" || e.source == "git:experiment" { return true }
+    }
+    false
+}
+
+priv fn resolve_delta_edge_targets(mut db: bsqlite.Database, non_commit: Option<LineageScanResult>, mut commits: LineageScanResult) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !needs_ref_resolution(commits.edges) { return }
+    let refs = lineage_ref_id_map(mut db)?
+    if non_commit is .Some(nc) {
+        for n in nc.nodes {
+            if n.kind != "task" && !n.path_or_ref.is_empty() && n.path_or_ref != n.id {
+                refs.insert(n.path_or_ref.clone(), n.id.clone())
+            }
+        }
+    }
+    if refs.len() == 0u64 { return }
+    for i in 0u64..commits.edges.len() {
+        let tgt = commits.edges[i].to_id.clone()
+        match refs.get_cloned(tgt) {
+            .Some(m) => { commits.edges[i].to_id = m }
+            .None => {}
+        }
+    }
+}
+
+// --- Full rebuild, explicit --since, and incremental sync ---
+
+priv fn lineage_rebuild_full(opts: LineageIndexOpts, head_sha: str, sig: str, t0: i64) -> Result<(LineageIndexReport, Option<LineageScanResult>), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let scan = lineage_scan_repo(opts)
+    let counts = lineage_count_nodes(scan.nodes, scan.edges)
+    let lim = effective_limit(opts.limit)
+    let meta = build_meta_pairs(opts.root, head_sha, sig, lim, counts)
+    let wrote = try {
+        lineage_write_fresh_atomic_meta(opts.db_path, scan, std.sys.Clock.now().to_i64(), meta.view_of())?
+        Result<(), str>.Ok(())
+    } catch { e => Result<(), str>.Err(issue_err_text(e)) }
+    if wrote is .Err(msg) { return .Err(msg) }
+    let rep = LineageIndexReport {
+        ok: true, db_path: opts.db_path.clone(), jsonl_path: opts.jsonl_path.clone(),
+        mode: "full", commits_scanned: counts.commits, head_sha: head_sha.clone(),
+        counts, work_board: scan.work_board, elapsed_ms: std.num.max(0, issue_now_ms() - t0)
+    }
+    .Ok((rep, .Some(scan)))
+}
+
+priv fn lineage_sync_since(opts: LineageIndexOpts, head_sha: str, t0: i64) -> Result<(LineageIndexReport, Option<LineageScanResult>), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let scan = lineage_scan_repo(opts)
+    let counts = lineage_count_nodes(scan.nodes, scan.edges)
+    let db = match move try lineage_open(opts.db_path) {
+        .Ok(d) => move d
+        .Err(e) => { return .Err(issue_err_text(e)) }
+    }
+    defer { bsqlite.Database.close(move db) }
+    let wrote = try { lineage_write_scan(mut db, scan, false)?; Result<(), str>.Ok(()) } catch { e => Result<(), str>.Err(issue_err_text(e)) }
+    if wrote is .Err(msg) { return .Err(msg) }
+    let rep = LineageIndexReport {
+        ok: true, db_path: opts.db_path.clone(), jsonl_path: opts.jsonl_path.clone(),
+        mode: "since", commits_scanned: counts.commits, head_sha: head_sha.clone(),
+        counts, work_board: scan.work_board, elapsed_ms: std.num.max(0, issue_now_ms() - t0)
+    }
+    .Ok((rep, .None))
+}
+
+priv fn should_force_rebuild(opts: LineageIndexOpts, st: StoredMeta, head_sha: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    if head_sha.is_empty() || !lineage_is_full_sha(st.last_sha) { return true }
+    let lim = effective_limit(opts.limit)
+    if st.index_limit > 0u64 && lim > st.index_limit {
+        let prev_commits = match st.counts { .Some(c) => c.commits, .None => st.index_limit }
+        if prev_commits >= st.index_limit { return true }
+    }
+    !lineage_is_ancestor(opts.root, st.last_sha, head_sha)
+}
+
+priv fn run_delta_update(
+    mut db: bsqlite.Database, opts: LineageIndexOpts, st: StoredMeta, head_sha: str, sig: str, t0: i64
+) -> LineageIndexReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let lim = effective_limit(opts.limit)
+    let delta_commits = LineageScanResult {}
+    let commits_scanned = 0u64
+    if head_sha != st.last_sha {
+        commits_scanned = lineage_scan_commits_range(opts.root, "${st.last_sha}..${head_sha}", lim, mut delta_commits)
+        lineage_resolve_graph(mut delta_commits)
+    }
+    let non_commit: Option<LineageScanResult> = if sig != st.sources_sig {
+        let nc = LineageScanResult {}
+        lineage_scan_non_commits(opts, mut nc)
+        lineage_resolve_graph(mut nc)
+        .Some(nc)
+    } else {
+        .None
+    }
+    resolve_delta_edge_targets(mut db, non_commit, mut delta_commits)?
+    let empty_meta: Vec<(str, str)> = []
+    lineage_apply_delta(mut db, delta_commits, non_commit, empty_meta.view_of())?
+    let counts = lineage_db_counts(mut db)?
+    let next_lim = std.num.max(st.index_limit, lim)
+    let meta = build_meta_pairs(opts.root, head_sha, sig, next_lim, counts)
+    issue_tx_begin(mut db)?
+    let w = try { for (k, v) in meta { lineage_meta_set(mut db, k, v)? } }
+    issue_tx_end(mut db, w is .Ok(_))?
+    if w is .Err(e) { fail e }
+    let wb = match non_commit { .Some(nc) => nc.work_board, .None => st.work_board }
+    LineageIndexReport {
+        ok: true, db_path: opts.db_path.clone(), jsonl_path: opts.jsonl_path.clone(),
+        mode: "incremental", commits_scanned, head_sha: head_sha.clone(),
+        counts, work_board: wb, elapsed_ms: std.num.max(0, issue_now_ms() - t0)
+    }
+}
+
+// Primary incremental index entry point: returns report + optional full scan (for zero-query JSONL export).
+pub fn lineage_index_sync(opts: LineageIndexOpts, t0: i64) -> Result<(LineageIndexReport, Option<LineageScanResult>), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let head_sha = git_rev(opts.root, "HEAD")
+    if !opts.since.is_empty() { return lineage_sync_since(opts, head_sha, t0) }
+    let sig = lineage_sources_fingerprint(opts)
+    if opts.full || !lineage_file_exists_regular(opts.db_path) {
+        return lineage_rebuild_full(opts, head_sha, sig, t0)
+    }
+    let .Some(db) = lineage_open_existing(opts.db_path) else {
+        cleanup_corrupt_db(opts.db_path)
+        return lineage_rebuild_full(opts, head_sha, sig, t0)
+    }
+    let meta_res = try read_stored_meta(mut db)
+    let st = match meta_res {
+        .Ok(m) => m
+        .Err(_) => {
+            bsqlite.Database.close(move db)
+            cleanup_corrupt_db(opts.db_path)
+            return lineage_rebuild_full(opts, head_sha, sig, t0)
+        }
+    }
+    if should_force_rebuild(opts, st, head_sha) {
+        bsqlite.Database.close(move db)
+        return lineage_rebuild_full(opts, head_sha, sig, t0)
+    }
+    if head_sha == st.last_sha && sig == st.sources_sig {
+        if st.counts is .Some(c) {
+            bsqlite.Database.close(move db)
+            return .Ok((LineageIndexReport {
+                ok: true, db_path: opts.db_path.clone(), jsonl_path: opts.jsonl_path.clone(),
+                mode: "cached", commits_scanned: 0u64, head_sha, counts: c,
+                work_board: st.work_board, elapsed_ms: std.num.max(0, issue_now_ms() - t0)
+            }, .None))
+        }
+    }
+    let upd = try run_delta_update(mut db, opts, st, head_sha, sig, t0)
+    bsqlite.Database.close(move db)
+    match upd {
+        .Ok(rep) => .Ok((rep, .None))
+        .Err(_) => {
+            cleanup_corrupt_db(opts.db_path)
+            lineage_rebuild_full(opts, head_sha, sig, t0)
+        }
+    }
+}
+
+// Fast staleness check before `clot lineage query` / `audit`:
+// - If `HEAD == last_sha` (common case): 0 git spawns, 0 writes (~0.05 ms).
+// - If `HEAD` moved and `last_sha` exists: runs incremental delta update, then reopens DB.
+pub fn lineage_refresh_if_stale(db_path: str, move db: bsqlite.Database) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let meta = try read_stored_meta(mut db)
+    let .Ok(st) = meta else {
+        bsqlite.Database.close(move db)
+        return .None
+    }
+    if st.repo_root.is_empty() || !lineage_is_full_sha(st.last_sha) { return .Some(move db) }
+    let head_sha = git_rev(st.repo_root, "HEAD")
+    if head_sha.is_empty() || head_sha == st.last_sha { return .Some(move db) }
+    let lim = if st.index_limit > 0u64 { st.index_limit } else { 500u64 }
+    let opts = LineageIndexOpts { root: st.repo_root.clone(), db_path: db_path.clone(), limit: lim }
+    bsqlite.Database.close(move db)
+    let _ = lineage_index_sync(opts, issue_now_ms())
+    lineage_open_existing(db_path)
+}
+
+// Quietly keep an existing `<git-common-dir>/clot/lineage.db` warm when CI lands commits on main.
+pub fn lineage_warm_after_ci(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let db_path = lineage_default_db_path(root)
+    if !lineage_file_exists_regular(db_path) { return }
+    let opts = LineageIndexOpts { root: root.clone(), db_path }
+    let _ = lineage_index_sync(opts, issue_now_ms())
+}

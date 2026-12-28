@@ -45,6 +45,7 @@ pub struct LineageIndexOpts {
     pub db_path: str = ""
     pub since: str = ""
     pub limit: u64 = 500
+    pub full: bool = false
     pub write_jsonl: bool = false
     pub jsonl_path: str = ""
     pub briefs_dirs: Vec<str> = []
@@ -66,6 +67,9 @@ pub struct LineageIndexReport {
     pub ok: bool = true
     pub db_path: str = ""
     pub jsonl_path: str = ""
+    pub mode: str = "full"
+    pub commits_scanned: u64 = 0
+    pub head_sha: str = ""
     pub counts: LineageCounts = LineageCounts {}
     pub work_board: bool = false
     pub elapsed_ms: i64 = 0
@@ -117,8 +121,15 @@ pub struct LineageScanResult {
     pub work_board: bool = false
 }
 
-pub fn lineage_default_db_path(root: str) -> str {
+pub fn lineage_default_db_path(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if env_var("STATE_DIR") is .Some(v) { if !v.is_empty() { return std.path.join(v, "lineage.db") } }
+    let common = git_common_dir_native(git_dir_native(root))
+    if !common.is_empty() { return std.path.join(state_dir_in(common), "lineage.db") }
     std.path.join(std.path.join(root, ".clot"), "lineage.db")
+}
+
+pub fn lineage_is_full_sha(s: str) -> bool {
+    (s.len() == 40u64 || s.len() == 64u64) && is_hex_tail(s, 0u64)
 }
 
 pub fn lineage_default_jsonl_path(db_path: str) -> str {

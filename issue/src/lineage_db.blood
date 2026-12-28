@@ -104,15 +104,52 @@ priv fn lineage_schema_ready(mut db: bsqlite.Database) needs { std.sys.Fs } fail
     if res is .Err(e) { fail e }
 }
 
-priv fn lmeta_get(mut db: bsqlite.Database, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn lineage_meta_get(mut db: bsqlite.Database, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [iq_text(key)]
     let rs = db.query_params("SELECT v FROM lineage_meta WHERE k = ?", p.view_of())?
     if rs.rows.is_empty() { "" } else { iq_str(rs.rows[0u64], 0u64) }
 }
 
-priv fn lmeta_set(mut db: bsqlite.Database, key: str, val: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn lineage_meta_set(mut db: bsqlite.Database, key: str, val: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let p: Vec<bsqlite.OwnedVal> = [iq_text(key), iq_text(val)]
     let _ = db.exec_params("INSERT INTO lineage_meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", p.view_of())?
+}
+
+priv fn lmeta_get(mut db: bsqlite.Database, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    lineage_meta_get(mut db, key)?
+}
+
+priv fn lmeta_set(mut db: bsqlite.Database, key: str, val: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    lineage_meta_set(mut db, key, val)?
+}
+
+pub fn lineage_db_counts(mut db: bsqlite.Database) -> LineageCounts needs { std.sys.Fs } fails { bsqlite.Error } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let nrs = db.query_params("SELECT kind, count(*) FROM lineage_nodes GROUP BY kind", empty.view_of())?
+    let ers = db.query_params("SELECT count(*) FROM lineage_edges", empty.view_of())?
+    let c = LineageCounts { edges: if ers.rows.is_empty() { 0u64 } else { iq_int(ers.rows[0u64], 0u64).to_u64() } }
+    for r in nrs.rows {
+        let k = iq_str(r, 0u64)
+        let n = iq_int(r, 1u64).to_u64()
+        if k == "task" { c.tasks = n }
+        else if k == "commit" { c.commits = n }
+        else if k == "brief" { c.briefs = n }
+        else if k == "experiment" { c.experiments = n }
+        else if k == "decision" { c.decisions = n }
+    }
+    c
+}
+
+pub fn lineage_ref_id_map(mut db: bsqlite.Database) -> Map<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let rs = db.query_params("SELECT path_or_ref, id FROM lineage_nodes WHERE kind IN ('brief', 'experiment') AND path_or_ref != ''", empty.view_of())?
+    let out: Map<str, str> = Map.with_capacity(rs.rows.len() + 8u64)
+    for r in rs.rows {
+        let pref = iq_str(r, 0u64)
+        let id = iq_str(r, 1u64)
+        if !pref.is_empty() && pref != id { out.insert(pref, id) }
+    }
+    out
 }
 
 priv fn row_to_node(r: bsqlite.OutRow) -> LineageNode {
@@ -147,7 +184,7 @@ priv fn lineage_write_scan_in(mut db: bsqlite.Database, scan: LineageScanResult,
 
 // Atomic full-index build: writes into a fresh temp DB (zero WAL/freelist/DELETE overhead),
 // switches back to normal journal/sync, closes cleanly, and atomically renames over `db_path`.
-pub fn lineage_write_fresh_atomic(db_path: str, scan: LineageScanResult, stamp: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn lineage_write_fresh_atomic_meta(db_path: str, scan: LineageScanResult, stamp: i64, meta: [(str, str)]) needs { std.sys.Fs } fails { bsqlite.Error } {
     lineage_ensure_parent(db_path)
     let tmp_path = "${db_path}.tmp.${stamp}"
     let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
@@ -160,6 +197,7 @@ pub fn lineage_write_fresh_atomic(db_path: str, scan: LineageScanResult, stamp: 
             batch_insert_nodes(mut db, scan.nodes, true)?
             batch_insert_edges(mut db, scan.edges)?
             lmeta_set(mut db, "work_board", if scan.work_board { "1" } else { "0" })?
+            for (k, v) in meta { lmeta_set(mut db, k, v)? }
             let _ = db.exec("${LINEAGE_INDEXES} PRAGMA user_version=${LINEAGE_SCHEMA_VERSION};")?
         }
         issue_tx_end(mut db, w is .Ok(_))?
@@ -176,6 +214,36 @@ pub fn lineage_write_fresh_atomic(db_path: str, scan: LineageScanResult, stamp: 
         let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
         fail bsqlite.Error.Io
     } }
+}
+
+// Incremental update in one transaction: appends new commit nodes/edges, optionally refreshes
+// non-commit sources (tasks, briefs, experiments), and updates metadata watermarks.
+pub fn lineage_apply_delta(
+    mut db: bsqlite.Database, commits_scan: LineageScanResult,
+    non_commit_scan: Option<LineageScanResult>, meta: [(str, str)]
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    issue_tx_begin(mut db)?
+    let res = try lineage_apply_delta_in(mut db, commits_scan, non_commit_scan, meta)
+    issue_tx_end(mut db, res is .Ok(_))?
+    if res is .Err(e) { fail e }
+}
+
+priv fn lineage_apply_delta_in(
+    mut db: bsqlite.Database, commits_scan: LineageScanResult,
+    non_commit_scan: Option<LineageScanResult>, meta: [(str, str)]
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if non_commit_scan is .Some(nc) {
+        let _ = db.exec("DELETE FROM lineage_nodes WHERE kind IN ('task', 'brief', 'experiment'); DELETE FROM lineage_edges WHERE substr(source, 1, 4) != 'git:';")?
+        batch_insert_nodes(mut db, nc.nodes, false)?
+        batch_insert_edges(mut db, nc.edges)?
+        lmeta_set(mut db, "work_board", if nc.work_board { "1" } else { "0" })?
+    }
+    if !commits_scan.nodes.is_empty() { batch_insert_nodes(mut db, commits_scan.nodes, false)? }
+    if !commits_scan.edges.is_empty() { batch_insert_edges(mut db, commits_scan.edges)? }
+    if non_commit_scan is .Some(_) {
+        let _ = db.exec("DELETE FROM lineage_nodes WHERE kind = 'decision' AND NOT EXISTS (SELECT 1 FROM lineage_edges WHERE relation = 'decided_by' AND to_id = lineage_nodes.id);")?
+    }
+    for (k, v) in meta { lmeta_set(mut db, k, v)? }
 }
 
 priv fn repeat_tuple_placeholders(cols: str, count: u64) -> str {

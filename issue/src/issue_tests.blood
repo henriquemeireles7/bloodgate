@@ -105,9 +105,77 @@ test "a passing CI verdict indexes commits, links their issues and closes what t
         let log = it_log(ctx, "")?
         assert log.len() == 2u64 && log[0u64].sha == sha && log[0u64].ci == "pass" && log[0u64].task == id && log[0u64].issues == [id.clone()]
         let (it, commits) = it_issue(ctx, id)?
-        assert it.status == "closed" && it.reason.starts_with("landed in ") && commits == 1u64
+        assert it.status == "closed" && it.reason.starts_with("landed in ") && it.proof == sha && commits == 1u64
         issue_index_local(repo, sha, "pass")
         assert it_log(ctx, id)?.len() == 1u64
+    }
+}
+
+test "green land on main auto-links and auto-closes Task: cl-xxxx with proof SHA, skips fail/non-main, and stays idempotent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-autoclose-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "app")?
+        assert it_sh_ok(std.test.TempDir.path(tmp), "mkdir app") && it_git_init(repo) && it_commit_file(repo, "seed.txt", "seed")
+        let ctx = issue_ctx(repo, "ann")
+        let (id_task, id_ref, id_done, id_branch) = {
+            let db0 = issue_open(ctx.db_path)?
+            defer { bsqlite.Database.close(move db0) }
+            let t = issue_create(mut db0, ctx, NewIssue { title: "auto close via Task trailer" })?
+            let r = issue_create(mut db0, ctx, NewIssue { title: "linked via Refs only" })?
+            let d = issue_create(mut db0, ctx, NewIssue { title: "already closed before land" })?
+            let _ = issue_close(mut db0, ctx, d, "manual", "manual-proof-123")?
+            let b = issue_create(mut db0, ctx, NewIssue { title: "feature branch only" })?
+            (t, r, d, b)
+        }
+
+        // 1. Commit on non-main branch: passing verdict MUST NOT auto-close
+        assert it_sh_ok(repo, "git checkout -q -b feat-side && echo f > feat.txt && git add -A && git commit -qm 'feat: side' -m 'Task: $id_branch'")
+        let side_sha = git_rev(repo, "HEAD")
+        assert !issue_sha_on_main(repo, side_sha)
+        issue_index_local(repo, side_sha, "pass")
+        let (side_it, side_commits) = it_issue(ctx, id_branch)?
+        assert side_it.status == "open" && side_it.proof.is_empty() && side_commits == 0u64
+
+        // 2. Commit on main with Task: cl-xxxx (no Closes:/Fixes:), Refs: cl-xxxx, already-closed ID, and unknown ID
+        assert it_sh_ok(repo, "git checkout -q main && echo m > main.txt && git add -A && git commit -qm 'feat: land task' -m 'Task: $id_task, $id_done, cl-deadbeef' -m 'Refs: $id_ref'")
+        let main_sha = git_rev(repo, "HEAD")
+        assert issue_sha_on_main(repo, main_sha)
+
+        // Red/fail verdict MUST NOT close or link
+        issue_index_local(repo, main_sha, "fail")
+        let (before_it, before_commits) = it_issue(ctx, id_task)?
+        assert before_it.status == "open" && before_it.proof.is_empty() && before_commits == 0u64
+
+        // Green/pass verdict on main auto-links and auto-closes Task: cl-xxxx with full SHA proof
+        issue_index_local(repo, main_sha, "pass")
+        let (closed_it, closed_commits) = it_issue(ctx, id_task)?
+        assert closed_it.status == "closed" && closed_it.proof == main_sha && closed_it.reason.starts_with("landed in ") && closed_commits == 1u64
+
+        // Refs: links the commit without closing the referenced issue
+        let (ref_it, ref_commits) = it_issue(ctx, id_ref)?
+        assert ref_it.status == "open" && ref_commits == 1u64
+
+        // Already-closed issue keeps its original proof and gets no duplicate closed event
+        let (done_it, done_events, task_events) = {
+            let db1 = issue_open(ctx.db_path)?
+            defer { bsqlite.Database.close(move db1) }
+            let it = issue_get(mut db1, id_done)? ?? Issue { id: "", title: "" }
+            let evs = [e.kind.clone() for e in issue_events_of(mut db1, id_done)? if e.kind == "closed"]
+            (it, evs, issue_events_of(mut db1, id_task)?)
+        }
+        assert done_it.status == "closed" && done_it.proof == "manual-proof-123" && done_events.len() == 1u64
+        assert task_events.len() >= 2u64 && task_events[task_events.len() - 1u64].kind == "closed" && task_events[task_events.len() - 1u64].detail.contains(main_sha)
+
+        // Re-running pass verdict is idempotent (no error, no duplicate closed events)
+        issue_index_local(repo, main_sha, "pass")
+        let closed_count = {
+            let db2 = issue_open(ctx.db_path)?
+            defer { bsqlite.Database.close(move db2) }
+            [e.kind.clone() for e in issue_events_of(mut db2, id_task)? if e.kind == "closed"].len()
+        }
+        assert closed_count == 1u64
+        assert it_log(ctx, id_task)?.len() == 1u64
     }
 }
 

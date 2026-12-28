@@ -52,6 +52,25 @@ test "commit rules cap the message length and check the task format" {
     assert commit_message_findings("feat: x\n\nTask: soon\n", true, ["Task:"], rules, 0u64).len() == 1u64
 }
 
+test "default commit ticket regex and clot init starter config accept cl-<hex> task ids" {
+    let rules = CommitRulesCfg { ticket: DEFAULT_COMMIT_TICKET_RE }
+    for ok_id in ["cl-1e30", "cl-deadbeef", "j_abc123", "t_01234567", "founder-request", "maintenance"] {
+        let msg = "feat: ship\n\nTask: $ok_id\n"
+        assert commit_message_findings(msg, true, ["Task:"], rules, 1500u64).is_empty()
+    }
+    for bad_id in ["cl-12", "cl-zzzz", "soon", "j_12"] {
+        let msg = "feat: ship\n\nTask: $bad_id\n"
+        assert !commit_message_findings(msg, true, ["Task:"], rules, 1500u64).is_empty()
+    }
+    // clot init starter_config_json includes commit_rules.ticket accepting cl-[0-9a-f]{4,}
+    let starter = starter_config_json()
+    let ext = try { std.json.decode<ExtConfig>(starter)? } catch { std.json.Bad { .. } => ExtConfig {} }
+    assert ext.commit_rules.ticket == DEFAULT_COMMIT_TICKET_RE
+    assert commit_message_findings("feat: init\n\nTask: cl-1e30\n", true, [], ext.commit_rules, 1500u64).is_empty()
+    // Inline TODO ticket helper also recognizes cl-<hex>
+    assert has_ticket(b"// TODO(cl-1e30): follow up") && !has_ticket(b"// TODO(cl-12): too short") && !has_ticket(b"// TODO(cl-zzzz): non hex")
+}
+
 test "optional Decision trailer validates dec_<id> format when present and is never required" {
     let rules = CommitRulesCfg { ticket: "Task: j_[0-9a-f]{6,}" }
     // Missing Decision: trailer is always allowed on routine and bugfix commits

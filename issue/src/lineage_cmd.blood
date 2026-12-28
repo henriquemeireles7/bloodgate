@@ -14,6 +14,8 @@ pub fn cmd_lineage_entry(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process,
     }
     let flags = ext_bool_flags()
     flags.push("jsonl")
+    flags.push("full")
+    flags.push("rebuild")
     let a = parse_ext_args(args, 2u64, flags)
     if !a.error.is_empty() {
         emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `clot lineage --help` to see lineage commands and flags.")
@@ -54,7 +56,7 @@ priv fn verify_dir_exists(dir: str) -> Result<str, str> needs { std.sys.Fs } {
     .Ok(resolved)
 }
 
-priv fn resolve_lineage_db_path(a: ExtArgs, root: str) -> Result<str, str> {
+priv fn resolve_lineage_db_path(a: ExtArgs, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
     let given = a.get("db")
     if given.is_empty() { return .Ok(lineage_default_db_path(root)) }
     if !lineage_is_safe_path_arg(given) { return .Err("unsafe --db path '$given'") }
@@ -85,8 +87,12 @@ priv fn open_existing_lineage_cmd(a: ExtArgs, allow_word_dir: bool) -> Option<(s
         let .Some((_, p)) = resolve_cmd_root_and_db(a, allow_word_dir) else { return .None }
         p
     }
-    let .Some(db) = lineage_open_existing(db_path) else {
+    let .Some(db0) = lineage_open_existing(db_path) else {
         emit_cli_error(ext_format(a), "no_lineage_db", "No lineage index found at $db_path.", "Run `clot lineage index` first.")
+        return .None
+    }
+    let .Some(db) = lineage_refresh_if_stale(db_path, move db0) else {
+        emit_cli_error(ext_format(a), "no_lineage_db", "Could not refresh lineage index at $db_path.", "Run `clot lineage index --full` to rebuild.")
         return .None
     }
     .Some((db_path, move db))
@@ -105,38 +111,38 @@ priv fn cmd_lineage_index(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process,
     let jsonl_path = if !write_jsonl { "" } else if jsonl_val == "true" || jsonl_val.is_empty() { lineage_default_jsonl_path(db_path) } else { jsonl_val }
     let opts = LineageIndexOpts {
         root, db_path: db_path.clone(), since: since.clone(), limit: a.num("limit", 500u64),
+        full: a.has("full") || a.has("rebuild"),
         write_jsonl, jsonl_path: jsonl_path.clone(), briefs_dirs: a.all("briefs"), experiments_dirs: a.all("experiments")
     }
     run_lineage_index_cmd(a, opts, t0)
 }
 
 priv fn run_lineage_index_cmd(a: ExtArgs, opts: LineageIndexOpts, t0: i64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
-    let scan = lineage_scan_repo(opts)
-    let counts = lineage_count_nodes(scan.nodes, scan.edges)
-    let work_board = scan.work_board
-    let replace_all = opts.since.is_empty()
-    if replace_all {
-        let wrote = try { lineage_write_fresh_atomic(opts.db_path, scan, std.sys.Clock.now().to_i64())?; true } catch { e => { emit_cli_error(ext_format(a), issue_err_text(e), "Failed writing lineage index.", "Retry indexing."); false } }
-        if !wrote { return 1u8 }
-        if opts.write_jsonl {
-            if !write_lineage_jsonl_text(opts.jsonl_path, lineage_format_jsonl_rows(scan.nodes, scan.edges), a) { return 1u8 }
+    let (rep, full_scan) = match lineage_index_sync(opts, t0) {
+        .Ok(pair) => pair
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Failed writing lineage index.", "Retry indexing.")
+            return 1u8
         }
-    } else {
-        let db = match move try lineage_open(opts.db_path) {
-            .Ok(d) => move d
-            .Err(e) => { emit_cli_error(ext_format(a), issue_err_text(e), "Could not open ${opts.db_path}.", "Check permissions or pass --db PATH."); return 1u8 }
-        }
-        defer { bsqlite.Database.close(move db) }
-        let wrote = try { lineage_write_scan(mut db, scan, false)?; true } catch { e => { emit_cli_error(ext_format(a), issue_err_text(e), "Failed writing lineage index.", "Retry indexing."); false } }
-        if !wrote { return 1u8 }
-        if opts.write_jsonl && !write_lineage_jsonl_file(mut db, opts.jsonl_path, a) { return 1u8 }
     }
-    let rep = LineageIndexReport {
-        ok: true, db_path: opts.db_path.clone(), jsonl_path: opts.jsonl_path.clone(),
-        counts, work_board, elapsed_ms: std.num.max(0, issue_now_ms() - t0)
+    if opts.write_jsonl {
+        let ok_jsonl = match full_scan {
+            .Some(scan) => write_lineage_jsonl_text(opts.jsonl_path, lineage_format_jsonl_rows(scan.nodes, scan.edges), a)
+            .None => export_db_jsonl_path(opts.db_path, opts.jsonl_path, a)
+        }
+        if !ok_jsonl { return 1u8 }
     }
     ext_emit(a, std.json.encode(rep), format_lineage_index_text(rep))
     0u8
+}
+
+priv fn export_db_jsonl_path(db_path: str, jsonl_path: str, a: ExtArgs) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let db = match move try lineage_open(db_path) {
+        .Ok(d) => move d
+        .Err(e) => { emit_cli_error(ext_format(a), issue_err_text(e), "Could not open ${db_path}.", "Check permissions or pass --db PATH."); return false }
+    }
+    defer { bsqlite.Database.close(move db) }
+    write_lineage_jsonl_file(mut db, jsonl_path, a)
 }
 
 priv fn write_lineage_jsonl_file(mut db: bsqlite.Database, path: str, a: ExtArgs) -> bool needs { std.sys.Fs, std.sys.Stdio } {
@@ -240,7 +246,7 @@ priv fn cmd_lineage_import(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process
 
 priv fn format_lineage_index_text(rep: LineageIndexReport) -> str {
     let b = std.text.Builder.new()
-    b.push_line("Lineage indexed into ${rep.db_path} (${rep.elapsed_ms} ms)")
+    b.push_line("Lineage indexed into ${rep.db_path} [${rep.mode}, scanned ${rep.commits_scanned} commit(s)] (${rep.elapsed_ms} ms)")
     b.push_line("  tasks:       ${rep.counts.tasks}")
     b.push_line("  commits:     ${rep.counts.commits}")
     b.push_line("  briefs:      ${rep.counts.briefs}")
@@ -338,7 +344,7 @@ priv fn lineage_help() -> str {
 clot lineage — local SQLite + JSONL lineage index (tasks, commits, briefs, experiments)
 
 Usage:
-  clot lineage index [DIR] [--since REF] [--limit N] [--jsonl] [--db PATH] [--briefs DIR] [--experiments DIR] [--json]
+  clot lineage index [DIR] [--since REF] [--full] [--limit N] [--jsonl] [--db PATH] [--briefs DIR] [--experiments DIR] [--json]
   clot lineage query <ID_OR_TERM> [--kind task|commit|brief|experiment|decision] [--depth N] [--db PATH] [--json]
   clot lineage audit [DIR] [--strict] [--db PATH] [--json]
   clot lineage export [DIR] [--db PATH]

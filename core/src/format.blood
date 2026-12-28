@@ -114,6 +114,8 @@ pub fn format_sarif_report(rep: Report) -> str {
     "${std.json.encode(log)}\n"
 }
 
+pub const DEFAULT_COMMIT_TICKET_RE: str = "Task: (cl-[0-9a-f]{4,}|[jt]_[0-9a-f]{6,}|founder-request|maintenance)\\b"
+
 pub fn starter_config_json() -> str {
     let cfg = default_config()
     cfg.protected_paths = [".github/workflows/", "payments/", "auth/"]
@@ -137,7 +139,13 @@ pub fn starter_config_json() -> str {
             fix: "Import from the public shared package entrypoint instead."
         }
     ]
-    let raw = std.json.encode(cfg)
+    let encoded = std.json.encode(cfg)
+    let commit_rules_frag = ",\"commit_rules\":{\"ticket\":${std.json.encode(DEFAULT_COMMIT_TICKET_RE)},\"max_chars\":1500}"
+    let raw = if encoded.ends_with("}") {
+        "${encoded[0u64..(encoded.len() - 1u64)]}${commit_rules_frag}}"
+    } else {
+        encoded
+    }
     try {
         "${std.json.format_pretty(raw)?}\n"
     } catch {
