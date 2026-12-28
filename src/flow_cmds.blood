@@ -104,24 +104,78 @@ priv fn fetch_paced(mut pace: FetchPace, now_s: u64, moved: bool, interval: u64)
     pace.every_s = if moved { interval } else if pace.every_s * 2u64 > cap { cap } else { pace.every_s * 2u64 }
 }
 
+priv fn load_watch_config(root: str, remote: str, branch: str) -> Option<Config> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (ok, raw) = git_show_config(root, "refs/remotes/$remote/$branch")
+    if ok {
+        let parsed: Option<Config> = try { .Some(std.json.decode<Config>(raw)?) } catch { std.json.Bad { .. } => .None }
+        if parsed is .Some(_) { return parsed }
+    }
+    try {
+        load_config_if_exists(config_path_in(root))?
+    } catch {
+        std.json.Bad { .. } | std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+    }
+}
+
+// Re-read gate/hook settings from origin/<branch>'s clot.json so long-running watchers pick up config
+// changes without a restart, while preserving explicit CLI overrides.
+pub fn refresh_watch_train_opts(p: ParsedArgs, base_opts: LandOptions) -> TrainOptions needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let gate = base_opts.gate.clone()
+    let ci_hook = base_opts.ci_hook.clone()
+    let post_land_cmd = base_opts.post_land_cmd.clone()
+    if load_watch_config(p.root, base_opts.remote, base_opts.branch) is .Some(cfg) {
+        gate.max_load = cfg.gate_max_load
+        gate.min_free_mb = cfg.gate_min_free_mb
+        gate.offload_cmd = cfg.gate_offload_cmd.clone()
+        gate.ttl_s = cfg.receipt_ttl_h * 3600u64
+        gate.audit_pct = p.audit_override ?? cfg.audit_pct
+        gate.use_receipts = !p.no_receipts
+        gate.jobs = p.workers_override ?? base_opts.gate.jobs
+        ci_hook = cfg.ci_on_result.clone()
+        post_land_cmd = cfg.post_land_cmd.clone()
+    }
+    TrainOptions { remote: base_opts.remote.clone(), target: base_opts.branch.clone(), gate, ci_hook, post_land_cmd }
+}
+
+priv fn watch_tick_land_opts(base_opts: LandOptions, topts: TrainOptions) -> LandOptions {
+    LandOptions {
+        remote: base_opts.remote.clone(), branch: base_opts.branch.clone(), tries: base_opts.tries,
+        allow_red: base_opts.allow_red, gate: topts.gate.clone(), ci_hook: topts.ci_hook.clone(),
+        post_land_cmd: topts.post_land_cmd.clone(), revert_red: base_opts.revert_red, slot_dir: base_opts.slot_dir.clone()
+    }
+}
+
+// Skip an extra remote fetch right after drain_submits already fetched and pushed the exact tip;
+// reset the fetch pace to `interval` so external pushes are still noticed on the next normal tick.
+priv fn watch_should_fetch(once: bool, landed: u64, pace: FetchPace, now_s: u64) -> bool {
+    once || (landed == 0u64 && fetch_due(pace, now_s))
+}
+
+priv fn watch_pace_after_land(mut pace: FetchPace, now_s: u64, interval: u64) {
+    pace.last_s = now_s
+    pace.every_s = interval
+}
+
 priv fn ci_watch_loop(p: ParsedArgs, opts: LandOptions, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     let interval = p.interval_override ?? 30u64
     let stamp = self_binary_stamp()
     let code = 0u8
-    let topts = TrainOptions { remote: opts.remote.clone(), target: opts.branch.clone(), gate: opts.gate.clone(), ci_hook: opts.ci_hook.clone(), post_land_cmd: opts.post_land_cmd.clone() }
     let healed_s = 0u64
     let pace = FetchPace { every_s: interval }
     loop {
+        let topts = refresh_watch_train_opts(p, opts)
+        let tick_opts = watch_tick_land_opts(opts, topts)
         let landed = drain_submits(p.root, state_dir, topts)
         if landed > 0u64 { write_stdout("clot ci: merge queue landed $landed branch(es)\n") }
         let now = now_epoch_s()
-        let fetch = p.once || landed > 0u64 || fetch_due(pace, now)
+        let fetch = watch_should_fetch(p.once, landed, pace, now)
+        if landed > 0u64 && !fetch { watch_pace_after_land(mut pace, now, interval) }
         let before = if fetch { git_rev(p.root, "refs/remotes/${opts.remote}/${opts.branch}") } else { "" }
-        let tip = ci_target(p, opts, fetch)
+        let tip = ci_target(p, tick_opts, fetch)
         if fetch { fetch_paced(mut pace, now, tip != before || landed > 0u64, interval) }
         if !tip.is_empty() && ci_status_of(state_dir, tip).is_empty() {
-            code = ci_run_and_print(p, tip, opts.ci_hook)
-            if ci_status_of(state_dir, tip) == "fail" { write_stdout(format_bisect(handle_red_tip(p.root, state_dir, tip, opts))) }
+            code = ci_run_and_print(p, tip, tick_opts.ci_hook)
+            if ci_status_of(state_dir, tip) == "fail" { write_stdout(format_bisect(handle_red_tip(p.root, state_dir, tip, tick_opts))) }
         }
         for l in ci_schedule_tick(p.root) { write_stdout("$l\n") }
         healed_s = pulse_watch_tick(p.root, healed_s)

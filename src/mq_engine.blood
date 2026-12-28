@@ -565,7 +565,10 @@ priv fn mq_push(mut ctx: TrainCtx, sha: str) -> str needs { std.sys.Process, std
     // Pushed from the repo root, where a relative remote URL resolves; the worktrees share its objects.
     // --no-verify: a pre-push hook would check the root's working tree, not the tip gated here.
     let (ok, msg) = run_git_ok(ctx.root, ["push", "--no-verify", "--porcelain", "--quiet", ctx.opts.remote.clone(), "$sha:refs/heads/${ctx.opts.target}"])
-    if ok { return "" }
+    if ok {
+        let _ = run_git_ok(ctx.root, ["update-ref", "refs/remotes/${ctx.opts.remote}/${ctx.opts.target}", sha.clone()])
+        return ""
+    }
     ctx.stop = true
     tail_lines(msg, 3u64)
 }

@@ -390,3 +390,46 @@ test "the watcher's queue signature changes on every write to the submit queue o
         assert queue_files_sig(state) != one
     }
 }
+
+test "refresh_watch_train_opts live-reloads gate config from origin/main while preserving CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bg-reload-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        assert land_fixture(base)
+        let alice = std.path.join(base, "alice")
+        let bob = std.path.join(base, "bob")
+        // Initial startup options reflect an older clot.json.
+        let startup_cfg = std.json.decode<Config>("{\"gate_max_load\":12.0,\"gate_min_free_mb\":1024,\"post_land_cmd\":\"echo old\",\"ci_on_result\":\"echo old-hook\",\"receipt_ttl_h\":24,\"audit_pct\":5}")?
+        let p = ParsedArgs { root: alice.clone(), workers_override: .Some(3u64), no_receipts: true, audit_override: .Some(17u64) }
+        let base_opts = land_options_from(p, startup_cfg)
+        // Before origin/main has clot.json, helper falls back to startup options cleanly.
+        let fb = refresh_watch_train_opts(p, base_opts)
+        assert fb.gate.max_load == 12.0 && fb.post_land_cmd == "echo old" && fb.ci_hook == "echo old-hook"
+        // Bob lands an updated clot.json on origin/main and Alice fetches origin/main (without touching Alice's working tree).
+        assert commit_file(bob, "clot.json", "{\"gate_max_load\":4.5,\"gate_min_free_mb\":2048,\"gate_offload_cmd\":\"remote-run\",\"receipt_ttl_h\":6,\"audit_pct\":9,\"post_land_cmd\":\"sh scripts/install-new.sh\",\"ci_on_result\":\"sh scripts/notify-v2.sh\"}")
+        assert sh_ok(bob, "git push -q origin HEAD:main")
+        assert sh_ok(alice, "git fetch -q origin main")
+        let fresh = refresh_watch_train_opts(p, base_opts)
+        assert fresh.gate.max_load == 4.5 && fresh.gate.min_free_mb == 2048u64 && fresh.gate.offload_cmd == "remote-run"
+        assert fresh.gate.ttl_s == 6u64 * 3600u64 && fresh.post_land_cmd == "sh scripts/install-new.sh" && fresh.ci_hook == "sh scripts/notify-v2.sh"
+        // CLI overrides must survive the live config refresh.
+        assert fresh.gate.jobs == 3u64 && !fresh.gate.use_receipts && fresh.gate.audit_pct == 17u64
+        // Without CLI audit override, config audit_pct takes effect.
+        let p_plain = ParsedArgs { root: alice.clone() }
+        let plain = refresh_watch_train_opts(p_plain, land_options_from(p_plain, startup_cfg))
+        assert plain.gate.audit_pct == 9u64 && plain.gate.use_receipts
+    }
+}
+
+test "watcher skips redundant post-land remote fetch and resets pace to interval" {
+    let pace = FetchPace { every_s: 240u64, last_s: 1000u64 }
+    // When drain_submits just landed, do not force an extra network fetch (except under --once).
+    assert !watch_should_fetch(false, 1u64, pace, 1500u64)
+    assert watch_should_fetch(true, 1u64, pace, 1500u64)
+    watch_pace_after_land(mut pace, 1500u64, 30u64)
+    assert pace.last_s == 1500u64 && pace.every_s == 30u64
+    // Before interval elapses, idle tick skips fetch; once interval elapses, idle tick fetches to catch external pushes.
+    assert !watch_should_fetch(false, 0u64, pace, 1529u64)
+    assert watch_should_fetch(false, 0u64, pace, 1530u64)
+}
