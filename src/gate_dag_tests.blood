@@ -50,3 +50,53 @@ test "the memory guard reads MemAvailable on Linux and reports 0 elsewhere" {
         assert if std.os.linux() { mb > 0u64 } else { mb == 0u64 }
     }
 }
+
+test "dag_load_allows keeps 2 concurrent steps under moderate overload and throttles to 1 only above 2x max_load" {
+    // Disabled or below threshold: always allowed.
+    assert dag_load_allows(4u64, 50.0, 0.0)
+    assert dag_load_allows(3u64, 12.0, 12.0)
+    // Moderate overload (max_load < load <= max_load * 2.0): allow up to 2 concurrent steps.
+    assert dag_load_allows(0u64, 15.0, 12.0)
+    assert dag_load_allows(1u64, 15.0, 12.0)
+    assert !dag_load_allows(2u64, 15.0, 12.0)
+    assert dag_load_allows(1u64, 24.0, 12.0)
+    assert !dag_load_allows(2u64, 24.0, 12.0)
+    // Severe overload (load > max_load * 2.0): throttle concurrency > 1.
+    assert dag_load_allows(0u64, 24.1, 12.0)
+    assert !dag_load_allows(1u64, 24.1, 12.0)
+    assert !dag_load_allows(2u64, 24.1, 12.0)
+}
+
+test "wait_for_load_below caps at 15 ticks (3s), honors CLOT_NO_LOAD_WAIT=1, and dag_admit enforces tiered load caps" {
+    let empty_env = std.sys.EnvMap.from([])?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Fixed(move empty_env) } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/loadavg", "18.50 16.00 14.00 4/500 1234\n")?
+        if std.os.linux() {
+            assert wait_for_load_below_ticks(12.0) == 15u64
+            assert wait_for_load_below_ticks(20.0) == 0u64
+        }
+        let st = dag_state([])
+        st.queue.push(0u64)
+        let opts = GateOptions { max_load: 12.0 }
+        // Moderate overload (18.5 <= 24.0): admits 2nd step (running == 1), blocks 3rd (running == 2).
+        st.running = 1u64
+        assert dag_admit(st, 4u64, opts)
+        st.running = 2u64
+        assert if std.os.linux() { !dag_admit(st, 4u64, opts) } else { dag_admit(st, 4u64, opts) }
+        // Severe overload (25.0 > 24.0): blocks 2nd step (running == 1).
+        std.sys.write_text("/proc/loadavg", "25.00 20.00 18.00 4/500 1234\n")?
+        st.running = 1u64
+        assert if std.os.linux() { !dag_admit(st, 4u64, opts) } else { dag_admit(st, 4u64, opts) }
+    }
+    let bypass_env = std.sys.EnvMap.from([("CLOT_NO_LOAD_WAIT", "1")])?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Fixed(move bypass_env) } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/loadavg", "99.00 99.00 99.00 4/500 1234\n")?
+        assert wait_for_load_below_ticks(12.0) == 0u64
+        let st = dag_state([])
+        st.queue.push(0u64)
+        st.running = 2u64
+        assert dag_admit(st, 4u64, GateOptions { max_load: 12.0 })
+    }
+}

@@ -359,20 +359,62 @@ priv fn last_for(state_dir: str, branch: str) -> Option<SubmitItem> needs { std.
     found
 }
 
-priv fn wait_submit(a: ExtArgs, state_dir: str, branch: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let ticks = a.num("timeout", 3600u64) * 10u64
-    let i = 0u64
-    while i < ticks {
-        if last_for(state_dir, branch) is .Some(it) {
-            if it.status != "queued" && it.status != "running" {
-                ext_emit(a, std.json.encode(it), "clot submit: ${format_submit_item(it)}\n")
-                return if it.status == "landed" { 0u8 } else { 1u8 }
+// One stat of submit.json: size, mtime and inode change on every atomic write.
+priv fn submit_queue_sig(state_dir: str) -> str needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.stat(submit_queue_path(state_dir))?
+        "${s.len}:${s.modified.ns}:${s.inode}"
+    } catch {
+        std.sys.IoError { .. } => "-"
+    }
+}
+
+// Adaptive poll interval for `clot submit --wait`: 100ms for first 3s, 250ms up to 30s, then 500ms.
+priv fn wait_submit_step_ms(elapsed_ms: u64) -> u64 {
+    if elapsed_ms < 3000u64 { return 100u64 }
+    if elapsed_ms < 30000u64 { return 250u64 }
+    500u64
+}
+
+// Re-read submit.json on tick 0, whenever its stat signature changes, or every 5s as a safety check.
+priv fn wait_submit_should_read(sig: str, seen: str, elapsed_ms: u64, last_read_ms: u64, first: bool) -> bool {
+    first || sig != seen || elapsed_ms >= last_read_ms + 5000u64
+}
+
+// Wait for `branch` to leave queued/running; returns the terminal item (or .None on timeout) and decode count.
+priv fn wait_submit_loop(state_dir: str, branch: str, timeout_s: u64) -> (Option<SubmitItem>, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let timeout_ms = timeout_s * 1000u64
+    let elapsed_ms = 0u64
+    let last_read_ms = 0u64
+    let seen = ""
+    let first = true
+    let reads = 0u64
+    while elapsed_ms < timeout_ms {
+        let sig = submit_queue_sig(state_dir)
+        if wait_submit_should_read(sig, seen, elapsed_ms, last_read_ms, first) {
+            seen = sig
+            last_read_ms = elapsed_ms
+            first = false
+            reads = reads + 1u64
+            if last_for(state_dir, branch) is .Some(it) {
+                if it.status != "queued" && it.status != "running" { return (.Some(it), reads) }
             }
         }
-        std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
-        i = i + 1u64
+        let step = wait_submit_step_ms(elapsed_ms)
+        std.sys.Clock.sleep(std.time.Duration { ns: (step * 1000000u64).to_i64() })
+        elapsed_ms = elapsed_ms + step
     }
-    write_stdout("clot submit: still queued after ${a.num("timeout", 3600u64)}s (clot submit --status)\n")
+    (.None, reads)
+}
+
+priv fn wait_submit(a: ExtArgs, state_dir: str, branch: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let timeout_s = a.num("timeout", 3600u64)
+    let (res, _) = wait_submit_loop(state_dir, branch, timeout_s)
+    if res is .Some(it) {
+        ext_emit(a, std.json.encode(it), "clot submit: ${format_submit_item(it)}\n")
+        return if it.status == "landed" { 0u8 } else { 1u8 }
+    }
+    write_stdout("clot submit: still queued after ${timeout_s}s (clot submit --status)\n")
     4u8
 }
 

@@ -106,15 +106,25 @@ pub fn mem_available_mb() -> u64 needs { std.sys.Fs } {
     0u64
 }
 
-// May one more step start now? Nothing running: always (after the old load backoff), so a gate never stalls.
-// Something running: only under the job cap, under `max_load`, and with at least `min_free_mb` free.
-priv fn dag_admit(st: DagState, width: u64, opts: GateOptions) -> bool needs { std.sys.Fs, std.sys.Clock } {
+// Under moderate overload (> max_load), keep up to 2 concurrent steps running so fast checks and remote
+// offloads do not serialize; only throttle concurrency > 1 under severe overload (> max_load * 2.0).
+priv fn dag_load_allows(running: u64, load: f64, max_load: f64) -> bool {
+    if max_load <= 0.0 || load <= max_load { return true }
+    if load > max_load * 2.0 { return running < 1u64 }
+    running < 2u64
+}
+
+// May one more step start now? Nothing running: always (after the bounded load backoff), so a gate never stalls.
+// Something running: under the job cap, load-aware concurrency floor, and with at least `min_free_mb` free.
+priv fn dag_admit(st: DagState, width: u64, opts: GateOptions) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     if st.queue.len() == 0u64 || st.running >= width { return false }
     if st.running == 0u64 {
         wait_for_load_below(opts.max_load)
         return true
     }
-    if opts.max_load > 0.0 && read_loadavg_1m() > opts.max_load { return false }
+    if !load_wait_disabled() && opts.max_load > 0.0 && !dag_load_allows(st.running, read_loadavg_1m(), opts.max_load) {
+        return false
+    }
     let free = if opts.min_free_mb == 0u64 { 0u64 } else { mem_available_mb() }
     free == 0u64 || free >= opts.min_free_mb
 }

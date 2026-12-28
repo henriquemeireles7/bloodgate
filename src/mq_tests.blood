@@ -345,3 +345,62 @@ test "a paused queue holds train and the drain; --ignore-pause and resume let it
         assert load_submits(state).items[0].status == "landed"
     }
 }
+
+test "wait_submit uses adaptive backoff, stat-signature gating, and 5s safety reads" {
+    assert wait_submit_step_ms(0u64) == 100u64
+    assert wait_submit_step_ms(2900u64) == 100u64
+    assert wait_submit_step_ms(3000u64) == 250u64
+    assert wait_submit_step_ms(29750u64) == 250u64
+    assert wait_submit_step_ms(30000u64) == 500u64
+    assert wait_submit_step_ms(120000u64) == 500u64
+    assert wait_submit_should_read("a", "a", 0u64, 0u64, true)
+    assert !wait_submit_should_read("a", "a", 4900u64, 0u64, false)
+    assert wait_submit_should_read("b", "a", 100u64, 0u64, false)
+    assert wait_submit_should_read("a", "a", 5000u64, 0u64, false)
+    // Deterministic timeout under MemFs + Clock.Fixed: 60s wait does only 12 reads (every 5s) instead of 600.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/st")?
+        assert submit_queue_sig("/st") == "-"
+        save_submits("/st", SubmitQueue { items: [SubmitItem { branch: "feat", head: "abc", at_s: 1u64, status: "queued" }] })
+        assert submit_queue_sig("/st") != "-"
+        let (none_res, reads60) = wait_submit_loop("/st", "feat", 60u64)
+        assert none_res is .None && reads60 == 12u64
+        // Already landed settles on tick 0 with a single read.
+        save_submits("/st", SubmitQueue { items: [SubmitItem { branch: "feat", head: "abc", at_s: 1u64, status: "landed", landed_sha: "def" }] })
+        let (done_res, reads1) = wait_submit_loop("/st", "feat", 60u64)
+        assert reads1 == 1u64
+        let landed_ok = match done_res {
+            .Some(it) => it.status == "landed" && it.landed_sha == "def"
+            .None => false
+        }
+        assert landed_ok
+    }
+    // Live concurrent update on Host: stat signature change wakes wait_submit_loop without waiting 5s.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-wait-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = std.test.TempDir.join(tmp, "state")?
+        std.sys.Fs.make_dir_all(state)?
+        save_submits(state, SubmitQueue { items: [SubmitItem { branch: "b1", head: "111", at_s: 1u64, status: "queued" }] })
+        let sig0 = submit_queue_sig(state)
+        let res_opt: Option<SubmitItem> = .None
+        let reads = 0u64
+        scope {
+            let writer = fork {
+                std.sys.Clock.sleep(std.time.Duration { ns: 150000000i64 })
+                save_submits(state, SubmitQueue { items: [SubmitItem { branch: "b1", head: "111", at_s: 1u64, status: "landed", landed_sha: "222" }] })
+            }
+            let (r, n) = wait_submit_loop(state, "b1", 5u64)
+            res_opt = r
+            reads = n
+            std.tasks.Task.join_ok(move writer)
+        }
+        assert submit_queue_sig(state) != sig0
+        assert reads == 2u64
+        let settled = match res_opt {
+            .Some(it) => it.status == "landed" && it.landed_sha == "222"
+            .None => false
+        }
+        assert settled
+    }
+}

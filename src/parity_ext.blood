@@ -70,14 +70,28 @@ pub fn read_loadavg_1m() -> f64 needs { std.sys.Fs } {
     try { std.num.parse_f64(first)? } catch { std.Malformed { .. } => 0.0 }
 }
 
-// Wait briefly while 1m load exceeds `max_load` (capped at 60 s so a gate never hangs forever).
-pub fn wait_for_load_below(max_load: f64) needs { std.sys.Fs, std.sys.Clock } {
-    if max_load <= 0.0 || !std.os.linux() { return }
+priv const LOAD_WAIT_MAX_TRIES: u64 = 15u64
+priv const LOAD_WAIT_STEP_NS: i64 = 200000000i64
+
+// True when CLOT_NO_LOAD_WAIT=1 (or BLOODGATE_NO_LOAD_WAIT=1) disables load waits and throttling.
+priv fn load_wait_disabled() -> bool needs { std.sys.Env } {
+    (env_var("NO_LOAD_WAIT") ?? "") == "1"
+}
+
+// Bounded load backoff: returns the number of 200 ms ticks slept (0..=15, 0 when CLOT_NO_LOAD_WAIT=1).
+priv fn wait_for_load_below_ticks(max_load: f64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if max_load <= 0.0 || !std.os.linux() || load_wait_disabled() { return 0u64 }
     let tries = 0u64
-    while tries < 120u64 && read_loadavg_1m() > max_load {
-        std.sys.Clock.sleep(std.time.Duration { ns: 500000000i64 })
+    while tries < LOAD_WAIT_MAX_TRIES && read_loadavg_1m() > max_load {
+        std.sys.Clock.sleep(std.time.Duration { ns: LOAD_WAIT_STEP_NS })
         tries = tries + 1u64
     }
+    tries
+}
+
+// Wait briefly while 1m load exceeds `max_load` (capped at 3 s: 15 * 200 ms, bypassed by CLOT_NO_LOAD_WAIT=1).
+pub fn wait_for_load_below(max_load: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let _ = wait_for_load_below_ticks(max_load)
 }
 
 // Current actor name for protected_path_owners checks (CLOT_ACTOR, GIT_AUTHOR_NAME, or git config user.name).
