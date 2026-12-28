@@ -4,17 +4,26 @@ test "is_safe_readonly_sql accepts clean SELECT/WITH/EXPLAIN queries" {
     assert clot.lib.sqlguard.is_safe_readonly_sql("SELECT id, name FROM users WHERE active = 1 ORDER BY id LIMIT 10")
     assert clot.lib.sqlguard.is_safe_readonly_sql("WITH top_users AS (SELECT id FROM users) SELECT * FROM top_users")
     assert clot.lib.sqlguard.is_safe_readonly_sql("EXPLAIN QUERY PLAN SELECT count(*) FROM events")
+    assert clot.lib.sqlguard.is_safe_readonly_sql("EXPLAIN SELECT 1")
     // Keywords inside single-quoted string literals are safe data, not SQL tokens
     assert clot.lib.sqlguard.is_safe_readonly_sql("SELECT 'DROP TABLE users; -- comment' AS note FROM logs")
+    assert clot.lib.sqlguard.is_safe_readonly_sql("SELECT 'sqlite_master ANALYZE TRIGGER fts5()' AS safe_text")
+    assert clot.lib.sqlguard.is_safe_readonly_sql("SELECT \"a\"\"b\" FROM docs")
+    assert clot.lib.sqlguard.is_safe_readonly_sql("SELECT my_sqlite_notes FROM docs WHERE price = 10 - - 2 AND ratio = 10 / 2")
 }
 
-test "is_safe_readonly_sql blocks multi-statement, comments, pragma_*, load_extension, attach, and writes" {
+test "is_safe_readonly_sql blocks multi-statement, comments, pragma_*, sqlite_*, load_extension, attach, ANALYZE, TRIGGER, fts5, and writes" {
     assert !clot.lib.sqlguard.is_safe_readonly_sql("")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("   \t\r\n")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT 1; DROP TABLE users")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT 1;")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT * FROM pragma_table_info('users')")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT * FROM \"pragma_database_list\"")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT * FROM [pragma_table_info]('users')")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT * FROM `pragma_compile_options`")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT * FROM pragma_extremely_long_function_name_over_32_bytes()")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT load_extension('/tmp/evil.so')")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT sqlite_load_extension('/tmp/evil.so')")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("ATTACH DATABASE '/tmp/pwn.db' AS pwn")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("DETACH DATABASE pwn")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("INSERT INTO users VALUES (1)")
@@ -22,11 +31,188 @@ test "is_safe_readonly_sql blocks multi-statement, comments, pragma_*, load_exte
     assert !clot.lib.sqlguard.is_safe_readonly_sql("DELETE FROM users")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("DROP TABLE users")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("PRAGMA journal_mode=WAL")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("ANALYZE")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("ANALYZE users")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT analyze FROM users")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT \"ANALYZE\" FROM users")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("CREATE TRIGGER t AFTER INSERT ON u BEGIN SELECT 1; END")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT trigger FROM users")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT [TRIGGER] FROM users")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT fts5('delete-all')")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT FTS5('integrity-check')")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT `fts5`('optimize')")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT fts3_tokenizer('simple')")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT fts5_source_id()")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT readfile('/etc/passwd')")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT writefile('/tmp/pwn', 'x')")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT 1 -- comment smuggling")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT /* comment */ 1")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT 1 */")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT 'unclosed string")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("WITH x AS (DELETE FROM users RETURNING id) SELECT * FROM x")
     assert !clot.lib.sqlguard.is_safe_readonly_sql("EXPLAIN DELETE FROM users")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("EXPLAIN")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("EXPLAIN QUERY")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("EXPLAIN QUERY PLAN")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("EXPLAIN QUERY SELECT 1")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("VALUES (1, 2)")
+}
+
+test "is_safe_readonly_sql_with blocks sqlite_* catalog tables and TVFs bare and quoted" {
+    let ro = clot.lib.sqlguard.SqlGuardOptions.sqlite_readonly()
+    let def = clot.lib.sqlguard.SqlGuardOptions {}
+    let allow_cat = clot.lib.sqlguard.SqlGuardOptions { block_sqlite_catalog: false }
+
+    // Default and sqlite_readonly both block sqlite_* catalogs/TVFs
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT * FROM sqlite_master")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM sqlite_master", def)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM sqlite_master", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM SQLITE_TEMP_MASTER", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM \"sqlite_schema\"", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM [sqlite_temp_schema]", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM `sqlite_dbpage`", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM sqlite_dbdata", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM sqlite_dbptr", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM sqlite_stmt", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM sqlite_sequence", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM sqlite_btreeinfo", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT sqlite_compileoption_get(0)", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT sqlite_compileoption_used('FTS5')", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM main.sqlite_master", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM \"main\".\"sqlite_stat1\"", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM sqlite_extremely_long_catalog_tvf_over_32_bytes", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM sqlite_", ro)
+
+    // Explicit opt-out permits catalog inspection while STILL blocking sqlite_load_extension and writes
+    assert clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT name FROM sqlite_master WHERE type = 'table'", allow_cat)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT sqlite_load_extension('/tmp/evil.so')", allow_cat)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM pragma_table_info('users')", allow_cat)
+}
+
+test "is_safe_readonly_sql_with sqlite_readonly parity: VALUES, single trailing semicolon, comments, EXPLAIN" {
+    let ro = clot.lib.sqlguard.SqlGuardOptions.sqlite_readonly()
+
+    // Valid bloodkit.sqlite queries
+    assert clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT id, name FROM notes WHERE id = ?1", ro)
+    assert clot.lib.sqlguard.is_safe_readonly_sql_with("WITH cte AS (SELECT 1 AS x) SELECT x FROM cte;", ro)
+    assert clot.lib.sqlguard.is_safe_readonly_sql_with("VALUES (1, 'ok'), (2, 'fine')", ro)
+    assert clot.lib.sqlguard.is_safe_readonly_sql_with("VALUES (1, 2);", ro)
+    assert clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 'it''s fine; DELETE FROM x' -- no trailing newline", ro)
+    assert clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT \"name\" FROM docs WHERE body = 'hello' /* comment */; -- trailing", ro)
+    assert clot.lib.sqlguard.is_safe_readonly_sql_with("/* leading comment */ SELECT 1; /* trailing */", ro)
+    assert clot.lib.sqlguard.is_safe_readonly_sql_with("-- leading line comment\nSELECT 1", ro)
+    assert clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT/* c */1", ro)
+    assert clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1 -- c1\n+ 2", ro)
+
+    // VALUES still scans subqueries/expressions for blocked keywords and catalogs
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("VALUES ((SELECT * FROM sqlite_master))", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("VALUES (load_extension('/tmp/x.so'))", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("VALUES (1); DROP TABLE users", ro)
+
+    // EXPLAIN blocked in sqlite_readonly, allowed when allow_explain=true
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("EXPLAIN SELECT 1", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("EXPLAIN QUERY PLAN SELECT 1", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("EXPLAIN DELETE FROM docs", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT explain FROM docs", ro)
+    let explain_values = clot.lib.sqlguard.SqlGuardOptions { allow_values: true, allow_explain: true }
+    assert clot.lib.sqlguard.is_safe_readonly_sql_with("EXPLAIN VALUES (1, 2)", explain_values)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("EXPLAIN \"SELECT\" 1", explain_values)
+
+    // Trailing semicolon without comments rejects trailing comments
+    let semi_only = clot.lib.sqlguard.SqlGuardOptions { allow_trailing_semicolon: true, allow_comments: false }
+    assert clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1;  \n\t", semi_only)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1; -- trailing", semi_only)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1; /* trailing */", semi_only)
+}
+
+test "red-team: adversarial comment, quote, stacking, NUL, control, and truncation bypasses" {
+    let ro = clot.lib.sqlguard.SqlGuardOptions.sqlite_readonly()
+
+    // NUL bytes inside strings, comments, and identifiers must be rejected
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 'ok\0hidden'", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 'a''\0'", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1 -- comment\0", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1 -- comment\0\n", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT /* \0 */ 1", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT /* *\0 */ 1", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT \"col\0\" FROM docs", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT [col\0] FROM docs", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("SELECT 'ok\0hidden'")
+
+    // Control characters and non-ASCII NBSP smuggling
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT\x0b1", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1\x01", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1\x7f", ro)
+    let nbsp_buf = std.bytes.Bytes.new()
+    nbsp_buf.push_str("SELECT")
+    nbsp_buf.push_byte(0xc2u8)
+    nbsp_buf.push_byte(0xa0u8)
+    nbsp_buf.push_str("1")
+    let nbsp_sql = std.bytes.Bytes.into_str_lossy(move nbsp_buf)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with(nbsp_sql, ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql(nbsp_sql)
+
+    // Quoted first keyword, leading punctuation/strings, trailing tokens after semicolon
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("\"SELECT\" 1", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql("\"SELECT\" 1")
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("`SELECT` 1", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("[SELECT] 1", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("'x' SELECT 1", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("(SELECT 1)", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("1 SELECT 1", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with(";", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1; SELECT 2", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1; 'trailing'", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1; ()", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1; 2", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1;;", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1; /* unclosed", ro)
+
+    // Comments cannot smuggle writes, hide keywords, remain unclosed, or leave stray */
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("/* select -- */ DELETE FROM notes", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("/* unterminated comment SELECT 1", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1 /* outer /* inner */ DELETE FROM docs */", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1 /* outer /* inner */ 2 */", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1 */", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("/*/", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("/* only comment */", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SEL/**/ECT 1", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1 -- ok\nDELETE FROM notes", ro)
+
+    // Unterminated quotes of all kinds
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 'unterminated", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT \"unterminated", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT [unterminated", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT `unterminated", ro)
+
+    // CTE write payloads and union of clot + bloodkit blocked DML/DDL
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("WITH c AS (SELECT 1) INSERT INTO docs VALUES (1,'a','b')", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("WITH c AS (SELECT 1) UPDATE docs SET title='x'", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("WITH c AS (SELECT 1) DELETE FROM docs", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("WITH c AS (SELECT 1) REPLACE INTO docs VALUES (1,'a','b')", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * INTO new_tbl FROM docs", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT 1 FROM docs WHERE x = (COPY t FROM '/tmp/x')", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("GRANT ALL ON docs TO public", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("MERGE INTO docs USING src ON docs.id = src.id", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("TRUNCATE TABLE docs", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("EXECUTE stmt", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("VACUUM", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("REINDEX", ro)
+    assert !clot.lib.sqlguard.is_safe_readonly_sql_with("select_extra_long_identifier_over_32_bytes_abc 1", ro)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_sqlguard_zero_alloc() -> bool {
+    let ro = clot.lib.sqlguard.SqlGuardOptions.sqlite_readonly()
+    if !clot.lib.sqlguard.is_safe_readonly_sql("SELECT id, name FROM users WHERE id = 1") { return false }
+    if !clot.lib.sqlguard.is_safe_readonly_sql_with("VALUES (1, 'a'); /* ok */", ro) { return false }
+    if clot.lib.sqlguard.is_safe_readonly_sql_with("SELECT * FROM [sqlite_master]", ro) { return false }
+    if clot.lib.sqlguard.is_safe_readonly_sql("SELECT fts5('delete-all')") { return false }
+    true
+}
+
+test "is_safe_readonly_sql_with satisfies zero-alloc and zero-copy budget" {
+    assert run_sqlguard_zero_alloc()
 }
 
 test "is_safe_ident and escape_like_pattern" {
