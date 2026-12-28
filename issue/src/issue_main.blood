@@ -29,9 +29,7 @@ pub fn issue_main(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     }
     let bare_issue = first == "issue" && (args.len() < 2u64 || args[1].starts_with("-"))
     let sub = if first == "ready" { "ready" } else if bare_issue { "list" } else if args.len() > 1u64 { args[1].clone() } else { "" }
-    let flags = ext_bool_flags()
-    flags.push("heal")
-    let a = parse_ext_args(args, if bare_issue || first == "ready" { 1u64 } else { 2u64 }, flags)
+    let a = parse_ext_args(args, if bare_issue || first == "ready" { 1u64 } else { 2u64 }, issue_bool_flags())
     if !a.error.is_empty() {
         emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `clot issue --help` to see the issue commands and flags.")
         return 2u8
@@ -47,4 +45,12 @@ priv fn issue_wants_help(args: [str]) -> bool {
         if w == "--help" || w == "-h" { return true }
     }
     false
+}
+
+// The issue and fleet commands' on/off flags. `--status` takes a value here (`list --status closed`), unlike `clot submit --status`,
+// so it is left out: as an on/off flag it swallowed the value and every `list --status S` came back empty.
+pub fn issue_bool_flags() -> Vec<str> {
+    let out = [f.clone() for f in ext_bool_flags() if f != "status"]
+    out.push("heal")
+    out
 }

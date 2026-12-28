@@ -266,6 +266,8 @@ pub struct CloseResult {
     pub ok: bool
     pub id: str
     pub ready_now: Vec<str> = []
+    // True when the card was closed before this call (by its land, or an earlier done).
+    pub already: bool = false
 }
 
 priv fn issue_cmd_close(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
@@ -273,10 +275,36 @@ priv fn issue_cmd_close(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs) -> 
     if id.is_empty() { return issue_refuse(a, "close needs an issue id", "Run `clot issue close ID [--reason TEXT]`, or claim one first.") }
     let reason = if a.get("reason").is_empty() { "done" } else { a.get("reason") }
     let freed = issue_close(mut db, ctx, id, reason, a.get("proof"))?
-    let .Some(now) = freed else { return issue_refuse(a, "$id is already closed", "Run `clot issue reopen $id` first.") }
+    let .Some(now) = freed else {
+        let .Some(it) = issue_get(mut db, id)? else { return issue_refuse(a, "no issue '$id'", "Run `clot issue list` to see the ids.") }
+        return issue_cmd_close_again(mut db, ctx, a, it)?
+    }
     let more = if now.is_empty() { "" } else { "ready now: ${std.text.join(now, ", ")}\n" }
     ext_emit(a, std.json.encode(CloseResult { ok: true, id: id.clone(), ready_now: now }), "closed $id\n$more")
     0u8
+}
+
+// `done` on a card that is already closed (most often by the land that carried its Task trailer): not an
+// error. It says how it closed, keeps a new reason or proof as a comment, and exits 0, so the
+// claim -> submit -> done protocol never fails on its last step.
+priv fn issue_cmd_close_again(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs, it: Issue) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let id = it.id.clone()
+    let note = issue_close_again_note(it.reason, it.proof, a.get("reason"), a.get("proof"))
+    if !note.is_empty() { let _ = issue_comment(mut db, ctx, id, note)? }
+    let how = if it.reason.is_empty() { "" } else { " (${it.reason})" }
+    let kept = if note.is_empty() { "" } else { "; your reason and proof are kept as a comment" }
+    ext_emit(a, std.json.encode(CloseResult { ok: true, id: id.clone(), already: true }), "$id was already closed$how$kept\n")
+    0u8
+}
+
+// The comment a repeat `done` leaves, or "" when it adds nothing: no reason or proof, or the same proof
+// (a short sha of the recorded one counts) with no new reason.
+pub fn issue_close_again_note(had_reason: str, had_proof: str, reason: str, proof: str) -> str {
+    let same_proof = proof.is_empty() || proof == had_proof || (proof.len() >= 7u64 && had_proof.starts_with(proof))
+    let new_reason = !reason.is_empty() && reason != had_reason
+    if same_proof && !new_reason { return "" }
+    let r = if reason.is_empty() { "done" } else { reason.clone() }
+    if proof.is_empty() { "done again: $r" } else { "done again: $r (proof: $proof)" }
 }
 
 priv fn issue_cmd_flip(mut db: bsqlite.Database, ctx: IssueCtx, a: ExtArgs, reopen: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {

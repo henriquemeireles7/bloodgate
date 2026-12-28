@@ -304,6 +304,49 @@ priv fn it_queue(ctx: IssueCtx) -> str needs { std.sys.Fs, std.sys.Clock, std.sy
     held
 }
 
+test "done on a card its land already closed exits 0 and keeps only a new reason or proof" {
+    assert issue_close_again_note("landed in abc1234", "abc1234def", "", "") == ""
+    assert issue_close_again_note("landed in abc1234", "abc1234def", "", "abc1234") == ""
+    assert issue_close_again_note("landed in abc1234", "abc1234def", "", "abc12") == "done again: done (proof: abc12)"
+    assert issue_close_again_note("landed in abc1234", "abc1234def", "fixed", "abc1234") == "done again: fixed (proof: abc1234)"
+    assert issue_close_again_note("x", "", "", "f00ba47") == "done again: done (proof: f00ba47)"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-issue-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "app")?
+        assert it_sh_ok(std.test.TempDir.path(tmp), "mkdir app") && it_git_init(repo) && it_commit_file(repo, "a.txt", "a")
+        let ctx = it_ctx(issue_db_path(repo), "ann", 1000)
+        let id = it_landed_card(ctx)?
+        assert !id.is_empty()
+        assert cmd_issue(parse_ext_args(["issue", "done", id.clone(), "--proof", "abc1234def"], 2u64, []), "done", repo) == 0u8
+        assert cmd_issue(parse_ext_args(["issue", "done", id.clone(), "--reason", "follow-up", "--proof", "f00ba47"], 2u64, []), "done", repo) == 0u8
+        assert cmd_issue(parse_ext_args(["issue", "done", "cl-zzzz"], 2u64, []), "done", repo) == 1u8
+        let db2 = issue_open(ctx.db_path)?
+        defer { bsqlite.Database.close(move db2) }
+        let it = issue_get(mut db2, id)? ?? Issue { id: "", title: "" }
+        assert it.status == "closed" && it.proof == "abc1234def0123" && it.reason == "landed in abc1234def"
+        let notes = [e.detail.clone() for e in issue_events_of(mut db2, id)? if e.kind == "comment"]
+        assert notes == ["done again: follow-up (proof: f00ba47)"]
+    }
+}
+
+test "issue list --status S keeps S as the filter value instead of an on/off flag" {
+    let a = parse_ext_args(["issue", "list", "--status", "closed", "--json"], 2u64, issue_bool_flags())
+    assert a.error.is_empty() && a.get("status") == "closed" && a.words.len() == 0u64 && a.has("json")
+    let f = parse_ext_args(["fleet", "issues", "--status", "open"], 2u64, issue_bool_flags())
+    assert f.get("status") == "open" && f.words.len() == 0u64
+    assert parse_ext_args(["issue", "list", "--heal"], 2u64, issue_bool_flags()).get("heal") == "true"
+}
+
+// A card closed the way a land closes it: reason "landed in <short>", proof the full sha.
+priv fn it_landed_card(ctx: IssueCtx) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { bsqlite.Error } {
+    let db = issue_open(ctx.db_path)?
+    defer { bsqlite.Database.close(move db) }
+    let id = issue_create(mut db, ctx, NewIssue { title: "landed" })?
+    if issue_close(mut db, ctx, id, "landed in abc1234def", "abc1234def0123")?.is_none() { return "" }
+    id
+}
+
 test "issue commands refuse a directory outside a clone and make no store there" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("clot-issue-")?
