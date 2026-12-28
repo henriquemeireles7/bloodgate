@@ -1,0 +1,556 @@
+namespace clot
+
+// `clot fleet doctor`: sub-second, 100% offline, strictly read-only policy and `min_tests` ratchet
+// auditor across every registered repository in `~/.config/clot/fleet.json`.
+
+@derive(std.Json, Eq, Show)
+pub struct FleetDoctorFinding {
+    pub check: str = ""
+    pub severity: str = "error"
+    pub detail: str = ""
+    pub fix: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetDoctorRepo {
+    pub name: str = ""
+    pub path: str = ""
+    pub layer: u64 = 0
+    pub ok: bool = false
+    pub errors: u64 = 0
+    pub warnings: u64 = 0
+    pub ticket_regex_ok: bool = false
+    pub ticket_regex: str = ""
+    pub hooks_ok: bool = false
+    pub hooks_missing: Vec<str> = []
+    pub watcher_running: bool = false
+    pub local_main_ok: bool = false
+    pub branch: str = ""
+    pub detached: bool = false
+    pub dirty_files: u64 = 0
+    pub behind: u64 = 0
+    pub ahead: u64 = 0
+    pub configured_min_tests: u64 = 0
+    pub policy_min_tests: u64 = 0
+    pub step_min_tests_sum: u64 = 0
+    pub observed_tests_known: bool = false
+    pub observed_tests: u64 = 0
+    pub ratchet_lag: u64 = 0
+    pub ratchet_ok: bool = false
+    pub ratchet_status: str = "unknown"
+    pub findings: Vec<FleetDoctorFinding> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetDoctorTotals {
+    pub repos: u64 = 0
+    pub repos_ok: u64 = 0
+    pub repos_failed: u64 = 0
+    pub errors: u64 = 0
+    pub warnings: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetDoctorReport {
+    pub version: u64 = 1
+    pub generated_at_s: u64 = 0
+    pub manifest_path: str = ""
+    pub elapsed_ms: f64 = 0.0
+    pub ok: bool = false
+    pub totals: FleetDoctorTotals = FleetDoctorTotals {}
+    pub repos: Vec<FleetDoctorRepo> = []
+}
+
+priv struct DoctorEnvFlags {
+    global_hp: bool = false
+    has_git_index: bool = false
+    now_ns: i64 = 0
+    strict: bool = false
+}
+
+priv const FD_RACY_NS: i64 = 2000000000
+
+priv fn fd_add(mut res: FleetDoctorRepo, check: str, severity: str, detail: str, fix: str) {
+    if severity == "error" { res.errors = res.errors + 1u64 } else { res.warnings = res.warnings + 1u64 }
+    res.findings.push(FleetDoctorFinding {
+        check: check.clone(), severity: severity.clone(), detail: detail.clone(), fix: fix.clone()
+    })
+}
+
+priv fn fd_global_may_set_hooks_path() -> bool needs { std.sys.Fs, std.sys.Env } {
+    for v in ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG"] {
+        if std.sys.Env.var_non_empty(v) is .Some(_) { return true }
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if home.is_empty() { return true }
+    let xdg = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    for f in [std.path.join(home, ".gitconfig"), std.path.join(xdg, "git/config")] {
+        let low = std.text.lower(read_text_or_empty(f))
+        if low.contains("hookspath") || low.contains("include") { return true }
+    }
+    false
+}
+
+priv fn fd_hooks_dir(root: str, gd: str, common: str, genv: Option<Vec<str>>, global_hp: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    let ask_git = global_hp
+    if !ask_git {
+        let c1 = std.text.lower(read_text_or_empty(std.path.join(common, "config")))
+        let c2 = std.text.lower(read_text_or_empty(std.path.join(gd, "config.worktree")))
+        ask_git = c1.contains("hookspath") || c1.contains("include") || c2.contains("hookspath") || c2.contains("include")
+    }
+    if !ask_git { return std.path.join(common, "hooks") }
+    let (ok, out) = run_git_env(root, ["rev-parse", "--git-path", "hooks"], genv)
+    let p = std.text.trim(out)
+    if !ok || p.is_empty() { return std.path.join(common, "hooks") }
+    if p.starts_with("/") { p } else { std.path.join(root, p) }
+}
+
+priv fn fd_check_hooks(root: str, gd: str, common: str, genv: Option<Vec<str>>, global_hp: bool, mut res: FleetDoctorRepo) needs { std.sys.Fs, std.sys.Process } {
+    let hdir = fd_hooks_dir(root, gd, common, genv, global_hp)
+    for name in ["pre-commit", "prepare-commit-msg", "commit-msg", "pre-push"] {
+        if !is_clot_hook(std.path.join(hdir, name)) { res.hooks_missing.push(name.clone()) }
+    }
+    if res.hooks_missing.is_empty() {
+        res.hooks_ok = true
+        return
+    }
+    res.hooks_ok = false
+    fd_add(
+        mut res, "hooks_installed", "error",
+        "missing clot git hook(s): ${std.text.join(res.hooks_missing, ", ")} (in $hdir)",
+        "Run `clot hooks install $root`."
+    )
+}
+
+priv fn fd_load_configs(root: str, mut res: FleetDoctorRepo) -> Option<(Config, ExtConfig)> needs { std.sys.Fs } {
+    let cfg_path = config_path_in(root)
+    if !(std.sys.Fs.exists(cfg_path) ?? false) {
+        fd_add(
+            mut res, "ticket_regex", "error",
+            "clot.json missing; commit_rules.ticket is not configured",
+            "Run `clot init $root` and set commit_rules.ticket to accept `Task: cl-[0-9a-f]{4,}`."
+        )
+        return .None
+    }
+    let raw = read_text_or_empty(cfg_path)
+    let cfg_opt: Option<Config> = try { Option.Some(std.json.decode<Config>(raw)?) } catch { std.json.Bad { .. } => Option.None }
+    let ext_opt: Option<ExtConfig> = try { Option.Some(std.json.decode<ExtConfig>(raw)?) } catch { std.json.Bad { .. } => Option.None }
+    if cfg_opt is .Some(cfg) && ext_opt is .Some(ext) { return .Some((cfg, ext)) }
+    fd_add(mut res, "ticket_regex", "error", "failed to parse JSON in $cfg_path", "Fix invalid JSON in $cfg_path.")
+    .None
+}
+
+priv fn fd_check_ticket_regex(ext: ExtConfig, mut res: FleetDoctorRepo) {
+    let ticket = std.text.trim(ext.commit_rules.ticket)
+    res.ticket_regex = ticket.clone()
+    if ticket.is_empty() {
+        fd_add(
+            mut res, "ticket_regex", "error",
+            "commit_rules.ticket is missing or empty in clot.json",
+            "Set commit_rules.ticket in clot.json to accept `Task: cl-[0-9a-f]{4,}`."
+        )
+        return
+    }
+    let compiled = rx.compile(ticket)
+    if !compiled.ok {
+        fd_add(
+            mut res, "ticket_regex", "error",
+            "commit_rules.ticket /${ticket}/ is invalid regex: ${compiled.error}",
+            "Fix commit_rules.ticket in clot.json to a valid regex accepting `Task: cl-[0-9a-f]{4,}`."
+        )
+        return
+    }
+    if !compiled.search("Task: cl-a1b2") {
+        fd_add(
+            mut res, "ticket_regex", "error",
+            "commit_rules.ticket /${ticket}/ rejects probe `Task: cl-a1b2`",
+            "Update commit_rules.ticket in clot.json to accept `cl-[0-9a-f]{4,}`."
+        )
+        return
+    }
+    res.ticket_regex_ok = true
+}
+
+priv fn fd_check_local_main(entry: FleetRepoEntry, gd: str, common: str, genv: Option<Vec<str>>, mut res: FleetDoctorRepo) needs { std.sys.Fs, std.sys.Process } {
+    let (branch, head_sha) = fleet_read_head(entry.path, gd, common, genv)
+    let origin_sha = fleet_read_origin_sha(entry.path, common, entry.default_branch, genv)
+    let (ahead, behind) = fleet_ahead_behind(entry.path, head_sha, origin_sha, genv)
+    let (ok_d, d_out) = run_git_env(entry.path, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"], genv)
+    let dirty = if ok_d { px_nonempty_lines(d_out).len() } else { 0u64 }
+    res.branch = branch.clone()
+    res.detached = branch == "HEAD"
+    res.dirty_files = dirty
+    res.behind = behind
+    res.ahead = ahead
+
+    let reasons: Vec<str> = []
+    if res.detached { reasons.push("detached HEAD (expected ${entry.default_branch})") }
+    else if branch != entry.default_branch { reasons.push("on branch '$branch' instead of '${entry.default_branch}'") }
+    if dirty > 0u64 { reasons.push("$dirty dirty file(s)") }
+    if behind > 0u64 { reasons.push("behind origin/${entry.default_branch} by $behind commit(s)") }
+    if reasons.is_empty() {
+        res.local_main_ok = true
+        return
+    }
+    res.local_main_ok = false
+    fd_add(
+        mut res, "local_main_clean", "error",
+        "local ${entry.default_branch} not clean/synced: ${std.text.join(reasons, "; ")}",
+        "Checkout ${entry.default_branch}, clean working tree, and fast-forward to origin/${entry.default_branch}."
+    )
+}
+
+// --- Offline read-only test count observation for min_tests ratchet ---
+
+priv fn fd_is_test_step(s: StepConfig) -> bool {
+    if s.min_tests > 0u64 { return true }
+    let id_lo = std.text.lower(s.id)
+    let cmd_lo = std.text.lower(s.cmd)
+    id_lo.contains("test") || cmd_lo.contains("blood test") || cmd_lo.contains("bun test") || cmd_lo.contains("pytest") || cmd_lo.contains("cargo test")
+}
+
+priv fn fd_stat_sig(st: std.sys.Stat) -> str {
+    "${st.len}:${st.modified.ns}:${st.changed.ns}:${st.inode}:${st.inode_hi}:${st.dev}"
+}
+
+priv fn fd_cached_sha(cache: Map<str, str>, rel: str, sig: str) -> Option<str> {
+    let .Some(v) = cache.lookup_str(rel) else { return .None }
+    let parts = std.text.split(v, "\t")
+    if parts.len() == 2u64 && parts[0] == sig { .Some(parts[1].clone()) } else { .None }
+}
+
+priv fn fd_listing_ro(root: str, gd: str, tk: [u8], genv: Option<Vec<str>>, has_git_index: bool, now_ns: i64) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if !has_git_index && tk.len() == 32u64 {
+        let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(std.path.join(gd, "index"))?) } catch { std.sys.IoError { .. } => Option.None }
+        if st_opt is .Some(st) {
+            let limit = now_ns - FD_RACY_NS
+            if st.kind == .File && st.changed.ns > 0 && st.changed.ns < limit && st.modified.ns < limit {
+                if load_listing_cache(tk, gd, root, fd_stat_sig(st)) is .Some(cached) { return .Some(cached) }
+            }
+        }
+    }
+    let (ok, out) = run_git_env(root, ["ls-files", "-z"], genv)
+    if ok { .Some(out) } else { .None }
+}
+
+priv fn fd_build_index_ro(root: str, gd: str, steps: [StepConfig], tk: [u8], genv: Option<Vec<str>>, has_git_index: bool, now_ns: i64) -> (bool, Vec<HashedEntry>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let .Some(listing) = fd_listing_ro(root, gd, tk, genv, has_git_index, now_ns) else { return (false, []) }
+    let files = step_input_files(listing, steps)
+    let cache = load_hash_cache(tk, std.path.join(gd, "clot-hashcache-inputs"), root)
+    let root_slash = if root.ends_with("/") { root.clone() } else { "$root/" }
+    let entries: Vec<HashedEntry> = []
+    let misses: Vec<str> = []
+    for rel in files {
+        let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat("${root_slash}${rel}")?) } catch { std.sys.IoError { .. } => Option.None }
+        let hit: Option<str> = match st_opt {
+            .Some(st) => if st.kind == .File { fd_cached_sha(cache, rel, fd_stat_sig(st)) } else { Option.None }
+            .None => Option.None
+        }
+        if hit is .Some(sha) { entries.push(HashedEntry { file: rel.clone(), sha256: move sha }) }
+        else { misses.push(rel.clone()) }
+    }
+    for e in move hash_files_parallel(root, misses, 2u64) { entries.push(move e) }
+    if entries.len() != files.len() { return (false, []) }
+    entries.sort_by { (a: HashedEntry, b: HashedEntry) -> std.Ordering => std.bytes.cmp(a.file, b.file) }
+    (true, entries)
+}
+
+priv fn fd_trim_slash(p: str) -> str {
+    if p.len() > 1u64 && p.ends_with("/") { p[0u64..(p.len() - 1u64)].clone() } else { p.clone() }
+}
+
+priv fn fd_step_fp_ro(root: str, s: StepConfig, idx_ok: bool, entries: [HashedEntry], genv: Option<Vec<str>>) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if idx_ok && plain_inputs(s.inputs) {
+        let picked: Vec<HashedEntry> = []
+        for e in entries { if input_matches(e.file, s.inputs) { picked.push(e.clone()) } }
+        return .Some("v2\n${std.text.join(s.inputs.clone(), ",")}\n${digest_hashed_entries("inputs", picked)}")
+    }
+    let args: Vec<str> = ["ls-files", "-z", "--"]
+    for p in s.inputs { args.push(fd_trim_slash(p)) }
+    let (ok, listing) = run_git_env(root, move args, genv)
+    if !ok { return .None }
+    let files: Vec<str> = [f.clone() for f in move std.text.split(listing, "\0") if !f.is_empty()]
+    let hashed = hash_files_parallel(root, files, 2u64)
+    if hashed.len() != files.len() { return .None }
+    .Some("v2\n${std.text.join(s.inputs.clone(), ",")}\n${digest_hashed_entries("inputs", hashed)}")
+}
+
+priv fn fd_has_nonzero_failed(line: str) -> bool {
+    let b: [u8] = line
+    let p = std.bytes.find(b, 0u64, b.len(), b"failed=")
+    if p >= b.len() { return false }
+    let i = p + 7u64
+    let end = i
+    while end < b.len() && std.text.is_ascii_digit(b[end]) { end = end + 1u64 }
+    if end == i { return false }
+    let n = try { std.num.parse_u64(std.text.from_utf8_lossy(b[i..end]))? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    n > 0u64
+}
+
+priv fn fd_log_passing_tests(text: str) -> u64 {
+    if text.is_empty() { return 0u64 }
+    for ln in std.text.lines(text) { if fd_has_nonzero_failed(ln) { return 0u64 } }
+    parse_test_count(text)
+}
+
+priv fn fd_scan_latest_receipt(receipts_dir: str, tk: [u8]) -> Option<u64> needs { std.sys.Fs } {
+    if tk.len() != 32u64 || !fleet_dir_exists(receipts_dir) { return .None }
+    let entries = try { std.sys.Fs.list(receipts_dir)? } catch { std.sys.IoError { .. } => { return .None } }
+    let best_at = 0u64
+    let best_tests = 0u64
+    for ent in entries {
+        let text = read_text_or_empty(std.path.join(receipts_dir, ent.name))
+        if decode_receipt(tk, ent.name, text) is .Some(r) && r.tests > 0u64 {
+            if r.at_s > best_at || (r.at_s == best_at && r.tests > best_tests) {
+                best_at = r.at_s
+                best_tests = r.tests
+            }
+        }
+    }
+    if best_at > 0u64 { .Some(best_tests) } else { .None }
+}
+
+priv fn fd_candidate_steps(steps: [StepConfig]) -> Vec<StepConfig> {
+    let picked: Vec<StepConfig> = [s.clone() for s in steps if fd_is_test_step(s)]
+    if picked.is_empty() { steps.to_vec() } else { picked }
+}
+
+// Passing tests for one step: its signed receipt for the current inputs first, else its last gate log.
+priv fn fd_step_tests(root: str, s: StepConfig, use_receipts: bool, has_logs: bool, receipts_dir: str, logs_dir: str, idx_ok: bool, entries: [HashedEntry], tk: [u8], genv: Option<Vec<str>>) -> Option<u64> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if use_receipts {
+        if fd_step_fp_ro(root, s, idx_ok, entries, genv) is .Some(fp) {
+            let key = step_receipt_key(s, fp)
+            if decode_receipt(tk, key, read_text_or_empty(std.path.join(receipts_dir, key))) is .Some(r) { return .Some(r.tests) }
+        }
+    }
+    if !has_logs { return .None }
+    let n = fd_log_passing_tests(read_text_or_empty(std.path.join(logs_dir, "${s.id}.log")))
+    if n > 0u64 { .Some(n) } else { .None }
+}
+
+priv fn fd_observe_tests(root: str, gd: str, state_dir: str, steps: [StepConfig], configured: u64, tk: [u8], genv: Option<Vec<str>>, flags: DoctorEnvFlags) -> (bool, u64) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let receipts_dir = std.path.join(state_dir, "receipts")
+    let logs_dir = std.path.join(state_dir, "logs")
+    let has_receipts = fleet_dir_exists(receipts_dir)
+    let has_logs = fleet_dir_exists(logs_dir)
+    if !has_receipts && !has_logs { return (false, 0u64) }
+
+    let cands = fd_candidate_steps(steps)
+    let empty_idx: Vec<HashedEntry> = []
+    let (idx_ok, entries) = if has_receipts && tk.len() == 32u64 && !cands.is_empty() {
+        fd_build_index_ro(root, gd, cands, tk, genv, flags.has_git_index, flags.now_ns)
+    } else {
+        (false, empty_idx)
+    }
+
+    let step_total = 0u64
+    let resolved_any = 0u64
+    let required_steps = 0u64
+    let resolved_required = 0u64
+    let use_receipts = has_receipts && tk.len() == 32u64
+    for s in cands {
+        if s.min_tests > 0u64 { required_steps = required_steps + 1u64 }
+        let .Some(n) = fd_step_tests(root, s, use_receipts, has_logs, receipts_dir, logs_dir, idx_ok, entries, tk, genv) else { continue }
+        step_total = step_total + n
+        resolved_any = resolved_any + 1u64
+        if s.min_tests > 0u64 { resolved_required = resolved_required + 1u64 }
+    }
+
+    if resolved_any > 0u64 && (resolved_required == required_steps || step_total > configured) {
+        return (true, step_total)
+    }
+    if resolved_any == 0u64 {
+        if fd_scan_latest_receipt(receipts_dir, tk) is .Some(n) { return (true, n) }
+    }
+    (false, 0u64)
+}
+
+priv fn fd_check_ratchet(entry: FleetRepoEntry, gd: str, state_dir: str, cfg: Config, ext: ExtConfig, tk: [u8], genv: Option<Vec<str>>, flags: DoctorEnvFlags, mut res: FleetDoctorRepo) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let pol = tr_policy_of(ext, entry.default_branch)
+    let step_sum = 0u64
+    for s in cfg.steps { step_sum = step_sum + s.min_tests }
+    res.policy_min_tests = pol.min_tests
+    res.step_min_tests_sum = step_sum
+    res.configured_min_tests = std.num.max(pol.min_tests, step_sum)
+
+    let (known, obs) = fd_observe_tests(entry.path, gd, state_dir, cfg.steps, res.configured_min_tests, tk, genv, flags)
+    res.observed_tests_known = known
+    res.observed_tests = obs
+
+    if !known {
+        res.ratchet_ok = true
+        res.ratchet_status = "unknown"
+        return
+    }
+    if obs > 0u64 && res.configured_min_tests == 0u64 {
+        res.ratchet_ok = false
+        res.ratchet_lag = obs
+        res.ratchet_status = "missing"
+        fd_add(
+            mut res, "min_tests_ratchet", "error",
+            "min_tests floor missing/unset in clot.json while $obs passing test(s) observed",
+            "Set queue_policies[].min_tests and step min_tests in clot.json to $obs."
+        )
+        return
+    }
+    if obs > res.configured_min_tests {
+        res.ratchet_ok = false
+        res.ratchet_lag = obs - res.configured_min_tests
+        res.ratchet_status = "lagging"
+        fd_add(
+            mut res, "min_tests_ratchet", "warn",
+            "min_tests ratchet lagging: configured ${res.configured_min_tests} < observed $obs (suggest ratcheting to $obs)",
+            "Raise min_tests in clot.json from ${res.configured_min_tests} to $obs."
+        )
+        return
+    }
+    res.ratchet_ok = true
+    res.ratchet_lag = 0u64
+    res.ratchet_status = "ok"
+}
+
+priv fn fd_inspect_repo(entry: FleetRepoEntry, genv: Option<Vec<str>>, tk: [u8], flags: DoctorEnvFlags) -> FleetDoctorRepo needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let res = FleetDoctorRepo { name: entry.name.clone(), path: entry.path.clone(), layer: entry.layer }
+    if !fleet_dir_exists(entry.path) {
+        fd_add(mut res, "repo_exists", "error", "repository directory does not exist: ${entry.path}", "Clone ${entry.name} to ${entry.path} or update fleet.json.")
+        return res
+    }
+    let (gd, common) = fleet_repo_git_dirs(entry.path, genv)
+    if gd.is_empty() || common.is_empty() {
+        fd_add(mut res, "is_git", "error", "not a git repository: ${entry.path}", "Initialize or re-clone git repo at ${entry.path}.")
+        return res
+    }
+    let state_dir = fleet_repo_state_dir(common)
+
+    // 2. ticket_regex + config load
+    let cfgs = fd_load_configs(entry.path, mut res)
+    if cfgs is .Some((_, ext)) { fd_check_ticket_regex(ext, mut res) }
+
+    // 3. hooks_installed
+    fd_check_hooks(entry.path, gd, common, genv, flags.global_hp, mut res)
+
+    // 4. ci_watch_live
+    res.watcher_running = fleet_watcher_running(state_dir)
+    if !res.watcher_running {
+        fd_add(
+            mut res, "ci_watch_live", "error",
+            "CI watcher is not running (ci-watch.lock not held)",
+            "Run `clot fleet watchdogs --heal --repo ${entry.name}` or `clot ci alive ${entry.path} --start`."
+        )
+    }
+
+    // 5. local_main_clean
+    fd_check_local_main(entry, gd, common, genv, mut res)
+
+    // 6. min_tests_ratchet
+    if cfgs is .Some((cfg, ext)) {
+        fd_check_ratchet(entry, gd, state_dir, cfg, ext, tk, genv, flags, mut res)
+    }
+
+    res.ok = res.errors == 0u64 && (!flags.strict || res.warnings == 0u64)
+    res
+}
+
+priv fn fd_worker(repos: [FleetRepoEntry], genv: Option<Vec<str>>, tk: [u8], flags: DoctorEnvFlags, next_idx: std.sync.Atomic<u64>) -> Vec<(u64, FleetDoctorRepo)> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let out: Vec<(u64, FleetDoctorRepo)> = []
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= repos.len() { break }
+        out.push((i, fd_inspect_repo(repos[i], genv, tk, flags)))
+    }
+    out
+}
+
+// Runs all policy & min_tests ratchet checks across selected repos in parallel, preserving manifest order.
+pub fn fleet_run_doctor(manifest_path: str, repos: [FleetRepoEntry], strict: bool) -> FleetDoctorReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let now_s = now_epoch_s()
+    let genv = px_git_env()
+    let tk_path = trust_key_path()
+    let tk: Vec<u8> = if tk_path.is_empty() { [] } else { key_from_file(tk_path) }
+    let flags = DoctorEnvFlags {
+        global_hp: fd_global_may_set_hooks_path(),
+        has_git_index: std.sys.Env.var("GIT_INDEX_FILE") is .Some(_),
+        now_ns: std.sys.Clock.wall().ns,
+        strict
+    }
+
+    let results: Vec<FleetDoctorRepo> = [FleetDoctorRepo {} for _ in repos]
+    let width = std.num.min(std.tasks.Tasks.width(), repos.len())
+    if width <= 1u64 {
+        for i in 0u64..repos.len() { results[i] = fd_inspect_repo(repos[i], genv, tk.view_of(), flags) }
+    } else {
+        let next_idx = std.sync.Atomic.new(0u64)
+        scope {
+            let tasks: Vec<std.tasks.Task<Vec<(u64, FleetDoctorRepo)>, std.tasks.NoError>> = []
+            for _ in 0u64..width { tasks.push(fork { fd_worker(repos, genv, tk.view_of(), flags, next_idx) }) }
+            for task in move tasks {
+                for item in move std.tasks.Task.join_ok(move task) { results[item.0] = item.1.clone() }
+            }
+        }
+    }
+
+    let totals = FleetDoctorTotals { repos: results.len() }
+    for r in results {
+        if r.ok { totals.repos_ok = totals.repos_ok + 1u64 } else { totals.repos_failed = totals.repos_failed + 1u64 }
+        totals.errors = totals.errors + r.errors
+        totals.warnings = totals.warnings + r.warnings
+    }
+    let ok = totals.errors == 0u64 && (!strict || totals.warnings == 0u64)
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    FleetDoctorReport {
+        version: 1u64, generated_at_s: now_s, manifest_path: manifest_path.clone(),
+        elapsed_ms, ok, totals, repos: results
+    }
+}
+
+priv fn fd_main_cell(r: FleetDoctorRepo) -> str {
+    if r.local_main_ok { return "clean" }
+    if r.detached { return "detached" }
+    if r.dirty_files > 0u64 { return "dirty(${r.dirty_files})" }
+    if r.behind > 0u64 { return "behind(-${r.behind})" }
+    if r.branch.is_empty() { "missing" } else { r.branch.clone() }
+}
+
+priv fn fd_tests_cell(r: FleetDoctorRepo) -> str {
+    if !r.observed_tests_known { return "${r.configured_min_tests}/unknown" }
+    if r.ratchet_lag > 0u64 { return "${r.configured_min_tests}/${r.observed_tests}(+${r.ratchet_lag})" }
+    "${r.configured_min_tests}/${r.observed_tests}"
+}
+
+pub fn fleet_format_doctor_text(rep: FleetDoctorReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("${fleet_pad("REPO", 18u64)} ${fleet_pad("L", 2u64)} ${fleet_pad("STATUS", 6u64)} ${fleet_pad("TICKET", 6u64)} ${fleet_pad("HOOKS", 6u64)} ${fleet_pad("WATCH", 6u64)} ${fleet_pad("MAIN", 14u64)} TESTS(CFG/OBS)")
+    for r in rep.repos {
+        let st = if !r.ok { "FAIL" } else if r.warnings > 0u64 { "WARN" } else { "OK" }
+        let tk = if r.ticket_regex_ok { "ok" } else { "fail" }
+        let hk = if r.hooks_ok { "ok" } else { "miss" }
+        let wt = if r.watcher_running { "up" } else { "down" }
+        b.push_line("${fleet_pad(r.name, 18u64)} ${fleet_pad(std.text.show(r.layer), 2u64)} ${fleet_pad(st, 6u64)} ${fleet_pad(tk, 6u64)} ${fleet_pad(hk, 6u64)} ${fleet_pad(wt, 6u64)} ${fleet_pad(fd_main_cell(r), 14u64)} ${fd_tests_cell(r)}")
+    }
+    let any_findings = false
+    for r in rep.repos {
+        for f in r.findings {
+            if !any_findings { b.push_line(""); any_findings = true }
+            let tag = if f.severity == "error" { "ERROR" } else { "WARN " }
+            b.push_line("[$tag]  ${r.name}  ${f.check}: ${f.detail}")
+            if !f.fix.is_empty() { b.push_line("         fix: ${f.fix}") }
+        }
+    }
+    let t = rep.totals
+    b.push_line("fleet doctor: ${t.repos} repos (${t.repos_ok} ok, ${t.repos_failed} failed) | ${t.errors} error(s), ${t.warnings} warning(s) | ${std.text.fmt_f64_fixed(rep.elapsed_ms, 1u64)} ms")
+    b.finish()
+}
+
+pub fn fleet_cmd_doctor(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let (mpath, repos) = match fleet_load_selected(a) {
+        .Ok(v) => v
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Could not load fleet manifest.", "Create ~/.config/clot/fleet.json or pass --config FILE.")
+            return 2u8
+        }
+    }
+    let rep = fleet_run_doctor(mpath, repos, a.has("strict"))
+    ext_emit(a, std.json.encode(rep), fleet_format_doctor_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}

@@ -64,10 +64,11 @@ pub struct FleetIssueReport {
 
 pub fn fleet_help() -> str {
     """
-clot fleet: unified read-only status, watchdog healing, and safe worktree GC across registered repos.
+clot fleet: unified read-only status, policy doctor, watchdog healing, and safe worktree GC across registered repos.
 
 Usage
   clot fleet [status] [--config FILE] [--repo NAME] [--json]
+  clot fleet doctor [--strict] [--config FILE] [--repo NAME] [--json]
   clot fleet watchdogs [--heal] [--config FILE] [--repo NAME] [--json]
   clot fleet wt-gc [--dry-run] [--max-age-min N] [--config FILE] [--repo NAME] [--json]
   clot fleet help
@@ -111,12 +112,12 @@ pub fn cmd_fleet(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys
         return 2u8
     }
     if sub == "status" { return fleet_cmd_status(a) }
+    if sub == "doctor" { return fleet_cmd_doctor(a) }
     if sub == "watchdogs" { return fleet_cmd_watchdogs(a) }
     if sub == "wt-gc" { return fleet_cmd_wt_gc(a) }
     // Wave 2 slots:
-    // if sub == "doctor" { return fleet_cmd_doctor(a) }
     // if sub == "deps" { return fleet_cmd_deps(a) }
-    emit_cli_error(ext_format(a), "unknown fleet command '$sub'", "Known: status, watchdogs, wt-gc, help.", "Run `clot fleet --help`.")
+    emit_cli_error(ext_format(a), "unknown fleet command '$sub'", "Known: status, doctor, watchdogs, wt-gc, help.", "Run `clot fleet --help`.")
     2u8
 }
 

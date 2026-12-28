@@ -144,15 +144,21 @@ pub fn build_input_index(root: str, steps: [StepConfig], tk: [u8]) -> InputIndex
     index_from_listing(root, ok, listing, steps, tk)
 }
 
-priv fn index_from_listing(root: str, ok: bool, listing: str, steps: [StepConfig], tk: [u8]) -> InputIndex needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    if !ok { return empty_input_index() }
+// Tracked files from a NUL-separated `git ls-files -z` listing that feed at least one plain-input step.
+pub fn step_input_files(listing: str, steps: [StepConfig]) -> Vec<str> {
     let files: Vec<str> = []
-    for f in move std.text.split(listing, "\0") {
+    for f in std.text.split(listing, "\0") {
         if f.is_empty() { continue }
         for s in steps {
             if plain_inputs(s.inputs) && input_matches(f, s.inputs) { files.push(f.clone()); break }
         }
     }
+    files
+}
+
+priv fn index_from_listing(root: str, ok: bool, listing: str, steps: [StepConfig], tk: [u8]) -> InputIndex needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !ok { return empty_input_index() }
+    let files = step_input_files(listing, steps)
     let entries = hash_files_cached(root, files, 8u64, tk, hash_cache_path(root, "inputs"))
     if entries.len() != files.len() { return empty_input_index() }
     InputIndex { ok: true, entries }

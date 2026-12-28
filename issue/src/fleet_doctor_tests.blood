@@ -1,0 +1,235 @@
+namespace clot
+
+// Unit and real-git integration tests for `clot fleet doctor` (policy & `min_tests` ratchet auditor).
+
+priv fn fdt_write_clot_json(repo: str, ticket: str, policy_min: u64, step_min: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let body = "{\"version\":1,\"steps\":[{\"id\":\"blood-test\",\"cmd\":\"blood test\",\"inputs\":[\"a.txt\"],\"min_tests\":${step_min}}],\"queue_policies\":[{\"branch\":\"main\",\"required\":[\"blood-test\"],\"min_tests\":${policy_min}}],\"commit_rules\":{\"ticket\":${std.json.encode(ticket)},\"land_check\":true}}\n"
+    let ok = try { std.sys.write_text(std.path.join(repo, "clot.json"), body)?; true } catch { std.sys.IoError { .. } => false }
+    assert ok
+    assert ft_sh(repo, "git add clot.json && git commit -qm 'chore: add clot.json' && git push -q origin main")
+}
+
+priv fn fdt_write_step_receipt(repo: str, step_min: u64, observed: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let tk = trust_key()
+    assert tk.len() == 32u64
+    let (_, common) = fleet_repo_git_dirs(repo, px_git_env())
+    let state_dir = fleet_repo_state_dir(common)
+    let rdir = std.path.join(state_dir, "receipts")
+    let _ = try { std.sys.Fs.make_dir_all(rdir)?; true } catch { std.sys.IoError { .. } => false }
+    let step = StepConfig { id: "blood-test", cmd: "blood test", inputs: ["a.txt"], min_tests: step_min }
+    let fp = match step_input_fingerprint(repo, step.inputs) {
+        .Some(v) => v
+        .None => { assert false; "" }
+    }
+    let key = step_receipt_key(step, fp)
+    let r = Receipt { at_s: now_epoch_s(), tests: observed, outputs: "-" }
+    let ok = try { std.sys.write_text(std.path.join(rdir, key), encode_receipt(tk.view_of(), key, r))?; true } catch { std.sys.IoError { .. } => false }
+    assert ok
+}
+
+priv fn fdt_install_hooks(repo: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let res = run_hooks_action(repo, .Install, false)
+    assert res is .Ok(_)
+}
+
+test "fleet doctor passes healthy repo with valid ticket regex, hooks, live watcher, clean main, and synced min_tests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-fdoc-ok-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+
+        let (repo, _) = ft_init_repo_with_origin(dir, "healthy")
+        fdt_write_clot_json(repo, "Task: (cl-[0-9a-f]{4,}|maintenance)\\b", 25u64, 25u64)
+        fdt_install_hooks(repo)
+        fdt_write_step_receipt(repo, 25u64, 25u64)
+
+        let (_, common) = fleet_repo_git_dirs(repo, px_git_env())
+        let state_dir = fleet_repo_state_dir(common)
+        std.sys.Fs.make_dir_all(state_dir)?
+        let lock = std.sys.Fs.try_lock_path(std.path.join(state_dir, "ci-watch.lock"))?
+        match lock {
+            .Some(held) => {
+                defer { held.release() }
+                let mpath = std.path.join(dir, "fleet.json")
+                let entries: Vec<FleetRepoEntry> = [FleetRepoEntry { name: "healthy", path: repo.clone(), layer: 1u64, default_branch: "main" }]
+                ft_write_manifest(mpath, entries)
+
+                let rep = fleet_run_doctor(mpath, entries, false)
+                assert rep.ok && rep.totals.repos == 1u64 && rep.totals.repos_ok == 1u64 && rep.totals.repos_failed == 0u64
+                assert rep.totals.errors == 0u64 && rep.totals.warnings == 0u64
+                let r = rep.repos[0u64]
+                assert r.ok && r.ticket_regex_ok && r.hooks_ok && r.hooks_missing.is_empty()
+                assert r.watcher_running && r.local_main_ok && !r.detached && r.dirty_files == 0u64 && r.behind == 0u64
+                assert r.configured_min_tests == 25u64 && r.observed_tests_known && r.observed_tests == 25u64
+                assert r.ratchet_ok && r.ratchet_lag == 0u64 && r.ratchet_status == "ok" && r.findings.is_empty()
+
+                let enc = std.json.encode(rep)
+                let dec = std.json.decode<FleetDoctorReport>(enc)?
+                assert dec == rep
+                let text = fleet_format_doctor_text(rep)
+                assert text.contains("healthy") && text.contains("25/25") && text.contains("fleet doctor:")
+                assert cmd_fleet(["fleet", "doctor", "--config", mpath.clone(), "--json"]) == 0u8
+                assert cmd_fleet(["fleet", "doctor", "--config", mpath, "--strict", "--json"]) == 0u8
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "fleet doctor flags bad ticket regex, missing hooks, down watcher, dirty/detached/behind main, and missing dir" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-fdoc-err-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+
+        let (r_bad_re, _) = ft_init_repo_with_origin(dir, "bad-regex")
+        fdt_write_clot_json(r_bad_re, "JIRA-[0-9]+", 10u64, 10u64)
+        fdt_install_hooks(r_bad_re)
+
+        let (r_no_hooks, _) = ft_init_repo_with_origin(dir, "no-hooks")
+        fdt_write_clot_json(r_no_hooks, "Task: cl-[0-9a-f]{4,}", 10u64, 10u64)
+
+        let (r_dirty, _) = ft_init_repo_with_origin(dir, "dirty")
+        fdt_write_clot_json(r_dirty, "Task: cl-[0-9a-f]{4,}", 10u64, 10u64)
+        fdt_install_hooks(r_dirty)
+        assert ft_sh(r_dirty, "echo mod >> a.txt")
+
+        let (r_detach, _) = ft_init_repo_with_origin(dir, "detached")
+        fdt_write_clot_json(r_detach, "Task: cl-[0-9a-f]{4,}", 10u64, 10u64)
+        fdt_install_hooks(r_detach)
+        assert ft_sh(r_detach, "git checkout -q --detach HEAD")
+
+        let (r_behind, bare_b) = ft_init_repo_with_origin(dir, "behind")
+        fdt_write_clot_json(r_behind, "Task: cl-[0-9a-f]{4,}", 10u64, 10u64)
+        fdt_install_hooks(r_behind)
+        let pusher = std.path.join(dir, "pusher")
+        assert ft_sh(dir, "git clone -q '${bare_b}' '${pusher}' && cd '${pusher}' && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && echo next > next.txt && git add -A && git commit -qm 'feat: next' && git push -q origin main && cd '${r_behind}' && git fetch -q origin")
+
+        let r_missing = std.path.join(dir, "missing-repo")
+        let mpath = std.path.join(dir, "fleet.json")
+        let entries: Vec<FleetRepoEntry> = [
+            FleetRepoEntry { name: "bad-regex", path: r_bad_re.clone(), default_branch: "main" },
+            FleetRepoEntry { name: "no-hooks", path: r_no_hooks.clone(), default_branch: "main" },
+            FleetRepoEntry { name: "dirty", path: r_dirty.clone(), default_branch: "main" },
+            FleetRepoEntry { name: "detached", path: r_detach.clone(), default_branch: "main" },
+            FleetRepoEntry { name: "behind", path: r_behind.clone(), default_branch: "main" },
+            FleetRepoEntry { name: "missing-repo", path: r_missing.clone(), default_branch: "main" }
+        ]
+        ft_write_manifest(mpath, entries)
+
+        let rep = fleet_run_doctor(mpath, entries, false)
+        assert !rep.ok && rep.totals.repos == 6u64 && rep.totals.repos_failed == 6u64 && rep.totals.errors >= 10u64
+
+        // 1. bad-regex: rejects `Task: cl-a1b2`, watcher down, no receipts -> observed_tests_known: false
+        let b0 = rep.repos[0u64]
+        assert !b0.ticket_regex_ok && b0.ticket_regex == "JIRA-[0-9]+" && b0.hooks_ok && !b0.watcher_running && b0.local_main_ok
+        assert !b0.observed_tests_known && b0.observed_tests == 0u64 && b0.ratchet_status == "unknown"
+
+        // 2. no-hooks: names all 4 missing hooks
+        let b1 = rep.repos[1u64]
+        assert b1.ticket_regex_ok && !b1.hooks_ok && b1.hooks_missing.len() == 4u64
+        assert b1.hooks_missing.contains("pre-commit") && b1.hooks_missing.contains("prepare-commit-msg")
+        assert b1.hooks_missing.contains("commit-msg") && b1.hooks_missing.contains("pre-push")
+
+        // 3. dirty, 4. detached, 5. behind -> local_main_ok: false
+        assert !rep.repos[2u64].local_main_ok && rep.repos[2u64].dirty_files == 1u64
+        assert !rep.repos[3u64].local_main_ok && rep.repos[3u64].detached
+        assert !rep.repos[4u64].local_main_ok && rep.repos[4u64].behind == 1u64
+
+        // 6. missing directory
+        assert !rep.repos[5u64].ok && rep.repos[5u64].errors == 1u64
+
+        // Strictly read-only: uninitialized repo must not get issues.db or clot state dir created.
+        let (_, noh_common) = fleet_repo_git_dirs(r_no_hooks, px_git_env())
+        assert !(std.sys.Fs.exists(std.path.join(fleet_repo_state_dir(noh_common), "issues.db")) ?? true)
+
+        // Text output prints "unknown" rather than faking 0 for unknown observed counts.
+        let text = fleet_format_doctor_text(rep)
+        assert text.contains("10/unknown") && text.contains("ticket_regex") && text.contains("hooks_installed") && text.contains("ci_watch_live") && text.contains("local_main_clean")
+        assert cmd_fleet(["fleet", "doctor", "--config", mpath, "--json"]) == 1u8
+        assert cmd_fleet(["fleet", "doctor", "--config", std.path.join(dir, "missing.json"), "--json"]) == 2u8
+    }
+}
+
+test "fleet doctor detects lagging min_tests ratchet, missing floor, unknown receipts, and enforces --strict exit code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-fdoc-rat-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+
+        // Repo A: configured min_tests=10, signed receipt observes 42 passing tests -> lagging by 32 (warn).
+        let (r_lag, _) = ft_init_repo_with_origin(dir, "lagging")
+        fdt_write_clot_json(r_lag, "Task: cl-[0-9a-f]{4,}", 10u64, 10u64)
+        fdt_install_hooks(r_lag)
+        fdt_write_step_receipt(r_lag, 10u64, 42u64)
+
+        // Repo B: no receipts yet -> observed_tests_known: false (never fakes 0).
+        let (r_unk, _) = ft_init_repo_with_origin(dir, "noreceipt")
+        fdt_write_clot_json(r_unk, "Task: cl-[0-9a-f]{4,}", 15u64, 15u64)
+        fdt_install_hooks(r_unk)
+
+        let (_, c_lag) = fleet_repo_git_dirs(r_lag, px_git_env())
+        let s_lag = fleet_repo_state_dir(c_lag)
+        let (_, c_unk) = fleet_repo_git_dirs(r_unk, px_git_env())
+        let s_unk = fleet_repo_state_dir(c_unk)
+        std.sys.Fs.make_dir_all(s_lag)?
+        std.sys.Fs.make_dir_all(s_unk)?
+        let lk1 = std.sys.Fs.try_lock_path(std.path.join(s_lag, "ci-watch.lock"))?
+        match lk1 {
+            .Some(h1) => {
+                defer { h1.release() }
+                let lk2 = std.sys.Fs.try_lock_path(std.path.join(s_unk, "ci-watch.lock"))?
+                match lk2 {
+                    .Some(h2) => {
+                        defer { h2.release() }
+                        let mpath = std.path.join(dir, "fleet.json")
+                        let entries: Vec<FleetRepoEntry> = [
+                            FleetRepoEntry { name: "lagging", path: r_lag.clone(), layer: 2u64, default_branch: "main" },
+                            FleetRepoEntry { name: "noreceipt", path: r_unk.clone(), layer: 2u64, default_branch: "main" }
+                        ]
+                        ft_write_manifest(mpath, entries)
+
+                        // Non-strict: 0 errors, 1 warning (lagging ratchet) -> exit 0.
+                        let rep = fleet_run_doctor(mpath, entries, false)
+                        assert rep.ok && rep.totals.errors == 0u64 && rep.totals.warnings == 1u64
+                        let a = rep.repos[0u64]
+                        assert !a.ratchet_ok && a.observed_tests_known && a.observed_tests == 42u64 && a.configured_min_tests == 10u64 && a.ratchet_lag == 32u64 && a.ratchet_status == "lagging"
+                        assert a.findings.len() == 1u64 && a.findings[0u64].check == "min_tests_ratchet" && a.findings[0u64].severity == "warn"
+                        let u = rep.repos[1u64]
+                        assert !u.observed_tests_known && u.observed_tests == 0u64 && u.ratchet_ok && u.ratchet_status == "unknown" && u.findings.is_empty()
+
+                        let text = fleet_format_doctor_text(rep)
+                        assert text.contains("10/42(+32)") && text.contains("15/unknown")
+                        assert cmd_fleet(["fleet", "doctor", "--config", mpath.clone(), "--json"]) == 0u8
+                        // Strict: warnings fail with exit code 1.
+                        assert cmd_fleet(["fleet", "doctor", "--config", mpath.clone(), "--strict", "--json"]) == 1u8
+
+                        // Repo C: configured min_tests=0 while 12 passing tests observed -> error (exit 1 even without --strict).
+                        let (r_zero, _) = ft_init_repo_with_origin(dir, "nofloor")
+                        fdt_write_clot_json(r_zero, "Task: cl-[0-9a-f]{4,}", 0u64, 0u64)
+                        fdt_install_hooks(r_zero)
+                        fdt_write_step_receipt(r_zero, 0u64, 12u64)
+                        let (_, c_zero) = fleet_repo_git_dirs(r_zero, px_git_env())
+                        let s_zero = fleet_repo_state_dir(c_zero)
+                        std.sys.Fs.make_dir_all(s_zero)?
+                        let lk3 = std.sys.Fs.try_lock_path(std.path.join(s_zero, "ci-watch.lock"))?
+                        match lk3 {
+                            .Some(h3) => {
+                                defer { h3.release() }
+                                let mpath3 = std.path.join(dir, "fleet3.json")
+                                let e3: Vec<FleetRepoEntry> = [FleetRepoEntry { name: "nofloor", path: r_zero.clone(), default_branch: "main" }]
+                                ft_write_manifest(mpath3, e3)
+                                let rep3 = fleet_run_doctor(mpath3, e3, false)
+                                assert !rep3.ok && rep3.totals.errors == 1u64 && !rep3.repos[0u64].ratchet_ok && rep3.repos[0u64].ratchet_status == "missing"
+                                assert cmd_fleet(["fleet", "doctor", "--config", mpath3, "--json"]) == 1u8
+                            }
+                            .None => { assert false }
+                        }
+                    }
+                    .None => { assert false }
+                }
+            }
+            .None => { assert false }
+        }
+    }
+}
