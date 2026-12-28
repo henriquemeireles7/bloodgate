@@ -323,11 +323,68 @@ pub fn run_git_retry(cwd: str, args: [str]) -> (bool, str) needs { std.sys.Fs, s
     (false, "git retry exhausted")
 }
 
+priv fn wt_land_target(dir: str) -> (str, str) needs { std.sys.Fs } {
+    let cfg_opt: Option<Config> = try {
+        load_config_if_exists(config_path_in(dir))?
+    } catch {
+        std.json.Bad { .. } | std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+    }
+    let .Some(c) = cfg_opt else { return ("origin", "main") }
+    let r = if c.land_remote.is_empty() { "origin" } else { c.land_remote.clone() }
+    let b = if c.land_branch.is_empty() { "main" } else { c.land_branch.clone() }
+    (r, b)
+}
+
+priv fn wt_remote_ref_exists(dir: str, ref_tail: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !wt_is_safe_git_ref(ref_tail) { return false }
+    let full = "refs/remotes/$ref_tail"
+    let (_, common) = git_files_common(dir)
+    if !common.is_empty() {
+        if !git_ref_native(common, full).is_empty() { return true }
+        if !(std.sys.Fs.exists(std.path.join(common, full)) ?? false) { return false }
+    }
+    !git_rev(dir, full).is_empty()
+}
+
+priv fn wt_origin_head_ref(dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match git_origin_head_native(dir) {
+        .Some(h) => if h.is_empty() { "" } else { "origin/$h" }
+        .None => {
+            let (ok, out) = run_git_ok(dir, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+            if ok && out.starts_with("origin/") { out } else { "" }
+        }
+    }
+}
+
+// Default ref for `clot wt open` and warm pool resets: `<land_remote>/<land_branch>` (default `origin/main`),
+// then `origin/main`, then `origin/<origin/HEAD>`, falling back to `HEAD` only when no remote tracking ref exists.
+pub fn wt_default_open_base(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let top = git_toplevel_native(root)
+    let dir = if top.is_empty() { root.clone() } else { top }
+    let (remote, branch) = wt_land_target(dir)
+    let primary = "$remote/$branch"
+    if wt_remote_ref_exists(dir, primary) { return primary }
+    if primary != "origin/main" && wt_remote_ref_exists(dir, "origin/main") { return "origin/main" }
+    let oh = wt_origin_head_ref(dir)
+    if !oh.is_empty() && wt_remote_ref_exists(dir, oh) { return oh }
+    "HEAD"
+}
+
+priv fn wt_sync_target(base_ref: str, cfg_remote: str, cfg_branch: str) -> (str, str) {
+    let pref = "$cfg_remote/"
+    if base_ref.starts_with(pref) { return (cfg_remote.clone(), glob.drop_bytes(base_ref, pref.len())) }
+    if base_ref.starts_with("origin/") { return ("origin", glob.drop_bytes(base_ref, 7u64)) }
+    (cfg_remote.clone(), cfg_branch.clone())
+}
+
 // Fetch the remote branch before opening a worktree (`clot wt open --sync`).
 pub fn wt_sync_remote(root: str, base_ref: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let branch = if base_ref.starts_with("origin/") { glob.drop_bytes(base_ref, 7u64) } else { "main" }
-    if !wt_is_safe_git_ref(branch) { return }
-    let _ = run_git_retry(root, ["fetch", "--quiet", "--no-tags", "--end-of-options", "origin", branch])
+    let top = git_toplevel_native(root)
+    let dir = if top.is_empty() { root.clone() } else { top }
+    let (cfg_remote, cfg_branch) = wt_land_target(dir)
+    let (remote, branch) = wt_sync_target(base_ref, cfg_remote, cfg_branch)
+    if !wt_is_safe_git_ref(remote) || !wt_is_safe_git_ref(branch) { return }
+    let _ = run_git_retry(root, ["fetch", "--quiet", "--no-tags", "--end-of-options", remote, branch])
 }
 
 priv fn reset_warm_slot(wt_path: str, sha: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
@@ -458,7 +515,8 @@ pub fn wt_open(root: str, slug: str, base_ref: str, pool_override: str, link_dep
     let t0 = std.sys.Clock.now()
     let bad = wt_opts_problem(o)
     if !bad.is_empty() { return .Err(bad) }
-    let (repo_root, sha) = git_toplevel_and_sha(root, base_ref)?
+    let effective_ref = if base_ref.is_empty() { wt_default_open_base(root) } else { base_ref.clone() }
+    let (repo_root, sha) = git_toplevel_and_sha(root, effective_ref)?
     let pool_dir = resolve_wt_pool_dir(repo_root, pool_override)
     let clean_slug = sanitize_slug(slug)
     if dry_run {
@@ -579,7 +637,7 @@ pub fn wt_finish(wt_path: str, pool_override: str, recycle: bool, force: bool, d
         return .Ok(WtFinishReport { ok: true, action: "finish", recycled: recycle, removed: !recycle, path: wt_real, elapsed_ms: 0.0, dry_run: true })
     }
     if recycle {
-        let (_, sha) = git_toplevel_and_sha(repo_root, "HEAD")?
+        let (_, sha) = git_toplevel_and_sha(repo_root, wt_default_open_base(repo_root))?
         settle_slot(wt_real, sha, clean)?
         // A worktree made outside the pool still joins it: without the dir the store lock fails and the slot is lost.
         let _ = try { std.sys.Fs.make_dir_all(pool_dir)?; true } catch { std.sys.IoError { .. } => false }
@@ -647,7 +705,7 @@ priv fn fill_warm_slots(repo_root: str, pool_dir: str, deps_dir: str, sha: str, 
 
 pub fn wt_pool_manage(root: str, pool_override: str, target_size: u64, do_prune: bool, max_age_min: u64, link_deps: bool, dry_run: bool) -> Result<WtPoolReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let t0 = std.sys.Clock.now()
-    let (repo_root, sha) = git_toplevel_and_sha(root, "HEAD")?
+    let (repo_root, sha) = git_toplevel_and_sha(root, wt_default_open_base(root))?
     let pool_dir = resolve_wt_pool_dir(repo_root, pool_override)
     let deps_dir = resolve_wt_deps_dir()
     let store_path = std.path.join(pool_dir, "pool.json")

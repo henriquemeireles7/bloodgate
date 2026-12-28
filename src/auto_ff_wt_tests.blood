@@ -1,0 +1,154 @@
+namespace clot
+
+// Tests for auto-fast-forwarding clean local `main` on land/train and basing `clot wt open` on `origin/main`.
+
+// Bare remote + local `main` clone + `other` clone that pushes one commit ahead of local `main`.
+// Returns (alice, origin_sha, stale_sha).
+priv fn ff_ahead_fixture(base: str) -> (str, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let ok = sh_ok(base, "git init -q --bare -b main origin.git && git init -q -b main alice && cd alice && git remote add origin ../origin.git && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && printf 'seed\\n' > seed.txt && git add -A && git commit -qm 'feat: seed' -m 'Task: j_000001' && git push -q origin HEAD:main && cd .. && git clone -q origin.git other && cd other && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && printf 'ahead\\n' > ahead.txt && git add -A && git commit -qm 'feat: ahead' -m 'Task: j_000002' && git push -q origin HEAD:main && cd ../alice && git fetch -q origin")
+    if !ok { return ("", "", "") }
+    let alice = std.path.join(base, "alice")
+    let stale = git_rev(alice, "HEAD")
+    let origin_sha = git_rev(alice, "refs/remotes/origin/main")
+    (alice, origin_sha, stale)
+}
+
+test "auto_ff_local_main fast-forwards a clean local main behind origin/main and no-ops when current" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-ff-clean-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (alice, origin_sha, stale) = ff_ahead_fixture(std.test.TempDir.path(tmp))
+        assert !alice.is_empty() && !origin_sha.is_empty() && origin_sha != stale
+        let (ok, note) = auto_ff_local_main(alice, "origin", "main")
+        assert ok && note.contains("fast-forwarded local main") && note.contains(short_sha(origin_sha))
+        assert git_rev(alice, "HEAD") == origin_sha && std.sys.Fs.exists(std.path.join(alice, "ahead.txt"))?
+        // Already at origin/main: fast no-op with empty note.
+        let (ok2, note2) = auto_ff_local_main(alice, "origin", "main")
+        assert ok2 && note2.is_empty()
+    }
+}
+
+test "auto_ff_local_main skips dirty local main (modified tracked and untracked files) without touching it" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-ff-dirty-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (alice, origin_sha, stale) = ff_ahead_fixture(std.test.TempDir.path(tmp))
+        assert !alice.is_empty() && origin_sha != stale
+        // Modified tracked file
+        std.sys.write_text(std.path.join(alice, "seed.txt"), "dirty-tracked\n")?
+        let (ok1, warn1) = auto_ff_local_main(alice, "origin", "main")
+        assert !ok1 && warn1.contains("uncommitted changes") && warn1.contains("skipped auto-ff")
+        assert git_rev(alice, "HEAD") == stale && read_text_or_empty(std.path.join(alice, "seed.txt")) == "dirty-tracked\n"
+        // Revert tracked file and create an untracked file
+        assert sh_ok(alice, "git checkout -q -- seed.txt")
+        std.sys.write_text(std.path.join(alice, "untracked.txt"), "keep-me\n")?
+        let (ok2, warn2) = auto_ff_local_main(alice, "origin", "main")
+        assert !ok2 && warn2.contains("uncommitted changes") && warn2.contains("skipped auto-ff")
+        assert git_rev(alice, "HEAD") == stale && read_text_or_empty(std.path.join(alice, "untracked.txt")) == "keep-me\n"
+    }
+}
+
+test "auto_ff_local_main skips detached HEAD and non-main branch checkouts" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-ff-branch-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (alice, origin_sha, stale) = ff_ahead_fixture(std.test.TempDir.path(tmp))
+        assert !alice.is_empty() && origin_sha != stale
+        // Non-main branch
+        assert sh_ok(alice, "git checkout -q -b side")
+        let (ok1, warn1) = auto_ff_local_main(alice, "origin", "main")
+        assert !ok1 && warn1.contains("detached or on 'side'") && warn1.contains("skipped auto-ff")
+        assert git_rev(alice, "HEAD") == stale && git_rev(alice, "refs/heads/main") == stale
+        // Detached HEAD
+        assert sh_ok(alice, "git checkout -q --detach HEAD")
+        let (ok2, warn2) = auto_ff_local_main(alice, "origin", "main")
+        assert !ok2 && warn2.contains("detached or on 'HEAD'") && warn2.contains("skipped auto-ff")
+        assert git_rev(alice, "HEAD") == stale && git_rev(alice, "refs/heads/main") == stale
+    }
+}
+
+test "auto_ff_local_main refuses diverged local main via --ff-only and preserves local commit" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-ff-div-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (alice, origin_sha, _stale) = ff_ahead_fixture(std.test.TempDir.path(tmp))
+        assert !alice.is_empty() && !origin_sha.is_empty()
+        assert commit_file(alice, "local_only.txt", "mine")
+        let local_sha = git_rev(alice, "HEAD")
+        assert local_sha != origin_sha
+        let (ok, warn) = auto_ff_local_main(alice, "origin", "main")
+        assert !ok && warn.contains("could not fast-forward local main")
+        assert git_rev(alice, "HEAD") == local_sha && std.sys.Fs.exists(std.path.join(alice, "local_only.txt"))?
+    }
+}
+
+test "wt_open defaults to origin/main over stale local HEAD, honors explicit HEAD, and rejects flag refs" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-wtopen-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let pool = std.path.join(base, "pool")
+        let (alice, origin_sha, stale) = ff_ahead_fixture(base)
+        assert !alice.is_empty() && origin_sha != stale
+        assert wt_default_open_base(alice) == "origin/main"
+        // Empty base_ref -> opens at origin/main, NOT stale local HEAD.
+        let r1 = wt_open(alice, "from-default", "", pool, false, false, WtOpenOpts {})
+        assert r1 is .Ok(rep1) && rep1.commit_sha == origin_sha && git_rev(rep1.path, "HEAD") == origin_sha
+        // Explicit base_ref = "HEAD" -> honors stale local HEAD even when origin/main is ahead.
+        let r2 = wt_open(alice, "from-head", "HEAD", pool, false, false, WtOpenOpts {})
+        assert r2 is .Ok(rep2) && rep2.commit_sha == stale && git_rev(rep2.path, "HEAD") == stale
+        // Flag-like base_ref is rejected.
+        assert wt_open(alice, "evil", "--exec=evil", pool, false, true, WtOpenOpts {}) is .Err(_)
+        // Recycling a worktree resets it to origin/main so the next default open is a WarmInstant hit.
+        if r1 is .Ok(rep1) {
+            assert wt_finish(rep1.path, pool, true, false, false) is .Ok(fin) && fin.recycled
+            let r3 = wt_open(alice, "warm-hit", "", pool, false, false, WtOpenOpts {})
+            assert r3 is .Ok(rep3) && rep3.commit_sha == origin_sha && rep3.mode == "warm_pool_instant"
+        }
+    }
+}
+
+test "wt_open falls back cleanly to HEAD in a local-only repo with no remote" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-wtlocal-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "repo")?
+        let pool = std.test.TempDir.join(tmp, "pool")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_init_repo(repo) && commit_file(repo, "a.txt", "a")
+        let head = git_rev(repo, "HEAD")
+        assert wt_default_open_base(repo) == "HEAD"
+        let r = wt_open(repo, "local", "", pool, false, false, WtOpenOpts {})
+        assert r is .Ok(rep) && rep.commit_sha == head && git_rev(rep.path, "HEAD") == head
+    }
+}
+
+test "run_land and run_train from a linked worktree auto-fast-forward the clean main checkout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-e2e-ff-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let pool = std.path.join(base, "pool")
+        let alice = mq_fx(base, "{\"steps\":[{\"id\":\"t\",\"cmd\":\"true\"}]}")
+        assert !alice.is_empty()
+        let origin_abs = std.path.join(base, "origin.git")
+        assert sh_ok(alice, "git remote set-url origin '$origin_abs'")
+        let seed = git_rev(alice, "HEAD")
+        // 1. Land from a linked worktree via run_land -> clean main checkout at `alice` auto-ffs.
+        let r_wt = wt_open(alice, "land-wt", "", pool, false, false, WtOpenOpts {})
+        assert r_wt is .Ok(_)
+        let wt1 = match r_wt { .Ok(rep) => rep.path, .Err(_) => "" }
+        assert sh_ok(wt1, "printf 'landed\\n' > landed.txt && git add -A && git commit -qm 'feat: land from wt' -m 'Task: j_000010'")
+        let lrep = run_land(wt1, [step("t", "true", [])], LandOptions {})
+        assert lrep.ok && lrep.status == "landed" && lrep.sha != seed && lrep.detail.contains("fast-forwarded local main")
+        assert git_rev(alice, "HEAD") == lrep.sha && std.sys.Fs.exists(std.path.join(alice, "landed.txt"))?
+        // 2. Land from a linked worktree via run_train -> clean main checkout at `alice` auto-ffs again.
+        let r_wt2 = wt_open(alice, "train-wt", "", pool, false, false, WtOpenOpts { branch: "feat-tr" })
+        assert r_wt2 is .Ok(_)
+        let wt2 = match r_wt2 { .Ok(rep) => rep.path, .Err(_) => "" }
+        assert sh_ok(wt2, "printf 'trained\\n' > trained.txt && git add -A && git commit -qm 'feat: train from wt' -m 'Task: j_000011'")
+        let trep = run_train(wt2, ["feat-tr"], TrainOptions {})
+        assert trep.ok && trep.cars[0].status == "landed" && trep.detail.contains("fast-forwarded local main")
+        assert git_rev(alice, "HEAD") == trep.tip && std.sys.Fs.exists(std.path.join(alice, "trained.txt"))?
+    }
+}

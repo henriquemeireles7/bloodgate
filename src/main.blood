@@ -379,7 +379,10 @@ priv fn cmd_run(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
 }
 
 priv fn emit_wt_open(p: ParsedArgs, link_deps: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
-    if p.wt_sync && !p.dry_run { wt_sync_remote(p.root, p.wt_base) }
+    if p.wt_sync && !p.dry_run {
+        let sync_ref = if p.wt_base.is_empty() { wt_default_open_base(p.root) } else { p.wt_base.clone() }
+        wt_sync_remote(p.root, sync_ref)
+    }
     match wt_open(p.root, p.wt_name, p.wt_base, p.wt_pool_dir, link_deps, p.dry_run, wt_opts_from(p)) {
         .Err(msg) => { emit_cli_error(p.format, msg, "Could not open worktree.", "Verify git repo and ref."); 2u8 }
         .Ok(rep) => {

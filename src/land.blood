@@ -112,6 +112,7 @@ priv fn push_fast_forward(root: str, opts: LandOptions, base: str, mut a: Attemp
     a.base = base.clone()
     a.sha = git_rev(root, "HEAD")
     if ok {
+        let _ = run_git_ok(root, ["update-ref", "refs/remotes/${opts.remote}/${opts.branch}", a.sha.clone()])
         a.status = "landed"
         a.detail = "fast-forwarded ${opts.remote}/${opts.branch}"
         return
@@ -237,6 +238,10 @@ pub fn run_land(root: str, steps: [StepConfig], opts: LandOptions) -> LandReport
         let (tid, did) = commit_ids_for_rev(root, rep.sha)
         rep.task_id = tid
         rep.decision_id = did
+    }
+    if rep.status == "landed" {
+        let (_, ff_note) = auto_ff_local_main(root, opts.remote, opts.branch)
+        rep.detail = append_detail(rep.detail, ff_note)
     }
     maybe_run_post_land(root, opts, mut rep)
     rep.seconds = secs_since(t0)

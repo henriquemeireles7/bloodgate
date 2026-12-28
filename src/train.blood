@@ -315,6 +315,10 @@ pub fn run_train(root: str, branches: [str], opts: TrainOptions) -> TrainReport 
         append_line(std.path.join(state_dir, "train.jsonl"), "{\"at_s\":${now_epoch_s()},\"car\":${std.json.encode(c)},\"base\":\"${rep.base}\"}")
     }
     rep.elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    if landed {
+        let (_, ff_note) = auto_ff_local_main(root, opts.remote, opts.target)
+        rep.detail = append_detail(rep.detail, ff_note)
+    }
     // The pushed tip passed every step on its exact tree, like a full-gate land: the watcher need not run it again.
     if landed && full_gate(opts.gate) {
         record_ci_result(root, state_dir, opts.ci_hook, CiResult {

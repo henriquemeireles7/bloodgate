@@ -1,0 +1,75 @@
+namespace clot
+
+// Auto-fast-forward a clean main working tree checked out on the target branch after a land or train push.
+// Never forces, resets, or touches dirty trees, detached HEADs, other branches, or diverged local commits.
+
+@derive(Eq, Show)
+pub struct AutoFfResult {
+    pub updated: bool
+    pub note: str
+}
+
+// Append a non-empty note to an existing detail string without altering report pass/fail status.
+pub fn append_detail(base: str, note: str) -> str {
+    if note.is_empty() { return base.clone() }
+    if base.is_empty() { note.clone() } else { "$base; $note" }
+}
+
+// Main working tree path for `root` (handles linked worktrees, train-wt, and subdirectories).
+priv fn ff_main_checkout(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let abs = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => root.clone() }
+    let home = watcher_home(abs, resolve_state_dir(abs))
+    if home != abs { return home }
+    let live = wt_live_paths_fast(abs)
+    if live.len() > 0u64 { live[0].clone() } else { home }
+}
+
+// Current branch name ("HEAD" when detached) and commit SHA of `main_wt`.
+priv fn ff_head_state(main_wt: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if git_head_native(main_wt) is .Some(v) { return v }
+    let (ok, br) = run_git_ok(main_wt, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    let cur = if ok && !br.is_empty() { br } else { "HEAD" }
+    (cur, git_rev(main_wt, "HEAD"))
+}
+
+// Resolve (main_wt, remote_ref, origin_sha) or empty strings when no remote tracking ref exists.
+priv fn ff_target(root: str, remote: str, branch: str) -> (str, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if !wt_is_safe_git_ref(remote) || !wt_is_safe_git_ref(branch) { return ("", "", "") }
+    let main_wt = ff_main_checkout(root)
+    let has_git = !main_wt.is_empty() && (std.sys.Fs.exists(std.path.join(main_wt, ".git")) ?? false)
+    if !has_git { return ("", "", "") }
+    let remote_ref = "refs/remotes/$remote/$branch"
+    let origin_sha = git_rev(main_wt, remote_ref)
+    if origin_sha.is_empty() { return ("", "", "") }
+    (main_wt, remote_ref, origin_sha)
+}
+
+// Execute `git merge --ff-only` in `main_wt` and format the resulting status note.
+priv fn ff_apply_merge(main_wt: str, branch: str, remote_ref: str, origin_sha: str) -> AutoFfResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let (ok, msg) = run_git_retry(main_wt, ["merge", "--ff-only", "--quiet", remote_ref.clone()])
+    if ok {
+        return AutoFfResult { updated: true, note: "fast-forwarded local $branch at $main_wt to ${short_sha(origin_sha)}" }
+    }
+    let why = tail_lines(msg, 3u64)
+    let reason = if why.is_empty() { "merge --ff-only failed" } else { why }
+    AutoFfResult { updated: false, note: "warning: could not fast-forward local $branch at $main_wt: $reason" }
+}
+
+pub fn auto_ff_local_main_result(root: str, remote: str, branch: str) -> AutoFfResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let (main_wt, remote_ref, origin_sha) = ff_target(root, remote, branch)
+    if main_wt.is_empty() { return AutoFfResult { updated: false, note: "" } }
+    let (cur, head_sha) = ff_head_state(main_wt)
+    if cur == "HEAD" || cur != branch {
+        return AutoFfResult { updated: false, note: "warning: local checkout at $main_wt is detached or on '$cur' (not $branch); skipped auto-ff" }
+    }
+    if head_sha == origin_sha { return AutoFfResult { updated: true, note: "" } }
+    if !git_tree_clean(main_wt) {
+        return AutoFfResult { updated: false, note: "warning: local $branch at $main_wt has uncommitted changes; skipped auto-ff" }
+    }
+    ff_apply_merge(main_wt, branch, remote_ref, origin_sha)
+}
+
+pub fn auto_ff_local_main(root: str, remote: str, branch: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let r = auto_ff_local_main_result(root, remote, branch)
+    (r.updated, r.note)
+}
