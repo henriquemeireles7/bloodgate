@@ -100,10 +100,19 @@ pub fn wt_live_paths(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clo
     out
 }
 
+// The registry already holds this block and nothing to drop: no rewrite, since each write is an fsync.
+priv fn wt_reg_same(reg: PortRegistry, kept: PortRegistry, wt: str, base: u64) -> bool {
+    if kept.blocks.len() + 1u64 != reg.blocks.len() { return false }
+    for b in reg.blocks {
+        if b.path == wt { return b.base == base }
+    }
+    false
+}
+
 priv fn wt_claim_block(root: str, wt: str, ext: ExtConfig) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let dir = state_dir_in(wt_common_dir(root))
+    let dir = state_dir_in(wt_common_dir_fast(root))
     let reg_path = std.path.join(dir, "ports.json")
-    let live = wt_live_paths(root)
+    let live = wt_live_paths_fast(root)
     let span = if ext.wt_port_span == 0u64 { 100u64 } else { ext.wt_port_span }
     let base: u64 = 0
     let _ = try {
@@ -116,8 +125,10 @@ priv fn wt_claim_block(root: str, wt: str, ext: ExtConfig) -> u64 needs { std.sy
             for b in reg.blocks {
                 if list_has(live, b.path) && b.path != wt { kept.blocks.push(b.clone()) }
             }
-            kept.blocks.push(PortBlock { path: wt.clone(), base, at_s: now_epoch_s() })
-            write_pretty_json_atomic(reg_path, std.json.encode(kept))?
+            if !wt_reg_same(reg, kept, wt, base) {
+                kept.blocks.push(PortBlock { path: wt.clone(), base, at_s: now_epoch_s() })
+                write_pretty_json_atomic(reg_path, std.json.encode(kept))?
+            }
         })?
         true
     } catch {
@@ -126,13 +137,13 @@ priv fn wt_claim_block(root: str, wt: str, ext: ExtConfig) -> u64 needs { std.sy
     base
 }
 
-priv fn wt_main_path(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let live = wt_live_paths(root)
+priv fn wt_main_path(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let live = wt_live_paths_fast(root)
     if live.len() == 0u64 { root.clone() } else { live[0].clone() }
 }
 
 priv fn wt_exclude(root: str, names: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let path = std.path.join(std.path.join(wt_common_dir(root), "info"), "exclude")
+    let path = std.path.join(std.path.join(wt_common_dir_fast(root), "info"), "exclude")
     let cur = read_text_or_empty(path)
     let add = std.text.Builder.new()
     for n in names {
@@ -189,9 +200,11 @@ pub fn wt_env(root: str, owner: str, task: str, ext: ExtConfig, isolate: bool) -
         created_s: if prev.created_s == 0u64 { now_epoch_s() } else { prev.created_s },
         port_base: rep.port_base, port_end: rep.port_end
     }
+    // A recycled worktree usually has these files already; rewriting the same bytes costs two fsyncs.
+    let text = body.finish()
     let ok = try {
-        std.sys.write_text(rep.env_file, body.finish())?
-        write_pretty_json_atomic(wt_meta_file(wt), std.json.encode(meta))?
+        if read_text_or_empty(rep.env_file) != text { std.sys.write_text(rep.env_file, text)? }
+        if prev != meta { write_pretty_json_atomic(wt_meta_file(wt), std.json.encode(meta))? }
         true
     } catch {
         std.sys.IoError { .. } => false

@@ -384,18 +384,18 @@ priv fn cmd_run(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     emit_run_suites(p, rep)
 }
 
-priv fn emit_wt_open(p: ParsedArgs, link_deps: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+priv fn emit_wt_open(p: ParsedArgs, link_deps: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Signals } {
+    let plan = match wt_launch_plan(p.root, p.wt_exec, p.wt_exec_args) {
+        .Ok(v) => v
+        .Err(msg) => { emit_cli_error(p.format, msg, "Could not open worktree.", "Fix --exec or clot.json wt_post_open."); return 2u8 }
+    }
     if p.wt_sync && !p.dry_run {
         let sync_ref = if p.wt_base.is_empty() { wt_default_open_base(p.root) } else { p.wt_base.clone() }
         wt_sync_remote(p.root, sync_ref)
     }
     match wt_open(p.root, p.wt_name, p.wt_base, p.wt_pool_dir, link_deps, p.dry_run, wt_opts_from(p)) {
         .Err(msg) => { emit_cli_error(p.format, msg, "Could not open worktree.", "Verify git repo and ref."); 2u8 }
-        .Ok(rep) => {
-            if p.format == .Json { write_stdout("${std.json.encode(rep)}\n") }
-            else { write_stdout("wt open [${rep.mode}/${rep.platform}] ${rep.path} (${rep.elapsed_ms} ms, deps linked=${rep.deps.linked} installed=${rep.deps.installed})\n") }
-            0u8
-        }
+        .Ok(rep) => wt_launch(p, plan, mut rep)
     }
 }
 
@@ -439,7 +439,7 @@ priv fn emit_wt_status(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process,
     }
 }
 
-priv fn cmd_wt(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+priv fn cmd_wt(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Signals } {
     let cfg = resolve_config_or_emit(p) ?? default_config()
     let link_deps = cfg.wt_deps_cache && !p.no_deps
     match p.wt_action {

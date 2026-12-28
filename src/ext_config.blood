@@ -131,6 +131,9 @@ pub struct ExtConfig {
     pub wt_cow_paths: Vec<str> = []
     pub wt_isolate_db: bool = false
     pub wt_isolate_env: Vec<str> = []
+    // Commands run in each worktree `wt open` makes, split into argv with no shell (wt_exec.blood).
+    pub wt_post_open: Vec<str> = []
+    pub wt_post_open_timeout_s: u64 = 120
     pub tasks: Vec<TaskCfg> = []
     pub task_global_inputs: Vec<str> = []
     pub task_global_env: Vec<str> = []
@@ -157,7 +160,15 @@ pub fn load_ext_config_path(path: str) -> Result<ExtConfig, str> needs { std.sys
         Result.Ok(std.json.decode<ExtConfig>(raw)?)
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => Result.Err("could not read $path")
-        std.json.Bad { .. } => Result.Err("$path is not valid for the parity sections (hook_jobs, structural_rules, lint_tools, queue_policies, wt_*)")
+        std.json.Bad { field, expected, .. } => Result.Err(ext_config_bad(path, field, expected))
+    }
+}
+
+// The key the decoder stopped at, when it knows it, so `"wt_post_open": "make"` names wt_post_open.
+priv fn ext_config_bad(path: str, field: Option<str>, expected: str) -> str {
+    match field {
+        .Some(f) => "$path: '$f' must be $expected"
+        .None => "$path is not valid for the parity sections (hook_jobs, structural_rules, lint_tools, queue_policies, wt_*)"
     }
 }
 

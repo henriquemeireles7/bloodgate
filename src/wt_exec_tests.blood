@@ -1,0 +1,172 @@
+namespace clot
+
+// `wt open --exec` and clot.json `wt_post_open`: argv splitting, the child's cwd, env and exit code,
+// hook failures and timeouts, and hostile names, branches and args that must never run as commands.
+// In these strings `$$` is a literal `$`.
+
+priv fn wte_split(s: str) -> Vec<str> { wt_split_argv(s).ok() ?? ["<error>"] }
+
+priv fn wte_repo(tmp: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let dir = std.path.join(tmp, "repo")
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    let ok = sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && echo r > top && git add . && git commit -qm i")
+    if ok { dir } else { "" }
+}
+
+priv fn wte_open(dir: str, pool: str, slug: str) -> WtOpenReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match wt_open(dir, slug, "HEAD", pool, false, false, WtOpenOpts {}) {
+        .Ok(r) => r
+        .Err(e) => WtOpenReport { ok: false, action: e, mode: "", platform: "", path: "", commit_sha: "", elapsed_ms: 0.0, deps: WtDepsResult { linked: 0, installed: 0, skipped: 0 }, dry_run: false }
+    }
+}
+
+priv fn wte_write(path: str, text: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn wte_plan_err(dir: str, exec: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    match wt_launch_plan(dir, exec, []) { .Err(e) => e, .Ok(_) => "" }
+}
+
+test "wt exec: commands split into argv with quotes and no shell" {
+    assert wte_split("claude") == ["claude"]
+    assert wte_split("  claude   --resume\t-p x ") == ["claude", "--resume", "-p", "x"]
+    assert wte_split("a 'b c' \"d \\\"e\\\" \\\\f\" g\\ h") == ["a", "b c", "d \"e\" \\f", "g h"]
+    assert wte_split("x'y'\"z\"") == ["xyz"] && wte_split("a '' b") == ["a", "", "b"]
+    // Shell syntax is plain bytes: one word each, nothing expands.
+    assert wte_split("echo $(touch M); rm -rf `x` | y && z > f") == ["echo", "$(touch", "M);", "rm", "-rf", "`x`", "|", "y", "&&", "z", ">", "f"]
+    assert wte_split("'\\n'") == ["\\n"] && wte_split("\"\\n\"") == ["\\n"]
+    assert wt_split_argv("") is .Err(_) && wt_split_argv("   ") is .Err(_)
+    assert wt_split_argv("a 'b") is .Err(_) && wt_split_argv("a \"b") is .Err(_)
+    assert wt_split_argv("a\0b") is .Err(_)
+    assert (wt_exec_argv("claude --resume", ["--model", "a b", "$(x)"]).ok() ?? []) == ["claude", "--resume", "--model", "a b", "$(x)"]
+    assert wt_exec_argv("-rf /", []) is .Err(_) && wt_exec_argv("'-x'", []) is .Err(_)
+}
+
+test "wt exec: --exec and -- parse only for wt open" {
+    let p = parse_args(["wt", "open", "--name", "x", "--exec", "claude --resume", "--", "--model", "opus", "a b", "--json"])
+    assert p.error_msg == "" && p.wt_exec == "claude --resume" && p.wt_name == "x"
+    assert p.wt_exec_args == ["--model", "opus", "a b", "--json"] && p.format != .Json
+    assert parse_args(["wt", "open", "--exec", "true", "--json"]).format == .Json
+    assert parse_args(["wt", "open", "--", "x"]).error_msg != ""
+    assert parse_args(["wt", "finish", "--exec", "true"]).error_msg != ""
+    assert parse_args(["check", ".", "--exec", "true"]).error_msg != ""
+    assert parse_args(["wt", "open", "--exec", "-rf"]).error_msg != ""
+    assert parse_args(["wt", "open", "--name", "-x", "--exec", "true"]).error_msg != ""
+    assert parse_args(["wt", "open", "--exec", "sh", "--", "-c", "exit 3"]).wt_exec_args == ["-c", "exit 3"]
+}
+
+test "wt exec: clot.json wt_post_open is read, and a bad one is a clear error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-wte-cfg-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let cfg = std.path.join(dir, "clot.json")
+        wte_write(cfg, "{\"wt_post_open\": [\"make setup\", \"echo 'a b'\"], \"wt_post_open_timeout_s\": 9}")
+        let plan = wt_launch_plan(dir, "claude", ["-p", "hi"]).ok() ?? WtLaunch {}
+        assert plan.argv == ["claude", "-p", "hi"] && plan.post_open == ["make setup", "echo 'a b'"] && plan.timeout_s == 9u64
+        wte_write(cfg, "{\"wt_post_open\": \"make\"}")
+        let e1 = wte_plan_err(dir, "")
+        assert std.text.contains(e1, "wt_post_open") && std.text.contains(e1, "clot.json")
+        wte_write(cfg, "{\"wt_post_open\": [1]}")
+        assert wte_plan_err(dir, "") != ""
+        wte_write(cfg, "{\"wt_post_open\": [\"echo 'oops\"]}")
+        let e2 = wte_plan_err(dir, "")
+        assert std.text.contains(e2, "wt_post_open") && std.text.contains(e2, "unclosed quote")
+        wte_write(cfg, "{\"wt_post_open_timeout_s\": 0}")
+        assert (wt_launch_plan(dir, "", []).ok() ?? WtLaunch { timeout_s: 1u64 }).timeout_s == 120u64
+        assert wte_plan_err(dir, "'open") != ""
+    }
+}
+
+test "wt exec: the command runs in the worktree with its env, args and exit code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-wte-run-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        let dir = wte_repo(root)
+        assert dir != ""
+        let rep = wte_open(dir, std.path.join(root, "pool"), "exec-a")
+        assert rep.ok
+        let env = wt_launch_env(rep.path, "exec-a", "", ExtConfig {})
+        let mark = std.path.join(root, "pwned")
+        let script = "{ pwd; printf '%s\\n' \"$$CLOT_WT_PATH\" \"$$CLOT_WT_NAME\" \"b=$$CLOT_WT_BRANCH\" \"$#\" \"$1\" \"$2\" \"$$PORT\"; } > probe.txt"
+        let argv = wt_exec_argv("sh -c", [script, "sh", "a b", "$(touch $mark)"]).ok() ?? []
+        assert wt_run_exec(rep.path, argv, env) == 0u8
+        let lines = read_text_or_empty(std.path.join(rep.path, "probe.txt")).lines()
+        assert lines.len() == 8u64
+        assert (std.path.resolve(lines[0]) ?? "") == (std.path.resolve(rep.path) ?? "x")
+        assert lines[1] == rep.path && lines[2] == "exec-a" && lines[3] == "b=" && lines[4] == "2"
+        assert lines[5] == "a b" && lines[6] == "$(touch $mark)" && lines[7] != ""
+        assert !std.sys.Fs.exists(mark)?
+        assert wt_run_exec(rep.path, ["sh", "-c", "exit 7"], env) == 7u8
+        assert wt_run_exec(rep.path, ["false"], env) == 1u8
+        assert wt_run_exec(rep.path, ["clot-no-such-program-xyz"], env) == 127u8
+        assert wt_run_exec(rep.path, ["./missing.sh"], env) == 127u8
+        assert wt_run_exec(rep.path, ["sh", "-c", "kill -TERM $$$$; sleep 1"], env) == 143u8
+        // clot holds SIGINT and SIGQUIT while the command runs; the command must not inherit that block.
+        let blk = "test -r /proc/self/status || exit 0; grep -q '^SigBlk:.*[2-7a-f]$' /proc/self/status && exit 9; exit 0"
+        assert wt_run_exec(rep.path, ["sh", "-c", blk], env) == 0u8
+        // The worktree stays after the command ends.
+        assert std.sys.Fs.exists(std.path.join(rep.path, "top"))?
+    }
+}
+
+test "wt exec: hostile names, branches and args are never run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-wte-bad-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        let dir = wte_repo(root)
+        assert dir != ""
+        let mark = std.path.join(root, "pwned")
+        let pool = std.path.join(root, "pool")
+        // A hostile --name becomes a plain slug; its bytes reach the child only as one env value.
+        let name = "$(touch $mark);rm -rf ~"
+        let rep = wte_open(dir, pool, name)
+        assert rep.ok && !std.text.contains(rep.path, "$") && !std.text.contains(rep.path, ";")
+        let env = wt_launch_env(rep.path, sanitize_slug(name), "", ExtConfig {})
+        let args: Vec<str> = ["$(touch pwned)", ";rm -rf x", "`touch pwned`"]
+        assert wt_run_exec(rep.path, wt_exec_argv("touch --", args).ok() ?? [], env) == 0u8
+        assert std.sys.Fs.exists(std.path.join(rep.path, "$(touch pwned)"))? && std.sys.Fs.exists(std.path.join(rep.path, ";rm -rf x"))?
+        assert !std.sys.Fs.exists(std.path.join(rep.path, "pwned"))? && !std.sys.Fs.exists(mark)?
+        // CMD itself is not a shell line either.
+        let argv = wt_exec_argv("echo hi; touch $mark && touch $mark | touch $mark", []).ok() ?? []
+        assert argv[0] == "echo" && argv.len() == 10u64
+        assert wt_run_exec(rep.path, argv, env) == 0u8
+        assert !std.sys.Fs.exists(mark)?
+        // Hostile branches never reach git or the env.
+        assert wt_opts_problem(WtOpenOpts { branch: "$(touch$${IFS}$mark)" }) != ""
+        assert wt_opts_problem(WtOpenOpts { branch: "a;touch x" }) != "" && wt_opts_problem(WtOpenOpts { branch: "a\nb" }) != ""
+        assert wt_opts_problem(WtOpenOpts { branch: "-b" }) != "" && wt_opts_problem(WtOpenOpts { branch: "feat/ok-1" }) == ""
+        let refused = wt_open(dir, "hb", "HEAD", pool, false, false, WtOpenOpts { branch: "x`touch $mark`" }) is .Err(_)
+        assert refused && !std.sys.Fs.exists(mark)?
+        // A wt_post_open entry is argv too: `;` and `touch` are just args to `sh -c 'exit 0'`.
+        let hook = "sh -c 'exit 0' ; touch $mark"
+        assert wt_run_hook(rep.path, hook, env, 5u64) == hook && !std.sys.Fs.exists(mark)?
+    }
+}
+
+test "wt exec: wt_post_open failures and timeouts are reported and the worktree stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bg-wte-hook-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        let dir = wte_repo(root)
+        assert dir != ""
+        let rep = wte_open(dir, std.path.join(root, "pool"), "hooks")
+        assert rep.ok
+        let env = wt_launch_env(rep.path, "hooks", "", ExtConfig {})
+        let hook = "sh -c 'printf %s \"$$CLOT_WT_NAME\" > hook.txt'"
+        assert wt_run_hook(rep.path, hook, env, 5u64) == hook
+        assert read_text_or_empty(std.path.join(rep.path, "hook.txt")) == "hooks"
+        let failed = wt_run_hook(rep.path, "sh -c 'echo first >&2; echo second >&2; exit 3'", env, 5u64)
+        assert failed == "sh -c 'echo first >&2; echo second >&2; exit 3' failed: first"
+        assert wt_run_hook(rep.path, "false", env, 5u64) == "false failed: exit 1"
+        assert std.text.contains(wt_run_hook(rep.path, "clot-no-such-program-xyz", env, 5u64), " failed: ")
+        let t0 = std.sys.Clock.now()
+        assert wt_run_hook(rep.path, "sleep 30", env, 1u64) == "sleep 30 failed: timed out after 1 s"
+        assert ms_since(t0) < 20000u64
+        assert std.sys.Fs.exists(std.path.join(rep.path, "top"))?
+    }
+}

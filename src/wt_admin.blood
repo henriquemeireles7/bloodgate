@@ -22,9 +22,11 @@ pub fn wt_opts_from(p: ParsedArgs) -> WtOpenOpts {
     WtOpenOpts { branch: p.branch_name.clone(), sparse: split_csv(p.wt_sparse), no_checkout: p.wt_no_checkout }
 }
 
-// "" when the options are usable. A leading '-' would reach git as a flag, so it is refused here.
+// "" when the options are usable. A leading '-' would reach git as a flag, so it is refused here, and
+// so are blanks, control bytes and shell metacharacters: the branch also lands in CLOT_WT_BRANCH.
 pub fn wt_opts_problem(o: WtOpenOpts) -> str {
-    if o.branch.starts_with("-") || o.branch.contains(" ") || o.branch.contains("..") { return "bad --branch '${o.branch}': use a plain branch name" }
+    let bad_branch = !o.branch.is_empty() && (!is_safe_git_ref_arg(o.branch) || o.branch.contains(".."))
+    if bad_branch { return "bad --branch '${o.branch}': use a plain branch name" }
     for p in o.sparse {
         if p.starts_with("-") { return "bad --sparse path '$p'" }
     }
@@ -38,7 +40,7 @@ pub fn wt_is_locked(wt: str) -> bool needs { std.sys.Fs } {
 }
 
 // git's reason: its first "fatal:" or "error:" line, else its first line.
-priv fn wt_first_line(s: str) -> str {
+pub fn wt_first_line(s: str) -> str {
     let ls = std.text.lines(std.text.trim(s))
     for l in ls {
         if l.starts_with("fatal:") || l.starts_with("error:") { return l.clone() }

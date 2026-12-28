@@ -22,6 +22,9 @@ pub struct ParsedArgs {
     pub wt_base: str = ""
     pub wt_pool_dir: str = ""
     pub wt_sparse: str = ""
+    // `wt open --exec CMD [-- ARGS...]`: the command to start in the new worktree, and its extra args.
+    pub wt_exec: str = ""
+    pub wt_exec_args: Vec<str> = []
     pub only_steps: str = ""
     pub remote: str = ""
     pub sha: str = ""
@@ -181,6 +184,7 @@ priv fn apply_string_flag(flag: str, val: str, mut out: ParsedArgs) -> bool {
     if flag == "--base" { out.wt_base = val.clone(); return true }
     if flag == "--pool-dir" { out.wt_pool_dir = val.clone(); return true }
     if flag == "--sparse" { out.wt_sparse = val.clone(); return true }
+    if flag == "--exec" { out.wt_exec = val.clone(); return true }
     if flag == "--only" { out.only_steps = val.clone(); return true }
     if flag == "--remote" { out.remote = val.clone(); return true }
     if flag == "--sha" { out.sha = val.clone(); return true }
@@ -194,7 +198,7 @@ priv fn is_value_flag(flag: str) -> bool {
         || flag == "--changed" || flag == "--files" || flag == "--listing" || flag == "--prefixes" || flag == "--require-trailer" || flag == "--format"
         || flag == "--max-lines" || flag == "--max-complexity" || flag == "--max-chars" || flag == "--max-files" || flag == "--max-diff-lines"
         || flag == "--dup-lines" || flag == "--workers"
-        || flag == "--name" || flag == "--base" || flag == "--pool-dir" || flag == "--sparse"
+        || flag == "--name" || flag == "--base" || flag == "--pool-dir" || flag == "--sparse" || flag == "--exec"
         || flag == "--size" || flag == "--max-age-min"
         || flag == "--only" || flag == "--remote" || flag == "--sha" || flag == "--check-baseline"
         || flag == "--interval" || flag == "--tries" || flag == "--audit"
@@ -277,6 +281,17 @@ priv fn apply_run_bool_flag(flag: str, mut out: ParsedArgs) -> bool {
     false
 }
 
+// `wt open --exec CMD -- ARGS...`: each word after `--` is one more argv entry for CMD, kept as is.
+priv fn is_wt_open(p: ParsedArgs) -> bool { p.cmd == .Wt && p.wt_action == .Open }
+
+priv fn take_exec_args(args: [str], from: u64, mut out: ParsedArgs) {
+    if !is_wt_open(out) || out.wt_exec.is_empty() {
+        out.error_msg = "arguments after '--' need `clot wt open --exec CMD`"
+        return
+    }
+    for j in from..args.len() { out.wt_exec_args.push(args[j].clone()) }
+}
+
 pub fn parse_args(args: [str]) -> ParsedArgs {
     let out = ParsedArgs {}
     let i = parse_subcommand(args, mut out)
@@ -284,6 +299,7 @@ pub fn parse_args(args: [str]) -> ParsedArgs {
     while i < args.len() {
         let a = args[i]
         if a == "--help" || a == "-h" { out.cmd = .Help; return out }
+        if a == "--" { take_exec_args(args, i + 1u64, mut out); return out }
         if is_value_flag(a) {
             if i + 1u64 >= args.len() || (a != "--cmd" && args[i + 1u64].starts_with("-")) {
                 out.error_msg = "missing value for '$a'"
@@ -311,5 +327,6 @@ pub fn parse_args(args: [str]) -> ParsedArgs {
             return out
         }
     }
+    if !out.wt_exec.is_empty() && !is_wt_open(out) { out.error_msg = "--exec only works with `clot wt open`" }
     out
 }

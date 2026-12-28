@@ -1,0 +1,200 @@
+namespace clot
+
+// `clot wt open --exec CMD [-- ARGS...]` and clot.json `wt_post_open`: commands that run inside the
+// worktree `wt open` just made, with its path, name, branch, ports and .env files in their environment.
+//
+// No shell, by design. CMD and each wt_post_open entry are split into argv by wt_split_argv: blanks
+// separate words, '...' keeps its bytes as they are, "..." too except for \" and \\, and a backslash
+// outside quotes keeps the next byte. Nothing else means anything: $ ` ; | & < > * ~ are plain bytes,
+// so no value can start a second command. The args after `--`, --name, the branch and the path are
+// never split at all; each reaches the child as one argv entry or one env value. A shell is opt-in
+// and visible on the command line: `clot wt open --name x --exec sh -- -c 'pwd; make dev'`.
+
+// What `wt open` runs once the worktree is ready: the clot.json commands, then the --exec argv.
+pub struct WtLaunch {
+    pub argv: Vec<str> = []
+    pub post_open: Vec<str> = []
+    pub timeout_s: u64 = 120
+    pub ext: ExtConfig = ExtConfig {}
+}
+
+priv fn wt_is_blank(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 }
+
+// The bytes of a quoted run that starts just past its opening quote `q`, pushed onto `cur`; the index
+// past the closing quote, or .None when the quote never closes.
+priv fn wt_argv_quoted(b: [u8], start: u64, q: u8, mut cur: std.bytes.Bytes) -> Option<u64> {
+    let i = start
+    while i < b.len() {
+        if b[i] == q { return .Some(i + 1u64) }
+        let escaped = q == 34u8 && b[i] == 92u8 && i + 1u64 < b.len() && (b[i + 1u64] == 34u8 || b[i + 1u64] == 92u8)
+        if escaped { i = i + 1u64 }
+        cur.push_byte(b[i])
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn wt_argv_word(cur: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(cur.view_of()) }
+
+// CMD as argv, by the rules at the top of this file.
+pub fn wt_split_argv(s: str) -> Result<Vec<str>, str> {
+    if s.contains("\0") { return .Err("'$s' holds a NUL byte") }
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_word = false
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if wt_is_blank(c) {
+            if in_word { out.push(wt_argv_word(cur)); cur = std.bytes.Bytes.new(); in_word = false }
+            i = i + 1u64
+            continue
+        }
+        in_word = true
+        if c == 39u8 || c == 34u8 {
+            let .Some(next) = wt_argv_quoted(b, i + 1u64, c, mut cur) else { return .Err("unclosed quote in '$s'") }
+            i = next
+            continue
+        }
+        if c == 92u8 && i + 1u64 < b.len() { i = i + 1u64 }
+        cur.push_byte(b[i])
+        i = i + 1u64
+    }
+    if in_word { out.push(wt_argv_word(cur)) }
+    if out.len() == 0u64 { return .Err("empty command") }
+    .Ok(out)
+}
+
+// The --exec argv: CMD split, then each arg after `--` as it is.
+pub fn wt_exec_argv(cmd: str, extra: [str]) -> Result<Vec<str>, str> {
+    let argv = wt_split_argv(cmd)?
+    if argv[0].starts_with("-") { return .Err("--exec '$cmd': a program name cannot start with '-'") }
+    for a in extra { argv.push(a.clone()) }
+    .Ok(argv)
+}
+
+// Read before the worktree is made, so a bad --exec or wt_post_open stops `wt open` with nothing to undo.
+pub fn wt_launch_plan(root: str, exec: str, extra: [str]) -> Result<WtLaunch, str> needs { std.sys.Fs, std.sys.Env } {
+    let top = git_toplevel_native(root)
+    let ext = load_ext_config(if top.is_empty() { root } else { top })?
+    for c in ext.wt_post_open {
+        if wt_split_argv(c) is .Err(e) { return .Err("clot.json wt_post_open: $e") }
+    }
+    let argv = if exec.is_empty() { [] } else { wt_exec_argv(exec, extra)? }
+    let timeout_s = if ext.wt_post_open_timeout_s == 0u64 { 120u64 } else { ext.wt_post_open_timeout_s }
+    .Ok(WtLaunch { argv, post_open: ext.wt_post_open.clone(), timeout_s, ext })
+}
+
+// clot's environment plus the worktree's path, name and branch, and what `clot wt env` gives it: its own
+// port block, TMPDIR and the copied .env files.
+pub fn wt_launch_env(path: str, name: str, branch: str, ext: ExtConfig) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let extra: Vec<str> = ["CLOT_WT_PATH=$path", "CLOT_WT_NAME=$name", "CLOT_WT_BRANCH=$branch"]
+    let rep = wt_env(path, "", "", ext, false)
+    if rep.ok { for v in rep.vars { extra.push(v.clone()) } } else { write_stderr("clot: wt env: ${rep.detail}\n") }
+    px_env_with(extra)
+}
+
+priv fn wt_hook_why(res: std.sys.Output) -> str {
+    let why = wt_first_line(if std.text.trim(res.stderr).is_empty() { res.stdout } else { res.stderr })
+    if why.is_empty() { "exit ${x_exit(res.status)}" } else { why }
+}
+
+// One wt_post_open entry: its text when it passed, else "<cmd> failed: <first line>". Its output is
+// captured, so `--json` stays one report; a hung one is killed at the timeout.
+pub fn wt_run_hook(path: str, line: str, env: [str], timeout_s: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let argv = match wt_split_argv(line) { .Ok(v) => v, .Err(e) => { return "$line failed: $e" } }
+    let cmd = px_command_env(argv[0], path, .Some([e.clone() for e in env]))
+    for j in 1u64..argv.len() { cmd.args.push(argv[j].clone()) }
+    std.sys.timeout(mut cmd, timeout_s * 1000000000u64)
+    let t0 = std.sys.Clock.now()
+    let res = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => {
+            let late = ms_since(t0) + 5u64 >= timeout_s * 1000u64
+            return if late { "$line failed: timed out after ${timeout_s} s" } else { "$line failed: could not start ${argv[0]}" }
+        }
+    }
+    if res.timed_out { return "$line failed: timed out after ${timeout_s} s" }
+    if res.status is .Code(0) { return line.clone() }
+    "$line failed: ${wt_hook_why(res)}"
+}
+
+// A bare name is looked up on PATH; a name with a slash, or a relative PATH entry, is taken from the worktree.
+priv fn wt_exec_program(path: str, prog: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let found = if prog.contains("/") { prog.clone() } else { std.sys.which(prog, .AllowScripts) ?? "" }
+    if found.is_empty() || std.path.is_abs(found) { found } else { std.path.join(path, found) }
+}
+
+// `K=V` entries as an env map; an entry with no name, or a name seen before, is dropped (the first wins).
+priv fn wt_env_map(env: [str]) -> std.sys.EnvMap fails { std.Malformed } {
+    let pairs: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    for e in env {
+        let k = px_env_key(e)
+        if k.is_empty() || k.len() >= e.len() || seen.contains(k) { continue }
+        seen.insert(k.clone())
+        pairs.push((k.clone(), glob.drop_bytes(e, k.len() + 1u64)))
+    }
+    std.sys.EnvMap.from(pairs)?
+}
+
+// SIGINT and SIGQUIT read from a signalfd while the command runs, as system(3) ignores them: Ctrl-C
+// reaches the agent, which owns the terminal, and clot stays to hand back its exit code.
+priv fn wt_hold_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    try { Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Quit])?) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+priv fn wt_release_signals(move held: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    let .Some(w) = move held else { return }
+    // Drain what arrived, or closing the watcher would deliver it to clot and end it mid-report.
+    loop {
+        let got = try { std.sys.Signals.try_recv(w)? } catch { std.sys.IoError { .. } => Option<std.sys.Signal>.None }
+        if got is .None { break }
+    }
+    let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// Runs argv in the worktree on clot's own stdin, stdout and stderr; its exit code (128+N for signal N,
+// 127 when it cannot start).
+pub fn wt_run_exec(path: str, argv: [str], env: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals } {
+    let prog = wt_exec_program(path, argv[0])
+    if prog.is_empty() { write_stderr("clot: wt open --exec: '${argv[0]}' not found on PATH\n"); return 127u8 }
+    let raw: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(prog))]
+    for j in 1u64..argv.len() { raw.push(std.bytes.Bytes.from_vec(std.bytes.of_str(argv[j]))) }
+    let cmd = std.sys.RawCommand.new(move raw)
+    cmd.cwd = path.clone()
+    cmd.env = try { Option.Some(wt_env_map(env)?) } catch {
+        std.Malformed { .. } => { write_stderr("clot: wt open --exec: the environment holds a malformed entry\n"); return 127u8 }
+    }
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let held = wt_hold_signals()
+    let code = try { x_exit(std.sys.run_raw_inherit(cmd, opts)?) } catch {
+        std.sys.IoError { .. } => { write_stderr("clot: wt open --exec: could not start $prog\n"); 127u8 }
+    }
+    wt_release_signals(move held)
+    code
+}
+
+pub fn wt_print_open(fmt: OutputFormat, rep: WtOpenReport, to_err: bool) needs { std.sys.Stdio } {
+    if fmt == .Json { write_stdout("${std.json.encode(rep)}\n"); return }
+    let line = "wt open [${rep.mode}/${rep.platform}] ${rep.path} (${rep.elapsed_ms} ms, deps linked=${rep.deps.linked} installed=${rep.deps.installed})\n"
+    if to_err { write_stderr(line) } else { write_stdout(line) }
+    for x in rep.post {
+        if x.contains(" failed: ") { write_stderr("clot: wt open: $x\n") }
+    }
+}
+
+// After `wt open`: the clot.json commands, the report, then --exec, whose exit code becomes clot's.
+// The worktree stays open either way; its path goes to stderr so the caller can `clot wt finish` it.
+pub fn wt_launch(p: ParsedArgs, plan: WtLaunch, mut rep: WtOpenReport) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Signals } {
+    let run = !p.dry_run
+    let has_exec = plan.argv.len() > 0u64
+    let env: Vec<str> = if run && (has_exec || plan.post_open.len() > 0u64) { wt_launch_env(rep.path, sanitize_slug(p.wt_name), rep.branch, plan.ext) } else { [] }
+    if run { for c in plan.post_open { rep.post.push(wt_run_hook(rep.path, c, env, plan.timeout_s)) } }
+    // With --exec, stdout belongs to the command: the text line goes to stderr (the JSON report stays on stdout).
+    wt_print_open(p.format, rep, has_exec)
+    if !run || !has_exec { return 0u8 }
+    let code = wt_run_exec(rep.path, plan.argv, env)
+    write_stderr("clot: worktree ${rep.path} stays open (exit $code); finish it with `clot wt finish ${rep.path}`\n")
+    code
+}

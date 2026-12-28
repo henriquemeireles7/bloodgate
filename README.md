@@ -107,6 +107,7 @@ clot issue create "Rate-limit /login" --priority 1 --kind bug --label auth
 clot ready                                       # unblocked work, most urgent first (--json for agents)
 clot issue claim                                 # atomic claim for this worktree (auto-fills Task: trailer)
 clot wt open . --name fix-login                  # isolated checkout from the warm pool (~2.6 ms)
+clot wt open --name fix-login --exec claude      # ...and start an agent inside it (no shell; exit code passes through)
 git commit -m 'fix(auth): limit logins'
 clot submit --wait                               # gate & land on the serialized merge train
 clot issue close --proof <sha> && clot pulse --heal
