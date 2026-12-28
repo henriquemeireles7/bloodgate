@@ -21,12 +21,17 @@ pub fn write_stderr(s: str) needs { std.sys.Stdio } {
 }
 
 pub fn resolve_config_or_emit(p: ParsedArgs) -> Option<Config> needs { std.sys.Fs, std.sys.Stdio } {
+    match resolve_config(p) {
+        .Ok(cfg) => .Some(cfg)
+        .Err(e) => { emit_cli_error(p.format, e.violation, e.why, e.fix); .None }
+    }
+}
+
+// The config a command runs with: clot.json (or the defaults) plus the command-line overrides.
+pub fn resolve_config(p: ParsedArgs) -> Result<Config, CliError> needs { std.sys.Fs } {
     // A typo'd or file DIR scanned 0 files and passed; a gate that cannot see its target fails instead.
     let is_dir = try { std.sys.Fs.stat(p.root)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
-    if !is_dir {
-        emit_cli_error(p.format, "no_such_dir", "${p.root} is not a directory.", "Pass the repository directory; use --files for single files.")
-        return .None
-    }
+    if !is_dir { return .Err(CliError { violation: "no_such_dir", why: "${p.root} is not a directory.", fix: "Pass the repository directory; use --files for single files." }) }
     let cfg_path = if p.config_path.is_empty() { config_path_in(p.root) } else { p.config_path.clone() }
     let loaded: Option<Config> = try {
         let c = match load_config_if_exists(cfg_path)? {
@@ -37,10 +42,7 @@ pub fn resolve_config_or_emit(p: ParsedArgs) -> Option<Config> needs { std.sys.F
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None
     }
-    let .Some(cfg) = loaded else {
-        emit_cli_error(p.format, "invalid_config", "Could not read or parse clot.json.", "Fix JSON syntax in clot.json or run `clot init --dry-run`.")
-        return .None
-    }
+    let .Some(cfg) = loaded else { return .Err(CliError { violation: "invalid_config", why: "Could not read or parse clot.json.", fix: "Fix JSON syntax in clot.json or run `clot init --dry-run`." }) }
     if cfg.skip_dirs.len() == 0u64 { cfg.skip_dirs = default_skip_dirs() }
     if p.max_lines_override is .Some(v) { cfg.max_file_lines = v }
     if p.max_complexity_override is .Some(v) { cfg.max_function_complexity = v }
@@ -48,7 +50,7 @@ pub fn resolve_config_or_emit(p: ParsedArgs) -> Option<Config> needs { std.sys.F
     if p.no_defaults { cfg.defaults = false }
     if p.deep || p.duplication { cfg.duplication = true }
     if p.deep || p.unused_exports { cfg.unused_exports = true }
-    .Some(cfg)
+    .Ok(cfg)
 }
 
 pub fn load_baseline_or_emit(p: ParsedArgs, base_path: str) -> Result<Option<Baseline>, ()> needs { std.sys.Fs, std.sys.Stdio } {

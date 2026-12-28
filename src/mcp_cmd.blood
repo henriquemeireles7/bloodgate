@@ -1,0 +1,209 @@
+namespace clot
+
+// `clot mcp`: a Model Context Protocol server on stdin/stdout. JSON-RPC 2.0, one message per line;
+// requests get one line back, notifications none. Stdio only: no socket, no `.Net`. A bad line gets
+// an error and the server reads on; end of input ends it with status 0. Tools: mcp_tools.blood.
+
+pub const MCP_PROTOCOL: str = "2025-06-18"
+// The longest message read: anything longer is answered with one parse error and skipped.
+pub const MCP_MAX_LINE: u64 = 8388608
+// Deeper arrays or objects than this are refused before any parser walks them.
+pub const MCP_MAX_DEPTH: u64 = 64
+
+// Splits stdin into lines across reads. `tail` holds a line still arriving; `skipping` drops the rest
+// of a line already refused as too long.
+pub struct McpFrame {
+    pub tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub skipping: bool = false
+    pub max: u64 = MCP_MAX_LINE
+}
+
+// One complete line, or the reason it cannot be read (`problem`, answered with -32700).
+pub struct McpLine {
+    pub text: str = ""
+    pub problem: str = ""
+}
+
+pub fn mcp_rpc_ok(id_json: str, result_json: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}" }
+
+pub fn mcp_rpc_err(id_json: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+pub fn mcp_tool_result(payload: str, is_err: bool) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(payload)}}],\"isError\":${if is_err { "true" } else { "false" }}}"
+}
+
+// Nesting depth of `b` outside strings, stopping once it passes `limit`.
+pub fn mcp_depth_over(b: [u8], limit: u64) -> bool {
+    let depth: u64 = 0
+    let in_str = false
+    let esc = false
+    for c in b {
+        if in_str {
+            if esc { esc = false } else if c == 92u8 { esc = true } else if c == 34u8 { in_str = false }
+            continue
+        }
+        if c == 34u8 { in_str = true }
+        else if c == 91u8 || c == 123u8 { depth = depth + 1u64; if depth > limit { return true } }
+        else if (c == 93u8 || c == 125u8) && depth > 0u64 { depth = depth - 1u64 }
+    }
+    false
+}
+
+// One whole JSON value and nothing after it.
+pub fn mcp_is_json(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || mcp_depth_over(b, MCP_MAX_DEPTH) { return false }
+    let c = std.json.Cursor.new(b)
+    try { c.skip_value()?; c.at_end() } catch { std.json.Bad { .. } => false }
+}
+
+priv fn mcp_take_line(mut f: McpFrame, part: [u8], mut out: Vec<McpLine>) {
+    if f.skipping { f.skipping = false; f.tail.clear(); return }
+    if f.tail.len() + part.len() > f.max { f.tail.clear(); out.push(McpLine { problem: "message too large" }); return }
+    f.tail.push_bytes(part)
+    let line = try { std.text.from_utf8_slice(f.tail.view_of())? } catch { std.Malformed { .. } => { f.tail.clear(); out.push(McpLine { problem: "message is not UTF-8" }); return } }
+    f.tail.clear()
+    out.push(McpLine { text: line })
+}
+
+// The complete lines `chunk` ends, in order; what follows the last newline waits for the next read.
+pub fn mcp_feed(mut f: McpFrame, chunk: [u8]) -> Vec<McpLine> {
+    let out: Vec<McpLine> = []
+    let n = chunk.len()
+    let start: u64 = 0
+    while start < n {
+        let nl = std.bytes.find_byte(chunk, start, n, 10u8)
+        if nl >= n { break }
+        mcp_take_line(mut f, chunk[start..nl], mut out)
+        start = nl + 1u64
+    }
+    if f.skipping || start >= n { return out }
+    f.tail.push_bytes(chunk[start..n])
+    if f.tail.len() > f.max {
+        f.tail.clear()
+        f.skipping = true
+        out.push(McpLine { problem: "message too large" })
+    }
+    out
+}
+
+// The last line when input ends without a newline.
+pub fn mcp_finish(mut f: McpFrame) -> Vec<McpLine> {
+    let out: Vec<McpLine> = []
+    if !f.skipping && f.tail.len() > 0u64 { mcp_take_line(mut f, [], mut out) }
+    out
+}
+
+pub fn mcp_init_result(params: Option<std.json.Cursor>) -> str {
+    let asked = match params {
+        .Some(p) => try { p.opt_str("protocolVersion")? ?? "" } catch { std.json.Bad { .. } => "" }
+        .None => ""
+    }
+    let v = if asked == "2025-03-26" || asked == "2024-11-05" { asked } else { MCP_PROTOCOL }
+    "{\"protocolVersion\":${std.json.encode(v)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"clot\",\"version\":${std.json.encode(VERSION)}}}"
+}
+
+// The keys of a JSON object, or .None when `c` is not one.
+pub fn mcp_object_keys(c: std.json.Cursor) -> Option<Vec<str>> {
+    try {
+        if !(c.kind()? is .Object) { return .None }
+        let keys: Vec<str> = []
+        let it = c
+        loop {
+            let .Some(f) = it.next_field()? else { break }
+            keys.push(f.key_str()?)
+        }
+        .Some(keys)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+// Checks tool arguments against the tool's schema: an object, only its keys, every required one.
+pub fn mcp_check_args(fields: [ContractField], args: std.json.Cursor) -> Result<Vec<str>, str> {
+    let .Some(keys) = mcp_object_keys(args) else { return .Err("arguments must be an object") }
+    let names: Vec<str> = [f.name.clone() for f in fields]
+    for k in keys {
+        if !names.contains(k) { return .Err("unknown argument '$k'") }
+    }
+    for f in fields {
+        if f.required && !keys.contains(f.name) { return .Err("missing required argument '${f.name}'") }
+    }
+    .Ok(keys)
+}
+
+priv fn mcp_call(s: McpSession, id_json: str, params: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let .Some(p) = params else { return mcp_rpc_err(id_json, -32602i64, "tools/call needs params") }
+    let name = try { p.opt_str("name")? ?? "" } catch { std.json.Bad { .. } => "" }
+    let .Some(fields) = mcp_tool_fields(mcp_tool_spec(), name) else { return mcp_rpc_err(id_json, -32602i64, "unknown tool '$name'") }
+    let args = try { p.opt_field("arguments")? ?? std.json.Cursor.new("{}") } catch { std.json.Bad { .. } => std.json.Cursor.new("[]") }
+    let keys = match mcp_check_args(fields, args) {
+        .Ok(k) => k
+        .Err(msg) => { return mcp_rpc_err(id_json, -32602i64, "$name: $msg") }
+    }
+    let a = try { args.decode<McpArgs>()? } catch { std.json.Bad { .. } => { return mcp_rpc_err(id_json, -32602i64, "$name: an argument has the wrong type") } }
+    let r = mcp_run_tool(s, name, a, keys)
+    if !r.bad.is_empty() { return mcp_rpc_err(id_json, -32602i64, "$name: ${r.bad}") }
+    mcp_rpc_ok(id_json, mcp_tool_result(r.text, !r.ok))
+}
+
+priv fn mcp_dispatch(s: McpSession, id_json: str, method: str, params: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    if method == "initialize" { return mcp_rpc_ok(id_json, mcp_init_result(params)) }
+    if method == "ping" { return mcp_rpc_ok(id_json, "{}") }
+    if method == "tools/list" { return mcp_rpc_ok(id_json, s.tools_json) }
+    if method == "tools/call" { return mcp_call(s, id_json, params) }
+    mcp_rpc_err(id_json, -32601i64, "method not found: $method")
+}
+
+// The request id as raw JSON: "" for a notification (no id), "null" for an id that is not a string or number.
+priv fn mcp_id_json(cur: std.json.Cursor) -> str {
+    try {
+        let .Some(c) = cur.opt_field("id")? else { return "" }
+        let k = c.kind()?
+        if k is .Str || k is .Number { std.text.from_utf8_lossy(c.raw()?) } else { "null" }
+    } catch {
+        std.json.Bad { .. } => "null"
+    }
+}
+
+// The reply to one line: "" for a blank line or a notification.
+pub fn mcp_handle_line(s: McpSession, line: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let text = std.text.trim(line)
+    if text.is_empty() { return "" }
+    if !mcp_is_json(text) { return mcp_rpc_err("null", -32700i64, "parse error") }
+    let b: [u8] = text
+    let cur = std.json.Cursor.new(b)
+    let is_obj = try { cur.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj { return mcp_rpc_err("null", -32600i64, "invalid request: expected one JSON object") }
+    let id_json = mcp_id_json(cur)
+    let version = try { cur.opt_str("jsonrpc")? ?? "" } catch { std.json.Bad { .. } => "" }
+    let method = try { cur.opt_str("method")? ?? "" } catch { std.json.Bad { .. } => "" }
+    let reply_id = if id_json.is_empty() { "null" } else { id_json.clone() }
+    if version != "2.0" || method.is_empty() || id_json == "null" { return mcp_rpc_err(reply_id, -32600i64, "invalid request: needs jsonrpc \"2.0\", a method and a string or number id") }
+    if id_json.is_empty() { return "" }
+    let params = try { cur.opt_field("params")? } catch { std.json.Bad { .. } => .None }
+    mcp_dispatch(s, id_json, method, params)
+}
+
+priv fn mcp_answer(s: McpSession, lines: [McpLine]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
+    for l in lines {
+        let resp = if l.problem.is_empty() { mcp_handle_line(s, l.text) } else { mcp_rpc_err("null", -32700i64, "parse error: ${l.problem}") }
+        if !resp.is_empty() { write_stdout("$resp\n") }
+    }
+}
+
+pub fn cmd_mcp() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
+    let s = mcp_session(".")
+    let f = McpFrame {}
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        buf.clear()
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        mcp_answer(s, mcp_feed(mut f, buf.view_of()))
+    }
+    mcp_answer(s, mcp_finish(mut f))
+    0u8
+}

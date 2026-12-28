@@ -1,0 +1,284 @@
+namespace clot
+
+// The tools `clot mcp` serves. Their schemas are a ContractSpec, so tools/list comes from the same
+// JSON Schema writer `clot gen` uses for generated MCP servers (gen_emit_mcp.blood). The issue tools
+// run `clot-issue` (the tracker lives in that binary); the worktree tools run this clot binary,
+// so the git and dependency commands they start write to a captured pipe, never to the protocol stream.
+// check, pulse and submit_status run in this process.
+
+// Every argument any tool takes; a tool's own schema says which of them it accepts.
+@derive(std.Json)
+pub struct McpArgs {
+    pub root: str = ""
+    pub id: str = ""
+    pub lease: str = ""
+    pub reason: str = ""
+    pub proof: str = ""
+    pub title: str = ""
+    pub priority: u64 = 2
+    pub kind: str = ""
+    pub needs: Vec<str> = []
+    pub paths: Vec<str> = []
+    pub changed: str = ""
+    pub name: str = ""
+    pub path: str = ""
+}
+
+// What a tool call gave back: `bad` is an argument the server refuses (JSON-RPC -32602); otherwise
+// `text` is the JSON payload and `ok` false sets the result's isError.
+pub struct McpOut {
+    pub ok: bool = true
+    pub text: str = ""
+    pub bad: str = ""
+}
+
+// What the server serves: the default root (the git toplevel it started in) and that repository's
+// git common dir, which every `root` a call names must share.
+pub struct McpSession {
+    pub root: str = ""
+    pub common: str = ""
+    pub tools_json: str = ""
+}
+
+@derive(std.Json)
+priv struct McpRunError {
+    ok: bool
+    error: str
+    output: str
+}
+
+priv fn mcp_field(name: str, kind: str, required: bool, doc: str) -> ContractField {
+    ContractField { name: name.clone(), kind: kind.clone(), required, doc: doc.clone() }
+}
+
+priv fn mcp_tool(mut spec: ContractSpec, name: str, doc: str, move fields: Vec<ContractField>) {
+    fields.push(mcp_field("root", "str", false, "Repository path (default: the git toplevel the server started in); must be a worktree of that repository"))
+    let ty = "${name}_args"
+    spec.types.push(ContractType { name: ty.clone(), fields: move fields })
+    spec.ops.push(ContractOp { name: name.clone(), input: ty, output: "json", doc: doc.clone() })
+}
+
+pub fn mcp_tool_spec() -> ContractSpec {
+    let spec = ContractSpec { service: "clot", version: VERSION }
+    let id = mcp_field("id", "str", true, "Issue id, e.g. cl-1a2b")
+    mcp_tool(mut spec, "ready", "Unblocked open issues, most urgent first", [])
+    mcp_tool(mut spec, "issue_show", "One issue with its links and history", [id.clone()])
+    mcp_tool(mut spec, "issue_claim", "Claim an issue (renews the lease when you already hold it)", [id.clone(), mcp_field("lease", "str", false, "Lease length such as 30m, 2h or 1d")])
+    mcp_tool(mut spec, "issue_done", "Close an issue you finished; prints what became ready", [id.clone(), mcp_field("reason", "str", true, "One line: what shipped"), mcp_field("proof", "str", false, "Commit SHA or URL that proves it")])
+    mcp_tool(mut spec, "issue_create", "File a new issue", [mcp_field("title", "str", true, "Issue title"), mcp_field("priority", "u64", false, "0 (urgent) to 4; default 2"), mcp_field("kind", "str", false, "task, bug, feature, chore or epic"), mcp_field("needs", "Vec<str>", false, "Ids of issues this one waits on")])
+    mcp_tool(mut spec, "check", "clot check findings as JSON: the whole tree, given files, or what changed since a ref", [mcp_field("paths", "Vec<str>", false, "Repo-relative files to scan"), mcp_field("changed", "str", false, "Scan only files changed since this git ref")])
+    mcp_tool(mut spec, "wt_open", "Open an isolated worktree from the warm pool; returns its path", [mcp_field("name", "str", true, "Short slug for the worktree")])
+    mcp_tool(mut spec, "wt_finish", "Finish a worktree: recycle it into the warm pool or remove it", [mcp_field("path", "str", true, "Worktree path wt_open returned")])
+    mcp_tool(mut spec, "submit_status", "The submit queue with ETAs", [])
+    mcp_tool(mut spec, "pulse", "One health view: CI, work board, flaky steps, caches, worktrees", [])
+    spec
+}
+
+// The tools/list result, built once per session.
+pub fn mcp_tools_json(spec: ContractSpec) -> str { mcp_tools_list_json(spec, gen_type_index(spec)) }
+
+// The fields `name` accepts, or .None for a tool the server does not have.
+pub fn mcp_tool_fields(spec: ContractSpec, name: str) -> Option<Vec<ContractField>> {
+    for ty in spec.types {
+        if ty.name == "${name}_args" { return .Some(ty.fields.clone()) }
+    }
+    .None
+}
+
+pub fn mcp_bad(msg: str) -> McpOut { McpOut { ok: false, bad: msg.clone() } }
+
+pub fn mcp_fail(msg: str) -> McpOut { McpOut { ok: false, text: std.json.encode(McpRunError { ok: false, error: msg.clone(), output: "" }) } }
+
+priv fn mcp_byte_ok(c: u8, extra: [u8]) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || std.bytes.find_byte(extra, 0u64, extra.len(), c) < extra.len()
+}
+
+// An argument passed to a child as one argv word: 1..max bytes of [A-Za-z0-9] plus `extra`,
+// never starting with `-` (an option) or `.`.
+pub fn mcp_word_ok(s: str, max: u64, extra: str) -> bool {
+    if s.is_empty() || s.len() > max || s.starts_with("-") || s.starts_with(".") { return false }
+    let b: [u8] = s
+    let ex: [u8] = extra
+    for c in b {
+        if !mcp_byte_ok(c, ex) { return false }
+    }
+    true
+}
+
+// Free text such as a title or reason: non-blank, bounded, no NUL.
+pub fn mcp_text_ok(s: str, max: u64) -> bool {
+    let b: [u8] = s
+    !std.text.trim(s).is_empty() && s.len() <= max && std.bytes.find_byte(b, 0u64, b.len(), 0u8) >= b.len()
+}
+
+priv fn mcp_resolved(p: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(p)? } catch { std.sys.IoError { .. } => "" }
+}
+
+// The git toplevel `start` is in, or "" when it is not in a repository.
+pub fn mcp_toplevel(start: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let near = git_toplevel_native(start)
+    if !near.is_empty() { return near }
+    let dir = mcp_resolved(start)
+    if dir.is_empty() || !(std.sys.Fs.exists(dir) ?? false) { return "" }
+    px_git_out(dir, ["rev-parse", "--show-toplevel"])
+}
+
+// The worktree's own git dir and the repository's common one (shared by all its worktrees), both
+// resolved; they are equal in the main checkout.
+pub fn mcp_git_dirs(top: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (gd, common) = git_files_common(top)
+    if !common.is_empty() { return (mcp_resolved(gd), mcp_resolved(common)) }
+    let out = px_git_out(top, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])
+    let lines = out.lines()
+    if lines.len() != 2u64 { return ("", "") }
+    (mcp_resolved(lines[0]), mcp_resolved(lines[1]))
+}
+
+pub fn mcp_common_dir(top: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } { mcp_git_dirs(top).1 }
+
+pub fn mcp_session(start: str) -> McpSession needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let top = mcp_toplevel(start)
+    McpSession { root: top.clone(), common: if top.is_empty() { "" } else { mcp_common_dir(top) }, tools_json: mcp_tools_json(mcp_tool_spec()) }
+}
+
+// The toplevel a call works in: the session's own, or `given` when it is a worktree of the same
+// repository. Anything else (another repository, a plain folder, `../..`) is refused.
+pub fn mcp_root(s: McpSession, given: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if given.is_empty() {
+        if s.root.is_empty() { return .Err("the server is not inside a git repository: pass root") }
+        return .Ok(s.root.clone())
+    }
+    if !mcp_text_ok(given, 4096u64) || given.starts_with("-") || given.contains("\n") { return .Err("root is not a usable path") }
+    let top = mcp_toplevel(given)
+    if top.is_empty() { return .Err("root '$given' is not inside a git repository") }
+    if !s.common.is_empty() && mcp_common_dir(top) != s.common { return .Err("root '$given' is outside the repository this server serves") }
+    .Ok(top)
+}
+
+// A child's stdout when it is JSON (clot prints JSON errors too), else its output wrapped as JSON.
+pub fn mcp_payload(stdout: str, stderr: str, ok: bool) -> str {
+    let t = std.text.trim(stdout)
+    if mcp_is_json(t) { return t }
+    std.json.encode(McpRunError { ok, error: std.text.trim(stderr), output: t })
+}
+
+// Runs `program` with `args` in `cwd`: argv only, no shell; stdin is the null device, output is captured.
+pub fn mcp_exec(program: str, cwd: str, move args: Vec<str>) -> McpOut needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command(program, cwd)
+    cmd.args = move args
+    cmd.timeout_ns = 900000000000u64
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        let ok = res.status is .Code(0)
+        McpOut { ok, text: mcp_payload(res.stdout, res.stderr, ok) }
+    } catch {
+        std.sys.IoError { .. } => mcp_fail("could not run $program")
+    }
+}
+
+priv fn mcp_issue(root: str, move args: Vec<str>) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let bin = issue_bin()
+    if bin.is_empty() { return mcp_fail("clot-issue is not installed next to clot or on PATH; reinstall clot") }
+    mcp_exec(bin, root, move args)
+}
+
+// The argv for one issue tool, or "" in .1 when an argument is refused.
+pub fn mcp_issue_argv(name: str, a: McpArgs, keys: Vec<str>) -> (Vec<str>, str) {
+    if name == "issue_create" { return mcp_create_argv(a, keys) }
+    if !mcp_word_ok(a.id, 64u64, "._-") { return ([], "id must be an issue id such as cl-1a2b") }
+    let sub = if name == "issue_show" { "show" } else if name == "issue_claim" { "claim" } else { "done" }
+    let argv: Vec<str> = ["issue", sub, "--json"]
+    if !a.lease.is_empty() {
+        if !mcp_word_ok(a.lease, 12u64, "") { return ([], "lease must look like 30m, 2h or 1d") }
+        argv.push("--lease"); argv.push(a.lease.clone())
+    }
+    if name == "issue_done" {
+        if !mcp_text_ok(a.reason, 2000u64) { return ([], "reason must be non-empty text up to 2000 bytes") }
+        argv.push("--reason"); argv.push(a.reason.clone())
+    }
+    if !a.proof.is_empty() {
+        if !mcp_word_ok(a.proof, 500u64, "._-/:#?=&%+~@") { return ([], "proof must be a commit SHA or URL") }
+        argv.push("--proof"); argv.push(a.proof.clone())
+    }
+    argv.push("--"); argv.push(a.id.clone())
+    (argv, "")
+}
+
+priv fn mcp_create_argv(a: McpArgs, keys: Vec<str>) -> (Vec<str>, str) {
+    if !mcp_text_ok(a.title, 500u64) { return ([], "title must be non-empty text up to 500 bytes") }
+    let argv: Vec<str> = ["issue", "create", "--json"]
+    if keys.contains("priority") {
+        if a.priority > 4u64 { return ([], "priority must be 0 to 4") }
+        argv.push("--priority"); argv.push("${a.priority}")
+    }
+    if !a.kind.is_empty() {
+        if !mcp_word_ok(a.kind, 32u64, "_-") { return ([], "kind must be a word such as task or bug") }
+        argv.push("--kind"); argv.push(a.kind.clone())
+    }
+    if a.needs.len() > 64u64 { return ([], "needs takes at most 64 ids") }
+    for n in a.needs {
+        if !mcp_word_ok(n, 128u64, "._-:") { return ([], "needs must be issue ids such as cl-1a2b or repo:cl-1a2b") }
+        argv.push("--needs"); argv.push(n.clone())
+    }
+    argv.push("--"); argv.push(a.title.clone())
+    (argv, "")
+}
+
+// A git ref for `changed`: a branch, tag, SHA or HEAD~N; ext_checked_ref widens what git cannot resolve.
+pub fn mcp_ref_ok(r: str) -> bool { mcp_word_ok(r, 200u64, "._-/~^@{}") && !r.contains("..") }
+
+pub fn mcp_check(root: str, a: McpArgs) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    if a.paths.len() > 0u64 && !a.changed.is_empty() { return mcp_bad("pass paths or changed, not both") }
+    if a.paths.len() > 10000u64 { return mcp_bad("paths takes at most 10000 files") }
+    for p in a.paths {
+        if !is_safe_rel_path(p) { return mcp_bad("paths must be repo-relative without '..': '$p'") }
+    }
+    if !a.changed.is_empty() && !mcp_ref_ok(a.changed) { return mcp_bad("changed must be a git ref") }
+    let argv: Vec<str> = ["check", root.clone(), "--json"]
+    if !a.changed.is_empty() { argv.push("--changed"); argv.push(ext_checked_ref(root, a.changed)) }
+    let p = parse_args(argv)
+    if !p.error_msg.is_empty() { return mcp_bad(p.error_msg) }
+    let cfg = match resolve_config(p) {
+        .Ok(c) => c
+        .Err(e) => { return McpOut { ok: false, text: std.json.encode(e) } }
+    }
+    try {
+        let base = load_baseline_if_exists(baseline_path_in(root))?
+        let rep = run_check_on(p, cfg, base, a.paths.clone())?
+        McpOut { text: std.json.encode(rep) }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => mcp_fail("could not read the files, the baseline or the git diff")
+    }
+}
+
+// wt_open / wt_finish run `clot wt …` so pool warming and dependency installs stay off the protocol stream.
+priv fn mcp_wt(s: McpSession, root: str, name: str, a: McpArgs) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let me = self_exe()
+    if me.is_empty() { return mcp_fail("cannot find the clot binary to run") }
+    if name == "wt_open" {
+        if !mcp_word_ok(a.name, 64u64, "._-") { return mcp_bad("name must be a slug of letters, digits, '.', '_' or '-'") }
+        return mcp_exec(me, root, ["wt", "open", root.clone(), "--name", a.name.clone(), "--json"])
+    }
+    let .Ok(wt) = mcp_root(s, a.path) else { return mcp_bad("path must be a worktree of this repository") }
+    let (own, common) = mcp_git_dirs(wt)
+    if own.is_empty() || own == common { return mcp_bad("path is the main checkout, not a worktree wt_open made") }
+    mcp_exec(me, "/", ["wt", "finish", wt, "--json"])
+}
+
+// Runs tool `name` with arguments already checked against its schema (`keys`: the ones given).
+pub fn mcp_run_tool(s: McpSession, name: str, a: McpArgs, keys: Vec<str>) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let root = match mcp_root(s, a.root) {
+        .Ok(r) => r
+        .Err(msg) => { return mcp_bad(msg) }
+    }
+    if name == "ready" { return mcp_issue(root, ["ready", "--json"]) }
+    if name.starts_with("issue_") {
+        let (argv, bad) = mcp_issue_argv(name, a, keys)
+        return if bad.is_empty() { mcp_issue(root, move argv) } else { mcp_bad(bad) }
+    }
+    if name == "check" { return mcp_check(root, a) }
+    if name.starts_with("wt_") { return mcp_wt(s, root, name, a) }
+    if name == "submit_status" { return McpOut { text: std.json.encode(submit_status_queue(resolve_state_dir(root))) } }
+    McpOut { text: std.json.encode(pulse_read(root)) }
+}

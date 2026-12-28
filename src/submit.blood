@@ -334,8 +334,13 @@ priv fn cmd_submit_cancel(a: ExtArgs, root: str, state_dir: str) -> u8 needs { s
     1u8
 }
 
+// The submit queue with an ETA on each entry (`clot submit --status`, the mcp submit_status tool).
+pub fn submit_status_queue(state_dir: str) -> SubmitQueue needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    submit_with_eta(load_submits(state_dir), submit_train_secs(load_ci_results(state_dir)), now_epoch_s())
+}
+
 priv fn submit_status(a: ExtArgs, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
-    let q = submit_with_eta(load_submits(state_dir), submit_train_secs(load_ci_results(state_dir)), now_epoch_s())
+    let q = submit_status_queue(state_dir)
     let p = load_queue_pause(state_dir)
     let paused = if queue_pause_active(p, now_epoch_s()) { format_queue_pause(p, now_epoch_s()) } else { "" }
     ext_emit(a, std.json.encode(q), "$paused${format_submit_queue(q)}")

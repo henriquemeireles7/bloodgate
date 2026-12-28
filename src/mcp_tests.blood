@@ -1,0 +1,160 @@
+namespace clot
+
+// `clot mcp`: line framing, JSON-RPC dispatch and errors, tool argument checks, and the hostile
+// inputs a server on an agent's stdin must survive (huge, deep or broken lines, roots outside the repo).
+
+priv fn mcp_test_session() -> McpSession { McpSession { tools_json: mcp_tools_json(mcp_tool_spec()) } }
+
+priv fn mcp_texts(ls: [McpLine]) -> Vec<str> { [if l.problem.is_empty() { l.text.clone() } else { "!${l.problem}" } for l in ls] }
+
+priv fn mcp_code(resp: str) -> i64 {
+    for c in [-32700i64, -32600i64, -32601i64, -32602i64] {
+        if resp.contains("\"error\":{\"code\":$c,") { return c }
+    }
+    0i64
+}
+
+priv fn mcp_req(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":$params}" }
+
+priv fn mcp_call_req(tool: str, args: str) -> str { mcp_req("tools/call", "{\"name\":\"$tool\",\"arguments\":$args}") }
+
+test "mcp framing: lines split across reads, CRLF, a last line without newline" {
+    let f = McpFrame {}
+    let a = mcp_feed(mut f, std.bytes.of_str("{\"a\":1}\n{\"b\""))
+    assert mcp_texts(a) == ["{\"a\":1}"]
+    let b = mcp_feed(mut f, std.bytes.of_str(":2}\r\n\n{\"c\":3}"))
+    assert mcp_texts(b) == ["{\"b\":2}\r", ""]
+    assert mcp_texts(mcp_finish(mut f)) == ["{\"c\":3}"]
+    assert mcp_finish(mut f).len() == 0u64
+}
+
+test "mcp framing: an over-long line is refused once and the next line still reads" {
+    let f = McpFrame { max: 16u64 }
+    let a = mcp_feed(mut f, std.bytes.of_str("{\"x\":\"0123456789abcdef"))
+    assert mcp_texts(a) == ["!message too large"]
+    let b = mcp_feed(mut f, std.bytes.of_str("more junk\"}\n{\"ok\":1}\n"))
+    assert mcp_texts(b) == ["{\"ok\":1}"]
+    let c = mcp_feed(mut f, std.bytes.of_str("{\"whole\":\"line too long\"}\n{}\n"))
+    assert mcp_texts(c) == ["!message too large", "{}"]
+    let bad: Vec<u8> = [123u8, 34u8, 255u8, 34u8, 125u8, 10u8]
+    assert mcp_texts(mcp_feed(mut f, bad)) == ["!message is not UTF-8"]
+}
+
+test "mcp JSON check: one value, no trailing bytes, nesting bounded" {
+    assert mcp_is_json("{\"a\":[1,2,{\"b\":null}]}") && mcp_is_json("[]") && mcp_is_json("\"x\"")
+    assert !mcp_is_json("") && !mcp_is_json("{\"a\":1} {}") && !mcp_is_json("{\"a\":") && !mcp_is_json("nope")
+    let objs = std.text.repeat("{\"a\":", 100000u64)
+    assert !mcp_is_json(std.text.repeat("[", 200000u64)) && !mcp_is_json("${objs}1")
+    assert !mcp_depth_over(std.bytes.of_str("[\"[[[[[[\"]"), 2u64) && mcp_depth_over(std.bytes.of_str("[[[1]]]"), 2u64)
+}
+
+test "mcp dispatch: initialize, ping, tools/list and notifications" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = mcp_test_session()
+        let init = mcp_handle_line(s, mcp_req("initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}"))
+        assert init.contains("\"id\":7") && init.contains("\"protocolVersion\":\"2025-06-18\"") && init.contains("\"name\":\"clot\"") && init.contains("\"tools\":{}")
+        assert init.contains("\"version\":\"${VERSION}\"")
+        assert mcp_handle_line(s, mcp_req("initialize", "{\"protocolVersion\":\"2024-11-05\"}")).contains("\"protocolVersion\":\"2024-11-05\"")
+        assert mcp_handle_line(s, mcp_req("initialize", "{\"protocolVersion\":\"1999-01-01\"}")).contains("\"protocolVersion\":\"${MCP_PROTOCOL}\"")
+        assert mcp_handle_line(s, "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"ping\"}") == "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{}}"
+        assert mcp_handle_line(s, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == ""
+        assert mcp_handle_line(s, "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"pulse\"}}") == ""
+        assert mcp_handle_line(s, "   ") == ""
+        let list = mcp_handle_line(s, mcp_req("tools/list", "{}"))
+        for t in ["ready", "issue_show", "issue_claim", "issue_done", "issue_create", "check", "wt_open", "wt_finish", "submit_status", "pulse"] {
+            assert list.contains("{\"name\":\"$t\"")
+        }
+        assert list.contains("\"additionalProperties\":false") && mcp_is_json(list) && !list.contains("\"name\":\"rm")
+    }
+}
+
+test "mcp errors: parse, invalid request, unknown method, unknown tool, bad arguments" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = mcp_test_session()
+        assert mcp_handle_line(s, "{not json") == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}"
+        assert mcp_code(mcp_handle_line(s, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]")) == -32600i64
+        assert mcp_code(mcp_handle_line(s, "{\"id\":1,\"method\":\"ping\"}")) == -32600i64
+        assert mcp_code(mcp_handle_line(s, "{\"jsonrpc\":\"2.0\",\"id\":1}")) == -32600i64
+        assert mcp_code(mcp_handle_line(s, "{\"jsonrpc\":\"2.0\",\"id\":{\"x\":1},\"method\":\"ping\"}")) == -32600i64
+        assert mcp_code(mcp_handle_line(s, mcp_req("resources/list", "{}"))) == -32601i64
+        assert mcp_code(mcp_handle_line(s, mcp_call_req("rm_rf", "{}"))) == -32602i64
+        assert mcp_code(mcp_handle_line(s, mcp_req("tools/call", "{}"))) == -32602i64
+        assert mcp_code(mcp_handle_line(s, mcp_call_req("issue_show", "{}"))) == -32602i64
+        assert mcp_code(mcp_handle_line(s, mcp_call_req("issue_show", "{\"id\":\"cl-1\",\"shell\":\"x\"}"))) == -32602i64
+        assert mcp_code(mcp_handle_line(s, mcp_call_req("issue_show", "{\"id\":5}"))) == -32602i64
+        assert mcp_code(mcp_handle_line(s, mcp_call_req("issue_show", "[1]"))) == -32602i64
+        assert mcp_handle_line(s, mcp_call_req("issue_show", "{}")).contains("missing required argument 'id'")
+    }
+}
+
+test "mcp issue argv: ids and words are checked, free text goes after --" {
+    let keys: Vec<str> = ["title", "priority"]
+    let (argv, bad) = mcp_issue_argv("issue_create", McpArgs { title: "--claim; rm -rf /", priority: 1u64, needs: ["cl-1", "web:cl-2"] }, keys)
+    assert bad.is_empty() && argv == ["issue", "create", "--json", "--priority", "1", "--needs", "cl-1", "--needs", "web:cl-2", "--", "--claim; rm -rf /"]
+    assert mcp_issue_argv("issue_create", McpArgs { title: "x", priority: 9u64 }, keys).1 == "priority must be 0 to 4"
+    assert !mcp_issue_argv("issue_create", McpArgs { title: "   " }, []).1.is_empty()
+    assert !mcp_issue_argv("issue_create", McpArgs { title: "t", needs: ["--all"] }, []).1.is_empty()
+    let (claim, cbad) = mcp_issue_argv("issue_claim", McpArgs { id: "cl-0d0e", lease: "2h" }, [])
+    assert cbad.is_empty() && claim == ["issue", "claim", "--json", "--lease", "2h", "--", "cl-0d0e"]
+    assert !mcp_issue_argv("issue_claim", McpArgs { id: "cl-1", lease: "2h --all" }, []).1.is_empty()
+    assert !mcp_issue_argv("issue_show", McpArgs { id: "--help" }, []).1.is_empty()
+    assert !mcp_issue_argv("issue_show", McpArgs { id: "../x" }, []).1.is_empty()
+    let (done, dbad) = mcp_issue_argv("issue_done", McpArgs { id: "cl-1", reason: "-x shipped", proof: "abc123" }, [])
+    assert dbad.is_empty() && done == ["issue", "done", "--json", "--reason", "-x shipped", "--proof", "abc123", "--", "cl-1"]
+    assert !mcp_issue_argv("issue_done", McpArgs { id: "cl-1", reason: "" }, []).1.is_empty()
+    assert mcp_ref_ok("origin/main") && mcp_ref_ok("HEAD~2") && !mcp_ref_ok("--output=/tmp/x") && !mcp_ref_ok("a..b")
+}
+
+test "mcp payload: child JSON passes through, other output is wrapped" {
+    assert mcp_payload("  {\"ok\":true}\n", "", true) == "{\"ok\":true}"
+    let wrapped = mcp_payload("not json", "boom\n", false)
+    assert wrapped.contains("\"ok\":false") && wrapped.contains("\"error\":\"boom\"") && wrapped.contains("\"output\":\"not json\"")
+}
+
+test "mcp root: a hostile root is refused and never leaves the repository" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-mcp-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "app")?
+        let other = std.test.TempDir.join(tmp, "other")?
+        assert sh_ok(std.test.TempDir.path(tmp), "mkdir -p app/src other plain") && git_init_repo(repo) && git_init_repo(other) && commit_file(repo, "src/a.txt", "a")
+        let s = mcp_session(std.path.join(repo, "src"))
+        assert s.root == std.sys.Fs.resolve(repo)? && !s.common.is_empty()
+        assert mcp_root(s, "").is_ok() && mcp_root(s, std.path.join(repo, "src")).is_ok()
+        for bad in [other.clone(), std.path.join(repo, "../.."), std.test.TempDir.join(tmp, "plain")?, "/", "--help", "/nonexistent/x", "a\nb"] {
+            assert mcp_root(s, bad).is_err()
+            assert mcp_code(mcp_handle_line(s, mcp_call_req("pulse", "{\"root\":${std.json.encode(bad)}}"))) == -32602i64
+        }
+        assert mcp_code(mcp_handle_line(s, mcp_call_req("check", "{\"paths\":[\"../other/x.txt\"]}"))) == -32602i64
+        assert mcp_code(mcp_handle_line(s, mcp_call_req("check", "{\"paths\":[\"/etc/passwd\"]}"))) == -32602i64
+        assert mcp_code(mcp_handle_line(s, mcp_call_req("check", "{\"changed\":\"--output=/tmp/x\"}"))) == -32602i64
+        assert mcp_code(mcp_handle_line(s, mcp_call_req("wt_finish", "{\"path\":${std.json.encode(repo)}}"))) == -32602i64
+        assert mcp_code(mcp_handle_line(s, mcp_call_req("wt_finish", "{\"path\":${std.json.encode(other)}}"))) == -32602i64
+        assert mcp_code(mcp_handle_line(s, mcp_call_req("wt_open", "{\"name\":\"../../escape\"}"))) == -32602i64
+        let linked = std.test.TempDir.join(tmp, "linked")?
+        assert sh_ok(repo, "git worktree add -q --detach ../linked")
+        assert mcp_root(s, linked).is_ok() && mcp_toplevel(linked) == std.sys.Fs.resolve(linked)?
+        let (own, common) = mcp_git_dirs(linked)
+        assert !own.is_empty() && own != common && common == s.common && mcp_git_dirs(repo).0 == s.common
+        let lone = McpSession { tools_json: s.tools_json.clone() }
+        assert mcp_root(lone, "").is_err() && mcp_root(lone, other).is_ok()
+    }
+}
+
+test "mcp in-process tools: check, submit_status and pulse answer JSON" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-mcp-run-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.test.TempDir.join(tmp, "app")?
+        assert sh_ok(std.test.TempDir.path(tmp), "mkdir -p app") && git_init_repo(repo) && commit_file(repo, "src/a.ts", "export const a = 1")
+        let s = mcp_session(repo)
+        let whole = mcp_handle_line(s, mcp_call_req("check", "{}"))
+        assert whole.contains("\"isError\":false") && whole.contains("files_scanned")
+        let one = mcp_handle_line(s, mcp_call_req("check", "{\"paths\":[\"src/a.ts\"]}"))
+        assert one.contains("\"isError\":false") && one.contains("files_scanned\\\":1")
+        assert mcp_handle_line(s, mcp_call_req("check", "{\"changed\":\"HEAD\"}")).contains("\"isError\":false")
+        assert mcp_handle_line(s, mcp_call_req("submit_status", "{}")).contains("items")
+        let pulse = mcp_handle_line(s, mcp_call_req("pulse", "{}"))
+        assert pulse.contains("\"isError\":false") && pulse.contains("board")
+    }
+}

@@ -125,6 +125,14 @@ clot pulse: 1 alert(s)
 
 Full reference: [docs/ISSUES-AND-PULSE.md](docs/ISSUES-AND-PULSE.md) (5-state queue, retries/waits, `--events`, beads JSONL import/export).
 
+### MCP server for agents
+
+`clot mcp` is a Model Context Protocol server on stdin/stdout (JSON-RPC 2.0, one message per line, protocol `2025-06-18`). It has no network code: no HTTP, no sockets. Its tools are `ready`, `issue_show`, `issue_claim`, `issue_done`, `issue_create`, `check`, `wt_open`, `wt_finish`, `submit_status` and `pulse`. Each tool returns the same JSON as the matching `--json` command. Every tool takes an optional `root`, which must be a worktree of the repository the server started in (outside a repository, `root` is required). Add it to Claude Code (`.mcp.json` or `claude mcp add clot -- clot mcp`):
+
+```json
+{"mcpServers":{"clot":{"command":"clot","args":["mcp"]}}}
+```
+
 ## Command Index & Docs
 
 Every command supports `--json`; finding commands also support `--sarif`. Generate a starter config with `clot init .` or copy [`examples/clot.json`](examples/clot.json).
