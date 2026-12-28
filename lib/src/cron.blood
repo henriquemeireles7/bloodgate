@@ -1,7 +1,15 @@
 namespace clot.lib.cron
 
 // Pure 5-field UTC cron expression parser and next-occurrence scheduler (caps: []).
-// Supports `*`, `*/n`, `a-b`, `a-b/n`, `a,b,c`, Sunday as 0 or 7, and `@hourly`/`@daily`/`@weekly`/`@monthly`.
+// Supports `*`, `*/n`, `a-b`, `a-b/n`, `a,b,c`, Sunday as 0 or 7, month and weekday names (JAN, mon), and
+// `@hourly`/`@daily`/`@weekly`/`@monthly`. `parse_cron_github` is the dialect GitHub Actions runs `on: schedule` with.
+
+// How a cron string is read. The default is the classic one; `parse_cron_github` turns macros off and uses the
+// POSIX day rule, where a day field that starts with `*` (as in `*/2`) counts as unrestricted.
+pub struct CronDialect {
+    pub macros: bool = true
+    pub star_prefix: bool = false
+}
 
 @derive(Eq, Show)
 pub struct CronSpec {
@@ -14,83 +22,165 @@ pub struct CronSpec {
     pub dow_star: bool = false
 }
 
-priv fn parse_small_u64(s: str) -> Option<u64> {
-    let b: [u8] = s
-    if b.is_empty() || b.len() > 2u64 { return .None }
-    let v: u64 = 0
-    for c in b {
-        if !std.text.is_ascii_digit(c) { return .None }
-        v = v * 10u64 + (c - 48u8).to_u64()
-    }
-    .Some(v)
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || (c >= 9u8 && c <= 13u8)
 }
 
-priv fn parse_range(raw: str, lo: u64, hi: u64) -> Option<(u64, u64)> {
-    if raw == "*" { return .Some((lo, hi)) }
-    let dash = std.text.find(raw, "-") ?? raw.len()
-    if dash < raw.len() {
-        let a = parse_small_u64(raw[0u64..dash].clone()) ?? return .None
-        let b = parse_small_u64(raw[(dash + 1u64)..raw.len()].clone()) ?? return .None
-        if a < lo || b > hi || a > b { return .None }
-        return .Some((a, b))
+priv fn parse_small_u64_at(b: [u8], s: u64, e: u64) -> Option<u64> {
+    let n = e - s
+    if n == 0u64 || n > 2u64 { return .None }
+    let a = b[s]
+    if a < 48u8 || a > 57u8 { return .None }
+    let v = (a - 48u8).to_u64()
+    if n == 1u64 { return .Some(v) }
+    let c = b[s + 1u64]
+    if c < 48u8 || c > 57u8 { return .None }
+    .Some(v * 10u64 + (c - 48u8).to_u64())
+}
+
+// Which names a field takes: none, months (JAN = 1) or weekdays (SUN = 0).
+priv const NAMES_NONE: u8 = 0u8
+priv const NAMES_MONTH: u8 = 1u8
+priv const NAMES_DOW: u8 = 2u8
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    let lo = c | 32u8
+    lo >= 97u8 && lo <= 122u8
+}
+
+// A three-letter month or weekday name in any case via packed 3-byte ASCII code (zero allocations).
+priv fn name_value_at(b: [u8], s: u64, names: u8) -> Option<u64> {
+    let c0 = b[s]
+    let c1 = b[s + 1u64]
+    let c2 = b[s + 2u64]
+    if !is_ascii_alpha(c0) || !is_ascii_alpha(c1) || !is_ascii_alpha(c2) { return .None }
+    let k = ((c0 & 0xDFu8).to_u32() << 16u32) | ((c1 & 0xDFu8).to_u32() << 8u32) | (c2 & 0xDFu8).to_u32()
+    if names == NAMES_MONTH {
+        return match k {
+            0x4A414Eu32 => .Some(1u64), 0x464542u32 => .Some(2u64), 0x4D4152u32 => .Some(3u64), 0x415052u32 => .Some(4u64)
+            0x4D4159u32 => .Some(5u64), 0x4A554Eu32 => .Some(6u64), 0x4A554Cu32 => .Some(7u64), 0x415547u32 => .Some(8u64)
+            0x534550u32 => .Some(9u64), 0x4F4354u32 => .Some(10u64), 0x4E4F56u32 => .Some(11u64), 0x444543u32 => .Some(12u64)
+            _ => .None
+        }
     }
-    let v = parse_small_u64(raw) ?? return .None
+    match k {
+        0x53554Eu32 => .Some(0u64), 0x4D4F4Eu32 => .Some(1u64), 0x545545u32 => .Some(2u64), 0x574544u32 => .Some(3u64)
+        0x544855u32 => .Some(4u64), 0x465249u32 => .Some(5u64), 0x534154u32 => .Some(6u64)
+        _ => .None
+    }
+}
+
+// A number, or (in a month or weekday field) a three-letter name.
+priv fn parse_value_at(b: [u8], s: u64, e: u64, names: u8) -> Option<u64> {
+    if names != NAMES_NONE && e - s == 3u64 {
+        if name_value_at(b, s, names) is .Some(v) { return .Some(v) }
+    }
+    parse_small_u64_at(b, s, e)
+}
+
+priv fn find_byte_in(b: [u8], s: u64, e: u64, needle: u8) -> u64 {
+    let i = s
+    while i < e {
+        if b[i] == needle { return i }
+        i = i + 1u64
+    }
+    e
+}
+
+priv fn parse_range_at(b: [u8], s: u64, e: u64, lo: u64, hi: u64, has_slash: bool, names: u8) -> Option<(u64, u64)> {
+    if e - s == 1u64 && b[s] == 42u8 { return .Some((lo, hi)) }
+    let dash = find_byte_in(b, s, e, 45u8)
+    if dash < e {
+        let a = parse_value_at(b, s, dash, names) ?? return .None
+        let c = parse_value_at(b, dash + 1u64, e, names) ?? return .None
+        if a < lo || c > hi || a > c { return .None }
+        return .Some((a, c))
+    }
+    let v = parse_value_at(b, s, e, names) ?? return .None
     if v < lo || v > hi { return .None }
-    .Some((v, v))
+    .Some((v, if has_slash { hi } else { v }))
 }
 
-priv fn parse_field_mask(field: str, lo: u64, hi: u64, wrap_seven: bool) -> Option<u64> {
-    if field.is_empty() { return .None }
+priv fn parse_field_mask(b: [u8], s: u64, e: u64, lo: u64, hi: u64, wrap_seven: bool, names: u8) -> Option<u64> {
+    if s >= e { return .None }
     let mask: u64 = 0
-    for part in std.text.split(field, ",") {
-        if part.is_empty() { return .None }
-        let sl = std.text.find(part, "/") ?? part.len()
-        let (lhs, step) = if sl < part.len() {
-            let st = parse_small_u64(part[(sl + 1u64)..part.len()].clone()) ?? return .None
+    let p = s
+    loop {
+        let pe = find_byte_in(b, p, e, 44u8)
+        if pe == p { return .None }
+        let sl = find_byte_in(b, p, pe, 47u8)
+        let has_slash = sl < pe
+        let step = if has_slash {
+            let st = parse_small_u64_at(b, sl + 1u64, pe) ?? return .None
             if st == 0u64 { return .None }
-            (part[0u64..sl].clone(), st)
-        } else { (part.clone(), 1u64) }
-        let (a, b0) = parse_range(lhs, lo, hi) ?? return .None
-        let b = if lhs != "*" && !lhs.contains("-") && part.contains("/") { hi } else { b0 }
+            st
+        } else { 1u64 }
+        let (a, b0) = parse_range_at(b, p, sl, lo, hi, has_slash, names) ?? return .None
         let cur = a
-        while cur <= b {
+        while cur <= b0 {
             let bit = if wrap_seven && cur == 7u64 { 0u64 } else { cur }
             mask = mask | (1u64 << bit)
             cur = cur + step
         }
+        if pe == e { break }
+        p = pe + 1u64
     }
     if mask == 0u64 { .None } else { .Some(mask) }
 }
 
-priv fn expand_macro(expr: str) -> str {
+priv fn macro_spec(expr: str) -> Option<CronSpec> {
     match expr {
-        "@hourly" => "0 * * * *"
-        "@daily" | "@midnight" => "0 0 * * *"
-        "@weekly" => "0 0 * * 0"
-        "@monthly" => "0 0 1 * *"
-        "@yearly" | "@annually" => "0 0 1 1 *"
-        _ => expr.clone()
+        "@hourly" => .Some(CronSpec { minutes: 1u64, hours: 0xFFFFFFu32, doms: 0xFFFFFFFEu32, months: 0x1FFEu16, dows: 0x7Fu8, dom_star: true, dow_star: true })
+        "@daily" | "@midnight" => .Some(CronSpec { minutes: 1u64, hours: 1u32, doms: 0xFFFFFFFEu32, months: 0x1FFEu16, dows: 0x7Fu8, dom_star: true, dow_star: true })
+        "@weekly" => .Some(CronSpec { minutes: 1u64, hours: 1u32, doms: 0xFFFFFFFEu32, months: 0x1FFEu16, dows: 1u8, dom_star: true, dow_star: false })
+        "@monthly" => .Some(CronSpec { minutes: 1u64, hours: 1u32, doms: 2u32, months: 0x1FFEu16, dows: 0x7Fu8, dom_star: false, dow_star: true })
+        "@yearly" | "@annually" => .Some(CronSpec { minutes: 1u64, hours: 1u32, doms: 2u32, months: 2u16, dows: 0x7Fu8, dom_star: false, dow_star: true })
+        _ => .None
     }
 }
 
 // Parses a 5-field cron expression (`min hour dom month dow`) or `@hourly`/`@daily`/`@weekly`/`@monthly`.
-pub fn parse_cron(expr: str) -> Option<CronSpec> {
-    let expanded = expand_macro(std.text.trim(expr))
-    let fields = std.text.split_whitespace(expanded)
-    if fields.len() != 5u64 { return .None }
-    let minutes = parse_field_mask(fields[0], 0u64, 59u64, false) ?? return .None
-    let hours = (parse_field_mask(fields[1], 0u64, 23u64, false) ?? return .None).to_u32()
-    let doms = (parse_field_mask(fields[2], 1u64, 31u64, false) ?? return .None).to_u32()
-    let months = (parse_field_mask(fields[3], 1u64, 12u64, false) ?? return .None).to_u16()
-    let dows = (parse_field_mask(fields[4], 0u64, 7u64, true) ?? return .None).to_u8()
+pub fn parse_cron(expr: str) -> Option<CronSpec> { parse_cron_as(expr, CronDialect {}) }
+
+// GitHub Actions' `on: schedule` cron: no `@` macros, and the POSIX rule for `*/n` day fields.
+pub fn parse_cron_github(expr: str) -> Option<CronSpec> { parse_cron_as(expr, CronDialect { macros: false, star_prefix: true }) }
+
+pub fn parse_cron_as(expr: str, d: CronDialect) -> Option<CronSpec> {
+    let b: [u8] = expr
+    let n = b.len()
+    let i: u64 = 0
+    while i < n && is_ascii_ws(b[i]) { i = i + 1u64 }
+    if i >= n { return .None }
+    if d.macros && b[i] == 64u8 {
+        let end = n
+        while end > i && is_ascii_ws(b[end - 1u64]) { end = end - 1u64 }
+        return macro_spec(expr[i..end])
+    }
+    let f: [u64; 10] = [0u64; 10]
+    let fc: u64 = 0
+    while i < n {
+        if fc == 5u64 { return .None }
+        let s = i
+        while i < n && !is_ascii_ws(b[i]) { i = i + 1u64 }
+        f[fc * 2u64] = s
+        f[fc * 2u64 + 1u64] = i
+        fc = fc + 1u64
+        while i < n && is_ascii_ws(b[i]) { i = i + 1u64 }
+    }
+    if fc != 5u64 { return .None }
+    let minutes = parse_field_mask(b, f[0], f[1], 0u64, 59u64, false, NAMES_NONE) ?? return .None
+    let hours = (parse_field_mask(b, f[2], f[3], 0u64, 23u64, false, NAMES_NONE) ?? return .None).to_u32()
+    let doms = (parse_field_mask(b, f[4], f[5], 1u64, 31u64, false, NAMES_NONE) ?? return .None).to_u32()
+    let months = (parse_field_mask(b, f[6], f[7], 1u64, 12u64, false, NAMES_MONTH) ?? return .None).to_u16()
+    let dows = (parse_field_mask(b, f[8], f[9], 0u64, 7u64, true, NAMES_DOW) ?? return .None).to_u8()
     .Some(CronSpec {
         minutes,
         hours,
         doms,
         months,
         dows,
-        dom_star: fields[2] == "*",
-        dow_star: fields[4] == "*"
+        dom_star: b[f[4]] == 42u8 && (d.star_prefix || f[5] - f[4] == 1u64),
+        dow_star: b[f[8]] == 42u8 && (d.star_prefix || f[9] - f[8] == 1u64)
     })
 }
 
@@ -136,55 +226,94 @@ priv fn dow_from_days(days: i64) -> u64 {
     (if r < 0i64 { r + 7i64 } else { r }).to_u64()
 }
 
-// Finds first matching day >= `start_d` in `(y, mo)` (returns 0 if none in this month).
-priv fn find_matching_day(spec: CronSpec, start_d: u64, dim: u64, base_days: i64) -> u64 {
-    if spec.dow_star {
-        return next_set_bit(spec.doms.to_u64(), start_d, dim) ?? 0u64
+// O(1) day-of-month match in a month of length `dim` starting on weekday `dow0` (0=Sun..6=Sat).
+// Tiles the 7-bit rotated weekday mask across bits 1..31 and combines with `doms`; returns 0 if none.
+priv fn find_matching_day_fast(spec: CronSpec, start_d: u64, dim: u64, dow0: u64) -> u64 {
+    let d7 = spec.dows.to_u64() & 127u64
+    let rot = ((d7 >> dow0) | (d7 << (7u64 - dow0))) & 127u64
+    let dow_dom = (rot | (rot << 7u64) | (rot << 14u64) | (rot << 21u64) | (rot << 28u64)) << 1u64
+    let eff = if !spec.dom_star && !spec.dow_star {
+        spec.doms.to_u64() | dow_dom
+    } else {
+        spec.doms.to_u64() & dow_dom
     }
-    let dow = dow_from_days(base_days + (start_d - 1u64).to_i64())
-    let d = start_d
-    while d <= dim {
-        if day_matches(spec, d, dow) { return d }
-        d = d + 1u64
-        dow = if dow == 6u64 { 0u64 } else { dow + 1u64 }
+    next_set_bit(eff, start_d, dim) ?? 0u64
+}
+
+// Resolves earliest valid (day_carry, hour, minute) >= (h0, mi0) for a day.
+priv fn resolve_hm(spec: CronSpec, h0: u64, mi0: u64, first_h: u64, first_m: u64) -> (bool, u64, u64) {
+    let nh = next_set_bit(spec.hours.to_u64(), h0, 23u64) ?? return (true, first_h, first_m)
+    if nh != h0 { return (false, nh, first_m) }
+    if next_set_bit(spec.minutes, mi0, 59u64) is .Some(nmi) {
+        return (false, h0, nmi)
     }
-    0u64
+    let nh2 = next_set_bit(spec.hours.to_u64(), h0 + 1u64, 23u64) ?? return (true, first_h, first_m)
+    (false, nh2, first_m)
 }
 
 // Computes the next UTC epoch second strictly after `after_epoch_sec` that matches `spec`.
 // Searches up to 8 years forward to cover leap-year boundaries (e.g. Feb 29 across 2096->2104).
 pub fn next_cron_epoch_sec(spec: CronSpec, after_epoch_sec: i64) -> Option<i64> {
+    let first_h = next_set_bit(spec.hours.to_u64(), 0u64, 23u64) ?? return .None
+    let first_m = next_set_bit(spec.minutes, 0u64, 59u64) ?? return .None
     let rem = after_epoch_sec % 60i64
     let start_sec = if rem < 0i64 { after_epoch_sec - rem } else { after_epoch_sec - rem + 60i64 }
-    let dt = clot.lib.datetime.epoch_to_utc(start_sec)
+    let drem = start_sec % 86400i64
+    let start_days = if drem < 0i64 { start_sec / 86400i64 - 1i64 } else { start_sec / 86400i64 }
+    let sid = (if drem < 0i64 { drem + 86400i64 } else { drem }).to_u64()
+    let (carry, h, mi) = resolve_hm(spec, sid / 3600u64, (sid % 3600u64) / 60u64, first_h, first_m)
+    if carry { start_days = start_days + 1i64 }
+    let hm_first = (first_h * 3600u64 + first_m * 60u64).to_i64()
+    // Fast path: every month & every day-of-month (`* *`) -> O(1) weekday rotation, zero calendar math.
+    if spec.months == 0x1FFEu16 && spec.dom_star && spec.doms == 0xFFFFFFFEu32 {
+        let d7 = spec.dows.to_u64() & 127u64
+        let dow = dow_from_days(start_days)
+        let rot = ((d7 >> dow) | (d7 << (7u64 - dow))) & 127u64
+        let add = next_set_bit(rot, 0u64, 6u64) ?? return .None
+        let hm = if add == 0u64 { (h * 3600u64 + mi * 60u64).to_i64() } else { hm_first }
+        return .Some((start_days + add.to_i64()) * 86400i64 + hm)
+    }
+    let dt = clot.lib.datetime.epoch_to_utc(start_days * 86400i64)
+    if ((spec.months.to_u64() >> dt.month) & 1u64) != 0u64 && day_matches(spec, dt.day, dt.dow) {
+        return .Some(start_days * 86400i64 + (h * 3600u64 + mi * 60u64).to_i64())
+    }
+    search_next_day(spec, dt, start_days, hm_first)
+}
+
+priv fn match_day_in_month(spec: CronSpec, no_dow: bool, d: u64, dim: u64, dow0: u64) -> u64 {
+    if no_dow { return next_set_bit(spec.doms.to_u64(), d, dim) ?? 0u64 }
+    find_matching_day_fast(spec, d, dim, dow0)
+}
+
+priv fn search_next_day(spec: CronSpec, dt: clot.lib.datetime.UtcDateTime, start_days: i64, hm_sec: i64) -> Option<i64> {
     let y = dt.year
     let mo = dt.month
-    let d = dt.day
-    let h = dt.hour
-    let mi = dt.minute
+    let d = dt.day + 1u64
+    let day1 = start_days - (dt.day - 1u64).to_i64()
+    let dow0 = (dt.dow + 36u64 - dt.day) % 7u64
+    let day1_valid = true
+    let no_dow = spec.dow_star && spec.dows == 127u8
     let max_year = y + 8i64
     while y <= max_year {
-        let nmo = match next_set_bit(spec.months.to_u64(), mo, 12u64) {
-            .Some(m) => m
-            .None => { y = y + 1i64; mo = 1u64; d = 1u64; h = 0u64; mi = 0u64; continue }
-        }
-        if nmo != mo { mo = nmo; d = 1u64; h = 0u64; mi = 0u64 }
+        let nmo = next_set_bit(spec.months.to_u64(), mo, 12u64) ?? { y = y + 1i64; mo = 1u64; d = 1u64; day1_valid = false; continue }
+        if nmo != mo { mo = nmo; d = 1u64; day1_valid = false }
         let dim = clot.lib.datetime.days_in_month(y, mo)
-        if d > dim { mo = mo + 1u64; d = 1u64; h = 0u64; mi = 0u64; continue }
-        let month_day1 = clot.lib.datetime.days_from_civil(y, mo, 1u64)
-        let md = find_matching_day(spec, d, dim, month_day1)
-        if md == 0u64 { mo = mo + 1u64; d = 1u64; h = 0u64; mi = 0u64; continue }
-        if md != d { d = md; h = 0u64; mi = 0u64 }
-        let nh = match next_set_bit(spec.hours.to_u64(), h, 23u64) {
-            .Some(v) => v
-            .None => { d = d + 1u64; h = 0u64; mi = 0u64; continue }
+        if d <= dim {
+            if !no_dow && !day1_valid {
+                day1 = clot.lib.datetime.days_from_civil(y, mo, 1u64)
+                dow0 = dow_from_days(day1)
+                day1_valid = true
+            }
+            let md = match_day_in_month(spec, no_dow, d, dim, dow0)
+            if md != 0u64 {
+                let base_day1 = if day1_valid { day1 } else { clot.lib.datetime.days_from_civil(y, mo, 1u64) }
+                return .Some((base_day1 + (md - 1u64).to_i64()) * 86400i64 + hm_sec)
+            }
         }
-        if nh != h { h = nh; mi = 0u64 }
-        if next_set_bit(spec.minutes, mi, 59u64) is .Some(nmi) {
-            let day_num = month_day1 + (d - 1u64).to_i64()
-            return .Some(day_num * 86400i64 + (h * 3600u64 + nmi * 60u64).to_i64())
-        }
-        h = h + 1u64; mi = 0u64
+        if day1_valid { day1 = day1 + dim.to_i64(); dow0 = (dow0 + dim) % 7u64 }
+        y = if mo == 12u64 { y + 1i64 } else { y }
+        mo = if mo == 12u64 { 1u64 } else { mo + 1u64 }
+        d = 1u64
     }
     .None
 }

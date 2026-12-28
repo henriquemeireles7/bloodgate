@@ -1,0 +1,50 @@
+namespace clot
+
+// clot.lib.cron (GitHub dialect) against the old local parser it replaced: the same bits for every
+// cron in the corpus, and the same next 40 fire times from four starting points.
+
+priv fn cron_parity_corpus() -> Vec<str> {
+    ["* * * * *", "*/15 * * * *", "5/20 * * * *", "1-30/10,59 */6 * JAN-MAR mon-fri", "0 9 * * MON-FRI", "0 0 1 * MON",
+     "0 0 30 2 *", "0 12 29 2 *", "0 0 * * 7", "0 0 * * SUN", "0 0 * * 0", "  0\t0 * *  *  ", "0 0 */2 * MON", "0 0 1-7 * */2",
+     "*/7 */5 */3 */2 *", "15 14 1 * *", "0 22 * * 1-5", "23 0-20/2 * * *", "5 4 * * sun", "0 0,12 1 */2 *", "0 4 8-14 * *",
+     "0 0 1,15 * 3", "59 23 31 12 *", "0 0 31 4,6,9,11 *", "1-5/2 3-7/2 * * *", "0 0 * * 5-7", "30 6 * * MON/2", "0 0 13 * FRI",
+     "60 * * * *", "* * *", "* * * * * *", "*/0 * * * *", "5-1 * * * *", "* * * * FOO", "x * * * *", "* 24 * * *", "* * 0 * *",
+     "* * * 13 *", "1,,2 * * * *", "", "@daily", "@hourly"]
+}
+
+test "cron parity: clot.lib.cron reads every corpus cron as the old parser did and fires at the same minutes" {
+    let starts = [29972160u64, 29977920u64 + 600u64, 0u64, 30500017u64]
+    for expr in cron_parity_corpus() {
+        let old = cron_parse_legacy(expr)
+        let new = cron_parse(expr)
+        assert old == new
+        if new is .Some(c) {
+            for st in starts {
+                let a = st
+                let b = st
+                for _k in 0u64..40u64 {
+                    let na = cron_next_legacy(c, a)
+                    let nb = cron_next(c, b)
+                    // The old parser gave up after 5 years; the lib looks 8 ahead (Feb 29 across 2100).
+                    if na is .None { assert nb is .None || ((nb ?? 0u64) - a) > 1830u64 * 1440u64; break }
+                    assert na == nb
+                    if na is .Some(v) { a = v; b = v } else { break }
+                }
+            }
+        }
+    }
+    // Feb 29 after 2096 is in 2104: past the old 5-year horizon, inside the lib's 8.
+    assert cron_next_legacy(cron_parse("0 12 29 2 *") ?? Cron {}, 66355920u64) is .None && cron_next(cron_parse("0 12 29 2 *") ?? Cron {}, 66355920u64) is .Some(_)
+    // The one known parse difference: a three-digit field is not a cron number any more.
+    assert cron_parse_legacy("0 0 005 * *") is .Some(_) && cron_parse("0 0 005 * *") is .None
+}
+
+test "CLOT_CRON_LEGACY=1 brings back the old parser for act schedules and due checks" {
+    let legacy_env = std.sys.EnvMap.from([("CLOT_CRON_LEGACY", "1")])?
+    provide { std.sys.Env.Fixed(move legacy_env) } { assert cron_legacy_on() }
+    let empty_env = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(move empty_env) } { assert !cron_legacy_on() }
+    let ss = [ActSchedule { workflow: "a", cron: "0 0 005 * *", valid: true, legacy: true }, ActSchedule { workflow: "b", cron: "0 0 005 * *", valid: true }]
+    let due = act_due(ss, 0u64, 40u64 * 1440u64)
+    assert due.len() == 1u64 && due[0].workflow == "a"
+}

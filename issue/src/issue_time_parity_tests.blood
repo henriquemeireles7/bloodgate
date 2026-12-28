@@ -1,0 +1,56 @@
+namespace clot
+
+// Parity tests for `issue_rfc3339` and `issue_parse_time` after delegating to `clot.lib.datetime`.
+
+test "issue_time parity: issue_rfc3339 matches expected UTC formatting across epoch 0, negative, leap, and modern timestamps" {
+    // Epoch 0 and negative inputs clamp to 1970-01-01T00:00:00Z (preserving exact legacy behavior)
+    assert issue_rfc3339(0i64) == "1970-01-01T00:00:00Z"
+    assert issue_rfc3339(-1i64) == "1970-01-01T00:00:00Z"
+    assert issue_rfc3339(-86400000i64) == "1970-01-01T00:00:00Z"
+    assert issue_rfc3339(999i64) == "1970-01-01T00:00:00Z"
+    assert issue_rfc3339(1000i64) == "1970-01-01T00:00:01Z"
+
+    // Leap years, century boundaries, and modern timestamps
+    assert issue_rfc3339(951782400000i64) == "2000-02-29T00:00:00Z"
+    assert issue_rfc3339(1709251199999i64) == "2024-02-29T23:59:59Z"
+    assert issue_rfc3339(1759305600500i64) == "2025-10-01T08:00:00Z"
+    assert issue_rfc3339(1798337030123i64) == "2026-12-27T02:03:50Z"
+    assert issue_rfc3339(4102444800000i64) == "2100-01-01T00:00:00Z"
+}
+
+test "issue_time parity: issue_parse_time matches expected ms for epoch, pre-1970, fractional ms, offsets, and rejects malformed" {
+    // Epoch 0 and pre-1970 negative timestamps
+    assert issue_parse_time("1970-01-01T00:00:00Z") == 0i64
+    assert issue_parse_time("1970-01-01T00:00:00.000Z") == 0i64
+    assert issue_parse_time("1969-12-31T23:59:59Z") == -1000i64
+    assert issue_parse_time("1969-12-31T23:59:59.500Z") == -500i64
+
+    // Modern timestamps, fractional ms (1, 2, 3, 9 digits), and timezone offsets (+02:00, -05:00, -01:00)
+    assert issue_parse_time("2026-12-27T02:03:50Z") == 1798337030000i64
+    assert issue_parse_time("2026-12-27T02:03:50.5Z") == 1798337030500i64
+    assert issue_parse_time("2026-12-27T02:03:50.12Z") == 1798337030120i64
+    assert issue_parse_time("2026-12-27T02:03:50.123Z") == 1798337030123i64
+    assert issue_parse_time("2026-12-27T02:03:50.123456789Z") == 1798337030123i64
+    assert issue_parse_time("2025-10-01T10:00:00.5+02:00") == 1759305600500i64
+    assert issue_parse_time("2026-12-26T21:03:50.123456789-05:00") == 1798337030123i64
+    assert issue_parse_time("2000-02-29T00:00:00-01:00") == 951786000000i64
+    assert issue_parse_time("2026-12-27 02:03:50z") == 1798337030000i64
+
+    // Round-trip across a spread of timestamps
+    for sec in [0i64, 1i64, 86400i64, 784111777i64, 951782400i64, 1709251199i64, 1798337030i64, 4102444800i64] {
+        let formatted = issue_rfc3339(sec * 1000i64)
+        assert issue_parse_time(formatted) == sec * 1000i64
+    }
+
+    // Malformed inputs all return 0
+    let bad = [
+        "", "soon", "2026-12-27", "2026-12-27T02:03:50",
+        "2024-02-30T00:00:00Z", "2100-02-29T00:00:00Z",
+        "2026-12-27T02:03:50.Z", "2026-12-27T24:00:00Z",
+        "2026-12-27T02:60:00Z", "2026-12-27T02:03:60Z",
+        "2026-12-27T02:03:50+25:00", "2026-12-27T02:03:50Zextra"
+    ]
+    for s in bad {
+        assert issue_parse_time(s) == 0i64
+    }
+}

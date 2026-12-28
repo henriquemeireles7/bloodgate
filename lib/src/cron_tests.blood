@@ -48,3 +48,29 @@ test "next_cron_epoch_sec advances across minutes, days, months, and leap years"
     let impossible = clot.lib.cron.parse_cron("0 0 30 2 *") ?? { assert false; return }
     assert clot.lib.cron.next_cron_epoch_sec(impossible, start_2025) is .None
 }
+
+test "parse_cron reads month and weekday names; the GitHub dialect drops macros and uses the POSIX star rule" {
+    let named = clot.lib.cron.parse_cron("0 9 * jan-MAR mon-fri") ?? { assert false; return }
+    assert named.months == 14u16 && named.dows == 62u8
+    assert clot.lib.cron.parse_cron("0 0 * * SUN") == clot.lib.cron.parse_cron("0 0 * * 7")
+    assert clot.lib.cron.parse_cron("0 0 * DEC *") == clot.lib.cron.parse_cron("0 0 * 12 *")
+    for bad in ["* * * * FOO", "* * * JANUARY *", "* * MON * *", "MON * * * *", "* * * * SUN-"] {
+        assert clot.lib.cron.parse_cron(bad) is .None
+    }
+    assert clot.lib.cron.parse_cron("@daily") is .Some(_) && clot.lib.cron.parse_cron_github("@daily") is .None
+    let posix = clot.lib.cron.parse_cron_github("0 0 */2 * MON") ?? { assert false; return }
+    let classic = clot.lib.cron.parse_cron("0 0 */2 * MON") ?? { assert false; return }
+    assert posix.dom_star && !posix.dow_star && !classic.dom_star
+    // POSIX: a `*/2` day-of-month is unrestricted, so only Mondays on odd days fire; classic fires on odd days OR Mondays.
+    assert clot.lib.cron.cron_matches_utc(classic, 2026i64, 12u64, 29u64, 0u64, 0u64, 2u64)
+    assert !clot.lib.cron.cron_matches_utc(posix, 2026i64, 12u64, 29u64, 0u64, 0u64, 2u64)
+    assert clot.lib.cron.cron_matches_utc(posix, 2026i64, 12u64, 21u64, 0u64, 0u64, 1u64)
+}
+
+test "next_cron_epoch_sec keeps the weekday check for a POSIX */n weekday field" {
+    // Days 1-7 that are also even weekdays: Friday 2027-01-01 is not one, Saturday the 2nd is.
+    let spec = clot.lib.cron.parse_cron_github("0 0 1-7 * */2") ?? { assert false; return }
+    let t0 = clot.lib.datetime.utc_to_epoch(2026i64, 12u64, 27u64, 0u64, 0u64, 0u64) ?? { assert false; return }
+    let n = clot.lib.cron.next_cron_epoch_sec(spec, t0) ?? { assert false; return }
+    assert clot.lib.datetime.format_rfc3339(n) == "2027-01-02T00:00:00Z"
+}

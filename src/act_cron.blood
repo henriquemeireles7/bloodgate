@@ -3,8 +3,9 @@ namespace clot
 // Schedules and workflow chains for `clot act` and the CI watcher, as GitHub runs them:
 // - `on: schedule: - cron: "m h dom mon dow"` in UTC: lists, ranges, steps (*/5, 1-30/10), month
 //   and weekday names (JAN, MON), 7 as Sunday. When both day-of-month and day-of-week are
-//   restricted, a day matching either one fires (POSIX cron). Each field is a bitset, so the next
-//   fire time walks days, then hours and minutes, without trying every minute.
+//   restricted, a day matching either one fires (POSIX cron). Parsing and next fire times come from
+//   clot.lib.cron (its GitHub dialect); CLOT_CRON_LEGACY=1 brings back the old local parser for one
+//   release, so a schedule that reads differently can be compared and reported.
 // - `clot act schedule` lists every cron with its next fire time. With `"ci_workflows": true` in
 //   clot.json the CI watcher runs push workflows for each new tip and fires due schedules from the
 //   tip of the default branch with github.event.schedule set. A watcher that was down catches up
@@ -23,6 +24,28 @@ pub struct Cron {
     pub dom_star: bool = false
     pub dow_star: bool = false
 }
+
+// GitHub's cron, read by clot.lib.cron. The fields keep the same bits as before: bit n of `min` is minute n.
+pub fn cron_parse(s: str) -> Option<Cron> {
+    let spec = clot.lib.cron.parse_cron_github(s) ?? return .None
+    .Some(Cron { min: spec.minutes, hour: spec.hours.to_u64(), dom: spec.doms.to_u64(), mon: spec.months.to_u64(), dow: spec.dows.to_u64(), dom_star: spec.dom_star, dow_star: spec.dow_star })
+}
+
+// The first fire time (minutes since the epoch, UTC) after `after`; none within 8 years (Feb 30).
+pub fn cron_next(c: Cron, after: u64) -> Option<u64> {
+    let spec = clot.lib.cron.CronSpec { minutes: c.min, hours: c.hour.to_u32(), doms: c.dom.to_u32(), months: c.mon.to_u16(), dows: c.dow.to_u8(), dom_star: c.dom_star, dow_star: c.dow_star }
+    let n = clot.lib.cron.next_cron_epoch_sec(spec, (after * 60u64).to_i64()) ?? return .None
+    .Some(n.to_u64() / 60u64)
+}
+
+// Set CLOT_CRON_LEGACY=1 to read schedules with the old local parser (kept for one release).
+pub fn cron_legacy_on() -> bool needs { std.sys.Env } { std.sys.Env.var_non_empty("CLOT_CRON_LEGACY") == .Some("1") }
+
+priv fn cron_parse_as(s: str, legacy: bool) -> Option<Cron> { if legacy { cron_parse_legacy(s) } else { cron_parse(s) } }
+
+priv fn cron_next_as(c: Cron, after: u64, legacy: bool) -> Option<u64> { if legacy { cron_next_legacy(c, after) } else { cron_next(c, after) } }
+
+// ---- the old local parser, behind CLOT_CRON_LEGACY=1 until it is deleted ----
 
 priv fn cron_value(s: str, lo: u64, hi: u64, names: [str], name_base: u64) -> Option<u64> {
     let up = s.upper()
@@ -65,7 +88,7 @@ priv fn cron_field(f: str, lo: u64, hi: u64, names: [str], name_base: u64) -> Op
     .Some(bits)
 }
 
-pub fn cron_parse(s: str) -> Option<Cron> {
+pub fn cron_parse_legacy(s: str) -> Option<Cron> {
     let fs: Vec<str> = []
     for w in std.text.split(std.text.replace(std.text.trim(s), "\t", " "), " ") { if !w.is_empty() { fs.push(w.clone()) } }
     if fs.len() != 5u64 { return .None }
@@ -110,7 +133,7 @@ priv fn cron_in_day(c: Cron, from: u64) -> Option<u64> {
 }
 
 // The first fire time (minutes since the epoch, UTC) after `after`; none within 5 years (Feb 30).
-pub fn cron_next(c: Cron, after: u64) -> Option<u64> {
+pub fn cron_next_legacy(c: Cron, after: u64) -> Option<u64> {
     let t = after + 1u64
     let day = t / 1440u64
     for k in 0u64..1830u64 {
@@ -137,18 +160,21 @@ pub struct ActSchedule {
     // Minutes since the epoch, UTC; 0 when it never fires.
     pub next_min: u64 = 0
     pub next: str = ""
+    // Read with the old local parser (CLOT_CRON_LEGACY=1).
+    pub legacy: bool = false
 }
 
-pub fn act_schedules(root: str, now_min: u64) -> Vec<ActSchedule> needs { std.sys.Fs } {
+pub fn act_schedules(root: str, now_min: u64) -> Vec<ActSchedule> needs { std.sys.Fs, std.sys.Env } {
+    let legacy = cron_legacy_on()
     let out: Vec<ActSchedule> = []
     for f in wf_files(root, "") {
         let doc = yml.parse(read_text_or_empty(std.path.join(root, f)))
         for item in wf_on(doc).get("schedule").items() {
-            let s = ActSchedule { workflow: f.clone(), cron: item.get("cron").str_val() }
-            let c = cron_parse(s.cron)
+            let s = ActSchedule { workflow: f.clone(), cron: item.get("cron").str_val(), legacy }
+            let c = cron_parse_as(s.cron, legacy)
             if c is .Some(cr) {
                 s.valid = true
-                if cron_next(cr, now_min) is .Some(n) { s.next_min = n; s.next = fmt_utc_min(n) }
+                if cron_next_as(cr, now_min, legacy) is .Some(n) { s.next_min = n; s.next = fmt_utc_min(n) }
             }
             out.push(s)
         }
@@ -170,9 +196,9 @@ pub fn format_act_schedules(ss: [ActSchedule]) -> str {
 pub fn act_due(ss: [ActSchedule], from: u64, to: u64) -> Vec<ActSchedule> {
     let out: Vec<ActSchedule> = []
     for s in ss {
-        let c = cron_parse(s.cron)
+        let c = cron_parse_as(s.cron, s.legacy)
         if c is .Some(cr) {
-            if (cron_next(cr, from) ?? 18446744073709551615u64) <= to { out.push(s.clone()) }
+            if (cron_next_as(cr, from, s.legacy) ?? 18446744073709551615u64) <= to { out.push(s.clone()) }
         }
     }
     out

@@ -1,75 +1,14 @@
 namespace clot
 
-// UTC wall time as RFC 3339 text and back, for exports other trackers read (beads uses RFC 3339).
+// UTC wall time as RFC 3339 text and back, delegated to `clot.lib.datetime` (beads uses RFC 3339).
 
-// Days since 1970-01-01 to (year, month, day), Howard Hinnant's civil-from-days.
-priv fn issue_civil(days: i64) -> (i64, i64, i64) {
-    let z = days + 719468
-    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
-    let doe = z - era * 146097
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-    let mp = (5 * doy + 2) / 153
-    let d = doy - (153 * mp + 2) / 5 + 1
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }
-    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, d)
-}
-
-priv fn issue_days(y0: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y0 - 1 } else { y0 }
-    let era = (if y >= 0 { y } else { y - 399 }) / 400
-    let yoe = y - era * 400
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-    era * 146097 + doe - 719468
-}
-
-priv fn issue_pad(n: i64, width: u64) -> str {
-    let s = std.text.show(n)
-    if s.len() >= width { s } else { "${std.text.repeat("0", width - s.len())}$s" }
-}
-
-// 1798337030123 -> "2026-12-27T02:03:50Z".
+// 1798337030123 -> "2026-12-27T02:03:50Z". Clamps negative inputs to epoch 0.
 pub fn issue_rfc3339(ms: i64) -> str {
-    let secs = (if ms >= 0 { ms } else { 0 }) / 1000
-    let (y, m, d) = issue_civil(secs / 86400)
-    let s = secs % 86400
-    "${issue_pad(y, 4u64)}-${issue_pad(m, 2u64)}-${issue_pad(d, 2u64)}T${issue_pad(s / 3600, 2u64)}:${issue_pad(s / 60 % 60, 2u64)}:${issue_pad(s % 60, 2u64)}Z"
-}
-
-priv fn issue_num_at(t: str, from: u64, to: u64) -> i64 {
-    if to > t.len() { return -1 }
-    let part = t[from..to]
-    try { std.num.parse_u64(part)?.to_i64() } catch { std.Malformed { .. } | std.Overflow { .. } => -1 }
+    let secs = (if ms >= 0i64 { ms } else { 0i64 }) / 1000i64
+    clot.lib.datetime.format_rfc3339(secs)
 }
 
 // "2026-12-27T01:23:50Z", "…+02:00" or "….123456789-05:00" -> ms since 1970; 0 when it is not a time.
 pub fn issue_parse_time(t: str) -> i64 {
-    let y = issue_num_at(t, 0u64, 4u64)
-    let mo = issue_num_at(t, 5u64, 7u64)
-    let d = issue_num_at(t, 8u64, 10u64)
-    let h = issue_num_at(t, 11u64, 13u64)
-    let mi = issue_num_at(t, 14u64, 16u64)
-    let s = issue_num_at(t, 17u64, 19u64)
-    if y < 0 || mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || mi < 0 || s < 0 { return 0 }
-    let b: [u8] = t
-    let at = 19u64
-    let frac = 0i64
-    let scale = 100i64
-    if at < t.len() && t[at..(at + 1u64)] == "." {
-        at = at + 1u64
-        while at < t.len() && std.text.is_ascii_digit(b[at]) {
-            frac = frac + scale * issue_num_at(t, at, at + 1u64)
-            scale = scale / 10
-            at = at + 1u64
-        }
-    }
-    let off = 0i64
-    if at + 6u64 <= t.len() {
-        let sign = t[at..(at + 1u64)]
-        let oh = issue_num_at(t, at + 1u64, at + 3u64)
-        let om = issue_num_at(t, at + 4u64, at + 6u64)
-        if oh >= 0 && om >= 0 { off = (oh * 60 + om) * 60000 * (if sign == "-" { -1 } else { 1 }) }
-    }
-    ((issue_days(y, mo, d) * 86400 + h * 3600 + mi * 60 + s) * 1000) + frac - off
+    clot.lib.datetime.parse_rfc3339_ms(t) ?? 0i64
 }

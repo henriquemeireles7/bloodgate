@@ -39,6 +39,18 @@ test "format_rfc3339, parse_rfc3339 with offsets, and format_http_date" {
     assert clot.lib.datetime.parse_rfc3339("not-a-date") is .None
     assert clot.lib.datetime.parse_rfc3339("2024-02-30T00:00:00Z") is .None
     assert clot.lib.datetime.parse_rfc3339("2024-01-01T00:00:00+25:00") is .None
+
+    // parse_rfc3339_ms preserves millisecond precision and truncates sub-ms digits
+    assert clot.lib.datetime.parse_rfc3339_ms("1970-01-01T00:00:00Z") == .Some(0i64)
+    assert clot.lib.datetime.parse_rfc3339_ms("1969-12-31T23:59:59.500Z") == .Some(-500i64)
+    assert clot.lib.datetime.parse_rfc3339_ms("2026-12-27T02:03:50.123Z") == .Some(1798337030123i64)
+    assert clot.lib.datetime.parse_rfc3339_ms("2025-10-01T10:00:00.5+02:00") == .Some(1759305600500i64)
+    assert clot.lib.datetime.parse_rfc3339_ms("2026-12-27T02:03:50.12Z") == .Some(1798337030120i64)
+    assert clot.lib.datetime.parse_rfc3339_ms("1994-11-06T03:49:37.123456789-05:00") == .Some(rfc7231_ep * 1000i64 + 123i64)
+    assert clot.lib.datetime.parse_rfc3339_ms("2026-12-27T02:03:50.Z") is .None
+    assert clot.lib.datetime.parse_rfc3339_ms("not-a-date") is .None
+    // Regression: yhi=64, ylo=36 -> (64 | 36) == 100 must still parse validly
+    assert clot.lib.datetime.parse_rfc3339_ms("6436-06-15T12:00:00Z") is .Some(_)
 }
 
 test "format_ics_event escapes specials and folds lines over 75 octets with CRLF" {
