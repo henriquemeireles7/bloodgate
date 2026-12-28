@@ -38,7 +38,7 @@ test "large files, case conflicts and protected branches follow upstream's rules
         let all: Vec<str> = []
         hk_large_files(root, ["--maxkb", "2", "--enforce-all"], ["big.bin", "old.bin"], mut all)
         assert all.len() == 2u64
-        assert sh_ok(root, "git commit -qm docs && mkdir -p docs && printf y > docs/b && git add docs/b")
+        assert sh_ok(root, "git commit -qm docs && git update-index --add --cacheinfo 100644 $(printf y | git hash-object -w --stdin) docs/b")
         let c: Vec<str> = []
         hk_case_conflicts(root, ["docs/b"], mut c)
         assert c == ["Case-insensitivity conflict found: Docs", "Case-insensitivity conflict found: docs"]

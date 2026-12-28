@@ -20,7 +20,7 @@ priv fn steps_or_emit(p: ParsedArgs, cfg: Config) -> bool needs { std.sys.Stdio 
 
 pub fn gate_options_from(p: ParsedArgs, cfg: Config) -> GateOptions needs { std.sys.Process, std.sys.Env } {
     let opts = GateOptions {
-        use_receipts: !p.no_receipts, jobs: p.workers_override ?? 4u64, only: split_csv(p.only_steps),
+        use_receipts: !p.no_receipts, jobs: p.workers_override ?? 6u64, only: split_csv(p.only_steps),
         dry_run: p.dry_run, ttl_s: cfg.receipt_ttl_h * 3600u64, audit_pct: p.audit_override ?? cfg.audit_pct,
         explain: p.explain, max_load: cfg.gate_max_load, offload_cmd: cfg.gate_offload_cmd.clone(), min_free_mb: cfg.gate_min_free_mb
     }
@@ -76,7 +76,7 @@ priv fn ensure_ci_watcher(root: str) needs { std.sys.Fs, std.sys.Process, std.sy
 }
 
 priv fn ci_run_and_print(p: ParsedArgs, sha: str, hook: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
-    match run_ci_once(p.root, sha, !p.no_receipts, p.workers_override ?? 4u64, hook) {
+    match run_ci_once(p.root, sha, !p.no_receipts, p.workers_override ?? 6u64, hook) {
         .Err(m) => {
             emit_cli_error(p.format, "ci_error: $m", "CI could not run this commit.", "Check that the commit exists and declares steps in clot.json.")
             2u8

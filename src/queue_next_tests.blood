@@ -57,7 +57,7 @@ test "train predict: merge-tree finds clashing branches and the clashing car goe
         defer std.test.TempDir.close_quiet(move tmp)
         let repo = std.test.TempDir.join(tmp, "repo")?
         std.sys.Fs.make_dir_all(repo)?
-        assert sh_ok(repo, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && seq 1 20 > f.txt && git add f.txt && git commit -qm init && git switch -qc a && sed -i 's/^5$/five-a/' f.txt && git commit -qam a && git switch -q main && git switch -qc b && sed -i 's/^5$/five-b/' f.txt && git commit -qam b && git switch -q main && git switch -qc c && echo new > g.txt && git add g.txt && git commit -qm c && git switch -q main")
+        assert sh_ok(repo, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && seq 1 20 > f.txt && git add f.txt && git commit -qm init && git switch -qc a && sed -i.bak 's/^5$/five-a/' f.txt && rm -f f.txt.bak && git commit -qam a && git switch -q main && git switch -qc b && sed -i.bak 's/^5$/five-b/' f.txt && rm -f f.txt.bak && git commit -qam b && git switch -q main && git switch -qc c && echo new > g.txt && git add g.txt && git commit -qm c && git switch -q main")
         let heads: Vec<str> = [px_git_out(repo, ["rev-parse", b.clone()]) for b in ["a", "b", "c"]]
         assert tr_conflict_pairs(repo, heads) == [(0u64, 1u64)]
         let cars: Vec<TrainCar> = [TrainCar { branch: "a", head: heads[0].clone() }, TrainCar { branch: "b", head: heads[1].clone() }, TrainCar { branch: "c", head: heads[2].clone() }]

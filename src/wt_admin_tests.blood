@@ -127,8 +127,8 @@ test "wt orphans finds dead pool folders and stale git locks, and --apply clears
         assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && echo r > top && git add . && git commit -qm i")
         let live = wt_open_t(dir, pool, "live", WtOpenOpts {})
         assert live.ok
-        assert sh_ok(pool, "mkdir -p ghost && echo 'gitdir: /nowhere/.git/worktrees/ghost' > ghost/.git && mkdir -p fresh && touch -d '2000-01-01' ghost ghost/.git")
-        assert sh_ok(dir, "touch .git/index.lock && touch -d '2000-01-01' .git/index.lock && touch .git/HEAD.lock")
+        assert sh_ok(pool, "mkdir -p ghost && echo 'gitdir: /nowhere/.git/worktrees/ghost' > ghost/.git && mkdir -p fresh && touch -t 200001010000 ghost ghost/.git")
+        assert sh_ok(dir, "touch .git/index.lock && touch -t 200001010000 .git/index.lock && touch .git/HEAD.lock")
         let dry = wt_orphans(dir, pool, false, 600u64)
         assert dry.ok && dry.items.len() == 3u64
         assert count_items(dry.items, "would remove", "/ghost") == 1u64

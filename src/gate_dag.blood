@@ -28,6 +28,7 @@ struct DagState {
     jobs: Vec<DagJob>
     queue: Vec<u64>
     running: u64
+    load_checked: bool = false
     // A step ran since the input index was built: hash afresh before keying the next ready step.
     stale: bool
     head: str
@@ -38,7 +39,7 @@ struct DagState {
 priv fn dag_state(selected: [StepConfig]) -> DagState {
     let ids: Set<str> = Set.new()
     for s in selected { let _ = ids.insert(s.id.clone()) }
-    DagState { ids, done: Map.new(), busy: Set.new(), results: [], jobs: [], queue: [], running: 0, stale: false, head: "", pack: [] }
+    DagState { ids, done: Map.new(), busy: Set.new(), results: [], jobs: [], queue: [], running: 0, load_checked: false, stale: false, head: "", pack: [] }
 }
 
 // Steps whose dependencies all finished and that are neither done nor in flight; dependents of a
@@ -114,12 +115,15 @@ priv fn dag_load_allows(running: u64, load: f64, max_load: f64) -> bool {
     running < 2u64
 }
 
-// May one more step start now? Nothing running: always (after the bounded load backoff), so a gate never stalls.
+// May one more step start now? Nothing running: always (after at most one bounded load backoff per gate), so a gate never stalls.
 // Something running: under the job cap, load-aware concurrency floor, and with at least `min_free_mb` free.
-priv fn dag_admit(st: DagState, width: u64, opts: GateOptions) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+priv fn dag_admit(mut st: DagState, width: u64, opts: GateOptions) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     if st.queue.len() == 0u64 || st.running >= width { return false }
     if st.running == 0u64 {
-        wait_for_load_below(opts.max_load)
+        if !st.load_checked {
+            wait_for_load_below(opts.max_load)
+            st.load_checked = true
+        }
         return true
     }
     if !load_wait_disabled() && opts.max_load > 0.0 && !dag_load_allows(st.running, read_loadavg_1m(), opts.max_load) {
@@ -192,7 +196,7 @@ pub fn schedule_dag(root: str, state_dir: str, tk: [u8], move first: InputIndex,
         }
         loop {
             dag_fill(root, state_dir, tk, mut idx, selected, use_receipts, opts, now_s, mut st)
-            while dag_admit(st, width, opts) { dag_launch(work, mut st) }
+            while dag_admit(mut st, width, opts) { dag_launch(work, mut st) }
             if st.running == 0u64 { break }
             if dag_wait(out, st) is .Some(d) { dag_finish(root, state_dir, tk, d, now_s, mut st) }
         }

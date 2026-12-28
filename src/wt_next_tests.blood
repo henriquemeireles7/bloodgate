@@ -58,9 +58,9 @@ test "wt conflicts and isolate-db on real worktrees" {
         std.sys.Fs.make_dir_all(dir)?
         assert sh_ok(dir, "git init -q -b main . && git config user.name t && git config user.email t@example.invalid && seq 1 50 > f.txt && echo k > g.txt && printf 'DATABASE_URL=postgres://h/app\\n' > .env && echo .env > .gitignore && git add f.txt g.txt .gitignore && git commit -qm init && git worktree add -q ../wa -b wa && git worktree add -q ../wb -b wb && git worktree add -q ../wc -b wc")
         let wa = std.path.join(std.path.parent(dir) ?? ".", "wa")
-        assert sh_ok(wa, "sed -i 's/^10$$/ten/' f.txt && git commit -qam a")
-        assert sh_ok(std.path.join(std.path.parent(dir) ?? ".", "wb"), "sed -i 's/^11$$/eleven/' f.txt && echo n > new.txt")
-        assert sh_ok(std.path.join(std.path.parent(dir) ?? ".", "wc"), "sed -i 's/^40$$/forty/' f.txt && echo n > new.txt")
+        assert sh_ok(wa, "sed -i.bak 's/^10$$/ten/' f.txt && rm -f f.txt.bak && git commit -qam a")
+        assert sh_ok(std.path.join(std.path.parent(dir) ?? ".", "wb"), "sed -i.bak 's/^11$$/eleven/' f.txt && rm -f f.txt.bak && echo n > new.txt")
+        assert sh_ok(std.path.join(std.path.parent(dir) ?? ".", "wc"), "sed -i.bak 's/^40$$/forty/' f.txt && rm -f f.txt.bak && echo n > new.txt")
         let rep = wt_conflicts(wa, "main", false)
         assert rep.worktrees == 4u64 && !rep.ok
         assert [c.kind.clone() for c in rep.conflicts] == ["same-lines", "same-file"]

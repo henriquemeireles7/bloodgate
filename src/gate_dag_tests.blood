@@ -81,13 +81,13 @@ test "wait_for_load_below caps at 15 ticks (3s), honors CLOT_NO_LOAD_WAIT=1, and
         let opts = GateOptions { max_load: 12.0 }
         // Moderate overload (18.5 <= 24.0): admits 2nd step (running == 1), blocks 3rd (running == 2).
         st.running = 1u64
-        assert dag_admit(st, 4u64, opts)
+        assert dag_admit(mut st, 4u64, opts)
         st.running = 2u64
-        assert if std.os.linux() { !dag_admit(st, 4u64, opts) } else { dag_admit(st, 4u64, opts) }
+        assert if std.os.linux() { !dag_admit(mut st, 4u64, opts) } else { dag_admit(mut st, 4u64, opts) }
         // Severe overload (25.0 > 24.0): blocks 2nd step (running == 1).
         std.sys.write_text("/proc/loadavg", "25.00 20.00 18.00 4/500 1234\n")?
         st.running = 1u64
-        assert if std.os.linux() { !dag_admit(st, 4u64, opts) } else { dag_admit(st, 4u64, opts) }
+        assert if std.os.linux() { !dag_admit(mut st, 4u64, opts) } else { dag_admit(mut st, 4u64, opts) }
     }
     let bypass_env = std.sys.EnvMap.from([("CLOT_NO_LOAD_WAIT", "1")])?
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Fixed(move bypass_env) } {
@@ -97,6 +97,43 @@ test "wait_for_load_below caps at 15 ticks (3s), honors CLOT_NO_LOAD_WAIT=1, and
         let st = dag_state([])
         st.queue.push(0u64)
         st.running = 2u64
-        assert dag_admit(st, 4u64, GateOptions { max_load: 12.0 })
+        assert dag_admit(mut st, 4u64, GateOptions { max_load: 12.0 })
+    }
+}
+
+test "package.lock is a global input and GateOptions defaults to 6 workers" {
+    assert is_global_input("package.lock")
+    assert is_global_input("workspace.blood")
+    assert !is_global_input("packages/a/package.lock")
+    let def = GateOptions {}
+    assert def.jobs == 6u64
+}
+
+test "wait_for_load_below returns immediately when disabled and dag_admit checks load at most once per gate" {
+    provide { std.sys.Host } {
+        let t0 = std.sys.Clock.now()
+        wait_for_load_below(0.0)
+        wait_for_load_below(-1.0)
+        assert (std.sys.Clock.now() - t0) < 500000000u64
+
+        let st = dag_state([step("a", "true", [])])
+        assert !st.load_checked
+        // Empty queue is never admitted.
+        assert !dag_admit(mut st, 6u64, GateOptions { max_load: 0.0 })
+        assert !st.load_checked
+
+        // First admission with running==0 checks load once and latches load_checked.
+        st.queue.push(0u64)
+        assert dag_admit(mut st, 6u64, GateOptions { max_load: 0.0 })
+        assert st.load_checked
+
+        // Subsequent running==0 admission skips wait_for_load_below even under tiny max_load.
+        let t1 = std.sys.Clock.now()
+        assert dag_admit(mut st, 6u64, GateOptions { max_load: 0.0001 })
+        assert (std.sys.Clock.now() - t1) < 500000000u64
+
+        // Running at width cap blocks further launches.
+        st.running = 6u64
+        assert !dag_admit(mut st, 6u64, GateOptions { max_load: 0.0 })
     }
 }
