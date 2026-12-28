@@ -2,83 +2,94 @@ namespace clot.lib.structured
 
 // Pure structured-data helpers (caps: []):
 // 1. RFC 4180 CSV parser and encoder
-// 2. Prefix/suffix-trimmed Myers/LCS line & ARIA-snapshot diff
+// 2. Prefix/suffix-trimmed hash-accelerated Myers/LCS line & ARIA-snapshot diff
 // 3. Pure TOML section/key/value/array/bool/int parser
 
 // ---------- RFC 4180 CSV ----------
 
 priv fn read_quoted_field(s: str, b: [u8], start: u64) -> (str, u64) {
-    let out = std.text.Builder.new()
-    let i = start + 1u64
-    while i < b.len() {
-        if b[i] == 34u8 {
-            if i + 1u64 < b.len() && b[i + 1u64] == 34u8 {
-                out.push_byte(34u8)
-                i = i + 2u64
-                continue
-            }
-            return (out.finish(), i + 1u64)
-        }
-        out.push_byte(b[i])
-        i = i + 1u64
+    let n = b.len()
+    let q = std.bytes.find_byte(b, start + 1u64, n, 34u8)
+    if q >= n { return (s[(start + 1u64)..n].clone(), n) }
+    if q + 1u64 >= n || b[q + 1u64] != 34u8 {
+        return (s[(start + 1u64)..q].clone(), q + 1u64)
     }
-    (out.finish(), b.len())
+    let out = std.text.Builder.with_capacity(q - start + 16u64)
+    let seg = start + 1u64
+    let i = q
+    while i < n {
+        if i > seg { out.push_str(s[seg..i]) }
+        if i + 1u64 < n && b[i + 1u64] == 34u8 {
+            out.push_byte(34u8)
+            seg = i + 2u64
+            i = std.bytes.find_byte(b, seg, n, 34u8)
+            continue
+        }
+        return (out.finish(), i + 1u64)
+    }
+    if seg < n { out.push_str(s[seg..n]) }
+    (out.finish(), n)
 }
 
 priv fn read_plain_field(s: str, b: [u8], start: u64) -> (str, u64) {
-    let i = start
-    while i < b.len() && b[i] != 44u8 && b[i] != 10u8 && b[i] != 13u8 { i = i + 1u64 }
-    (s[start..i].clone(), i)
+    let end = std.bytes.find_byte3(b, start, b.len(), 44u8, 10u8, 13u8)
+    (s[start..end].clone(), end)
 }
 
 // Parses RFC 4180 CSV into rows of fields (handles quoted fields, doubled quotes, embedded newlines/commas).
 pub fn parse_csv(input: str) -> Vec<Vec<str>> {
     let b: [u8] = input
+    let n = b.len()
     let rows: Vec<Vec<str>> = []
-    if b.is_empty() { return rows }
+    if n == 0u64 { return rows }
+    let col_hint: u64 = 8u64
     let i: u64 = 0
-    while i < b.len() {
-        let row: Vec<str> = []
+    while i < n {
+        let row: Vec<str> = Vec.with_capacity(col_hint)
         loop {
-            let (val, next) = if i < b.len() && b[i] == 34u8 {
+            let (val, next) = if i < n && b[i] == 34u8 {
                 read_quoted_field(input, b, i)
             } else {
                 read_plain_field(input, b, i)
             }
             row.push(val)
             i = next
-            if i < b.len() && b[i] == 44u8 { i = i + 1u64; continue }
-            if i < b.len() && b[i] == 13u8 { i = i + 1u64 }
-            if i < b.len() && b[i] == 10u8 { i = i + 1u64 }
+            if i < n && b[i] == 44u8 { i = i + 1u64; continue }
+            if i < n && b[i] == 13u8 { i = i + 1u64 }
+            if i < n && b[i] == 10u8 { i = i + 1u64 }
             break
         }
+        col_hint = row.len()
         rows.push(row)
     }
     rows
 }
 
-priv fn needs_csv_quote(s: str) -> bool {
-    let b: [u8] = s
-    for c in b {
-        if c == 44u8 || c == 34u8 || c == 10u8 || c == 13u8 { return true }
-    }
-    false
+priv fn needs_csv_quote(b: [u8]) -> bool {
+    let n = b.len()
+    std.bytes.find_byte3(b, 0u64, n, 44u8, 34u8, 10u8) < n || std.bytes.find_byte(b, 0u64, n, 13u8) < n
 }
 
 priv fn push_csv_field(mut out: std.text.Builder, s: str) {
-    if !needs_csv_quote(s) { out.push_str(s); return }
-    out.push_byte(34u8)
     let b: [u8] = s
-    for c in b {
-        if c == 34u8 { out.push_byte(34u8) }
-        out.push_byte(c)
+    if !needs_csv_quote(b) { out.push_str(s); return }
+    out.push_byte(34u8)
+    let n = b.len()
+    let run: u64 = 0
+    let q = std.bytes.find_byte(b, 0u64, n, 34u8)
+    while q < n {
+        if q > run { out.push_str(s[run..q]) }
+        out.push_str("\"\"")
+        run = q + 1u64
+        q = std.bytes.find_byte(b, run, n, 34u8)
     }
+    if run < n { out.push_str(s[run..n]) }
     out.push_byte(34u8)
 }
 
 // Encodes rows into RFC 4180 CSV with CRLF record endings.
 pub fn encode_csv(rows: [Vec<str>]) -> str {
-    let out = std.text.Builder.new()
+    let out = std.text.Builder.with_capacity(rows.len() * 48u64 + 64u64)
     for r in 0u64..rows.len() {
         let row = rows[r]
         for c in 0u64..row.len() {
@@ -90,7 +101,7 @@ pub fn encode_csv(rows: [Vec<str>]) -> str {
     out.finish()
 }
 
-// ---------- Prefix/Suffix-Trimmed LCS Line Diff ----------
+// ---------- Prefix/Suffix-Trimmed Hash-Accelerated Myers Line Diff ----------
 
 @derive(Eq, Show)
 pub enum DiffOp { Equal, Insert, Delete }
@@ -102,65 +113,146 @@ pub struct DiffLine {
 }
 
 priv fn split_norm_lines(s: str) -> Vec<str> {
-    if s.is_empty() { return [] }
+    let b: [u8] = s
+    let n = b.len()
     let out: Vec<str> = []
-    for line in std.text.lines(s) {
-        let clean = if line.ends_with("\r") { line[0u64..(line.len() - 1u64)].clone() } else { line.clone() }
-        out.push(clean)
+    if n == 0u64 { return out }
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.bytes.find_byte(b, pos, n, 10u8)
+        let end = if nl > pos && b[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        out.push(s[pos..end].clone())
+        pos = if nl < n { nl + 1u64 } else { n }
     }
     out
 }
 
-priv fn lcs_middle(a: [str], b: [str]) -> Vec<DiffLine> {
+priv fn fnv1a_line(s: str) -> u64 {
+    let b: [u8] = s
+    let h: u64 = 14695981039346656037u64
+    for c in b {
+        h = std.u64.wrapping_mul(h ^ c.to_u64(), 1099511628211u64)
+    }
+    h
+}
+
+priv fn line_eq(a: [str], ha: [u64], i: u64, b: [str], hb: [u64], j: u64) -> bool {
+    ha[i] == hb[j] && a[i] == b[j]
+}
+
+priv fn myers_snap_get(snap: Vec<i64>, prev_d: i64, k: i64) -> i64 {
+    let pos = ((k + prev_d) / 2i64).to_u64()
+    snap[pos]
+}
+
+priv fn myers_step(a: [str], ha: [u64], b: [str], hb: [u64], d: u64, offset: u64, mut v: Vec<i64>) -> (bool, Vec<i64>) {
     let m = a.len()
     let n = b.len()
-    if m * n > 250000u64 {
-        let fallback: Vec<DiffLine> = []
-        for s in a { fallback.push(DiffLine { op: DiffOp.Delete, text: s.clone() }) }
-        for s in b { fallback.push(DiffLine { op: DiffOp.Insert, text: s.clone() }) }
-        return fallback
-    }
-    let cols = n + 1u64
-    let dp: Vec<u32> = Vec.with_capacity((m + 1u64) * cols)
-    for _ in 0u64..((m + 1u64) * cols) { dp.push(0u32) }
-    let i = m
-    while i > 0u64 {
-        i = i - 1u64
-        let j = n
-        while j > 0u64 {
-            j = j - 1u64
-            let cell = if a[i] == b[j] {
-                dp[(i + 1u64) * cols + j + 1u64] + 1u32
-            } else {
-                let down = dp[(i + 1u64) * cols + j]
-                let right = dp[i * cols + j + 1u64]
-                if down >= right { down } else { right }
-            }
-            dp[i * cols + j] = cell
+    let di = d.to_i64()
+    let snap: Vec<i64> = Vec.with_capacity(d + 1u64)
+    let hit = false
+    let k = -di
+    while k <= di {
+        let idx = (offset.to_i64() + k).to_u64()
+        let x: i64 = if d == 0u64 {
+            0i64
+        } else if k == -di || (k != di && v[idx - 1u64] < v[idx + 1u64]) {
+            v[idx + 1u64]
+        } else {
+            v[idx - 1u64] + 1i64
         }
+        let y = x - k
+        while x >= 0i64 && y >= 0i64 && x.to_u64() < m && y.to_u64() < n
+            && line_eq(a, ha, x.to_u64(), b, hb, y.to_u64())
+        {
+            x = x + 1i64
+            y = y + 1i64
+        }
+        v[idx] = x
+        snap.push(x)
+        if x.to_u64() >= m && y.to_u64() >= n { hit = true }
+        k = k + 2i64
     }
-    backtrack_lcs(a, b, dp, cols)
+    (hit, snap)
 }
 
-priv fn backtrack_lcs(a: [str], b: [str], dp: Vec<u32>, cols: u64) -> Vec<DiffLine> {
-    let out: Vec<DiffLine> = []
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < a.len() && j < b.len() {
-        if a[i] == b[j] {
-            out.push(DiffLine { op: DiffOp.Equal, text: a[i].clone() })
-            i = i + 1u64; j = j + 1u64
-        } else if dp[(i + 1u64) * cols + j] >= dp[i * cols + j + 1u64] {
-            out.push(DiffLine { op: DiffOp.Delete, text: a[i].clone() })
-            i = i + 1u64
-        } else {
-            out.push(DiffLine { op: DiffOp.Insert, text: b[j].clone() })
-            j = j + 1u64
-        }
+// Myers O((M+N)*D) shortest edit script with 64-bit FNV-1a line hash pre-check.
+priv fn myers_middle(a: [str], b: [str], mut out: Vec<DiffLine>) {
+    let m = a.len()
+    let n = b.len()
+    if m == 0u64 {
+        for s in b { out.push(DiffLine { op: DiffOp.Insert, text: s.clone() }) }
+        return
     }
-    while i < a.len() { out.push(DiffLine { op: DiffOp.Delete, text: a[i].clone() }); i = i + 1u64 }
-    while j < b.len() { out.push(DiffLine { op: DiffOp.Insert, text: b[j].clone() }); j = j + 1u64 }
-    out
+    if n == 0u64 {
+        for s in a { out.push(DiffLine { op: DiffOp.Delete, text: s.clone() }) }
+        return
+    }
+    let max_d = std.num.min(m + n, 512u64)
+    let ha: Vec<u64> = Vec.with_capacity(m)
+    for s in a { ha.push(fnv1a_line(s)) }
+    let hb: Vec<u64> = Vec.with_capacity(n)
+    for s in b { hb.push(fnv1a_line(s)) }
+    let width = 2u64 * max_d + 1u64
+    let v: Vec<i64> = Vec.with_capacity(width)
+    for _ in 0u64..width { v.push(0i64) }
+    let trace: Vec<Vec<i64>> = []
+    let found_d: u64 = max_d + 1u64
+    let d: u64 = 0
+    while d <= max_d {
+        let (hit, snap) = myers_step(a, ha.view_of(), b, hb.view_of(), d, max_d, mut v)
+        trace.push(snap)
+        if hit { found_d = d; break }
+        d = d + 1u64
+    }
+    if found_d > max_d {
+        for s in a { out.push(DiffLine { op: DiffOp.Delete, text: s.clone() }) }
+        for s in b { out.push(DiffLine { op: DiffOp.Insert, text: s.clone() }) }
+        return
+    }
+    myers_backtrack(a, b, trace, found_d, mut out)
+}
+
+priv fn myers_backtrack(a: [str], b: [str], trace: Vec<Vec<i64>>, found_d: u64, mut out: Vec<DiffLine>) {
+    let rev: Vec<DiffLine> = Vec.with_capacity(a.len() + b.len())
+    let x = a.len().to_i64()
+    let y = b.len().to_i64()
+    let d = found_d.to_i64()
+    while d > 0i64 {
+        let prev_d = d - 1i64
+        let snap = trace[prev_d.to_u64()]
+        let k = x - y
+        let prev_k = if k == -d || (k != d && myers_snap_get(snap, prev_d, k - 1i64) < myers_snap_get(snap, prev_d, k + 1i64)) {
+            k + 1i64
+        } else {
+            k - 1i64
+        }
+        let prev_x = myers_snap_get(snap, prev_d, prev_k)
+        let prev_y = prev_x - prev_k
+        while x > prev_x && y > prev_y {
+            x = x - 1i64
+            y = y - 1i64
+            rev.push(DiffLine { op: DiffOp.Equal, text: a[x.to_u64()].clone() })
+        }
+        if x == prev_x {
+            y = y - 1i64
+            rev.push(DiffLine { op: DiffOp.Insert, text: b[y.to_u64()].clone() })
+        } else {
+            x = x - 1i64
+            rev.push(DiffLine { op: DiffOp.Delete, text: a[x.to_u64()].clone() })
+        }
+        d = prev_d
+    }
+    while x > 0i64 && y > 0i64 {
+        x = x - 1i64
+        y = y - 1i64
+        rev.push(DiffLine { op: DiffOp.Equal, text: a[x.to_u64()].clone() })
+    }
+    let idx = rev.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        out.push(rev[idx].clone())
+    }
 }
 
 // Fast prefix/suffix-trimmed line diff suitable for source code and ARIA snapshot diffs.
@@ -175,13 +267,9 @@ pub fn diff_lines(old_text: str, new_text: str) -> Vec<DiffLine> {
         a_end = a_end - 1u64
         b_end = b_end - 1u64
     }
-    let out: Vec<DiffLine> = []
+    let out: Vec<DiffLine> = Vec.with_capacity(a.len() + b.len() - pre)
     for k in 0u64..pre { out.push(DiffLine { op: DiffOp.Equal, text: a[k].clone() }) }
-    let mid_a: Vec<str> = []
-    for k in pre..a_end { mid_a.push(a[k].clone()) }
-    let mid_b: Vec<str> = []
-    for k in pre..b_end { mid_b.push(b[k].clone()) }
-    for item in lcs_middle(mid_a.view_of(), mid_b.view_of()) { out.push(item.clone()) }
+    myers_middle(a.view_of()[pre..a_end], b.view_of()[pre..b_end], mut out)
     for k in a_end..a.len() { out.push(DiffLine { op: DiffOp.Equal, text: a[k].clone() }) }
     out
 }
@@ -215,139 +303,176 @@ pub struct TomlDoc {
     pub entries: Map<str, TomlValue>
 }
 
-priv fn strip_toml_comment(line: str) -> str {
-    let b: [u8] = line
+priv fn trim_span(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let a = from
+    let e = to
+    while a < e && (b[a] == 32u8 || b[a] == 9u8 || b[a] == 13u8) { a = a + 1u64 }
+    while e > a && (b[e - 1u64] == 32u8 || b[e - 1u64] == 9u8 || b[e - 1u64] == 13u8) { e = e - 1u64 }
+    (a, e)
+}
+
+priv fn strip_toml_comment_span(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let hash = std.bytes.find_byte(b, from, to, 35u8)
+    if hash >= to { return trim_span(b, from, to) }
     let in_dq = false
     let in_sq = false
     let esc = false
-    for i in 0u64..b.len() {
+    for i in from..to {
         let c = b[i]
         if esc { esc = false; continue }
         if in_dq && c == 92u8 { esc = true; continue }
         if !in_sq && c == 34u8 { in_dq = !in_dq; continue }
         if !in_dq && c == 39u8 { in_sq = !in_sq; continue }
-        if !in_dq && !in_sq && c == 35u8 { return std.text.trim(line[0u64..i].clone()) }
+        if !in_dq && !in_sq && c == 35u8 { return trim_span(b, from, i) }
     }
-    std.text.trim(line)
+    trim_span(b, from, to)
 }
 
-priv fn unescape_toml_basic(s: str) -> Option<str> {
-    let b: [u8] = s
-    if b.len() < 2u64 || b[0] != 34u8 || b[b.len() - 1u64] != 34u8 { return .None }
-    let out = std.text.Builder.with_capacity(b.len())
-    let i: u64 = 1u64
-    let end = b.len() - 1u64
-    while i < end {
-        if b[i] == 92u8 {
-            if i + 1u64 >= end { return .None }
-            let nxt = b[i + 1u64]
-            let ch: u8 = match nxt {
-                110u8 => 10u8
-                114u8 => 13u8
-                116u8 => 9u8
-                34u8 => 34u8
-                92u8 => 92u8
-                _ => return .None
-            }
-            out.push_byte(ch)
-            i = i + 2u64
-        } else {
-            out.push_byte(b[i])
-            i = i + 1u64
+priv fn unescape_toml_basic_span(s: str, b: [u8], from: u64, to: u64) -> Option<str> {
+    if to - from < 2u64 || b[from] != 34u8 || b[to - 1u64] != 34u8 { return .None }
+    let inner_a = from + 1u64
+    let inner_e = to - 1u64
+    let first_bs = std.bytes.find_byte(b, inner_a, inner_e, 92u8)
+    if first_bs >= inner_e { return .Some(s[inner_a..inner_e].clone()) }
+    let out = std.text.Builder.with_capacity(inner_e - inner_a)
+    let run = inner_a
+    let i = first_bs
+    while i < inner_e {
+        if i > run { out.push_str(s[run..i]) }
+        if i + 1u64 >= inner_e { return .None }
+        let ch: u8 = match b[i + 1u64] {
+            110u8 => 10u8
+            114u8 => 13u8
+            116u8 => 9u8
+            34u8 => 34u8
+            92u8 => 92u8
+            _ => return .None
         }
+        out.push_byte(ch)
+        run = i + 2u64
+        i = std.bytes.find_byte(b, run, inner_e, 92u8)
     }
+    if run < inner_e { out.push_str(s[run..inner_e]) }
     .Some(out.finish())
 }
 
-priv fn parse_toml_string_val(raw: str) -> Option<str> {
-    if raw.starts_with("\"") && raw.ends_with("\"") { return unescape_toml_basic(raw) }
-    if raw.starts_with("'") && raw.ends_with("'") && raw.len() >= 2u64 {
-        return .Some(raw[1u64..(raw.len() - 1u64)].clone())
-    }
+priv fn parse_toml_string_span(s: str, b: [u8], from: u64, to: u64) -> Option<str> {
+    if to - from < 2u64 { return .None }
+    if b[from] == 34u8 && b[to - 1u64] == 34u8 { return unescape_toml_basic_span(s, b, from, to) }
+    if b[from] == 39u8 && b[to - 1u64] == 39u8 { return .Some(s[(from + 1u64)..(to - 1u64)].clone()) }
     .None
 }
 
-priv fn parse_toml_array(raw: str) -> Option<Vec<str>> {
-    let inner = std.text.trim(raw[1u64..(raw.len() - 1u64)].clone())
+priv fn parse_toml_int_span(b: [u8], from: u64, to: u64) -> Option<i64> {
+    if from >= to { return .None }
+    let neg = b[from] == 45u8
+    let i = if neg || b[from] == 43u8 { from + 1u64 } else { from }
+    if i >= to { return .None }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    while i < to {
+        let c = b[i]
+        if c == 95u8 { i = i + 1u64; continue }
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > 922337203685477580u64 { return .None }
+        acc = acc * 10u64 + d
+        digits = digits + 1u64
+        i = i + 1u64
+    }
+    if digits == 0u64 { return .None }
+    if neg { .Some(-(acc.to_i64())) } else { .Some(acc.to_i64()) }
+}
+
+priv fn parse_toml_arr_elem_span(s: str, b: [u8], from: u64, to: u64) -> Option<str> {
+    if from >= to { return .None }
+    if parse_toml_string_span(s, b, from, to) is .Some(v) { return .Some(v) }
+    if to - from == 4u64 && b[from..to] == b"true" { return .Some("true") }
+    if to - from == 5u64 && b[from..to] == b"false" { return .Some("false") }
+    let _ = parse_toml_int_span(b, from, to) ?? return .None
+    if std.bytes.find_byte(b, from, to, 95u8) >= to { return .Some(s[from..to].clone()) }
+    .Some(std.text.replace(s[from..to].clone(), "_", ""))
+}
+
+priv fn parse_toml_array_span(s: str, b: [u8], from: u64, to: u64) -> Option<Vec<str>> {
+    let (ia, ie) = trim_span(b, from + 1u64, to - 1u64)
     let items: Vec<str> = []
-    if inner.is_empty() { return .Some(items) }
-    let b: [u8] = inner
-    let start: u64 = 0
+    if ia >= ie { return .Some(items) }
+    let start = ia
     let in_q: u8 = 0u8
     let esc = false
-    for i in 0u64..b.len() {
+    for i in ia..ie {
         let c = b[i]
         if esc { esc = false; continue }
         if in_q == 34u8 && c == 92u8 { esc = true; continue }
         if in_q == 0u8 && (c == 34u8 || c == 39u8) { in_q = c; continue }
         if in_q != 0u8 && c == in_q { in_q = 0u8; continue }
         if in_q == 0u8 && c == 44u8 {
-            let elem = parse_toml_arr_elem(std.text.trim(inner[start..i].clone())) ?? return .None
-            items.push(elem)
+            let (ea, ee) = trim_span(b, start, i)
+            items.push(parse_toml_arr_elem_span(s, b, ea, ee) ?? return .None)
             start = i + 1u64
         }
     }
     if in_q != 0u8 { return .None }
-    let tail = std.text.trim(inner[start..b.len()].clone())
-    if !tail.is_empty() {
-        items.push(parse_toml_arr_elem(tail) ?? return .None)
-    }
+    let (ta, te) = trim_span(b, start, ie)
+    if ta < te { items.push(parse_toml_arr_elem_span(s, b, ta, te) ?? return .None) }
     .Some(items)
 }
 
-priv fn parse_toml_arr_elem(s: str) -> Option<str> {
-    if s.is_empty() { return .None }
-    if parse_toml_string_val(s) is .Some(v) { return .Some(v) }
-    if s == "true" || s == "false" { return .Some(s.clone()) }
-    let clean = std.text.replace(s, "_", "")
-    let _ = try { std.num.parse_i64(clean)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-    .Some(clean)
-}
-
-priv fn parse_toml_value(raw: str) -> Option<TomlValue> {
-    if raw.is_empty() { return .None }
-    if raw == "true" { return .Some(TomlValue.Bool { value: true }) }
-    if raw == "false" { return .Some(TomlValue.Bool { value: false }) }
-    if raw.starts_with("\"") || raw.starts_with("'") {
-        return .Some(TomlValue.Str { value: parse_toml_string_val(raw) ?? return .None })
+priv fn parse_toml_value_span(s: str, b: [u8], from: u64, to: u64) -> Option<TomlValue> {
+    if from >= to { return .None }
+    let len = to - from
+    if len == 4u64 && b[from..to] == b"true" { return .Some(TomlValue.Bool { value: true }) }
+    if len == 5u64 && b[from..to] == b"false" { return .Some(TomlValue.Bool { value: false }) }
+    let c0 = b[from]
+    if c0 == 34u8 || c0 == 39u8 {
+        return .Some(TomlValue.Str { value: parse_toml_string_span(s, b, from, to) ?? return .None })
     }
-    if raw.starts_with("[") && raw.ends_with("]") && raw.len() >= 2u64 {
-        return .Some(TomlValue.Arr { items: parse_toml_array(raw) ?? return .None })
+    if c0 == 91u8 && b[to - 1u64] == 93u8 && len >= 2u64 {
+        return .Some(TomlValue.Arr { items: parse_toml_array_span(s, b, from, to) ?? return .None })
     }
-    let clean = std.text.replace(raw, "_", "")
-    let n = try { std.num.parse_i64(clean)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let n = parse_toml_int_span(b, from, to) ?? return .None
     .Some(TomlValue.Int { value: n })
 }
 
-priv fn is_valid_toml_key(k: str) -> bool {
-    let b: [u8] = k
-    if b.is_empty() { return false }
+priv fn is_valid_toml_key_bytes(b: [u8]) -> bool {
+    let n = b.len()
+    if n == 0u64 || b[0] == 46u8 || b[n - 1u64] == 46u8 { return false }
+    let prev: u8 = 0u8
     for c in b {
         let ok = std.text.is_ascii_alnum(c) || c == 95u8 || c == 45u8 || c == 46u8
-        if !ok { return false }
+        if !ok || (c == 46u8 && prev == 46u8) { return false }
+        prev = c
     }
-    !k.starts_with(".") && !k.ends_with(".") && !k.contains("..")
+    true
 }
 
 // Parses pure TOML key/value/section/array/bool/int text into a dotted-key map.
 pub fn parse_toml_kv(input: str) -> Option<TomlDoc> {
+    let b: [u8] = input
+    let n = b.len()
     let entries: Map<str, TomlValue> = Map.new()
     let section = ""
-    for raw_line in std.text.lines(input) {
-        let line = strip_toml_comment(raw_line)
-        if line.is_empty() { continue }
-        if line.starts_with("[") && line.ends_with("]") && line.len() >= 3u64 {
-            let sec = std.text.trim(line[1u64..(line.len() - 1u64)].clone())
-            if !is_valid_toml_key(sec) { return .None }
-            section = sec
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.bytes.find_byte(b, pos, n, 10u8)
+        let (la, le) = strip_toml_comment_span(b, pos, nl)
+        pos = if nl < n { nl + 1u64 } else { n }
+        if la >= le { continue }
+        if b[la] == 91u8 && b[le - 1u64] == 93u8 && le - la >= 3u64 {
+            let (sa, se) = trim_span(b, la + 1u64, le - 1u64)
+            if !is_valid_toml_key_bytes(b[sa..se]) { return .None }
+            section = input[sa..se].clone()
             continue
         }
-        let eq = std.text.find(line, "=") ?? return .None
-        let key_part = std.text.trim(line[0u64..eq].clone())
-        let key = parse_toml_string_val(key_part) ?? key_part
-        if !is_valid_toml_key(key) { return .None }
-        let val_raw = std.text.trim(line[(eq + 1u64)..line.len()].clone())
-        let val = parse_toml_value(val_raw) ?? return .None
+        let eq = std.bytes.find_byte(b, la, le, 61u8)
+        if eq >= le { return .None }
+        let (ka, ke) = trim_span(b, la, eq)
+        let key = parse_toml_string_span(input, b, ka, ke) ?? input[ka..ke].clone()
+        let kb: [u8] = key
+        if !is_valid_toml_key_bytes(kb) { return .None }
+        let (va, ve) = trim_span(b, eq + 1u64, le)
+        let val = parse_toml_value_span(input, b, va, ve) ?? return .None
         let full_key = if section.is_empty() { key } else { "$section.$key" }
         entries.insert(full_key, val)
     }

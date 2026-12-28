@@ -1,7 +1,7 @@
 namespace clot.lib.ratelimit
 
 // Pure deterministic resilience state machines (caps: [], zero clock access):
-// TokenBucket, SlidingWindow, CircuitBreaker (Closed/Open/HalfOpen), and jittered backoff_ms.
+// TokenBucket, SlidingWindow (O(1) ring buffer), CircuitBreaker (Closed/Open/HalfOpen), and jittered backoff_ms.
 
 // ---------- TokenBucket ----------
 
@@ -20,8 +20,7 @@ pub fn TokenBucket.new(capacity: f64, refill_per_sec: f64, now_ms: u64) -> Token
 
 priv fn TokenBucket.refill(mut b: TokenBucket, now_ms: u64) {
     if now_ms <= b.last_ms { return }
-    let elapsed_s = (now_ms - b.last_ms).to_f64() / 1000.0
-    let added = elapsed_s * b.refill_per_sec
+    let added = (now_ms - b.last_ms).to_f64() * 0.001 * b.refill_per_sec
     let next = b.tokens + added
     b.tokens = if next > b.capacity { b.capacity } else { next }
     b.last_ms = now_ms
@@ -29,8 +28,7 @@ priv fn TokenBucket.refill(mut b: TokenBucket, now_ms: u64) {
 
 pub fn TokenBucket.available(b: TokenBucket, now_ms: u64) -> f64 {
     if now_ms <= b.last_ms { return b.tokens }
-    let elapsed_s = (now_ms - b.last_ms).to_f64() / 1000.0
-    let next = b.tokens + elapsed_s * b.refill_per_sec
+    let next = b.tokens + (now_ms - b.last_ms).to_f64() * 0.001 * b.refill_per_sec
     if next > b.capacity { b.capacity } else { next }
 }
 
@@ -42,40 +40,55 @@ pub fn TokenBucket.allow(mut b: TokenBucket, now_ms: u64, cost: f64) -> bool {
     true
 }
 
-// ---------- SlidingWindow ----------
+// ---------- SlidingWindow (Zero-Alloc Steady-State Ring Buffer) ----------
 
 pub struct SlidingWindow {
     pub max_requests: u64
     pub window_ms: u64
     priv timestamps: Vec<u64>
     priv head: u64
+    priv len: u64
 }
 
 pub fn SlidingWindow.new(max_requests: u64, window_ms: u64) -> SlidingWindow {
-    SlidingWindow { max_requests, window_ms, timestamps: [], head: 0u64 }
+    SlidingWindow { max_requests, window_ms, timestamps: [], head: 0u64, len: 0u64 }
 }
 
 priv fn SlidingWindow.evict(mut w: SlidingWindow, now_ms: u64) {
-    while w.head < w.timestamps.len() {
+    let cap = w.timestamps.len()
+    if cap == 0u64 { return }
+    let mask = cap - 1u64
+    while w.len > 0u64 {
         let ts = w.timestamps[w.head]
         if now_ms >= ts + w.window_ms {
-            w.head = w.head + 1u64
+            w.head = (w.head + 1u64) & mask
+            w.len = w.len - 1u64
         } else {
             break
         }
     }
-    if w.head > 0u64 && w.head * 2u64 >= w.timestamps.len() {
-        let kept: Vec<u64> = []
-        for i in w.head..w.timestamps.len() { kept.push(w.timestamps[i]) }
-        w.timestamps = kept
-        w.head = 0u64
+}
+
+priv fn SlidingWindow.grow(mut w: SlidingWindow) {
+    let old_cap = w.timestamps.len()
+    let new_cap = if old_cap == 0u64 { 16u64 } else { old_cap * 2u64 }
+    let nb: Vec<u64> = Vec.with_capacity(new_cap)
+    if old_cap > 0u64 {
+        let mask = old_cap - 1u64
+        for i in 0u64..w.len { nb.push(w.timestamps[(w.head + i) & mask]) }
     }
+    while nb.len() < new_cap { nb.push(0u64) }
+    w.timestamps = nb
+    w.head = 0u64
 }
 
 pub fn SlidingWindow.count(w: SlidingWindow, now_ms: u64) -> u64 {
+    let cap = w.timestamps.len()
+    if cap == 0u64 || w.len == 0u64 { return 0u64 }
+    let mask = cap - 1u64
     let n: u64 = 0
-    for i in w.head..w.timestamps.len() {
-        if now_ms < w.timestamps[i] + w.window_ms { n = n + 1u64 }
+    for i in 0u64..w.len {
+        if now_ms < w.timestamps[(w.head + i) & mask] + w.window_ms { n = n + 1u64 }
     }
     n
 }
@@ -83,8 +96,11 @@ pub fn SlidingWindow.count(w: SlidingWindow, now_ms: u64) -> u64 {
 pub fn SlidingWindow.check_and_record(mut w: SlidingWindow, now_ms: u64) -> bool {
     if w.max_requests == 0u64 || w.window_ms == 0u64 { return false }
     w.evict(now_ms)
-    if w.timestamps.len() - w.head >= w.max_requests { return false }
-    w.timestamps.push(now_ms)
+    if w.len >= w.max_requests { return false }
+    if w.len >= w.timestamps.len() { w.grow() }
+    let mask = w.timestamps.len() - 1u64
+    w.timestamps[(w.head + w.len) & mask] = now_ms
+    w.len = w.len + 1u64
     true
 }
 

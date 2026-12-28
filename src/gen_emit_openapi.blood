@@ -1,21 +1,50 @@
 namespace clot
 
-// Emitter 5: OpenAPI 3.1.0 JSON specification (`openapi.json`).
-// Emits deterministic OpenAPI 3.1.0 with `info`, grouped `paths` (converting `:param` to `{param}`),
-// path/query/requestBody schemas, 200/400/403/404/405 responses, `components.schemas` for all
-// contract types + `ApiError`, and `x-money-gated` / `x-mcp-tool` extensions.
+// Emitter 5: Single-pass OpenAPI 3.1.0 JSON specification (`openapi.json`).
+// Emits deterministic 2-space pretty-printed OpenAPI 3.1.0 directly into one pre-sized
+// Builder (no second JSON parse/reformat pass, no O(N^2) path template recomputation).
 
-priv fn oa_path_template(full: str) -> str {
-    if full == "/" { return "/" }
-    let parts: Vec<str> = []
-    for seg in std.text.split(full[1u64..full.len()].clone(), "/") {
-        if seg.starts_with(":") && seg.len() > 1u64 {
-            parts.push("{${seg[1u64..seg.len()]}}")
-        } else {
-            parts.push(seg.clone())
+priv fn oa_push_json_str(mut out: std.text.Builder, s: str) {
+    let b: [u8] = s
+    let n = b.len()
+    out.push_byte(34u8)
+    let run: u64 = 0
+    for i in 0u64..n {
+        let c = b[i]
+        if c == 34u8 || c == 92u8 || c < 32u8 {
+            if i > run { out.push_str(s[run..i]) }
+            if c == 34u8 { out.push_str("\\\"") }
+            else if c == 92u8 { out.push_str("\\\\") }
+            else if c == 10u8 { out.push_str("\\n") }
+            else if c == 13u8 { out.push_str("\\r") }
+            else if c == 9u8 { out.push_str("\\t") }
+            run = i + 1u64
         }
     }
-    "/${std.text.join(parts, "/")}"
+    if run < n { out.push_str(s[run..n]) }
+    out.push_byte(34u8)
+}
+
+priv fn oa_path_template(full: str) -> str {
+    let b: [u8] = full
+    let n = b.len()
+    if n <= 1u64 || std.bytes.find_byte(b, 0u64, n, 58u8) >= n { return full.clone() }
+    let out = std.text.Builder.with_capacity(n + 8u64)
+    let pos: u64 = 1u64
+    while pos <= n {
+        let sl = std.bytes.find_byte(b, pos, n, 47u8)
+        out.push_byte(47u8)
+        if sl > pos + 1u64 && b[pos] == 58u8 {
+            out.push_byte(123u8)
+            out.push_str(full[(pos + 1u64)..sl])
+            out.push_byte(125u8)
+        } else {
+            out.push_str(full[pos..sl])
+        }
+        if sl >= n { break }
+        pos = sl + 1u64
+    }
+    out.finish()
 }
 
 priv fn oa_method_lower(m: str) -> str {
@@ -27,170 +56,227 @@ priv fn oa_method_lower(m: str) -> str {
     std.text.lower(m)
 }
 
-priv fn oa_scalar_props(kind: str, nullable: bool) -> str {
+priv fn oa_push_scalar_props(mut out: std.text.Builder, kind: str, nullable: bool) {
     let jty = gen_json_schema_type(kind)
-    let ty_json = if nullable { "[${std.json.encode(jty)},\"null\"]" } else { std.json.encode(jty) }
-    if kind == "i64" { return "\"type\":$ty_json,\"format\":\"int64\"" }
-    if kind == "u64" { return "\"type\":$ty_json,\"format\":\"uint64\",\"minimum\":0" }
-    if kind == "f64" { return "\"type\":$ty_json,\"format\":\"double\"" }
-    "\"type\":$ty_json"
+    out.push_str("\"type\": ")
+    if nullable {
+        out.push_str("[\"")
+        out.push_str(jty)
+        out.push_str("\", \"null\"]")
+    } else {
+        out.push_byte(34u8)
+        out.push_str(jty)
+        out.push_byte(34u8)
+    }
+    if kind == "i64" { out.push_str(", \"format\": \"int64\"") }
+    else if kind == "u64" { out.push_str(", \"format\": \"uint64\", \"minimum\": 0") }
+    else if kind == "f64" { out.push_str(", \"format\": \"double\"") }
 }
 
-priv fn oa_kind_schema(kind: str, known: Set<str>, doc: str) -> str {
-    let b = std.text.Builder.new()
-    let clean_doc = gen_sanitize_doc(doc)
-    let doc_tail = if clean_doc.is_empty() { "" } else { ",\"description\":${std.json.encode(clean_doc)}" }
+priv fn oa_push_desc_tail(mut out: std.text.Builder, doc: str) {
+    let clean = gen_sanitize_doc(doc)
+    if !clean.is_empty() {
+        out.push_str(", \"description\": ")
+        oa_push_json_str(mut out, clean)
+    }
+}
+
+priv fn oa_push_kind_schema(mut out: std.text.Builder, kind: str, known: Set<str>, doc: str) {
+    out.push_byte(123u8)
     if gen_unwrap_generic(kind, "Option<") is .Some(inner) {
         if gen_is_scalar_kind(inner) {
-            return "{${oa_scalar_props(inner, true)}$doc_tail}"
+            oa_push_scalar_props(mut out, inner, true)
+        } else if gen_unwrap_generic(inner, "Vec<") is .Some(elem) {
+            out.push_str("\"type\": [\"array\", \"null\"], \"items\": ")
+            oa_push_kind_schema(mut out, elem, known, "")
+        } else {
+            out.push_str("\"anyOf\": [{\"$$ref\": \"#/components/schemas/")
+            out.push_str(inner)
+            out.push_str("\"}, {\"type\": \"null\"}]")
         }
-        if gen_unwrap_generic(inner, "Vec<") is .Some(elem) {
-            let item = oa_kind_schema(elem, known, "")
-            return "{\"type\":[\"array\",\"null\"],\"items\":$item$doc_tail}"
-        }
-        return "{\"anyOf\":[{\"$$ref\":\"#/components/schemas/$inner\"},{\"type\":\"null\"}]$doc_tail}"
+    } else if gen_unwrap_generic(kind, "Vec<") is .Some(elem) {
+        out.push_str("\"type\": \"array\", \"items\": ")
+        oa_push_kind_schema(mut out, elem, known, "")
+    } else if gen_is_scalar_kind(kind) {
+        oa_push_scalar_props(mut out, kind, false)
+    } else if known.contains(kind) {
+        out.push_str("\"$$ref\": \"#/components/schemas/")
+        out.push_str(kind)
+        out.push_byte(34u8)
+    } else {
+        out.push_str("\"type\": \"object\"")
     }
-    if gen_unwrap_generic(kind, "Vec<") is .Some(elem) {
-        let item = oa_kind_schema(elem, known, "")
-        return "{\"type\":\"array\",\"items\":$item$doc_tail}"
-    }
-    if gen_is_scalar_kind(kind) {
-        return "{${oa_scalar_props(kind, false)}$doc_tail}"
-    }
-    if known.contains(kind) {
-        return "{\"$$ref\":\"#/components/schemas/$kind\"$doc_tail}"
-    }
-    b.push_str("{\"type\":\"object\"$doc_tail}")
-    b.finish()
+    oa_push_desc_tail(mut out, doc)
+    out.push_byte(125u8)
 }
 
-priv fn oa_type_schema(t: ContractType, known: Set<str>) -> str {
-    let b = std.text.Builder.new()
-    b.push_str("{\"type\":\"object\"")
+priv fn oa_push_type_schema(mut out: std.text.Builder, t: ContractType, known: Set<str>) {
+    out.push_str("      ")
+    oa_push_json_str(mut out, t.name)
+    out.push_str(": {\n        \"type\": \"object\"")
     let tdoc = gen_sanitize_doc(t.doc)
-    if !tdoc.is_empty() { b.push_str(",\"description\":${std.json.encode(tdoc)}") }
-    b.push_str(",\"properties\":{")
-    let reqs: Vec<str> = []
+    if !tdoc.is_empty() {
+        out.push_str(",\n        \"description\": ")
+        oa_push_json_str(mut out, tdoc)
+    }
+    out.push_str(",\n        \"properties\": {")
     for i in 0u64..t.fields.len() {
         let f = t.fields[i]
-        if i > 0u64 { b.push_str(",") }
-        let sk = if !f.required && !f.kind.starts_with("Option<") && !f.kind.starts_with("Vec<") && !gen_is_scalar_kind(f.kind) {
-            "Option<${f.kind}>"
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("\n          ")
+        oa_push_json_str(mut out, f.name)
+        out.push_str(": ")
+        let wrap_opt = !f.required && !f.kind.starts_with("Option<") && !f.kind.starts_with("Vec<") && !gen_is_scalar_kind(f.kind)
+        if wrap_opt {
+            out.push_str("{\"anyOf\": [{\"$$ref\": \"#/components/schemas/")
+            out.push_str(f.kind)
+            out.push_str("\"}, {\"type\": \"null\"}]")
+            oa_push_desc_tail(mut out, f.doc)
+            out.push_byte(125u8)
         } else {
-            f.kind.clone()
+            oa_push_kind_schema(mut out, f.kind, known, f.doc)
         }
-        b.push_str("${std.json.encode(f.name)}:${oa_kind_schema(sk, known, f.doc)}")
-        if f.required { reqs.push(std.json.encode(f.name)) }
     }
-    b.push_str("},\"required\":[${std.text.join(reqs, ",")}],\"additionalProperties\":false}")
-    b.finish()
+    if t.fields.len() > 0u64 { out.push_str("\n        ") }
+    out.push_str("},\n        \"required\": [")
+    let first_r = true
+    for f in t.fields {
+        if !f.required { continue }
+        if !first_r { out.push_str(", ") }
+        first_r = false
+        oa_push_json_str(mut out, f.name)
+    }
+    out.push_str("],\n        \"additionalProperties\": false\n      }")
 }
 
-priv fn oa_param_entry(name: str, loc: str, required: bool, schema_json: str, doc: str) -> str {
-    let clean = gen_sanitize_doc(doc)
-    let desc = if clean.is_empty() { "" } else { ",\"description\":${std.json.encode(clean)}" }
-    let req = if required { "true" } else { "false" }
-    "{\"name\":${std.json.encode(name)},\"in\":\"$loc\",\"required\":$req$desc,\"schema\":$schema_json}"
+priv fn oa_push_param(mut out: std.text.Builder, first: bool, f: ContractField, loc: str, required: bool, known: Set<str>) {
+    if !first { out.push_str(",") }
+    out.push_str("\n          {\"name\": ")
+    oa_push_json_str(mut out, f.name)
+    out.push_str(", \"in\": \"")
+    out.push_str(loc)
+    out.push_str("\", \"required\": ")
+    out.push_str(if required { "true" } else { "false" })
+    oa_push_desc_tail(mut out, f.doc)
+    out.push_str(", \"schema\": ")
+    oa_push_kind_schema(mut out, f.kind, known, "")
+    out.push_byte(125u8)
 }
 
-priv fn oa_op_parameters(spec: ContractSpec, tidx: Map<str, u64>, known: Set<str>, op: ContractOp) -> Vec<str> {
-    let params: Vec<str> = []
-    let path_ps = gen_path_params(op.path)
-    let .Some(ti) = tidx.lookup(op.input) else { return params }
+priv fn oa_push_op_params(mut out: std.text.Builder, spec: ContractSpec, tidx: Map<str, u64>, known: Set<str>, op: ContractOp) {
+    let .Some(ti) = tidx.lookup(op.input) else { return }
     let fields = spec.types[ti].fields
+    if fields.is_empty() { return }
+    let path_ps = gen_path_params(op.path)
+    let is_q = op.method == "GET" || op.method == "DELETE"
+    if path_ps.is_empty() && !is_q { return }
+    let started = false
     for p in path_ps {
         for f in fields {
             if f.name == p {
-                params.push(oa_param_entry(f.name, "path", true, oa_kind_schema(f.kind, known, ""), f.doc))
+                let first = !started
+                if first { out.push_str(",\n        \"parameters\": ["); started = true }
+                oa_push_param(mut out, first, f, "path", true, known)
             }
         }
     }
-    if op.method == "GET" || op.method == "DELETE" {
+    if is_q {
         for f in fields {
             if !list_has(path_ps, f.name) {
-                params.push(oa_param_entry(f.name, "query", f.required, oa_kind_schema(f.kind, known, ""), f.doc))
+                let first = !started
+                if first { out.push_str(",\n        \"parameters\": ["); started = true }
+                oa_push_param(mut out, first, f, "query", f.required, known)
             }
         }
     }
-    params
+    if started { out.push_str("\n        ]") }
 }
 
-priv fn oa_err_resp(desc: str) -> str {
-    "{\"description\":${std.json.encode(desc)},\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/ApiError\"}}}}"
-}
-
-priv fn oa_op_json(spec: ContractSpec, tidx: Map<str, u64>, known: Set<str>, op: ContractOp) -> str {
-    let b = std.text.Builder.new()
+priv fn oa_push_op(mut out: std.text.Builder, spec: ContractSpec, tidx: Map<str, u64>, known: Set<str>, op: ContractOp) {
+    out.push_str("      \"")
+    out.push_str(oa_method_lower(op.method))
+    out.push_str("\": {\n        \"operationId\": ")
+    oa_push_json_str(mut out, op.name)
     let summary = gen_sanitize_doc(op.doc)
-    let gated = if op.money_gated { "true" } else { "false" }
-    b.push_str("{\"operationId\":${std.json.encode(op.name)}")
-    if !summary.is_empty() { b.push_str(",\"summary\":${std.json.encode(summary)}") }
-    b.push_str(",\"x-mcp-tool\":${std.json.encode(op.name)},\"x-money-gated\":$gated")
-    let params = oa_op_parameters(spec, tidx, known, op)
-    if params.len() > 0u64 {
-        b.push_str(",\"parameters\":[${std.text.join(params, ",")}]")
+    if !summary.is_empty() {
+        out.push_str(",\n        \"summary\": ")
+        oa_push_json_str(mut out, summary)
     }
+    out.push_str(",\n        \"x-mcp-tool\": ")
+    oa_push_json_str(mut out, op.name)
+    out.push_str(",\n        \"x-money-gated\": ")
+    out.push_str(if op.money_gated { "true" } else { "false" })
+    oa_push_op_params(mut out, spec, tidx, known, op)
     if op.method == "POST" || op.method == "PUT" || op.method == "PATCH" {
-        b.push_str(",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/${op.input}\"}}}}")
+        out.push_str(",\n        \"requestBody\": {\"required\": true, \"content\": {\"application/json\": {\"schema\": {\"$$ref\": \"#/components/schemas/")
+        out.push_str(op.input)
+        out.push_str("\"}}}}")
     }
-    b.push_str(",\"responses\":{\"200\":{\"description\":\"Successful response\",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/${op.output}\"}}}}")
-    b.push_str(",\"400\":${oa_err_resp("Invalid request")}")
+    out.push_str(",\n        \"responses\": {\n          \"200\": {\"description\": \"Successful response\", \"content\": {\"application/json\": {\"schema\": {\"$$ref\": \"#/components/schemas/")
+    out.push_str(op.output)
+    out.push_str("\"}}}},\n          \"400\": {\"description\": \"Invalid request\", \"content\": {\"application/json\": {\"schema\": {\"$$ref\": \"#/components/schemas/ApiError\"}}}}")
     if op.money_gated {
-        b.push_str(",\"403\":${oa_err_resp("Founder approval required")}")
+        out.push_str(",\n          \"403\": {\"description\": \"Founder approval required\", \"content\": {\"application/json\": {\"schema\": {\"$$ref\": \"#/components/schemas/ApiError\"}}}}")
     }
-    b.push_str(",\"404\":${oa_err_resp("Route not found")}")
-    b.push_str(",\"405\":${oa_err_resp("Method not allowed")}}}")
-    b.finish()
+    out.push_str(",\n          \"404\": {\"description\": \"Route not found\", \"content\": {\"application/json\": {\"schema\": {\"$$ref\": \"#/components/schemas/ApiError\"}}}},\n          \"405\": {\"description\": \"Method not allowed\", \"content\": {\"application/json\": {\"schema\": {\"$$ref\": \"#/components/schemas/ApiError\"}}}}\n        }\n      }")
 }
 
-priv fn oa_paths_json(spec: ContractSpec, tidx: Map<str, u64>, known: Set<str>) -> str {
+priv fn oa_push_paths(mut out: std.text.Builder, spec: ContractSpec, tidx: Map<str, u64>, known: Set<str>) {
+    let op_paths: Vec<str> = Vec.with_capacity(spec.ops.len())
     let unique_paths: Vec<str> = []
-    for op in spec.ops {
-        let p = oa_path_template(gen_full_path(spec.base_path, op.path))
-        if !list_has(unique_paths, p) { unique_paths.push(p) }
-    }
-    let b = std.text.Builder.new()
-    b.push_str("{")
-    for pi in 0u64..unique_paths.len() {
-        let p = unique_paths[pi]
-        if pi > 0u64 { b.push_str(",") }
-        b.push_str("${std.json.encode(p)}:{")
-        let first_m = true
-        for op in spec.ops {
-            if oa_path_template(gen_full_path(spec.base_path, op.path)) != p { continue }
-            if !first_m { b.push_str(",") }
-            first_m = false
-            b.push_str("${std.json.encode(oa_method_lower(op.method))}:${oa_op_json(spec, tidx, known, op)}")
+    let path_idx: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<u64>> = []
+    for i in 0u64..spec.ops.len() {
+        let p = oa_path_template(gen_full_path(spec.base_path, spec.ops[i].path))
+        op_paths.push(p.clone())
+        if path_idx.lookup_str(p) is .Some(gi) {
+            groups[gi].push(i)
+        } else {
+            let gi = unique_paths.len()
+            path_idx.insert(p.clone(), gi)
+            unique_paths.push(p)
+            groups.push([i])
         }
-        b.push_str("}")
     }
-    b.push_str("}")
-    b.finish()
-}
-
-priv fn oa_schemas_json(spec: ContractSpec, known: Set<str>) -> str {
-    let b = std.text.Builder.new()
-    b.push_str("{")
-    for i in 0u64..spec.types.len() {
-        let t = spec.types[i]
-        if i > 0u64 { b.push_str(",") }
-        b.push_str("${std.json.encode(t.name)}:${oa_type_schema(t, known)}")
+    out.push_str("  \"paths\": {")
+    for gi in 0u64..unique_paths.len() {
+        if gi > 0u64 { out.push_str(",") }
+        out.push_str("\n    ")
+        oa_push_json_str(mut out, unique_paths[gi])
+        out.push_str(": {\n")
+        let grp = groups[gi]
+        for j in 0u64..grp.len() {
+            if j > 0u64 { out.push_str(",\n") }
+            oa_push_op(mut out, spec, tidx, known, spec.ops[grp[j]])
+        }
+        out.push_str("\n    }")
     }
-    if spec.types.len() > 0u64 { b.push_str(",") }
-    b.push_str("\"ApiError\":{\"type\":\"object\",\"description\":\"Structured JSON API error\",\"properties\":{\"error\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"error\",\"message\"],\"additionalProperties\":false}")
-    b.push_str("}")
-    b.finish()
+    if unique_paths.len() > 0u64 { out.push_str("\n  ") }
+    out.push_str("},\n")
 }
 
 pub fn gen_emit_openapi(spec: ContractSpec, tidx: Map<str, u64>) -> GenFile {
     let known: Set<str> = Set.new()
     for t in spec.types { let _ = known.insert(t.name.clone()) }
+    let est = spec.ops.len() * 896u64 + spec.types.len() * 384u64 + 1024u64
+    let out = std.text.Builder.with_capacity(est)
+    out.push_str("{\n  \"openapi\": \"3.1.0\",\n  \"info\": {\n    \"title\": ")
+    oa_push_json_str(mut out, spec.service)
+    out.push_str(",\n    \"version\": ")
+    oa_push_json_str(mut out, spec.version)
     let desc = gen_sanitize_doc(spec.description)
-    let raw = std.text.Builder.new()
-    raw.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":${std.json.encode(spec.service)},\"version\":${std.json.encode(spec.version)}")
-    if !desc.is_empty() { raw.push_str(",\"description\":${std.json.encode(desc)}") }
-    raw.push_str("},\"paths\":${oa_paths_json(spec, tidx, known)},\"components\":{\"schemas\":${oa_schemas_json(spec, known)}}}")
-    let compact = raw.finish()
-    let pretty = try { "${std.json.format_pretty(compact)?}\n" } catch { std.json.Bad { .. } => "$compact\n" }
-    GenFile { name: "openapi.json", content: pretty }
+    if !desc.is_empty() {
+        out.push_str(",\n    \"description\": ")
+        oa_push_json_str(mut out, desc)
+    }
+    out.push_str("\n  },\n")
+    oa_push_paths(mut out, spec, tidx, known)
+    out.push_str("  \"components\": {\n    \"schemas\": {\n")
+    for i in 0u64..spec.types.len() {
+        if i > 0u64 { out.push_str(",\n") }
+        oa_push_type_schema(mut out, spec.types[i], known)
+    }
+    if spec.types.len() > 0u64 { out.push_str(",\n") }
+    out.push_str("      \"ApiError\": {\n        \"type\": \"object\",\n        \"description\": \"Structured JSON API error\",\n        \"properties\": {\"error\": {\"type\": \"string\"}, \"message\": {\"type\": \"string\"}},\n        \"required\": [\"error\", \"message\"],\n        \"additionalProperties\": false\n      }\n    }\n  }\n}\n")
+    GenFile { name: "openapi.json", content: out.finish() }
 }

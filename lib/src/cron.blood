@@ -114,13 +114,41 @@ pub fn cron_matches_utc(spec: CronSpec, year: i64, month: u64, day: u64, hour: u
     ((spec.minutes >> minute) & 1u64) != 0u64
 }
 
+// O(1) lowest-set-bit index >= `from` and <= `hi` via 6-step binary trailing-zero scan.
 priv fn next_set_bit(mask: u64, from: u64, hi: u64) -> Option<u64> {
-    let i = from
-    while i <= hi {
-        if ((mask >> i) & 1u64) != 0u64 { return .Some(i) }
-        i = i + 1u64
+    if from > hi { return .None }
+    let shifted = mask >> from
+    if shifted == 0u64 { return .None }
+    let x = shifted
+    let tz: u64 = 0
+    if (x & 0xFFFFFFFFu64) == 0u64 { tz = tz + 32u64; x = x >> 32u64 }
+    if (x & 0xFFFFu64) == 0u64 { tz = tz + 16u64; x = x >> 16u64 }
+    if (x & 0xFFu64) == 0u64 { tz = tz + 8u64; x = x >> 8u64 }
+    if (x & 0xFu64) == 0u64 { tz = tz + 4u64; x = x >> 4u64 }
+    if (x & 0x3u64) == 0u64 { tz = tz + 2u64; x = x >> 2u64 }
+    if (x & 1u64) == 0u64 { tz = tz + 1u64 }
+    let idx = from + tz
+    if idx <= hi { .Some(idx) } else { .None }
+}
+
+priv fn dow_from_days(days: i64) -> u64 {
+    let r = (days + 4i64) % 7i64
+    (if r < 0i64 { r + 7i64 } else { r }).to_u64()
+}
+
+// Finds first matching day >= `start_d` in `(y, mo)` (returns 0 if none in this month).
+priv fn find_matching_day(spec: CronSpec, start_d: u64, dim: u64, base_days: i64) -> u64 {
+    if spec.dow_star {
+        return next_set_bit(spec.doms.to_u64(), start_d, dim) ?? 0u64
     }
-    .None
+    let dow = dow_from_days(base_days + (start_d - 1u64).to_i64())
+    let d = start_d
+    while d <= dim {
+        if day_matches(spec, d, dow) { return d }
+        d = d + 1u64
+        dow = if dow == 6u64 { 0u64 } else { dow + 1u64 }
+    }
+    0u64
 }
 
 // Computes the next UTC epoch second strictly after `after_epoch_sec` that matches `spec`.
@@ -136,28 +164,25 @@ pub fn next_cron_epoch_sec(spec: CronSpec, after_epoch_sec: i64) -> Option<i64> 
     let mi = dt.minute
     let max_year = y + 8i64
     while y <= max_year {
-        if next_set_bit(spec.months.to_u64(), mo, 12u64) is .Some(nmo) {
-            if nmo != mo { mo = nmo; d = 1u64; h = 0u64; mi = 0u64 }
-        } else {
-            y = y + 1i64; mo = 1u64; d = 1u64; h = 0u64; mi = 0u64
-            continue
+        let nmo = match next_set_bit(spec.months.to_u64(), mo, 12u64) {
+            .Some(m) => m
+            .None => { y = y + 1i64; mo = 1u64; d = 1u64; h = 0u64; mi = 0u64; continue }
         }
+        if nmo != mo { mo = nmo; d = 1u64; h = 0u64; mi = 0u64 }
         let dim = clot.lib.datetime.days_in_month(y, mo)
         if d > dim { mo = mo + 1u64; d = 1u64; h = 0u64; mi = 0u64; continue }
-        let day_ep = clot.lib.datetime.utc_to_epoch(y, mo, d, 0u64, 0u64, 0u64) ?? return .None
-        let dow = clot.lib.datetime.epoch_to_utc(day_ep).dow
-        if !day_matches(spec, d, dow) {
-            d = d + 1u64; h = 0u64; mi = 0u64
-            continue
+        let month_day1 = clot.lib.datetime.days_from_civil(y, mo, 1u64)
+        let md = find_matching_day(spec, d, dim, month_day1)
+        if md == 0u64 { mo = mo + 1u64; d = 1u64; h = 0u64; mi = 0u64; continue }
+        if md != d { d = md; h = 0u64; mi = 0u64 }
+        let nh = match next_set_bit(spec.hours.to_u64(), h, 23u64) {
+            .Some(v) => v
+            .None => { d = d + 1u64; h = 0u64; mi = 0u64; continue }
         }
-        if next_set_bit(spec.hours.to_u64(), h, 23u64) is .Some(nh) {
-            if nh != h { h = nh; mi = 0u64 }
-        } else {
-            d = d + 1u64; h = 0u64; mi = 0u64
-            continue
-        }
+        if nh != h { h = nh; mi = 0u64 }
         if next_set_bit(spec.minutes, mi, 59u64) is .Some(nmi) {
-            return clot.lib.datetime.utc_to_epoch(y, mo, d, h, nmi, 0u64)
+            let day_num = month_day1 + (d - 1u64).to_i64()
+            return .Some(day_num * 86400i64 + (h * 3600u64 + nmi * 60u64).to_i64())
         }
         h = h + 1u64; mi = 0u64
     }

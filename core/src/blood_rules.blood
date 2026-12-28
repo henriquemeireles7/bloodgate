@@ -269,21 +269,49 @@ priv fn blood_has_dash_c_nearby(data: [u8], line: [u8], next_pos: u64, exotic: b
     false
 }
 
-pub fn scan_blood_security_file(path: str, data: [u8], mut out: Vec<Finding>) {
+priv fn blood_push_lit_lines(data: [u8], first: u64, needle: [u8], bit: u64, mut raw: Vec<u64>) {
     let n = data.len()
-    let want_sql = std.bytes.find_byte(data, 0u64, n, 36u8) < n
-        && (std.bytes.find(data, 0u64, n, b".query(") < n
-            || std.bytes.find(data, 0u64, n, b".execute(") < n
-            || std.bytes.find(data, 0u64, n, b".exec(") < n)
-    let want_walk = std.bytes.find(data, 0u64, n, b"walk_dir") < n
-    let want_sip = std.bytes.find(data, 0u64, n, b"SipKey") < n
-    let want_csp = contains_bytes(data, b"unsafe-inline", true)
-    let want_sh = std.bytes.find(data, 0u64, n, b"std.sys.command(") < n
-    if !(want_sql || want_walk || want_sip || want_csp || want_sh) { return }
+    let p = first
+    while p < n {
+        let ls = match std.bytes.rfind_byte(data[0u64..p], 10u8) { .Some(nl) => nl + 1u64, .None => 0u64 }
+        let le = std.bytes.find_byte(data, p, n, 10u8)
+        raw.push((ls << 5u64) | bit)
+        if le >= n { break }
+        p = std.bytes.find(data, le + 1u64, n, needle)
+    }
+}
+
+priv fn blood_push_ci_lines(data: [u8], needle: [u8], bit: u64, mut raw: Vec<u64>) {
+    let n = data.len()
+    let m = needle.len()
+    if m > n { return }
+    let f0 = to_lower(needle[0u64])
+    let f0_up = if f0 >= 97u8 && f0 <= 122u8 { f0 - 32u8 } else { f0 }
+    let limit = n - m + 1u64
+    let p = std.bytes.find_byte2(data, 0u64, limit, f0, f0_up)
+    while p < limit {
+        if starts_at_ci(data, p, needle) {
+            let ls = match std.bytes.rfind_byte(data[0u64..p], 10u8) { .Some(nl) => nl + 1u64, .None => 0u64 }
+            let le = std.bytes.find_byte(data, p, n, 10u8)
+            raw.push((ls << 5u64) | bit)
+            if le + 1u64 >= limit { break }
+            p = std.bytes.find_byte2(data, le + 1u64, limit, f0, f0_up)
+            continue
+        }
+        p = std.bytes.find_byte2(data, p + 1u64, limit, f0, f0_up)
+    }
+}
+
+priv fn scan_blood_every_line(path: str, data: [u8], mask: u64, mut out: Vec<Finding>) {
+    let want_sql = (mask & 1u64) != 0u64
+    let want_walk = (mask & 2u64) != 0u64
+    let want_sip = (mask & 4u64) != 0u64
+    let want_csp = (mask & 8u64) != 0u64
+    let want_sh = (mask & 16u64) != 0u64
     let exotic = has_exotic_line_breaks(data)
     let pos: u64 = 0u64
     let line_no: u64 = 0u64
-    while pos < n {
+    while pos < data.len() {
         let (end, next) = next_line_fast(data, pos, exotic)
         line_no = line_no + 1u64
         let line = data[pos..end]
@@ -296,4 +324,67 @@ pub fn scan_blood_security_file(path: str, data: [u8], mut out: Vec<Finding>) {
         }
         pos = next
     }
+}
+
+priv fn scan_blood_candidates(path: str, data: [u8], mut raw: Vec<u64>, mut out: Vec<Finding>) {
+    let n = data.len()
+    if raw.len() > 1u64 { std.Vec.sort_u64(mut raw) }
+    let line_no: u64 = 1u64
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let ls = raw[i] >> 5u64
+        let cm = raw[i] & 31u64
+        i = i + 1u64
+        while i < raw.len() && (raw[i] >> 5u64) == ls {
+            cm = cm | (raw[i] & 31u64)
+            i = i + 1u64
+        }
+        line_no = line_no + std.bytes.count_byte(data[at..ls], 10u8)
+        at = ls
+        let nl = std.bytes.find_byte(data, ls, n, 10u8)
+        let end = if nl > ls && data[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let next = if nl < n { nl + 1u64 } else { n }
+        let line = data[ls..end]
+        blood_check_line_rules(path, line_no, line, (cm & 1u64) != 0u64, (cm & 2u64) != 0u64, (cm & 4u64) != 0u64, (cm & 8u64) != 0u64, mut out)
+        if (cm & 16u64) != 0u64 && blood_is_sh_command_line(line) && !has_escape(line) && blood_has_dash_c_nearby(data, line, next, false) {
+            push_blood_finding("blood/unscrubbed-child-spawn", path, line_no, .Warn,
+                "unscrubbed shell invocation std.sys.command(\"sh\") with \"-c\"",
+                "Spawning sh -c directly risks shell injection and inherits unscrubbed environment variables.",
+                "Invoke the binary directly with explicit argv (no sh -c) and scrubbed env, or justify with `clot-ok: <reason>`.", mut out)
+        }
+    }
+}
+
+// SIMD prefilter + candidate-line jumping for the 5 Blood security rules (zero startup table,
+// zero heap allocations on clean files; visits only matching lines on files with hits).
+pub fn scan_blood_security_file(path: str, data: [u8], mut out: Vec<Finding>) {
+    let n = data.len()
+    if n < 6u64 { return }
+    let has_dollar = std.bytes.find_byte(data, 0u64, n, 36u8) < n
+    let p_q = if has_dollar { std.bytes.find(data, 0u64, n, b".query(") } else { n }
+    let p_xe = if has_dollar { std.bytes.find(data, 0u64, n, b".execute(") } else { n }
+    let p_x = if has_dollar { std.bytes.find(data, 0u64, n, b".exec(") } else { n }
+    let p_walk = std.bytes.find(data, 0u64, n, b"walk_dir")
+    let p_sip = std.bytes.find(data, 0u64, n, b"SipKey")
+    let has_csp = contains_bytes(data, b"unsafe-inline", true)
+    let p_sh = std.bytes.find(data, 0u64, n, b"std.sys.command(")
+    let mask: u64 = (if p_q < n || p_xe < n || p_x < n { 1u64 } else { 0u64 })
+        | (if p_walk < n { 2u64 } else { 0u64 })
+        | (if p_sip < n { 4u64 } else { 0u64 })
+        | (if has_csp { 8u64 } else { 0u64 })
+        | (if p_sh < n { 16u64 } else { 0u64 })
+    if mask == 0u64 { return }
+    if has_exotic_line_breaks(data) && has_real_line_breaks(data) {
+        return scan_blood_every_line(path, data, mask, mut out)
+    }
+    let raw: Vec<u64> = []
+    if p_q < n { blood_push_lit_lines(data, p_q, b".query(", 1u64, mut raw) }
+    if p_xe < n { blood_push_lit_lines(data, p_xe, b".execute(", 1u64, mut raw) }
+    if p_x < n { blood_push_lit_lines(data, p_x, b".exec(", 1u64, mut raw) }
+    if p_walk < n { blood_push_lit_lines(data, p_walk, b"walk_dir", 2u64, mut raw) }
+    if p_sip < n { blood_push_lit_lines(data, p_sip, b"SipKey", 4u64, mut raw) }
+    if has_csp { blood_push_ci_lines(data, b"unsafe-inline", 8u64, mut raw) }
+    if p_sh < n { blood_push_lit_lines(data, p_sh, b"std.sys.command(", 16u64, mut raw) }
+    scan_blood_candidates(path, data, mut raw, mut out)
 }

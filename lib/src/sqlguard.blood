@@ -3,56 +3,88 @@ namespace clot.lib.sqlguard
 // Pure SQL security tokenizer, read-only query guard, strict identifier validator,
 // and LIKE-pattern escaper (caps: []).
 
-const BLOCKED_KEYWORDS: [str; 31] = [
-    "insert", "update", "delete", "replace", "upsert",
-    "create", "drop", "alter", "truncate", "rename",
-    "attach", "detach", "vacuum", "reindex", "pragma",
-    "begin", "commit", "rollback", "savepoint", "release",
-    "grant", "revoke", "copy", "merge", "call", "exec", "execute",
-    "into", "load_extension", "sqlite_load_extension", "fts3_tokenizer"
-]
+priv fn to_lower_b(c: u8) -> u8 { clot.lib.ascii_lower_byte(c) }
+priv fn eq_ci(b: [u8], lit: [u8]) -> bool { clot.lib.ascii_eq_ci_bytes(b, lit) }
+priv fn starts_ci(b: [u8], lit: [u8]) -> bool { clot.lib.ascii_starts_ci_bytes(b, lit) }
 
-const BLOCKED_FUNCS: [str; 4] = ["readfile", "writefile", "edit", "fts5_source_id"]
+priv fn is_blocked_len4(tok: [u8]) -> bool {
+    match to_lower_b(tok[0]) {
+        99u8 => eq_ci(tok, b"call") || eq_ci(tok, b"copy")
+        100u8 => eq_ci(tok, b"drop")
+        101u8 => eq_ci(tok, b"edit") || eq_ci(tok, b"exec")
+        105u8 => eq_ci(tok, b"into")
+        _ => false
+    }
+}
 
-priv fn list_has(list: [str], x: str) -> bool {
-    for item in list { if item == x { return true } }
-    false
+priv fn is_blocked_len5(tok: [u8]) -> bool {
+    match to_lower_b(tok[0]) {
+        97u8 => eq_ci(tok, b"alter")
+        98u8 => eq_ci(tok, b"begin")
+        103u8 => eq_ci(tok, b"grant")
+        109u8 => eq_ci(tok, b"merge")
+        _ => false
+    }
+}
+
+priv fn is_blocked_len6(tok: [u8]) -> bool {
+    match to_lower_b(tok[0]) {
+        97u8 => eq_ci(tok, b"attach")
+        99u8 => eq_ci(tok, b"commit") || eq_ci(tok, b"create")
+        100u8 => eq_ci(tok, b"delete") || eq_ci(tok, b"detach")
+        105u8 => eq_ci(tok, b"insert")
+        112u8 => eq_ci(tok, b"pragma")
+        114u8 => eq_ci(tok, b"rename") || eq_ci(tok, b"revoke")
+        117u8 => eq_ci(tok, b"update") || eq_ci(tok, b"upsert")
+        118u8 => eq_ci(tok, b"vacuum")
+        _ => false
+    }
+}
+
+priv fn is_blocked_len7(tok: [u8]) -> bool {
+    match to_lower_b(tok[0]) {
+        101u8 => eq_ci(tok, b"execute")
+        114u8 => eq_ci(tok, b"reindex") || eq_ci(tok, b"release") || eq_ci(tok, b"replace")
+        _ => false
+    }
+}
+
+priv fn is_blocked_sql_token(tok: [u8]) -> bool {
+    let n = tok.len()
+    if n < 4u64 { return false }
+    if n >= 7u64 && to_lower_b(tok[0]) == 112u8 && starts_ci(tok, b"pragma_") { return true }
+    match n {
+        4u64 => is_blocked_len4(tok)
+        5u64 => is_blocked_len5(tok)
+        6u64 => is_blocked_len6(tok)
+        7u64 => is_blocked_len7(tok)
+        8u64 => eq_ci(tok, b"readfile") || eq_ci(tok, b"rollback") || eq_ci(tok, b"truncate")
+        9u64 => eq_ci(tok, b"savepoint") || eq_ci(tok, b"writefile")
+        14u64 => eq_ci(tok, b"load_extension") || eq_ci(tok, b"fts3_tokenizer") || eq_ci(tok, b"fts5_source_id")
+        21u64 => eq_ci(tok, b"sqlite_load_extension")
+        _ => false
+    }
 }
 
 priv fn is_ident_start(c: u8) -> bool {
-    std.text.is_ascii_alpha(c) || c == 95u8
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || c == 95u8
 }
 
 priv fn is_ident_cont(c: u8) -> bool {
-    std.text.is_ascii_alnum(c) || c == 95u8
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
 }
 
-priv fn skip_single_quoted(b: [u8], start: u64) -> Option<u64> {
+priv fn skip_quoted(b: [u8], start: u64, q: u8) -> Option<u64> {
+    let n = b.len()
     let i = start + 1u64
-    while i < b.len() {
-        if b[i] == 39u8 {
-            if i + 1u64 < b.len() && b[i + 1u64] == 39u8 {
-                i = i + 2u64
-                continue
-            }
-            return .Some(i + 1u64)
+    while i < n {
+        let p = std.bytes.find_byte(b, i, n, q)
+        if p >= n { return .None }
+        if p + 1u64 < n && b[p + 1u64] == q {
+            i = p + 2u64
+            continue
         }
-        i = i + 1u64
-    }
-    .None
-}
-
-priv fn skip_double_quoted(b: [u8], start: u64) -> Option<u64> {
-    let i = start + 1u64
-    while i < b.len() {
-        if b[i] == 34u8 {
-            if i + 1u64 < b.len() && b[i + 1u64] == 34u8 {
-                i = i + 2u64
-                continue
-            }
-            return .Some(i + 1u64)
-        }
-        i = i + 1u64
+        return .Some(p + 1u64)
     }
     .None
 }
@@ -65,61 +97,55 @@ priv fn is_forbidden_at(b: [u8], i: u64) -> bool {
     (c == 45u8 && n == 45u8) || (c == 47u8 && n == 42u8) || (c == 42u8 && n == 47u8)
 }
 
-priv fn read_ident_end(b: [u8], start: u64) -> u64 {
-    let j = start + 1u64
-    while j < b.len() && is_ident_cont(b[j]) { j = j + 1u64 }
-    j
+// Start-keyword state machine:
+// 0 = expecting start, 1 = accepted, 2 = saw EXPLAIN, 3 = saw EXPLAIN QUERY, 4 = saw EXPLAIN QUERY PLAN, 5 = rejected.
+priv fn advance_start_state(state: u8, tok: [u8]) -> u8 {
+    if state == 1u8 { return 1u8 }
+    let is_sw = eq_ci(tok, b"select") || eq_ci(tok, b"with")
+    match state {
+        0u8 => if is_sw { 1u8 } else if eq_ci(tok, b"explain") { 2u8 } else { 5u8 }
+        2u8 => if is_sw { 1u8 } else if eq_ci(tok, b"query") { 3u8 } else { 5u8 }
+        3u8 => if eq_ci(tok, b"plan") { 4u8 } else { 5u8 }
+        4u8 => if is_sw { 1u8 } else { 5u8 }
+        _ => 5u8
+    }
 }
 
-priv fn extract_tokens(sql: str) -> Option<Vec<str>> {
+// Fail-closed read-only SQL validator (single-pass, zero heap allocations): requires
+// SELECT/WITH/EXPLAIN SELECT, rejects semicolons, SQL comments, unclosed quotes,
+// pragma_* TVFs, load_extension, attach/detach, and write DML/DDL.
+pub fn is_safe_readonly_sql(sql: str) -> bool {
     let b: [u8] = sql
-    let toks: Vec<str> = []
+    let n = b.len()
     let i: u64 = 0
-    while i < b.len() {
-        if is_forbidden_at(b, i) { return .None }
+    let state: u8 = 0u8
+    while i < n {
+        if is_forbidden_at(b, i) { return false }
         let c = b[i]
-        if c == 39u8 { i = skip_single_quoted(b, i) ?? return .None; continue }
+        if c == 39u8 {
+            i = skip_quoted(b, i, 39u8) ?? return false
+            continue
+        }
         if c == 34u8 {
-            let end = skip_double_quoted(b, i) ?? return .None
-            toks.push(std.text.ascii_lower_str(sql[(i + 1u64)..(end - 1u64)].clone()))
+            let end = skip_quoted(b, i, 34u8) ?? return false
+            let tok = b[(i + 1u64)..(end - 1u64)]
+            state = advance_start_state(state, tok)
+            if state == 5u8 || is_blocked_sql_token(tok) { return false }
             i = end
             continue
         }
         if is_ident_start(c) {
-            let j = read_ident_end(b, i)
-            toks.push(std.text.ascii_lower_str(sql[i..j].clone()))
+            let j = i + 1u64
+            while j < n && is_ident_cont(b[j]) { j = j + 1u64 }
+            let tok = b[i..j]
+            state = advance_start_state(state, tok)
+            if state == 5u8 || is_blocked_sql_token(tok) { return false }
             i = j
             continue
         }
         i = i + 1u64
     }
-    .Some(toks)
-}
-
-priv fn is_allowed_start(toks: Vec<str>) -> bool {
-    if toks.is_empty() { return false }
-    let first = toks[0]
-    if first == "select" || first == "with" { return true }
-    if first == "explain" {
-        if toks.len() >= 4u64 && toks[1] == "query" && toks[2] == "plan" {
-            return toks[3] == "select" || toks[3] == "with"
-        }
-        if toks.len() >= 2u64 { return toks[1] == "select" || toks[1] == "with" }
-    }
-    false
-}
-
-// Fail-closed read-only SQL validator: requires SELECT/WITH/EXPLAIN SELECT, rejects
-// semicolons, SQL comments, unclosed quotes, pragma_* TVFs, load_extension, attach/detach,
-// and write DML/DDL.
-pub fn is_safe_readonly_sql(sql: str) -> bool {
-    let toks = extract_tokens(sql) ?? return false
-    if !is_allowed_start(toks) { return false }
-    for t in toks {
-        if t.starts_with("pragma_") { return false }
-        if list_has(BLOCKED_KEYWORDS, t) || list_has(BLOCKED_FUNCS, t) { return false }
-    }
-    true
+    state == 1u8
 }
 
 // Strict SQL table/column/ORDER-BY identifier check: ^[A-Za-z_][A-Za-z0-9_]*$ (1..=128 chars).
@@ -136,10 +162,19 @@ pub fn is_safe_ident(ident: str) -> bool {
 // Escapes `\`, `%`, and `_` for SQL LIKE queries using `ESCAPE '\'`.
 pub fn escape_like_pattern(s: str) -> str {
     let b: [u8] = s
-    let out = std.text.Builder.with_capacity(b.len() + 8u64)
-    for c in b {
-        if c == 92u8 || c == 37u8 || c == 95u8 { out.push_byte(92u8) }
-        out.push_byte(c)
+    let n = b.len()
+    let first = std.bytes.find_byte3(b, 0u64, n, 92u8, 37u8, 95u8)
+    if first >= n { return s.clone() }
+    let out = std.text.Builder.with_capacity(n + 8u64)
+    let run: u64 = 0
+    let pos = first
+    while pos < n {
+        if pos > run { out.push_str(s[run..pos]) }
+        out.push_byte(92u8)
+        out.push_byte(b[pos])
+        run = pos + 1u64
+        pos = std.bytes.find_byte3(b, run, n, 92u8, 37u8, 95u8)
     }
+    if run < n { out.push_str(s[run..n]) }
     out.finish()
 }

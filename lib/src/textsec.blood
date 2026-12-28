@@ -53,148 +53,354 @@ priv fn fold_greek(c: u32) -> u32 {
     }
 }
 
-priv fn fold_scalar(c: u32) -> u32 {
+priv fn fold_non_ascii(c: u32) -> u32 {
     if c >= 0xFF01u32 && c <= 0xFF5Eu32 {
         let ascii = c - 0xFEE0u32
         return if ascii >= 65u32 && ascii <= 90u32 { ascii + 32u32 } else { ascii }
     }
-    if c == 0x3000u32 { return 32u32 }
-    if c >= 65u32 && c <= 90u32 { return c + 32u32 }
     if c >= 0x0400u32 && c <= 0x052Fu32 { return fold_cyrillic(c) }
     if c >= 0x0370u32 && c <= 0x03FFu32 { return fold_greek(c) }
     c
+}
+
+priv fn to_lower_ascii(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn is_special_or_ctl(c: u8) -> bool {
+    c >= 127u8 || (c < 32u8 && c != 9u8 && c != 10u8 && c != 13u8)
+}
+
+priv fn is_clean_norm_byte(c: u8) -> bool {
+    c > 32u8 && c < 127u8 && (c < 65u8 || c > 90u8)
+}
+
+priv fn push_non_ascii_norm(input: str, at: u64, mut out: std.text.Builder, mut has_any: bool, mut need_space: bool) -> u64 {
+    let d = std.text.decode_char(input, at)
+    let c = d.c
+    if is_zero_width(c) { return at + d.len }
+    if c == 0x3000u32 {
+        if has_any { need_space = true }
+        return at + d.len
+    }
+    if need_space { out.push_byte(32u8); need_space = false }
+    let mapped = fold_non_ascii(c)
+    if mapped < 128u32 { out.push_byte(mapped.to_u8()) } else { let _ = out.push_scalar(mapped) }
+    has_any = true
+    at + d.len
+}
+
+// Finds end of already-normalized prefix (returns `n` iff entire input is already canonical).
+priv fn clean_prefix_end(b: [u8]) -> u64 {
+    let n = b.len()
+    let i: u64 = 0
+    let prev_sp = true
+    while i < n {
+        let c = b[i]
+        if is_clean_norm_byte(c) {
+            prev_sp = false
+            i = i + 1u64
+            continue
+        }
+        if c == 32u8 && !prev_sp && i + 1u64 < n && is_clean_norm_byte(b[i + 1u64]) {
+            prev_sp = true
+            i = i + 1u64
+            continue
+        }
+        return i
+    }
+    n
 }
 
 // Canonicalizes untrusted text for security classification: strips NUL, ASCII control chars,
 // and Unicode zero-width chars, folds fullwidth ASCII and Cyrillic/Greek homoglyphs to
 // lowercase ASCII, and collapses whitespace.
 pub fn normalize_security_text(input: str) -> str {
-    let out = std.text.Builder.with_capacity(input.len())
-    let at: u64 = 0
-    let prev_space = true
-    while at < input.len() {
-        let d = std.text.decode_char(input, at)
-        at = at + d.len
-        let c = d.c
-        if is_zero_width(c) { continue }
-        if c == 9u32 || c == 10u32 || c == 13u32 || c == 32u32 || c == 0x3000u32 {
-            if !prev_space { out.push_byte(32u8); prev_space = true }
+    let b: [u8] = input
+    let n = b.len()
+    if n == 0u64 { return "" }
+    let pre = clean_prefix_end(b)
+    if pre == n { return input.clone() }
+    let out = std.text.Builder.with_capacity(n)
+    if pre > 0u64 { out.push_str(input[0u64..pre]) }
+    let at = pre
+    let has_any = pre > 0u64
+    let need_space = false
+    while at < n {
+        let byte = b[at]
+        if byte >= 128u8 {
+            at = push_non_ascii_norm(input, at, mut out, mut has_any, mut need_space)
             continue
         }
-        if c < 32u32 || c == 127u32 { continue }
-        let mapped = fold_scalar(c)
-        let _ = out.push_scalar(mapped)
-        prev_space = false
+        if is_clean_norm_byte(byte) {
+            if need_space { out.push_byte(32u8); need_space = false }
+            let run = at
+            at = at + 1u64
+            while at < n && is_clean_norm_byte(b[at]) { at = at + 1u64 }
+            out.push_str(input[run..at])
+            has_any = true
+            continue
+        }
+        at = at + 1u64
+        if is_ascii_ws(byte) {
+            if has_any { need_space = true }
+        } else if byte >= 65u8 && byte <= 90u8 {
+            if need_space { out.push_byte(32u8); need_space = false }
+            out.push_byte(byte + 32u8)
+            has_any = true
+        }
     }
-    std.text.trim_end(out.finish())
+    out.finish()
 }
 
-const FOUR_STOPS_WORDS: [str; 24] = [
-    "payment", "payments", "billing", "refund", "refunds", "payout", "payouts",
-    "budget", "budgets", "charge", "charges", "price", "prices", "pricing",
-    "stripe", "invoice", "invoices", "money", "checkout", "purchase",
-    "subscription", "paypal", "spend", "spending"
-]
-
-const FOUR_STOPS_PHRASES: [str; 5] = [
-    "credit card", "bank account", "wire transfer", "paid plan", "ad limit"
-]
+// ---------- Single-pass Four-Stops Detector ----------
 
 priv fn is_word_char(c: u8) -> bool {
-    std.text.is_ascii_alnum(c) || c == 95u8
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
 }
 
-priv fn contains_word(hay: str, word: str) -> bool {
-    let hb: [u8] = hay
-    let wlen = word.len()
-    let from: u64 = 0
-    while from < hb.len() {
-        let pos = std.text.find_from(hay, word, from) ?? return false
-        let left_ok = pos == 0u64 || !is_word_char(hb[pos - 1u64])
-        let end = pos + wlen
-        let right_ok = end >= hb.len() || !is_word_char(hb[end])
-        if left_ok && right_ok { return true }
-        from = pos + 1u64
+priv fn eq_word_ci(b: [u8], pos: u64, lit: [u8]) -> bool {
+    let m = lit.len()
+    for i in 0u64..m {
+        if to_lower_ascii(b[pos + i]) != lit[i] { return false }
     }
-    false
+    true
+}
+
+priv fn is_four_stops_word_5(b: [u8], pos: u64) -> bool {
+    match to_lower_ascii(b[pos]) {
+        109u8 => eq_word_ci(b, pos, b"money")
+        112u8 => eq_word_ci(b, pos, b"price")
+        115u8 => eq_word_ci(b, pos, b"spend")
+        _ => false
+    }
+}
+
+priv fn is_four_stops_word_6(b: [u8], pos: u64) -> bool {
+    match to_lower_ascii(b[pos]) {
+        98u8 => eq_word_ci(b, pos, b"budget")
+        99u8 => eq_word_ci(b, pos, b"charge")
+        112u8 => eq_word_ci(b, pos, b"payout") || eq_word_ci(b, pos, b"paypal") || eq_word_ci(b, pos, b"prices")
+        114u8 => eq_word_ci(b, pos, b"refund")
+        115u8 => eq_word_ci(b, pos, b"stripe")
+        _ => false
+    }
+}
+
+priv fn is_four_stops_word_7(b: [u8], pos: u64) -> bool {
+    match to_lower_ascii(b[pos]) {
+        98u8 => eq_word_ci(b, pos, b"billing") || eq_word_ci(b, pos, b"budgets")
+        99u8 => eq_word_ci(b, pos, b"charges")
+        105u8 => eq_word_ci(b, pos, b"invoice")
+        112u8 => eq_word_ci(b, pos, b"payment") || eq_word_ci(b, pos, b"payouts") || eq_word_ci(b, pos, b"pricing")
+        114u8 => eq_word_ci(b, pos, b"refunds")
+        _ => false
+    }
+}
+
+priv fn is_four_stops_word_8(b: [u8], pos: u64) -> bool {
+    match to_lower_ascii(b[pos]) {
+        99u8 => eq_word_ci(b, pos, b"checkout")
+        105u8 => eq_word_ci(b, pos, b"invoices")
+        112u8 => eq_word_ci(b, pos, b"payments") || eq_word_ci(b, pos, b"purchase")
+        115u8 => eq_word_ci(b, pos, b"spending")
+        _ => false
+    }
+}
+
+priv fn is_four_stops_word(b: [u8], pos: u64, wlen: u64) -> bool {
+    match wlen {
+        5u64 => is_four_stops_word_5(b, pos)
+        6u64 => is_four_stops_word_6(b, pos)
+        7u64 => is_four_stops_word_7(b, pos)
+        8u64 => is_four_stops_word_8(b, pos)
+        12u64 => eq_word_ci(b, pos, b"subscription")
+        _ => false
+    }
+}
+
+priv fn phrase_head_tag(b: [u8], pos: u64, wlen: u64) -> u8 {
+    if wlen == 2u64 && eq_word_ci(b, pos, b"ad") { return 1u8 }
+    if wlen == 4u64 {
+        let f = to_lower_ascii(b[pos])
+        if f == 98u8 && eq_word_ci(b, pos, b"bank") { return 2u8 }
+        if f == 112u8 && eq_word_ci(b, pos, b"paid") { return 3u8 }
+        if f == 119u8 && eq_word_ci(b, pos, b"wire") { return 4u8 }
+        return 0u8
+    }
+    if wlen == 6u64 && eq_word_ci(b, pos, b"credit") { return 5u8 }
+    0u8
+}
+
+priv fn phrase_tail_match(tag: u8, b: [u8], pos: u64, wlen: u64) -> bool {
+    match tag {
+        1u8 => wlen == 5u64 && eq_word_ci(b, pos, b"limit")
+        2u8 => wlen == 7u64 && eq_word_ci(b, pos, b"account")
+        3u8 => wlen == 4u64 && eq_word_ci(b, pos, b"plan")
+        4u8 => wlen == 8u64 && eq_word_ci(b, pos, b"transfer")
+        5u8 => wlen == 4u64 && eq_word_ci(b, pos, b"card")
+        _ => false
+    }
+}
+
+// Returns 0 = no match, 1 = match, 2 = encountered non-ASCII/control byte (caller must normalize).
+priv fn scan_four_stops_fast(b: [u8], check_special: bool) -> u8 {
+    let n = b.len()
+    let i: u64 = 0
+    let prev_tag: u8 = 0u8
+    let ws_only = false
+    while i < n {
+        let c = b[i]
+        if !is_word_char(c) {
+            if check_special && is_special_or_ctl(c) { return 2u8 }
+            if !is_ascii_ws(c) { prev_tag = 0u8; ws_only = false }
+            else if prev_tag != 0u8 { ws_only = true }
+            i = i + 1u64
+            continue
+        }
+        let ws = i
+        i = i + 1u64
+        while i < n && is_word_char(b[i]) { i = i + 1u64 }
+        if check_special && i < n && is_special_or_ctl(b[i]) { return 2u8 }
+        let wlen = i - ws
+        if is_four_stops_word(b, ws, wlen) { return 1u8 }
+        if ws_only && prev_tag != 0u8 && phrase_tail_match(prev_tag, b, ws, wlen) { return 1u8 }
+        prev_tag = phrase_head_tag(b, ws, wlen)
+        ws_only = false
+    }
+    0u8
 }
 
 // Fail-closed detector for financial/payment/billing/refund/payout/budget/price/Stripe/invoice
 // terms after homoglyph, fullwidth, control-char, and zero-width canonicalization.
 pub fn contains_four_stops_signal(text: str) -> bool {
+    let b: [u8] = text
+    if b.is_empty() { return false }
+    let r = scan_four_stops_fast(b, true)
+    if r == 1u8 { return true }
+    if r == 0u8 { return false }
     let norm = normalize_security_text(text)
-    if norm.is_empty() { return false }
-    for w in FOUR_STOPS_WORDS {
-        if contains_word(norm, w) { return true }
+    let nb: [u8] = norm
+    if nb.is_empty() { return false }
+    scan_four_stops_fast(nb, false) == 1u8
+}
+
+// ---------- Fused Single-Pass XSS / Unsafe-HTML Scanner ----------
+
+priv fn is_tag_delim(c: u8) -> bool {
+    c == 62u8 || c == 47u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn match_tag_name_at(b: [u8], pos: u64, lit: [u8]) -> bool {
+    let end = pos + lit.len()
+    if end > b.len() || !eq_word_ci(b, pos, lit) { return false }
+    end == b.len() || is_tag_delim(b[end])
+}
+
+priv fn is_unsafe_tag_at(b: [u8], lt_pos: u64) -> bool {
+    let p = lt_pos + 1u64
+    if p >= b.len() { return false }
+    match to_lower_ascii(b[p]) {
+        47u8 => match_tag_name_at(b, p + 1u64, b"script")
+        97u8 => match_tag_name_at(b, p, b"applet")
+        98u8 => match_tag_name_at(b, p, b"base")
+        101u8 => match_tag_name_at(b, p, b"embed")
+        102u8 => match_tag_name_at(b, p, b"form")
+        105u8 => match_tag_name_at(b, p, b"iframe")
+        108u8 => match_tag_name_at(b, p, b"link")
+        109u8 => match_tag_name_at(b, p, b"math") || match_tag_name_at(b, p, b"meta")
+        111u8 => match_tag_name_at(b, p, b"object")
+        115u8 => match_tag_name_at(b, p, b"script") || match_tag_name_at(b, p, b"svg") || match_tag_name_at(b, p, b"style")
+        116u8 => match_tag_name_at(b, p, b"template")
+        _ => false
     }
-    for ph in FOUR_STOPS_PHRASES {
-        if contains_word(norm, ph) { return true }
+}
+
+priv fn is_event_prev(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 47u8 || c == 34u8 || c == 39u8 || c == 60u8
+}
+
+priv fn is_event_at(b: [u8], eq: u64) -> bool {
+    let j = eq
+    while j > 0u64 && is_ascii_ws(b[j - 1u64]) { j = j - 1u64 }
+    let wend = j
+    while j > 0u64 && std.text.is_ascii_alpha(b[j - 1u64]) { j = j - 1u64 }
+    if wend - j < 3u64 { return false }
+    if to_lower_ascii(b[j]) != 111u8 || to_lower_ascii(b[j + 1u64]) != 110u8 { return false }
+    j == 0u64 || is_event_prev(b[j - 1u64])
+}
+
+priv fn match_back_nospace(b: [u8], end_pos: u64, lit: [u8]) -> bool {
+    let i = end_pos
+    let k = lit.len()
+    while k > 0u64 {
+        while i > 0u64 && b[i - 1u64] <= 32u8 { i = i - 1u64 }
+        if i == 0u64 { return false }
+        i = i - 1u64
+        k = k - 1u64
+        if to_lower_ascii(b[i]) != lit[k] { return false }
+    }
+    true
+}
+
+priv fn match_fwd_nospace(b: [u8], start_pos: u64, lit: [u8]) -> bool {
+    let n = b.len()
+    let m = lit.len()
+    let i = start_pos
+    let k: u64 = 0
+    while k < m {
+        while i < n && b[i] <= 32u8 { i = i + 1u64 }
+        if i >= n { return false }
+        if to_lower_ascii(b[i]) != lit[k] { return false }
+        i = i + 1u64
+        k = k + 1u64
+    }
+    true
+}
+
+priv fn is_unsafe_colon_at(b: [u8], col: u64) -> bool {
+    if match_back_nospace(b, col, b"javascript") || match_back_nospace(b, col, b"vbscript") {
+        return true
+    }
+    if match_back_nospace(b, col, b"data") {
+        let p = col + 1u64
+        return match_fwd_nospace(b, p, b"text/html")
+            || match_fwd_nospace(b, p, b"image/svg")
+            || match_fwd_nospace(b, p, b"application/xhtml")
     }
     false
 }
 
-const UNSAFE_TAGS: [str; 14] = [
-    "<script", "</script", "<iframe", "<object", "<embed", "<svg", "<math",
-    "<style", "<link", "<meta", "<base", "<form", "<applet", "<template"
-]
-
-const UNSAFE_SCHEMES: [str; 5] = [
-    "javascript:", "vbscript:", "data:text/html", "data:image/svg", "data:application/xhtml"
-]
-
-priv fn has_tag_match(s: str, tag: str) -> bool {
-    let b: [u8] = s
-    let from: u64 = 0
-    while from < b.len() {
-        let pos = std.text.find_from(s, tag, from) ?? return false
-        let end = pos + tag.len()
-        if end >= b.len() { return true }
-        let nxt = b[end]
-        if nxt == 62u8 || nxt == 47u8 || nxt == 32u8 || nxt == 9u8 || nxt == 10u8 || nxt == 13u8 {
-            return true
-        }
-        from = pos + 1u64
-    }
-    false
-}
-
-priv fn has_event_handler(s: str) -> bool {
-    let b: [u8] = s
+// Single-pass XSS scan: returns 0 = safe, 1 = unsafe, 2 = non-ASCII/ctl seen (normalize first).
+priv fn scan_xss_fast(b: [u8], check_special: bool) -> u8 {
+    let n = b.len()
     let i: u64 = 0
-    while i + 3u64 < b.len() {
-        let prev_ok = i == 0u64 || b[i - 1u64] == 32u8 || b[i - 1u64] == 47u8 || b[i - 1u64] == 34u8 || b[i - 1u64] == 39u8 || b[i - 1u64] == 60u8
-        if prev_ok && b[i] == 111u8 && b[i + 1u64] == 110u8 && std.text.is_ascii_alpha(b[i + 2u64]) {
-            let j = i + 2u64
-            while j < b.len() && std.text.is_ascii_alpha(b[j]) { j = j + 1u64 }
-            while j < b.len() && b[j] == 32u8 { j = j + 1u64 }
-            if j < b.len() && b[j] == 61u8 { return true }
-        }
+    while i < n {
+        let c = b[i]
+        if c == 60u8 && is_unsafe_tag_at(b, i) { return 1u8 }
+        if c == 61u8 && is_event_at(b, i) { return 1u8 }
+        if c == 58u8 && is_unsafe_colon_at(b, i) { return 1u8 }
+        if c == 40u8 && match_back_nospace(b, i, b"expression") { return 1u8 }
+        if check_special && is_special_or_ctl(c) { return 2u8 }
         i = i + 1u64
     }
-    false
-}
-
-priv fn compact_nospace(s: str) -> str {
-    let b: [u8] = s
-    let out = std.text.Builder.with_capacity(b.len())
-    for c in b {
-        if c > 32u8 && c != 127u8 { out.push_byte(c) }
-    }
-    out.finish()
+    0u8
 }
 
 // Detects unsafe HTML tags, inline event handlers (`onerror=`, `onload=`, ...), and dangerous
 // URI schemes (`javascript:`, `vbscript:`, `data:text/html`, `data:image/svg`).
 pub fn has_unsafe_html_or_xss(text: str) -> bool {
-    if text.is_empty() { return false }
+    let b: [u8] = text
+    if b.is_empty() { return false }
+    let r = scan_xss_fast(b, true)
+    if r == 1u8 { return true }
+    if r == 0u8 { return false }
     let norm = normalize_security_text(text)
-    for t in UNSAFE_TAGS {
-        if has_tag_match(norm, t) { return true }
-    }
-    if has_event_handler(norm) { return true }
-    let squashed = compact_nospace(norm)
-    for sch in UNSAFE_SCHEMES {
-        if squashed.contains(sch) { return true }
-    }
-    squashed.contains("expression(")
+    let nb: [u8] = norm
+    if nb.is_empty() { return false }
+    scan_xss_fast(nb, false) == 1u8
 }

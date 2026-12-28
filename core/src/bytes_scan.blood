@@ -63,14 +63,11 @@ pub fn contains_bytes(buf: [u8], needle: [u8], ci: bool) -> bool {
     }
     let f0 = to_lower(needle[0])
     let f0_up = if f0 >= 97u8 && f0 <= 122u8 { f0 - 32u8 } else { f0 }
-    let limit = n - m
-    let i: u64 = 0
-    while i <= limit {
-        let c = buf[i]
-        if c == f0 || c == f0_up {
-            if starts_at_ci(buf, i, needle) { return true }
-        }
-        i = i + 1u64
+    let limit = n - m + 1u64
+    let i = std.bytes.find_byte2(buf, 0u64, limit, f0, f0_up)
+    while i < limit {
+        if starts_at_ci(buf, i, needle) { return true }
+        i = std.bytes.find_byte2(buf, i + 1u64, limit, f0, f0_up)
     }
     false
 }

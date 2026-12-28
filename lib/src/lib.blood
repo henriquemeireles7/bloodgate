@@ -4,3 +4,33 @@ pub fn version() -> str { "0.9.0" }
 
 // Canonical schema identifier for zero-network `freewill`-compatible OTel JSONL telemetry.
 pub fn otel_schema() -> str { "freewill.otel.v1" }
+
+// Shared zero-allocation ASCII case-insensitive byte helpers used across clot.lib modules.
+pub fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+pub fn ascii_eq_ci_bytes(b: [u8], lit: [u8]) -> bool {
+    if b.len() != lit.len() { return false }
+    for i in 0u64..b.len() {
+        if ascii_lower_byte(b[i]) != lit[i] { return false }
+    }
+    true
+}
+
+pub fn ascii_starts_ci_bytes(b: [u8], lit: [u8]) -> bool {
+    if b.len() < lit.len() { return false }
+    for i in 0u64..lit.len() {
+        if ascii_lower_byte(b[i]) != lit[i] { return false }
+    }
+    true
+}
+
+pub fn ascii_ends_ci_bytes(b: [u8], suf: [u8]) -> bool {
+    if b.len() < suf.len() { return false }
+    let off = b.len() - suf.len()
+    for i in 0u64..suf.len() {
+        if ascii_lower_byte(b[off + i]) != suf[i] { return false }
+    }
+    true
+}

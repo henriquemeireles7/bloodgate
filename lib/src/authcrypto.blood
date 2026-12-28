@@ -5,6 +5,14 @@ namespace clot.lib.authcrypto
 // with replay-window checks, strong token checks, SHA-256 token hashing,
 // JWT HS256 sign/verify with exp/nbf checks, and RFC 7636 OAuth2 PKCE S256.
 
+const HS256_HDR_B64: str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+const B64URL_ALPHA: [u8; 64] = [
+    65u8,66u8,67u8,68u8,69u8,70u8,71u8,72u8,73u8,74u8,75u8,76u8,77u8,78u8,79u8,80u8,
+    81u8,82u8,83u8,84u8,85u8,86u8,87u8,88u8,89u8,90u8,97u8,98u8,99u8,100u8,101u8,102u8,
+    103u8,104u8,105u8,106u8,107u8,108u8,109u8,110u8,111u8,112u8,113u8,114u8,115u8,116u8,117u8,118u8,
+    119u8,120u8,121u8,122u8,48u8,49u8,50u8,51u8,52u8,53u8,54u8,55u8,56u8,57u8,45u8,95u8
+]
+
 pub fn ct_eq_bytes(a: [u8], b: [u8]) -> bool {
     std.crypto.ct_eq(a, b)
 }
@@ -25,11 +33,37 @@ pub fn hash_token_sha256(token: str) -> str {
     std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(token)))
 }
 
+// Stack-allocated Base64URL-no-pad encoding of a 32-byte digest/MAC (always 43 bytes).
+priv fn b64url_32(d: [u8; 32]) -> [u8; 43] {
+    let out: [u8; 43] = [0u8; 43]
+    let i: u64 = 0
+    let o: u64 = 0
+    while i < 30u64 {
+        let b0 = d[i].to_u64()
+        let b1 = d[i + 1u64].to_u64()
+        let b2 = d[i + 2u64].to_u64()
+        out[o] = B64URL_ALPHA[b0 >> 2u64]
+        out[o + 1u64] = B64URL_ALPHA[((b0 & 3u64) << 4u64) | (b1 >> 4u64)]
+        out[o + 2u64] = B64URL_ALPHA[((b1 & 15u64) << 2u64) | (b2 >> 6u64)]
+        out[o + 3u64] = B64URL_ALPHA[b2 & 63u64]
+        i = i + 3u64
+        o = o + 4u64
+    }
+    let a = d[30].to_u64()
+    let b = d[31].to_u64()
+    out[40] = B64URL_ALPHA[a >> 2u64]
+    out[41] = B64URL_ALPHA[((a & 3u64) << 4u64) | (b >> 4u64)]
+    out[42] = B64URL_ALPHA[(b & 15u64) << 2u64]
+    out
+}
+
 priv fn strip_trailing_eq(s: str) -> str {
     let b: [u8] = s
     let n = b.len()
-    while n > 0u64 && b[n - 1u64] == 61u8 { n = n - 1u64 }
-    s[0u64..n].clone()
+    let end = n
+    while end > 0u64 && b[end - 1u64] == 61u8 { end = end - 1u64 }
+    if end == n { return s.clone() }
+    s[0u64..end].clone()
 }
 
 // Base64URL encoding without `=` padding (RFC 4648 section 5).
@@ -37,19 +71,25 @@ pub fn base64url_encode(data: [u8]) -> str {
     strip_trailing_eq(std.enc.base64_str(data, std.enc.Base64.Url))
 }
 
-// Strict Base64URL decoding (accepts unpadded or padded URL-safe characters only).
-pub fn base64url_decode(s: str) -> Option<Vec<u8>> {
-    let b: [u8] = s
-    if b.is_empty() { return .Some([]) }
+priv fn base64url_decode_bytes(b: [u8]) -> Option<Vec<u8>> {
+    let n = b.len()
+    if n == 0u64 { return .Some([]) }
     for c in b {
         let ok = std.text.is_ascii_alnum(c) || c == 45u8 || c == 95u8 || c == 61u8
         if !ok { return .None }
     }
-    let clean = strip_trailing_eq(s)
-    if clean.len() % 4u64 == 1u64 { return .None }
+    let end = n
+    while end > 0u64 && b[end - 1u64] == 61u8 { end = end - 1u64 }
+    if end % 4u64 == 1u64 { return .None }
     try {
-        .Some(std.enc.base64_decode_vec_with(std.bytes.of_str(clean), std.enc.Base64.Url, std.enc.Base64Mode.Lenient)?)
+        .Some(std.enc.base64_decode_vec_with(b[0u64..end], std.enc.Base64.Url, std.enc.Base64Mode.Lenient)?)
     } catch { _ => .None }
+}
+
+// Strict Base64URL decoding (accepts unpadded or padded URL-safe characters only).
+pub fn base64url_decode(s: str) -> Option<Vec<u8>> {
+    let b: [u8] = s
+    base64url_decode_bytes(b)
 }
 
 priv fn abs_diff_i64(a: i64, b: i64) -> i64 {
@@ -124,16 +164,23 @@ pub fn is_strong_token(token: str) -> bool {
 
 // Signs a JSON payload object as a compact HS256 JWT (`header.payload.signature`).
 pub fn jwt_sign_hs256(payload_json: str, secret: str) -> str {
-    let hdr = base64url_encode(std.bytes.of_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"))
     let pay = base64url_encode(std.bytes.of_str(payload_json))
-    let signing_input = "$hdr.$pay"
-    let mac = hmac_sha256_bytes(std.bytes.of_str(secret), std.bytes.of_str(signing_input))
-    let sig = base64url_encode(mac)
-    "$signing_input.$sig"
+    let total = HS256_HDR_B64.len() + 1u64 + pay.len() + 1u64 + 43u64
+    let buf = std.bytes.Bytes.with_capacity(total)
+    buf.push_str(HS256_HDR_B64)
+    buf.push_byte(46u8)
+    buf.push_str(pay)
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(secret), buf.view_of())
+    let sig = b64url_32(mac)
+    buf.push_byte(46u8)
+    for c in sig { buf.push_byte(c) }
+    std.text.from_utf8_lossy(buf.view_of())
 }
 
-priv fn jwt_header_is_hs256(hdr_b64: str) -> bool {
-    let raw = base64url_decode(hdr_b64) ?? return false
+priv fn jwt_header_is_hs256_bytes(hdr_b64: [u8]) -> bool {
+    let canonical: [u8] = HS256_HDR_B64
+    if hdr_b64 == canonical { return true }
+    let raw = base64url_decode_bytes(hdr_b64) ?? return false
     let txt = std.text.from_utf8(raw) ?? return false
     let doc = std.json.Value.parse(txt) ?? return false
     if !doc.is_object() { return false }
@@ -158,14 +205,17 @@ priv fn jwt_claims_time_ok(doc: std.json.Value, now_sec: i64) -> bool {
 // Returns the decoded payload JSON string on success.
 pub fn jwt_verify_hs256(token: str, secret: str, now_sec: i64) -> Option<str> {
     if secret.is_empty() { return .None }
-    let parts = std.text.split(token, ".")
-    if parts.len() != 3u64 { return .None }
-    if !jwt_header_is_hs256(parts[0]) { return .None }
-    let signing_input = "${parts[0]}.${parts[1]}"
-    let mac = hmac_sha256_bytes(std.bytes.of_str(secret), std.bytes.of_str(signing_input))
-    let want_sig = base64url_encode(mac)
-    if !ct_eq(want_sig, parts[2]) { return .None }
-    let pay_raw = base64url_decode(parts[1]) ?? return .None
+    let tb: [u8] = token
+    let n = tb.len()
+    let d1 = std.bytes.find_byte(tb, 0u64, n, 46u8)
+    if d1 >= n { return .None }
+    let d2 = std.bytes.find_byte(tb, d1 + 1u64, n, 46u8)
+    if d2 >= n || std.bytes.find_byte(tb, d2 + 1u64, n, 46u8) < n { return .None }
+    if !jwt_header_is_hs256_bytes(tb[0u64..d1]) { return .None }
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(secret), tb[0u64..d2])
+    let want_sig = b64url_32(mac)
+    if !std.crypto.ct_eq(want_sig, tb[(d2 + 1u64)..n]) { return .None }
+    let pay_raw = base64url_decode_bytes(tb[(d1 + 1u64)..d2]) ?? return .None
     let pay_txt = std.text.from_utf8(pay_raw) ?? return .None
     let doc = std.json.Value.parse(pay_txt) ?? return .None
     if !doc.is_object() { return .None }
@@ -187,11 +237,16 @@ pub fn is_valid_pkce_verifier(verifier: str) -> bool {
 // RFC 7636 S256 challenge: BASE64URL-NO-PAD(SHA256(ASCII(verifier))).
 pub fn pkce_s256_challenge(verifier: str) -> str {
     let digest = std.crypto.sha256(std.bytes.of_str(verifier))
-    base64url_encode(digest)
+    let enc = b64url_32(digest)
+    let out = std.text.Builder.with_capacity(43u64)
+    for c in enc { out.push_byte(c) }
+    out.finish()
 }
 
-// Verifies a PKCE code_verifier against an S256 code_challenge in constant time.
+// Verifies a PKCE code_verifier against an S256 code_challenge in constant time (zero heap alloc).
 pub fn pkce_verify_s256(verifier: str, challenge: str) -> bool {
     if !is_valid_pkce_verifier(verifier) || challenge.is_empty() { return false }
-    ct_eq(pkce_s256_challenge(verifier), challenge)
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier))
+    let enc = b64url_32(digest)
+    std.crypto.ct_eq(enc, std.bytes.of_str(challenge))
 }

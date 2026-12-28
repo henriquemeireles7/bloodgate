@@ -190,12 +190,16 @@ priv fn bench_has_gnu_time() -> bool needs { std.sys.Fs } {
 }
 
 priv fn bench_parse_rss_file(path: str) -> u64 needs { std.sys.Fs } {
-    let raw = std.text.trim(read_text_or_empty(path))
-    if raw.is_empty() { return 0u64 }
-    let lines = px_nonempty_lines(raw)
-    if lines.len() == 0u64 { return 0u64 }
-    let last = lines[lines.len() - 1u64]
-    try { std.num.parse_u64(last)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { return 0u64 } }
+    let b = raw.view_of()
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] <= 32u8 { end = end - 1u64 }
+    let start = end
+    while start > 0u64 && b[start - 1u64] >= 48u8 && b[start - 1u64] <= 57u8 { start = start - 1u64 }
+    if start >= end { return 0u64 }
+    let v: u64 = 0
+    for i in start..end { v = v * 10u64 + (b[i] - 48u8).to_u64() }
+    v
 }
 
 priv fn bench_build_cmd(argv: [str], use_time: bool, rss_file: str, env: Option<Vec<str>>) -> std.sys.Command {
@@ -289,25 +293,33 @@ priv fn bench_emit_err(a: ExtArgs, msg: str, fix: str, code: u8) -> u8 needs { s
     code
 }
 
+priv fn bench_rss_dir() -> str needs { std.sys.Fs, std.sys.Env } {
+    let shm_ok = try { std.sys.Fs.stat("/dev/shm")?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+    if shm_ok { return "/dev/shm" }
+    std.sys.Env.var("TMPDIR") ?? "/tmp"
+}
+
 priv fn bench_run_series(argv: [str], runs: u64, warmup: u64) -> Result<(Vec<f64>, u64), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let use_time = bench_has_gnu_time()
     let env = px_child_env()
-    let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    let tmp_dir = std.path.join(tmp_base, "clot-bench-${std.sys.Clock.now()}")
-    let rss_file = std.path.join(tmp_dir, "rss.txt")
-    if use_time {
-        try { std.sys.Fs.make_dir_all(tmp_dir)? } catch { std.sys.IoError { .. } => { use_time = false } }
-    }
+    let rss_file = if use_time {
+        std.path.join(bench_rss_dir(), "clot-bench-${std.sys.Clock.now()}.rss")
+    } else { "" }
     defer {
-        if use_time { let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false } }
+        if !rss_file.is_empty() { let _ = try { std.sys.Fs.remove(rss_file)?; true } catch { std.sys.IoError { .. } => false } }
     }
-    for _w in 0u64..warmup {
-        let _ = bench_exec_once(argv, false, rss_file, env)?
-    }
-    let samples: Vec<f64> = []
     let peak_rss = 0u64
-    for _r in 0u64..runs {
-        let (ms, rss) = bench_exec_once(argv, use_time, rss_file, env)?
+    // Capture peak RSS on the final warmup run (when warmup >= 1) so timed runs measure pure
+    // child latency without `/usr/bin/time` fork/exec overhead; fall back to run 0 if warmup == 0.
+    for w in 0u64..warmup {
+        let probe_rss = use_time && (w + 1u64 == warmup)
+        let (_, rss) = bench_exec_once(argv, probe_rss, rss_file, env)?
+        if rss > peak_rss { peak_rss = rss }
+    }
+    let samples: Vec<f64> = Vec.with_capacity(runs)
+    for r in 0u64..runs {
+        let probe_rss = use_time && warmup == 0u64 && r == 0u64
+        let (ms, rss) = bench_exec_once(argv, probe_rss, rss_file, env)?
         samples.push(ms)
         if rss > peak_rss { peak_rss = rss }
     }
