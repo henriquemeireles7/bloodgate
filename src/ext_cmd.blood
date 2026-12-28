@@ -10,7 +10,7 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" || b == "doctor" }
     if a == "queue" { return b == "approve" || b == "train" || b == "pause" || b == "resume" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" || b == "checkpoint" || b == "restore" || b == "lease" || b == "sync" || wt_admin_sub(b) }
-    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "layer-wall" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "lineage" || a == "arch" || a == "pulse" || a == "tools" || a == "coverage" || a == "gen" || a == "bench" || a == "otel" || a == "verify" || a == "release" || a == "docs" || is_ws_command(a)
+    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "layer-wall" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "lineage" || a == "fleet" || a == "arch" || a == "pulse" || a == "tools" || a == "coverage" || a == "gen" || a == "bench" || a == "otel" || a == "verify" || a == "release" || a == "docs" || is_ws_command(a)
 }
 
 pub fn ext_bool_flags() -> Vec<str> {
@@ -523,7 +523,7 @@ priv fn takes_plain_words(first: str) -> bool { first == "test" || first == "iss
 pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let first = args[0]
     // The issue tracker and the release check (its post-quantum verifier) run in clot-issue.
-    if first == "issue" || first == "ready" || first == "verify-release" || first == "lineage" { return cmd_issue_exec(args) }
+    if first == "issue" || first == "ready" || first == "verify-release" || first == "lineage" || first == "fleet" { return cmd_issue_exec(args) }
     if ext_wants_help(args) { write_stdout(help_text()); return 0u8 }
     if first == "verify" || first == "release" || first == "docs" { return cmd_vrd(first, args) }
     let sub = if args.len() > 1u64 { args[1].clone() } else { "" }

@@ -1,0 +1,388 @@
+namespace clot
+
+// `clot fleet status`: parallel, offline, strictly read-only health snapshot across every repo in
+// `~/.config/clot/fleet.json` (git drift, issues, merge queue, CI watcher/ledger, worktrees, alerts).
+
+@derive(std.Json, Eq, Show)
+pub struct FleetExpiredLeaseItem {
+    pub repo: str = ""
+    pub id: str = ""
+    pub priority: i64 = 2
+    pub assignee: str = ""
+    pub lease_ms: i64 = 0
+    pub title: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetRepoStatus {
+    pub name: str = ""
+    pub path: str = ""
+    pub layer: u64 = 0
+    pub agent: str = ""
+    pub default_branch: str = "main"
+    pub exists: bool = false
+    pub branch: str = ""
+    pub detached: bool = false
+    pub head_sha: str = ""
+    pub origin_sha: str = ""
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub dirty_files: u64 = 0
+    pub git_state: str = ""
+    pub issues_present: bool = false
+    pub open: u64 = 0
+    pub in_progress: u64 = 0
+    pub blocked: u64 = 0
+    pub waiting: u64 = 0
+    pub stopped: u64 = 0
+    pub closed: u64 = 0
+    pub ready_p0_p1: u64 = 0
+    pub expired_leases: u64 = 0
+    pub queue_queued: u64 = 0
+    pub queue_running: u64 = 0
+    pub queue_depth: u64 = 0
+    pub watcher_running: bool = false
+    pub ci_status: str = "untested"
+    pub ci_sha: str = ""
+    pub ci_at_s: u64 = 0
+    pub worktrees: u64 = 0
+    pub alerts: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetStatusTotals {
+    pub repos: u64 = 0
+    pub repos_ok: u64 = 0
+    pub repos_missing: u64 = 0
+    pub repos_drifted: u64 = 0
+    pub watchers_running: u64 = 0
+    pub watchers_down: u64 = 0
+    pub open: u64 = 0
+    pub in_progress: u64 = 0
+    pub blocked: u64 = 0
+    pub ready_p0_p1: u64 = 0
+    pub expired_leases: u64 = 0
+    pub queue_depth: u64 = 0
+    pub worktrees: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetStatusReport {
+    pub version: u64 = 1
+    pub generated_at_s: u64 = 0
+    pub manifest_path: str = ""
+    pub elapsed_ms: f64 = 0.0
+    pub totals: FleetStatusTotals = FleetStatusTotals {}
+    pub repos: Vec<FleetRepoStatus> = []
+    pub expired_leases: Vec<FleetExpiredLeaseItem> = []
+    pub alerts: Vec<str> = []
+}
+
+priv fn fleet_short_sha(s: str) -> str {
+    if s.len() > 8u64 { s[0u64..8u64].clone() } else { s.clone() }
+}
+
+// Native HEAD + branch reader that does not require `std.sys.Env` (safe inside `fork` workers).
+priv fn fleet_read_head(root: str, gd: str, common: str, genv: Option<Vec<str>>) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(std.path.join(common, "reftable")) ?? true) {
+        let head = std.text.trim(read_text_or_empty(std.path.join(gd, "HEAD")))
+        if git_is_oid(head) { return ("HEAD", head) }
+        if head.starts_with("ref: refs/heads/") {
+            let full = head[5u64..head.len()].clone()
+            let sha = git_ref_native(common, full)
+            if !sha.is_empty() { return (full[11u64..full.len()].clone(), sha) }
+        }
+    }
+    let (ok_b, b_out) = run_git_env(root, ["rev-parse", "--abbrev-ref", "HEAD"], genv)
+    let (ok_h, h_out) = run_git_env(root, ["rev-parse", "--verify", "--quiet", "HEAD"], genv)
+    (if ok_b { std.text.trim(b_out) } else { "" }, if ok_h { std.text.trim(h_out) } else { "" })
+}
+
+priv fn fleet_read_origin_sha(root: str, common: str, default_branch: str, genv: Option<Vec<str>>) -> str needs { std.sys.Fs, std.sys.Process } {
+    let ref_name = "refs/remotes/origin/${default_branch}"
+    if !(std.sys.Fs.exists(std.path.join(common, "reftable")) ?? true) {
+        let sha = git_ref_native(common, ref_name)
+        if !sha.is_empty() { return sha }
+    }
+    let (ok, out) = run_git_env(root, ["rev-parse", "--verify", "--quiet", ref_name], genv)
+    if ok { std.text.trim(out) } else { "" }
+}
+
+priv fn fleet_ahead_behind(root: str, head_sha: str, origin_sha: str, genv: Option<Vec<str>>) -> (u64, u64) needs { std.sys.Process } {
+    if head_sha.is_empty() || origin_sha.is_empty() || head_sha == origin_sha { return (0u64, 0u64) }
+    let (ok, out) = run_git_env(root, ["rev-list", "--left-right", "--count", "${head_sha}...${origin_sha}"], genv)
+    if !ok { return (0u64, 0u64) }
+    let parts = std.text.split_whitespace(out)
+    if parts.len() < 2u64 { return (0u64, 0u64) }
+    let ahead = try { std.num.parse_u64(parts[0u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    let behind = try { std.num.parse_u64(parts[1u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    (ahead, behind)
+}
+
+priv fn fleet_classify_git_state(detached: bool, dirty: u64, ahead: u64, behind: u64) -> str {
+    if detached { return "detached" }
+    if dirty > 0u64 { return "dirty" }
+    if ahead > 0u64 && behind > 0u64 { return "diverged" }
+    if behind > 0u64 { return "behind" }
+    if ahead > 0u64 { return "ahead" }
+    "synced"
+}
+
+priv fn fleet_count_worktrees(root: str, common: str, state_dir: str, genv: Option<Vec<str>>) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    if !fleet_dir_exists(std.path.join(common, "worktrees")) { return 0u64 }
+    let (ok, out) = run_git_env(root, ["worktree", "list", "--porcelain"], genv)
+    if !ok { return 0u64 }
+    let count = 0u64
+    let seen = 0u64
+    for l in std.text.lines(out) {
+        if !l.starts_with("worktree ") { continue }
+        let p = glob.drop_bytes(l, 9u64)
+        let is_main = seen == 0u64
+        seen = seen + 1u64
+        if !is_main && !fleet_is_internal_wt(p, state_dir) { count = count + 1u64 }
+    }
+    count
+}
+
+priv fn fleet_read_ci(state_dir: str, tk: [u8], mut st: FleetRepoStatus) needs { std.sys.Fs } {
+    st.watcher_running = fleet_watcher_running(state_dir)
+    let text = read_text_or_empty(ci_ledger_path(state_dir))
+    if text.is_empty() { return }
+    for ln in move text.lines() {
+        let t = ln.trim()
+        if t.is_empty() { continue }
+        let rec: Option<CiResult> = try { Option.Some(std.json.decode<CiResult>(t)?) } catch { std.json.Bad { .. } => Option.None }
+        if rec is .Some(r) && ci_result_ok(tk, r) {
+            st.ci_status = r.status.clone()
+            st.ci_sha = r.sha.clone()
+            st.ci_at_s = r.at_s
+        }
+    }
+}
+
+priv fn fleet_read_queue(state_dir: str, mut st: FleetRepoStatus) needs { std.sys.Fs } {
+    let q = load_submits(state_dir)
+    for it in q.items {
+        if it.status == "queued" { st.queue_queued = st.queue_queued + 1u64 }
+        else if it.status == "running" { st.queue_running = st.queue_running + 1u64 }
+    }
+    st.queue_depth = st.queue_queued + st.queue_running
+}
+
+priv fn fleet_count_status(mut st: FleetRepoStatus, status: str, n: u64) {
+    if status == "open" { st.open = n }
+    else if status == "in_progress" { st.in_progress = n }
+    else if status == "waiting" { st.waiting = n }
+    else if status == "stopped" { st.stopped = n }
+    else if status == "closed" { st.closed = n }
+}
+
+priv fn fleet_query_issues_ro(mut db: bsqlite.Database, repo_name: str, now_ms: i64, mut st: FleetRepoStatus) -> Vec<FleetExpiredLeaseItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let expired: Vec<FleetExpiredLeaseItem> = []
+    for r in db.query("SELECT status, count(*) FROM issues GROUP BY status")?.rows {
+        fleet_count_status(mut st, iq_str(r, 0u64), iq_int(r, 1u64).to_u64())
+    }
+    let blocked_ids: Set<str> = Set.new()
+    for r in db.query("SELECT d.issue FROM deps d JOIN issues b ON b.id = d.on_id WHERE d.kind = 'blocks' AND b.status != 'closed'")?.rows {
+        let _ = blocked_ids.insert(iq_str(r, 0u64))
+    }
+    let active = db.query("SELECT id, priority, kind, status, assignee, lease_ms, parent, title FROM issues WHERE status = 'open' OR status = 'in_progress' ORDER BY priority, created_ms")?
+    for r in active.rows {
+        let id = iq_str(r, 0u64)
+        let prio = iq_int(r, 1u64)
+        let kind = iq_str(r, 2u64)
+        let status = iq_str(r, 3u64)
+        let assignee = iq_str(r, 4u64)
+        let lease_ms = iq_int(r, 5u64)
+        let parent = iq_str(r, 6u64)
+        let title = iq_str(r, 7u64)
+        let is_blocked = blocked_ids.contains(id) || (!parent.is_empty() && blocked_ids.contains(parent))
+        if status == "open" {
+            if is_blocked { st.blocked = st.blocked + 1u64 }
+            else if kind != "epic" && prio <= 1 { st.ready_p0_p1 = st.ready_p0_p1 + 1u64 }
+        } else if lease_ms < now_ms {
+            st.expired_leases = st.expired_leases + 1u64
+            expired.push(FleetExpiredLeaseItem { repo: repo_name.clone(), id, priority: prio, assignee, lease_ms, title })
+            if !is_blocked && kind != "epic" && prio <= 1 { st.ready_p0_p1 = st.ready_p0_p1 + 1u64 }
+        }
+    }
+    expired
+}
+
+priv fn fleet_read_issues(state_dir: str, repo_name: str, now_ms: i64, mut st: FleetRepoStatus) -> Vec<FleetExpiredLeaseItem> needs { std.sys.Fs, std.sys.Clock } {
+    let db_path = std.path.join(state_dir, "issues.db")
+    let .Some(db) = fleet_open_issues_ro(db_path) else { return [] }
+    defer { bsqlite.Database.close(move db) }
+    st.issues_present = true
+    match try fleet_query_issues_ro(mut db, repo_name, now_ms, mut st) {
+        .Ok(exp) => exp
+        .Err(_) => { st.alerts.push("could not read issues.db"); [] }
+    }
+}
+
+priv fn fleet_build_repo_alerts(mut st: FleetRepoStatus) {
+    if st.detached { st.alerts.push("detached HEAD") }
+    if st.dirty_files > 0u64 { st.alerts.push("${st.dirty_files} dirty file(s)") }
+    if st.ahead > 0u64 && st.behind > 0u64 {
+        st.alerts.push("diverged (+${st.ahead}/-${st.behind} vs origin/${st.default_branch})")
+    } else if st.behind > 0u64 {
+        st.alerts.push("behind origin/${st.default_branch} by ${st.behind}")
+    } else if st.ahead > 0u64 {
+        st.alerts.push("ahead of origin/${st.default_branch} by ${st.ahead}")
+    }
+    if !st.watcher_running { st.alerts.push("CI watcher down") }
+    if st.ci_status == "fail" { st.alerts.push("CI failed on ${fleet_short_sha(st.ci_sha)}") }
+    if st.expired_leases > 0u64 { st.alerts.push("${st.expired_leases} expired lease(s)") }
+    if st.stopped > 0u64 { st.alerts.push("${st.stopped} stopped issue(s)") }
+}
+
+priv fn fleet_inspect_repo(entry: FleetRepoEntry, genv: Option<Vec<str>>, tk: [u8], now_ms: i64) -> (FleetRepoStatus, Vec<FleetExpiredLeaseItem>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let st = FleetRepoStatus {
+        name: entry.name.clone(), path: entry.path.clone(), layer: entry.layer,
+        agent: entry.agent.clone(), default_branch: entry.default_branch.clone()
+    }
+    if !fleet_dir_exists(entry.path) {
+        st.git_state = "missing"
+        st.alerts.push("missing directory")
+        return (st, [])
+    }
+    st.exists = true
+    let (gd, common) = fleet_repo_git_dirs(entry.path, genv)
+    if gd.is_empty() || common.is_empty() {
+        st.git_state = "not_git"
+        st.alerts.push("not a git repository")
+        return (st, [])
+    }
+    let (branch, head_sha) = fleet_read_head(entry.path, gd, common, genv)
+    st.branch = branch.clone()
+    st.detached = branch == "HEAD"
+    st.head_sha = head_sha.clone()
+    st.origin_sha = fleet_read_origin_sha(entry.path, common, entry.default_branch, genv)
+    let (ahead, behind) = fleet_ahead_behind(entry.path, st.head_sha, st.origin_sha, genv)
+    st.ahead = ahead
+    st.behind = behind
+    let (ok_d, d_out) = run_git_env(entry.path, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"], genv)
+    st.dirty_files = if ok_d { px_nonempty_lines(d_out).len() } else { 0u64 }
+    st.git_state = fleet_classify_git_state(st.detached, st.dirty_files, st.ahead, st.behind)
+    let state_dir = fleet_repo_state_dir(common)
+    let expired = fleet_read_issues(state_dir, entry.name, now_ms, mut st)
+    fleet_read_queue(state_dir, mut st)
+    fleet_read_ci(state_dir, tk, mut st)
+    st.worktrees = fleet_count_worktrees(entry.path, common, state_dir, genv)
+    fleet_build_repo_alerts(mut st)
+    (st, expired)
+}
+
+priv fn fleet_status_worker(repos: [FleetRepoEntry], genv: Option<Vec<str>>, tk: [u8], now_ms: i64, next_idx: std.sync.Atomic<u64>) -> Vec<(u64, FleetRepoStatus, Vec<FleetExpiredLeaseItem>)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<(u64, FleetRepoStatus, Vec<FleetExpiredLeaseItem>)> = []
+    loop {
+        let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if i >= repos.len() { break }
+        let (st, exp) = fleet_inspect_repo(repos[i], genv, tk, now_ms)
+        out.push((i, st, exp))
+    }
+    out
+}
+
+priv fn fleet_accumulate_totals(repos: [FleetRepoStatus]) -> (FleetStatusTotals, Vec<str>) {
+    let t = FleetStatusTotals { repos: repos.len() }
+    let alerts: Vec<str> = []
+    for r in repos {
+        if !r.exists { t.repos_missing = t.repos_missing + 1u64 }
+        else {
+            if r.git_state != "synced" { t.repos_drifted = t.repos_drifted + 1u64 }
+            if r.alerts.is_empty() { t.repos_ok = t.repos_ok + 1u64 }
+            if r.git_state != "not_git" {
+                if r.watcher_running { t.watchers_running = t.watchers_running + 1u64 }
+                else { t.watchers_down = t.watchers_down + 1u64 }
+            }
+        }
+        t.open = t.open + r.open
+        t.in_progress = t.in_progress + r.in_progress
+        t.blocked = t.blocked + r.blocked
+        t.ready_p0_p1 = t.ready_p0_p1 + r.ready_p0_p1
+        t.expired_leases = t.expired_leases + r.expired_leases
+        t.queue_depth = t.queue_depth + r.queue_depth
+        t.worktrees = t.worktrees + r.worktrees
+        for al in r.alerts { alerts.push("${r.name}: $al") }
+    }
+    (t, alerts)
+}
+
+// Inspects all selected repos in parallel (bounded by `std.tasks.Tasks.width()`) in manifest order.
+pub fn fleet_collect_status(manifest_path: str, repos: [FleetRepoEntry]) -> FleetStatusReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let now_s = now_epoch_s()
+    let now_ms = issue_now_ms()
+    let genv = px_git_env()
+    let tk = trust_key()
+    let results: Vec<FleetRepoStatus> = [FleetRepoStatus {} for _ in repos]
+    let exp_slots: Vec<Vec<FleetExpiredLeaseItem>> = [[] for _ in repos]
+    let width = std.num.min(std.tasks.Tasks.width(), repos.len())
+    if width <= 1u64 {
+        for i in 0u64..repos.len() {
+            let (st, exp) = fleet_inspect_repo(repos[i], genv, tk.view_of(), now_ms)
+            results[i] = st
+            exp_slots[i] = exp
+        }
+    } else {
+        let next_idx = std.sync.Atomic.new(0u64)
+        scope {
+            let tasks: Vec<std.tasks.Task<Vec<(u64, FleetRepoStatus, Vec<FleetExpiredLeaseItem>)>, std.tasks.NoError>> = []
+            for _ in 0u64..width { tasks.push(fork { fleet_status_worker(repos, genv, tk.view_of(), now_ms, next_idx) }) }
+            for task in move tasks {
+                for item in move std.tasks.Task.join_ok(move task) {
+                    results[item.0] = item.1.clone()
+                    exp_slots[item.0] = item.2.clone()
+                }
+            }
+        }
+    }
+    let expired_leases: Vec<FleetExpiredLeaseItem> = []
+    for slot in exp_slots { for e in slot { expired_leases.push(e.clone()) } }
+    let (totals, alerts) = fleet_accumulate_totals(results)
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    FleetStatusReport {
+        version: 1u64, generated_at_s: now_s, manifest_path: manifest_path.clone(),
+        elapsed_ms, totals, repos: results, expired_leases, alerts
+    }
+}
+
+priv fn fleet_pad(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let b = std.text.Builder.new()
+    b.push_str(s)
+    for _ in s.len()..width { b.push_str(" ") }
+    b.finish()
+}
+
+priv fn fleet_git_cell(r: FleetRepoStatus) -> str {
+    if r.git_state == "behind" { return "behind(-${r.behind})" }
+    if r.git_state == "ahead" { return "ahead(+${r.ahead})" }
+    if r.git_state == "diverged" { return "div(+${r.ahead}/-${r.behind})" }
+    if r.git_state == "dirty" { return "dirty(${r.dirty_files})" }
+    r.git_state.clone()
+}
+
+pub fn fleet_format_status_text(rep: FleetStatusReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("${fleet_pad("REPO", 18u64)} ${fleet_pad("L", 2u64)} ${fleet_pad("GIT", 14u64)} ${fleet_pad("ISSUES(O/P/B/R/E)", 18u64)} ${fleet_pad("Q", 3u64)} ${fleet_pad("CI", 9u64)} ${fleet_pad("WATCH", 6u64)} WT")
+    for r in rep.repos {
+        let iss = if r.issues_present { "${r.open}/${r.in_progress}/${r.blocked}/${r.ready_p0_p1}/${r.expired_leases}" } else { "-" }
+        let watch = if !r.exists || r.git_state == "not_git" { "-" } else if r.watcher_running { "up" } else { "down" }
+        b.push_line("${fleet_pad(r.name, 18u64)} ${fleet_pad(std.text.show(r.layer), 2u64)} ${fleet_pad(fleet_git_cell(r), 14u64)} ${fleet_pad(iss, 18u64)} ${fleet_pad(std.text.show(r.queue_depth), 3u64)} ${fleet_pad(r.ci_status, 9u64)} ${fleet_pad(watch, 6u64)} ${r.worktrees}")
+    }
+    if !rep.expired_leases.is_empty() {
+        b.push_line("")
+        for e in rep.expired_leases {
+            b.push_line("EXPIRED  ${e.repo}  ${e.id}  P${e.priority}  @${e.assignee}  ${e.title}")
+        }
+    }
+    if !rep.alerts.is_empty() {
+        b.push_line("")
+        for al in rep.alerts { b.push_line("ALERT    $al") }
+    }
+    let t = rep.totals
+    b.push_line("fleet status: ${t.repos} repos (${t.repos_ok} ok, ${t.repos_drifted} drifted, ${t.repos_missing} missing) | watchers ${t.watchers_running}/${t.watchers_running + t.watchers_down} | open ${t.open} (${t.ready_p0_p1} P0/P1 ready, ${t.expired_leases} expired) | queue ${t.queue_depth} | wt ${t.worktrees} | ${std.text.fmt_f64_fixed(rep.elapsed_ms, 1u64)} ms")
+    b.finish()
+}

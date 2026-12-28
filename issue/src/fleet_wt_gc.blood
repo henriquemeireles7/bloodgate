@@ -1,0 +1,319 @@
+namespace clot
+
+// `clot fleet wt-gc`: safe, fleet-wide reaper for idle, already-merged worktrees.
+// Strictly skips main, internal (`ci-checkout`, `train-wt`), warm pool slots, locked, dirty,
+// unmerged, active-process (`/proc/<pid>/cwd` and `/proc/<pid>/fd/*`), and young worktrees.
+
+@derive(std.Json, Eq, Show)
+pub struct FleetWtGcItem {
+    pub path: str = ""
+    pub branch: str = ""
+    pub head: str = ""
+    pub age_min: u64 = 0
+    pub action: str = ""
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetWtGcRepo {
+    pub name: str = ""
+    pub path: str = ""
+    pub exists: bool = false
+    pub max_age_min: u64 = 60
+    pub removed: u64 = 0
+    pub would_remove: u64 = 0
+    pub kept: u64 = 0
+    pub items: Vec<FleetWtGcItem> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetWtGcTotals {
+    pub repos: u64 = 0
+    pub removed: u64 = 0
+    pub would_remove: u64 = 0
+    pub kept: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetWtGcReport {
+    pub version: u64 = 1
+    pub generated_at_s: u64 = 0
+    pub manifest_path: str = ""
+    pub dry_run: bool = false
+    pub elapsed_ms: f64 = 0.0
+    pub totals: FleetWtGcTotals = FleetWtGcTotals {}
+    pub repos: Vec<FleetWtGcRepo> = []
+}
+
+priv struct ProcRef {
+    pid: str
+    comm: str
+    target: str
+}
+
+priv struct WtRaw {
+    path: str = ""
+    head: str = ""
+    branch: str = ""
+    main: bool = false
+    locked: bool = false
+}
+
+priv fn fleet_canon(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+priv fn fleet_is_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 { return false }
+    for c in b { if !std.text.is_ascii_digit(c) { return false } }
+    true
+}
+
+priv fn fleet_self_pid() -> str needs { std.sys.Fs } {
+    std.text.trim(try { std.sys.Fs.read_link("/proc/self")? } catch { std.sys.IoError { .. } => "" })
+}
+
+// Walks Linux `/proc/<pid>/cwd` and `/proc/<pid>/fd/*` once for the entire `wt-gc` sweep.
+priv fn fleet_proc_refs() -> Vec<ProcRef> needs { std.sys.Fs } {
+    let out: Vec<ProcRef> = []
+    if !std.os.linux() { return out }
+    let me = fleet_self_pid()
+    let entries = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => { return out } }
+    for ent in entries {
+        let pid = ent.name
+        if !fleet_is_digits(pid) || pid == me { continue }
+        let comm = std.text.trim(read_text_or_empty("/proc/$pid/comm"))
+        if comm == "ssh" && wt_ssh_mux(read_text_or_empty("/proc/$pid/cmdline")) { continue }
+        let cwd = try { std.sys.Fs.read_link("/proc/$pid/cwd")? } catch { std.sys.IoError { .. } => "" }
+        if !cwd.is_empty() { out.push(ProcRef { pid: pid.clone(), comm: comm.clone(), target: cwd }) }
+        fleet_collect_proc_fds(pid, comm, mut out)
+    }
+    out
+}
+
+priv fn fleet_collect_proc_fds(pid: str, comm: str, mut out: Vec<ProcRef>) needs { std.sys.Fs } {
+    let fds = try { std.sys.Fs.list("/proc/$pid/fd")? } catch { std.sys.IoError { .. } => { return } }
+    for fd in fds {
+        let link = try { std.sys.Fs.read_link("/proc/$pid/fd/${fd.name}")? } catch { std.sys.IoError { .. } => "" }
+        if link.starts_with("/") { out.push(ProcRef { pid: pid.clone(), comm: comm.clone(), target: link }) }
+    }
+}
+
+priv fn fleet_active_pids_in(refs: [ProcRef], dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let resolved = fleet_canon(dir)
+    let prefix = if resolved.ends_with("/") { resolved.clone() } else { "$resolved/" }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for r in refs {
+        if r.target != resolved && !r.target.starts_with(prefix) { continue }
+        if !seen.insert(r.pid.clone()) { continue }
+        out.push(if r.comm.is_empty() { r.pid.clone() } else { "${r.pid}(${r.comm})" })
+        if out.len() >= 5u64 { break }
+    }
+    out
+}
+
+priv fn fleet_parse_worktrees(text: str) -> Vec<WtRaw> {
+    let out: Vec<WtRaw> = []
+    for l in std.text.lines(text) {
+        if l.starts_with("worktree ") {
+            out.push(WtRaw { path: glob.drop_bytes(l, 9u64), main: out.len() == 0u64 })
+        } else if out.len() > 0u64 {
+            let k = out.len() - 1u64
+            if l.starts_with("HEAD ") { out[k].head = glob.drop_bytes(l, 5u64) }
+            else if l.starts_with("branch ") { out[k].branch = std.text.replace(glob.drop_bytes(l, 7u64), "refs/heads/", "") }
+            else if l.starts_with("locked") { out[k].locked = true }
+        }
+    }
+    out
+}
+
+priv fn fleet_repo_max_age_min(root: str, override_min: Option<u64>) -> u64 needs { std.sys.Fs } {
+    if override_min is .Some(m) { return m }
+    let cfg: Option<Config> = try { load_config_if_exists(config_path_in(root))? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None }
+    match cfg {
+        .Some(c) => c.wt_max_age_min
+        .None => 60u64
+    }
+}
+
+priv fn fleet_warm_pool_paths(pool_dir: str, repo_root: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    if pool_dir.is_empty() { return out }
+    let store = load_wt_store(std.path.join(pool_dir, "pool.json"), repo_root)
+    for slot in store.slots {
+        if slot.state == "warm" { let _ = out.insert(fleet_canon(slot.path)) }
+    }
+    out
+}
+
+priv fn fleet_drop_from_pool(pool_dir: str, repo_root: str, wt_path: str) needs { std.sys.Fs } {
+    if pool_dir.is_empty() { return }
+    let store_path = std.path.join(pool_dir, "pool.json")
+    if !(std.sys.Fs.exists(store_path) ?? false) { return }
+    let canon_wt = fleet_canon(wt_path)
+    let _ = try {
+        std.sys.Fs.with_lock(std.path.join(pool_dir, ".pool.lock"), .Exclusive, { =>
+            let store = load_wt_store(store_path, repo_root)
+            let kept: Vec<WtSlot> = []
+            let changed = false
+            for slot in store.slots {
+                if slot.path == wt_path || fleet_canon(slot.path) == canon_wt { changed = true }
+                else { kept.push(slot.clone()) }
+            }
+            if changed {
+                store.slots = kept
+                save_wt_store(store_path, store)?
+            }
+        })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn fleet_mtime_s(path: str) -> u64 needs { std.sys.Fs } {
+    let ns = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0i64 }
+    if ns > 0i64 { (ns / 1000000000i64).to_u64() } else { 0u64 }
+}
+
+priv fn fleet_gitdir_mtime_s(wt_path: str) -> u64 needs { std.sys.Fs } {
+    let gd = git_dir_native(wt_path)
+    if gd.is_empty() { return 0u64 }
+    let t = fleet_mtime_s(gd)
+    for name in ["HEAD", "gitdir"] {
+        let m = fleet_mtime_s(std.path.join(gd, name))
+        if m > t { t = m }
+    }
+    t
+}
+
+priv fn fleet_wt_age_s(wt_path: str, head: str, now_s: u64, genv: Option<Vec<str>>) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let commit_s = 0u64
+    if !head.is_empty() {
+        let (ok, out) = run_git_env(wt_path, ["log", "-1", "--format=%ct", head.clone()], genv)
+        if ok { commit_s = try { std.num.parse_u64(std.text.trim(out))? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 } }
+    }
+    let meta_s = wt_read_meta(wt_path).created_s
+    let gd_s = fleet_gitdir_mtime_s(wt_path)
+    let newest = std.num.max(commit_s, std.num.max(meta_s, gd_s))
+    if newest == 0u64 || newest > now_s { 0u64 } else { now_s - newest }
+}
+
+priv fn fleet_head_merged(repo_root: str, state_dir: str, default_branch: str, head: str, genv: Option<Vec<str>>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if head.is_empty() { return false }
+    for it in load_submits(state_dir).items {
+        if it.head == head && it.status == "landed" { return true }
+    }
+    for target in ["refs/remotes/origin/${default_branch}", "refs/heads/${default_branch}"] {
+        let (ok_ref, _) = run_git_env(repo_root, ["rev-parse", "--verify", "--quiet", target.clone()], genv)
+        if !ok_ref { continue }
+        let (ok_anc, _) = run_git_env(repo_root, ["merge-base", "--is-ancestor", head.clone(), target.clone()], genv)
+        if ok_anc { return true }
+    }
+    false
+}
+
+priv fn fleet_wt_skip_reason(repo_root: str, state_dir: str, default_branch: str, w: WtRaw, warm: Set<str>, age_s: u64, max_age_min: u64, procs: [ProcRef], genv: Option<Vec<str>>) -> str needs { std.sys.Fs, std.sys.Process } {
+    if w.main { return "main worktree" }
+    if fleet_is_internal_wt(w.path, state_dir) { return "internal worktree" }
+    if warm.contains(fleet_canon(w.path)) { return "warm pool slot" }
+    if w.locked || wt_is_locked(w.path) { return "locked" }
+    if !(std.sys.Fs.exists(w.path) ?? false) { return "missing path" }
+    let (ok_st, st_out) = run_git_env(w.path, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"], genv)
+    if !ok_st { return "status check failed" }
+    let dirty = px_nonempty_lines(st_out).len()
+    if dirty > 0u64 { return "dirty (${dirty} file(s))" }
+    if !fleet_head_merged(repo_root, state_dir, default_branch, w.head, genv) { return "unmerged" }
+    if age_s < max_age_min * 60u64 { return "young (${age_s / 60u64}m < ${max_age_min}m)" }
+    let pids = fleet_active_pids_in(procs, w.path)
+    if !pids.is_empty() { return "active process(es): ${std.text.join(pids, ", ")}" }
+    ""
+}
+
+priv fn fleet_gc_one_repo(entry: FleetRepoEntry, pool_dir: str, max_age_override: Option<u64>, dry_run: bool, now_s: u64, procs: [ProcRef], genv: Option<Vec<str>>) -> (FleetWtGcRepo, Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    let rep = FleetWtGcRepo { name: entry.name.clone(), path: entry.path.clone() }
+    let removed_paths: Vec<str> = []
+    if !fleet_dir_exists(entry.path) { return (rep, removed_paths) }
+    rep.exists = true
+    let (_, common) = fleet_repo_git_dirs(entry.path, genv)
+    if common.is_empty() { return (rep, removed_paths) }
+    rep.max_age_min = fleet_repo_max_age_min(entry.path, max_age_override)
+    let state_dir = fleet_repo_state_dir(common)
+    let (ok_list, list_out) = run_git_env(entry.path, ["worktree", "list", "--porcelain"], genv)
+    if !ok_list { return (rep, removed_paths) }
+    let wts = fleet_parse_worktrees(list_out)
+    let warm = fleet_warm_pool_paths(pool_dir, entry.path)
+    for w in wts {
+        if w.main { continue }
+        let age_s = if std.sys.Fs.exists(w.path) ?? false { fleet_wt_age_s(w.path, w.head, now_s, genv) } else { 0u64 }
+        let item = FleetWtGcItem { path: w.path.clone(), branch: w.branch.clone(), head: w.head.clone(), age_min: age_s / 60u64 }
+        let why = fleet_wt_skip_reason(entry.path, state_dir, entry.default_branch, w, warm, age_s, rep.max_age_min, procs, genv)
+        if !why.is_empty() {
+            item.action = "kept"
+            item.reason = why
+            rep.kept = rep.kept + 1u64
+            rep.items.push(item)
+            continue
+        }
+        if dry_run {
+            item.action = "would_remove"
+            item.reason = "idle merged worktree"
+            rep.would_remove = rep.would_remove + 1u64
+            rep.items.push(item)
+            continue
+        }
+        let (ok_rm, err_rm) = run_git_env(entry.path, ["worktree", "remove", w.path.clone()], genv)
+        if ok_rm {
+            fleet_drop_from_pool(pool_dir, entry.path, w.path)
+            item.action = "removed"
+            item.reason = "idle merged worktree"
+            rep.removed = rep.removed + 1u64
+            removed_paths.push(w.path.clone())
+        } else {
+            item.action = "remove_failed"
+            item.reason = std.text.trim(err_rm)
+            rep.kept = rep.kept + 1u64
+        }
+        rep.items.push(item)
+    }
+    if !dry_run { let _ = run_git_env(entry.path, ["worktree", "prune"], genv) }
+    (rep, removed_paths)
+}
+
+pub fn fleet_run_wt_gc(manifest_path: str, repos: [FleetRepoEntry], max_age_override: Option<u64>, dry_run: bool) -> FleetWtGcReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let now_s = now_epoch_s()
+    let genv = px_git_env()
+    let procs = fleet_proc_refs()
+    let out_repos: Vec<FleetWtGcRepo> = []
+    let totals = FleetWtGcTotals { repos: repos.len() }
+    for r in repos {
+        let pool_dir = if fleet_dir_exists(r.path) { resolve_wt_pool_dir(fleet_canon(r.path), "") } else { "" }
+        let (repo_rep, removed_paths) = fleet_gc_one_repo(r, pool_dir, max_age_override, dry_run, now_s, procs, genv)
+        for p in removed_paths { let _ = blood_ws_forget(p) }
+        totals.removed = totals.removed + repo_rep.removed
+        totals.would_remove = totals.would_remove + repo_rep.would_remove
+        totals.kept = totals.kept + repo_rep.kept
+        out_repos.push(repo_rep)
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    FleetWtGcReport {
+        version: 1u64, generated_at_s: now_s, manifest_path: manifest_path.clone(),
+        dry_run, elapsed_ms, totals, repos: out_repos
+    }
+}
+
+pub fn fleet_format_wt_gc_text(rep: FleetWtGcReport) -> str {
+    let b = std.text.Builder.new()
+    for r in rep.repos {
+        for it in r.items {
+            b.push_line("${r.name}  ${it.action}  age=${it.age_min}m  ${it.path}  (${it.reason})")
+        }
+    }
+    let t = rep.totals
+    let mode = if rep.dry_run { "dry-run" } else { "apply" }
+    b.push_line("fleet wt-gc ($mode): ${t.repos} repos | removed ${t.removed}, would_remove ${t.would_remove}, kept ${t.kept} | ${std.text.fmt_f64_fixed(rep.elapsed_ms, 1u64)} ms")
+    b.finish()
+}

@@ -1,0 +1,348 @@
+namespace clot
+
+// Unit and real-git integration tests for `clot fleet` (`status`, `watchdogs`, `wt-gc`)
+// and `clot issue fleet` (read-only multi-repo board aggregation).
+
+priv fn ft_sh(cwd: str, script: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd = px_command("sh", cwd) // clot-ok: test harness runs git commands in temp dir
+    cmd.args = ["-c", script.clone()]
+    try { std.sys.Process.run_status(cmd)?.status is .Code(0) } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn ft_init_repo_with_origin(parent: str, name: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let bare = std.path.join(parent, "${name}-origin.git")
+    let repo = std.path.join(parent, name)
+    let ok = ft_sh(parent, "git init -q --bare '${bare}' && git init -q -b main '${repo}' && cd '${repo}' && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && git remote add origin '${bare}' && echo init > a.txt && git add -A && git commit -qm 'chore: init' && git push -q -u origin main")
+    assert ok
+    (repo, bare)
+}
+
+priv fn ft_write_manifest(path: str, repos: [FleetRepoEntry]) needs { std.sys.Fs } {
+    let m = FleetManifest { version: 1u64, repos: repos.to_vec() }
+    let ok = try { std.sys.write_text(path, std.json.encode(m))?; true } catch { std.sys.IoError { .. } => false }
+    assert ok
+}
+
+priv fn ft_seed_issues(repo: str, now_ms: i64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let (_, common) = fleet_repo_git_dirs(repo, px_git_env())
+    let db_path = std.path.join(fleet_repo_state_dir(common), "issues.db")
+    let ctx = IssueCtx { db_path: db_path.clone(), repo: "app", actor: "ann", worktree: repo.clone(), now_ms: now_ms - 10000 }
+    let db = match move try issue_open(db_path) {
+        .Ok(d) => move d
+        .Err(_) => { assert false; return }
+    }
+    defer { bsqlite.Database.close(move db) }
+    let ok = try {
+        let p0 = issue_create(mut db, ctx, NewIssue { title: "urgent ready", priority: 0 })?
+        let _p1_blocked = issue_create(mut db, ctx, NewIssue { title: "blocked p1", priority: 1, links: [("needs", p0.clone())] })?
+        let exp = issue_create(mut db, ctx, NewIssue { title: "expired lease", priority: 1 })?
+        let _ = issue_claim(mut db, ctx, exp, 1000)?
+        let act = issue_create(mut db, ctx, NewIssue { title: "active claim", priority: 2 })?
+        let _ = issue_claim(mut db, ctx, act, 3600000)?
+        let w = issue_create(mut db, ctx, NewIssue { title: "waiting item", priority: 2 })?
+        let _ = issue_wait(mut db, ctx, w, "deploy")?
+        let stp = issue_create(mut db, ctx, NewIssue { title: "stopped item", priority: 2, max_tries: 1 })?
+        let _ = issue_claim(mut db, ctx, stp, 3600000)?
+        let _ = issue_fail(mut db, ctx, stp, "boom")?
+        let done = issue_create(mut db, ctx, NewIssue { title: "closed item", priority: 3 })?
+        let _ = issue_close(mut db, ctx, done, "shipped", "abc123")?
+        true
+    } catch { _ => false }
+    assert ok
+}
+
+priv fn ft_seed_submits(repo: str, items: [SubmitItem]) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (_, common) = fleet_repo_git_dirs(repo, px_git_env())
+    let state_dir = fleet_repo_state_dir(common)
+    let _ = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let q = SubmitQueue { items: items.to_vec() }
+    let ok = try { std.sys.write_text(submit_queue_path(state_dir), std.json.encode(q))?; true } catch { std.sys.IoError { .. } => false }
+    assert ok
+}
+
+test "fleet manifest loads v1 schema, legacy formats, errors on missing file, and filters --repo" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-fleet-m-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let mpath = std.path.join(dir, "fleet.json")
+        ft_write_manifest(mpath, [
+            FleetRepoEntry { name: "alpha", path: std.path.join(dir, "a"), layer: 0u64, agent: "a", default_branch: "main" },
+            FleetRepoEntry { name: "beta", path: std.path.join(dir, "b"), layer: 2u64, agent: "b", default_branch: "trunk" }
+        ])
+        let loaded = fleet_load_manifest(mpath)
+        assert loaded is .Ok((_, _))
+        let (_, m) = match loaded { .Ok(v) => v, .Err(_) => ("", FleetManifest {}) }
+        assert m.version == 1u64 && m.repos.len() == 2u64 && m.repos[0u64].name == "alpha" && m.repos[1u64].default_branch == "trunk"
+
+        let f1 = fleet_filter_repos(m.repos, ["beta"])
+        assert f1 is .Ok(_)
+        let r1 = match f1 { .Ok(xs) => xs, .Err(_) => [] }
+        assert r1.len() == 1u64 && r1[0u64].name == "beta"
+
+        let f2 = fleet_filter_repos(m.repos, ["alpha,beta"])
+        assert match f2 { .Ok(xs) => xs.len() == 2u64, .Err(_) => false }
+
+        let bad_filter = fleet_filter_repos(m.repos, ["nope"])
+        assert bad_filter is .Err(_)
+
+        let missing = fleet_load_manifest(std.path.join(dir, "does-not-exist.json"))
+        assert missing is .Err(_)
+
+        let leg_arr = fleet_parse_manifest("[\"/tmp/one\",\"/tmp/two\"]")
+        assert match leg_arr { .Ok(lm) => lm.repos.len() == 2u64 && lm.repos[0u64].name == "one", .Err(_) => false }
+
+        let leg_obj = fleet_parse_manifest("{\"fleet_repos\":[\"/tmp/three\"]}")
+        assert match leg_obj { .Ok(lm) => lm.repos.len() == 1u64 && lm.repos[0u64].name == "three", .Err(_) => false }
+    }
+}
+
+test "fleet status detects synced, behind, dirty, detached, missing, issues, queue, CI, and JSON round-trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-fleet-st-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+
+        let (r_sync, _) = ft_init_repo_with_origin(dir, "synced")
+        let (r_behind, bare_b) = ft_init_repo_with_origin(dir, "behind")
+        let (r_dirty, _) = ft_init_repo_with_origin(dir, "dirty")
+        let (r_detach, _) = ft_init_repo_with_origin(dir, "detached")
+        let r_missing = std.path.join(dir, "missing")
+
+        // Advance origin for r_behind via a temporary clone, then fetch (so origin/main is 1 ahead of HEAD).
+        let pusher = std.path.join(dir, "pusher")
+        assert ft_sh(dir, "git clone -q '${bare_b}' '${pusher}' && cd '${pusher}' && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && echo next > next.txt && git add -A && git commit -qm 'feat: next' && git push -q origin main && cd '${r_behind}' && git fetch -q origin")
+
+        // Dirty file in r_dirty; detached HEAD in r_detach.
+        assert ft_sh(r_dirty, "echo change >> a.txt")
+        assert ft_sh(r_detach, "git checkout -q --detach HEAD")
+
+        // Add one normal worktree and one internal ci-checkout worktree on r_sync.
+        let (_, sync_common) = fleet_repo_git_dirs(r_sync, px_git_env())
+        let sync_state = fleet_repo_state_dir(sync_common)
+        let norm_wt = std.path.join(dir, "sync-wt")
+        let ci_wt = std.path.join(sync_state, "ci-checkout")
+        assert ft_sh(r_sync, "mkdir -p '${sync_state}' && git worktree add -q --detach '${norm_wt}' HEAD && git worktree add -q --detach '${ci_wt}' HEAD")
+
+        // Seed issues, queue items, and a signed CI pass result on r_sync.
+        let now_ms = issue_now_ms()
+        ft_seed_issues(r_sync, now_ms)
+        ft_seed_submits(r_sync, [
+            SubmitItem { branch: "feat/a", head: "1111", at_s: 100u64, status: "queued" },
+            SubmitItem { branch: "feat/b", head: "2222", at_s: 101u64, status: "running" },
+            SubmitItem { branch: "feat/c", head: "3333", at_s: 102u64, status: "landed" }
+        ])
+        let head_sync = git_rev(r_sync, "HEAD")
+        append_ci_result(sync_state, CiResult { sha: head_sync.clone(), status: "pass", seconds: 1.2, at_s: now_epoch_s(), ran: 1u64, cached: 0u64 })
+
+        let mpath = std.path.join(dir, "fleet.json")
+        let entries: Vec<FleetRepoEntry> = [
+            FleetRepoEntry { name: "synced", path: r_sync.clone(), layer: 0u64, agent: "clot", default_branch: "main" },
+            FleetRepoEntry { name: "behind", path: r_behind.clone(), layer: 1u64, agent: "kit", default_branch: "main" },
+            FleetRepoEntry { name: "dirty", path: r_dirty.clone(), layer: 2u64, agent: "ui", default_branch: "main" },
+            FleetRepoEntry { name: "detached", path: r_detach.clone(), layer: 2u64, agent: "flow", default_branch: "main" },
+            FleetRepoEntry { name: "missing", path: r_missing.clone(), layer: 4u64, agent: "app", default_branch: "main" }
+        ]
+        ft_write_manifest(mpath, entries)
+
+        let rep = fleet_collect_status(mpath, entries)
+        assert rep.repos.len() == 5u64
+        assert rep.totals.repos == 5u64 && rep.totals.repos_missing == 1u64 && rep.totals.repos_drifted == 3u64
+        assert rep.totals.watchers_down == 4u64 && rep.totals.watchers_running == 0u64
+
+        let s0 = rep.repos[0u64]
+        assert s0.name == "synced" && s0.exists && s0.git_state == "synced" && !s0.detached
+        assert s0.issues_present && s0.open == 2u64 && s0.in_progress == 2u64 && s0.blocked == 1u64
+        assert s0.waiting == 1u64 && s0.stopped == 1u64 && s0.closed == 1u64
+        assert s0.ready_p0_p1 == 2u64 && s0.expired_leases == 1u64
+        assert s0.queue_queued == 1u64 && s0.queue_running == 1u64 && s0.queue_depth == 2u64
+        assert !s0.watcher_running && s0.ci_status == "pass" && s0.ci_sha == head_sync
+        assert s0.worktrees == 1u64
+        assert rep.expired_leases.len() == 1u64 && rep.expired_leases[0u64].repo == "synced" && rep.expired_leases[0u64].assignee == "ann"
+
+        assert rep.repos[1u64].git_state == "behind" && rep.repos[1u64].behind == 1u64 && !rep.repos[1u64].issues_present
+        assert rep.repos[2u64].git_state == "dirty" && rep.repos[2u64].dirty_files == 1u64
+        assert rep.repos[3u64].git_state == "detached" && rep.repos[3u64].detached
+        assert !rep.repos[4u64].exists && rep.repos[4u64].git_state == "missing"
+
+        // Strictly read-only: uninitialized repo must NOT get issues.db created.
+        let (_, behind_common) = fleet_repo_git_dirs(r_behind, px_git_env())
+        let behind_db = std.path.join(fleet_repo_state_dir(behind_common), "issues.db")
+        assert !(std.sys.Fs.exists(behind_db) ?? true)
+
+        // JSON round-trip and text formatting.
+        let enc = std.json.encode(rep)
+        let dec = std.json.decode<FleetStatusReport>(enc)?
+        assert dec == rep
+        let text = fleet_format_status_text(rep)
+        assert text.contains("synced") && text.contains("behind(-1)") && text.contains("EXPIRED") && text.contains("fleet status:")
+        assert cmd_fleet(["fleet", "status", "--config", mpath, "--json"]) == 0u8
+    }
+}
+
+test "fleet watchdogs reports down and missing without starting in check mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-fleet-wd-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let (r1, _) = ft_init_repo_with_origin(dir, "repo1")
+        let r2 = std.path.join(dir, "gone")
+        let mpath = std.path.join(dir, "fleet.json")
+        let entries: Vec<FleetRepoEntry> = [
+            FleetRepoEntry { name: "repo1", path: r1.clone(), default_branch: "main" },
+            FleetRepoEntry { name: "gone", path: r2.clone(), default_branch: "main" }
+        ]
+        ft_write_manifest(mpath, entries)
+
+        let rep = fleet_run_watchdogs(mpath, entries, false)
+        assert rep.totals.down == 1u64 && rep.totals.missing == 1u64 && rep.totals.running == 0u64
+        assert rep.repos[0u64].action == "down" && !rep.repos[0u64].running
+        assert rep.repos[1u64].action == "missing"
+        let enc = std.json.encode(rep)
+        let dec = std.json.decode<FleetWatchdogReport>(enc)?
+        assert dec == rep
+        let text = fleet_format_watchdogs_text(rep)
+        assert text.contains("repo1  down") && text.contains("gone  missing") && text.contains("fleet watchdogs:")
+        assert cmd_fleet(["fleet", "watchdogs", "--config", mpath.clone(), "--json"]) == 1u8
+
+        // Simulate a running watcher by holding `ci-watch.lock` via `try_lock_path` (which locks `.ci-watch.lock.lock`).
+        let (_, common1) = fleet_repo_git_dirs(r1, px_git_env())
+        let state1 = fleet_repo_state_dir(common1)
+        std.sys.Fs.make_dir_all(state1)?
+        let lock_res = std.sys.Fs.try_lock_path(std.path.join(state1, "ci-watch.lock"))?
+        assert lock_res is .Some(_)
+        match lock_res {
+            .Some(held) => {
+                defer { held.release() }
+                let rep_up = fleet_run_watchdogs(mpath, entries, false)
+                assert rep_up.totals.running == 1u64 && rep_up.totals.down == 0u64 && rep_up.repos[0u64].action == "running"
+                assert cmd_fleet(["fleet", "watchdogs", "--config", mpath, "--json"]) == 0u8
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "fleet wt-gc reaps idle merged old worktrees and protects dirty, unmerged, locked, warm, young, and dry-run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-fleet-gc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let repo = std.path.join(dir, "app")
+        let bare = std.path.join(dir, "app-origin.git")
+
+        // Create repo with an old commit (year 2020) so freshly opened worktrees test gitdir_mtime protection!
+        assert ft_sh(dir, "git init -q --bare '${bare}' && git init -q -b main '${repo}' && cd '${repo}' && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false && git remote add origin '${bare}' && echo old > a.txt && git add -A && GIT_AUTHOR_DATE='2020-01-01T00:00:00Z' GIT_COMMITTER_DATE='2020-01-01T00:00:00Z' git commit -qm 'chore: old' && git push -q -u origin main")
+
+        let wt_old_merged = std.path.join(dir, "wt-old-merged")
+        let wt_dirty = std.path.join(dir, "wt-dirty")
+        let wt_unmerged = std.path.join(dir, "wt-unmerged")
+        let wt_locked = std.path.join(dir, "wt-locked")
+        let wt_young = std.path.join(dir, "wt-young")
+        let wt_warm = std.path.join(dir, "wt-warm")
+        let wt_landed = std.path.join(dir, "wt-landed")
+
+        assert ft_sh(repo, "git worktree add -q --detach '${wt_old_merged}' HEAD")
+        assert ft_sh(repo, "git worktree add -q --detach '${wt_dirty}' HEAD && echo dirty >> '${wt_dirty}/a.txt'")
+        assert ft_sh(repo, "git worktree add -q --detach '${wt_unmerged}' HEAD && cd '${wt_unmerged}' && echo u > u.txt && git add -A && GIT_AUTHOR_DATE='2020-01-02T00:00:00Z' GIT_COMMITTER_DATE='2020-01-02T00:00:00Z' git commit -qm 'feat: unmerged'")
+        assert ft_sh(repo, "git worktree add -q --detach '${wt_locked}' HEAD && git worktree lock --reason hold '${wt_locked}'")
+        assert ft_sh(repo, "git worktree add -q --detach '${wt_young}' HEAD")
+        assert ft_sh(repo, "git worktree add -q --detach '${wt_warm}' HEAD")
+        assert ft_sh(repo, "git worktree add -q --detach '${wt_landed}' HEAD && cd '${wt_landed}' && echo l > l.txt && git add -A && GIT_AUTHOR_DATE='2020-01-02T00:00:00Z' GIT_COMMITTER_DATE='2020-01-02T00:00:00Z' git commit -qm 'feat: landed'")
+
+        // Mark wt_landed's HEAD as landed via submit.json so submit_landed_head recognizes it.
+        let landed_head = git_rev(wt_landed, "HEAD")
+        ft_seed_submits(repo, [SubmitItem { branch: "feat/l", head: landed_head, at_s: 100u64, status: "landed" }])
+
+        // Backdate gitdir mtimes for all except wt_young (which stays freshly created on the 2020 commit!).
+        for p in [wt_old_merged.clone(), wt_dirty.clone(), wt_unmerged.clone(), wt_locked.clone(), wt_warm.clone(), wt_landed.clone()] {
+            let gd = git_dir_native(p)
+            assert !gd.is_empty() && ft_sh(dir, "touch -d '2020-01-01 00:00:00 UTC' '${gd}' '${gd}/HEAD' '${gd}/gitdir'")
+        }
+
+        // Register wt_warm as warm and wt_old_merged as checked_out in pool.json.
+        let canon_repo = try { std.sys.Fs.resolve(repo)? } catch { std.sys.IoError { .. } => repo.clone() }
+        let pool_dir = resolve_wt_pool_dir(canon_repo, "")
+        let store_path = std.path.join(pool_dir, "pool.json")
+        save_wt_store(store_path, WtPoolStore {
+            version: 1u64, repo_root: canon_repo.clone(), slots: [
+                WtSlot { id: "s1", path: wt_warm.clone(), state: "warm", name: "warm", commit_sha: "", updated_s: 1u64 },
+                WtSlot { id: "s2", path: wt_old_merged.clone(), state: "checked_out", name: "old", commit_sha: "", updated_s: 1u64 }
+            ]
+        })?
+
+        let mpath = std.path.join(dir, "fleet.json")
+        let entries: Vec<FleetRepoEntry> = [FleetRepoEntry { name: "app", path: repo.clone(), default_branch: "main" }]
+        ft_write_manifest(mpath, entries)
+
+        // Dry run first: nothing removed on disk, 2 would_remove (wt_old_merged + wt_landed), 5 kept.
+        let dry = fleet_run_wt_gc(mpath, entries, .Some(60u64), true)
+        assert dry.dry_run && dry.totals.removed == 0u64 && dry.totals.would_remove == 2u64 && dry.totals.kept == 5u64
+        assert std.sys.Fs.exists(wt_old_merged) ?? false
+        assert std.sys.Fs.exists(wt_landed) ?? false
+
+        // Verify young worktree was kept specifically because it is young (despite 2020 commit).
+        let young_kept = false
+        for it in dry.repos[0u64].items {
+            if it.path == wt_young && it.action == "kept" && it.reason.contains("young") { young_kept = true }
+        }
+        assert young_kept
+
+        // Real GC: reaps wt_old_merged and wt_landed, keeps dirty/unmerged/locked/warm/young, drops wt_old_merged from pool.json.
+        let live = fleet_run_wt_gc(mpath, entries, .Some(60u64), false)
+        assert !live.dry_run && live.totals.removed == 2u64 && live.totals.kept == 5u64
+        assert !(std.sys.Fs.exists(wt_old_merged) ?? true)
+        assert !(std.sys.Fs.exists(wt_landed) ?? true)
+        assert std.sys.Fs.exists(wt_dirty) ?? false
+        assert std.sys.Fs.exists(wt_unmerged) ?? false
+        assert std.sys.Fs.exists(wt_locked) ?? false
+        assert std.sys.Fs.exists(wt_warm) ?? false
+        assert std.sys.Fs.exists(wt_young) ?? false
+
+        let pool_after = load_wt_store(store_path, canon_repo)
+        assert pool_after.slots.len() == 1u64 && pool_after.slots[0u64].path == wt_warm
+        let text = fleet_format_wt_gc_text(live)
+        assert text.contains("removed") && text.contains("fleet wt-gc (apply):")
+    }
+}
+
+test "clot issue fleet aggregates multi-repo issues strictly read-only without creating issues.db" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-issue-fleet-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+
+        let (r_with, _) = ft_init_repo_with_origin(dir, "withdb")
+        let (r_empty, _) = ft_init_repo_with_origin(dir, "nodb")
+        ft_seed_issues(r_with, issue_now_ms())
+
+        let mpath = std.path.join(dir, "fleet.json")
+        let entries: Vec<FleetRepoEntry> = [
+            FleetRepoEntry { name: "withdb", path: r_with.clone(), default_branch: "main" },
+            FleetRepoEntry { name: "nodb", path: r_empty.clone(), default_branch: "main" }
+        ]
+        ft_write_manifest(mpath, entries)
+
+        let rep_all = fleet_collect_issues(mpath, entries, "", false, [], 200u64)
+        assert rep_all.repos_scanned == 2u64 && rep_all.repos_with_db == 1u64 && rep_all.items.len() == 6u64
+        assert rep_all.items[0u64].priority == 0 && rep_all.items[0u64].repo == "withdb"
+
+        let rep_p01 = fleet_collect_issues(mpath, entries, "", false, [0i64, 1i64], 200u64)
+        assert rep_p01.items.len() == 3u64
+        let text = fleet_format_issues_text(rep_p01)
+        assert text.contains("[withdb]") && text.contains("urgent ready") && text.contains("fleet issues:")
+
+        // Run via cmd_issue outside any git repo (in tmp dir) with --config and --priority 0,1.
+        let a = parse_ext_args(["issue", "fleet", "--config", mpath, "--priority", "0,1", "--json"], 2u64, ext_bool_flags())
+        assert cmd_issue(a, "fleet", dir) == 0u8
+
+        // Run via --dirs as well.
+        let a_dirs = parse_ext_args(["issue", "fleet", "--dirs", "${r_with},${r_empty}", "--json"], 2u64, ext_bool_flags())
+        assert cmd_issue(a_dirs, "fleet", dir) == 0u8
+
+        // Confirm nodb NEVER got an issues.db created!
+        let (_, empty_common) = fleet_repo_git_dirs(r_empty, px_git_env())
+        let empty_db = std.path.join(fleet_repo_state_dir(empty_common), "issues.db")
+        assert !(std.sys.Fs.exists(empty_db) ?? true)
+    }
+}

@@ -87,10 +87,25 @@ pub fn watcher_home(abs_root: str, state_dir: str) -> str needs { std.sys.Fs } {
     }
 }
 
+priv fn ci_watcher_exe() -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return .Err("cannot find the clot binary") } }
+    let base = try { std.path.file_name(exe)? } catch { std.NotFound { .. } => "" }
+    if base != "clot-issue" { return .Ok(exe) }
+    let dir = try { std.path.parent(exe)? } catch { std.NotFound { .. } => "" }
+    let sibling = if dir.is_empty() { "" } else { std.path.join(dir, "clot") }
+    if !sibling.is_empty() && (std.sys.Fs.exists(sibling) ?? false) { return .Ok(sibling) }
+    let found = x_which("clot")
+    if !found.is_empty() { return .Ok(found) }
+    .Err("cannot find the clot binary next to clot-issue or on PATH")
+}
+
 // Start `ci watch` under a restart loop, detached from this process. Exit 3 (another watcher runs), a vanished
 // checkout or a deleted binary ends the loop; exit 0 (a new binary) restarts at once; a crash restarts 30 s later.
-pub fn ci_start_watcher(root: str, state_dir: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
-    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return .Err("cannot find the clot binary") } }
+pub fn ci_start_watcher(root: str, state_dir: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let exe = match ci_watcher_exe() {
+        .Ok(p) => p
+        .Err(m) => { return .Err(m) }
+    }
     let abs_root = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => { return .Err("cannot resolve $root") } }
     let made = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
     if !made { return .Err("cannot create $state_dir") }

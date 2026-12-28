@@ -4,10 +4,11 @@ namespace clot
 // short transaction and closes it; `--json` prints the same data for agents.
 
 priv fn issue_usage() -> str {
-    "clot issue create|list|ready|show|claim|beat|close|fail|wait|fire|unclaim|reopen|update|dep|comment|stats|events|audit|watch|log|export|import|prime"
+    "clot issue create|list|ready|show|claim|beat|close|fail|wait|fire|unclaim|reopen|update|dep|comment|stats|events|audit|watch|fleet|log|export|import|prime"
 }
 
 pub fn cmd_issue(a: ExtArgs, sub: str, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    if sub == "fleet" { return issue_cmd_fleet(a) }
     // Outside a clone the store would land in ./.git/clot and make the directory look like one.
     if (env_var("DB") ?? "").is_empty() && git_dir_native(root).is_empty() && px_git_out(root, ["rev-parse", "--git-dir"]).is_empty() {
         let shown = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => root.clone() }

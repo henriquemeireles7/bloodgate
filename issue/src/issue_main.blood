@@ -1,8 +1,8 @@
 namespace clot
 
-// `clot-issue`'s command line: what `clot issue …` and `clot ready` hand over, `clot verify-release`, plus the two internal
+// `clot-issue`'s command line: what `clot issue …` and `clot ready` hand over, `clot verify-release`, `clot lineage`, `clot fleet`, plus the two internal
 // commands `clot` uses on commit (`__held ROOT`) and on a CI verdict (`__index-ci ROOT SHA STATUS`).
-pub fn issue_main(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+pub fn issue_main(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     if args.len() == 0u64 { return issue_main(["issue"]) }
     let first = args[0]
     if first == "__held" && args.len() == 2u64 {
@@ -22,6 +22,7 @@ pub fn issue_main(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
         return cmd_verify_release(va)
     }
     if first == "lineage" { return cmd_lineage_entry(args) }
+    if first == "fleet" { return cmd_fleet(args) }
     if issue_wants_help(args) {
         write_stdout(issue_help())
         return 0u8

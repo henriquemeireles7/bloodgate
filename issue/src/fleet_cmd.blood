@@ -1,0 +1,401 @@
+namespace clot
+
+// `clot fleet` CLI dispatcher (`status`, `watchdogs`, `wt-gc`, `help`, plus Wave 2 slots for
+// `doctor` and `deps`) and `clot issue fleet` (read-only multi-repo board aggregation).
+
+@derive(std.Json, Eq, Show)
+pub struct FleetWatchdogRepo {
+    pub name: str = ""
+    pub path: str = ""
+    pub running: bool = false
+    pub action: str = ""
+    pub detail: str = ""
+    pub log_path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetWatchdogTotals {
+    pub repos: u64 = 0
+    pub running: u64 = 0
+    pub down: u64 = 0
+    pub started: u64 = 0
+    pub start_failed: u64 = 0
+    pub missing: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetWatchdogReport {
+    pub version: u64 = 1
+    pub generated_at_s: u64 = 0
+    pub manifest_path: str = ""
+    pub heal: bool = false
+    pub elapsed_ms: f64 = 0.0
+    pub totals: FleetWatchdogTotals = FleetWatchdogTotals {}
+    pub repos: Vec<FleetWatchdogRepo> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetIssueItem {
+    pub repo: str = ""
+    pub repo_path: str = ""
+    pub id: str = ""
+    pub title: str = ""
+    pub kind: str = "task"
+    pub status: str = "open"
+    pub priority: i64 = 2
+    pub assignee: str = ""
+    pub lease_ms: i64 = 0
+    pub expired: bool = false
+    pub ready: bool = false
+    pub labels: Vec<str> = []
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetIssueReport {
+    pub version: u64 = 1
+    pub generated_at_s: u64 = 0
+    pub manifest_path: str = ""
+    pub repos_scanned: u64 = 0
+    pub repos_with_db: u64 = 0
+    pub total: u64 = 0
+    pub items: Vec<FleetIssueItem> = []
+}
+
+pub fn fleet_help() -> str {
+    """
+clot fleet: unified read-only status, watchdog healing, and safe worktree GC across registered repos.
+
+Usage
+  clot fleet [status] [--config FILE] [--repo NAME] [--json]
+  clot fleet watchdogs [--heal] [--config FILE] [--repo NAME] [--json]
+  clot fleet wt-gc [--dry-run] [--max-age-min N] [--config FILE] [--repo NAME] [--json]
+  clot fleet help
+
+Manifest resolution order: --config FILE -> $$CLOT_FLEET_CONFIG -> ~/.config/clot/fleet.json
+"""
+}
+
+priv fn fleet_wants_help(args: [str]) -> bool {
+    if args.len() > 1u64 && args[1u64] == "help" { return true }
+    for w in args {
+        if w == "--" { return false }
+        if w == "--help" || w == "-h" { return true }
+    }
+    false
+}
+
+priv fn fleet_load_selected(a: ExtArgs) -> Result<(str, Vec<FleetRepoEntry>), str> needs { std.sys.Fs, std.sys.Env } {
+    let (mpath, manifest) = match fleet_load_manifest(a.get("config")) {
+        .Ok(v) => v
+        .Err(msg) => { return .Err(msg) }
+    }
+    let filters: Vec<str> = a.all("repo")
+    for extra in a.all("repos") { filters.push(extra.clone()) }
+    match fleet_filter_repos(manifest.repos, filters) {
+        .Ok(rs) => .Ok((mpath, rs))
+        .Err(msg) => .Err(msg)
+    }
+}
+
+pub fn cmd_fleet(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    if fleet_wants_help(args) {
+        write_stdout(fleet_help())
+        return 0u8
+    }
+    let bare = args.len() < 2u64 || args[1u64].starts_with("-")
+    let sub = if bare { "status" } else { args[1u64].clone() }
+    let a = parse_ext_args(args, if bare { 1u64 } else { 2u64 }, ext_bool_flags())
+    if !a.error.is_empty() {
+        emit_cli_error(ext_format(a), a.error, "Invalid command-line usage.", "Run `clot fleet --help` to see valid commands and flags.")
+        return 2u8
+    }
+    if sub == "status" { return fleet_cmd_status(a) }
+    if sub == "watchdogs" { return fleet_cmd_watchdogs(a) }
+    if sub == "wt-gc" { return fleet_cmd_wt_gc(a) }
+    // Wave 2 slots:
+    // if sub == "doctor" { return fleet_cmd_doctor(a) }
+    // if sub == "deps" { return fleet_cmd_deps(a) }
+    emit_cli_error(ext_format(a), "unknown fleet command '$sub'", "Known: status, watchdogs, wt-gc, help.", "Run `clot fleet --help`.")
+    2u8
+}
+
+priv fn fleet_cmd_status(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let (mpath, repos) = match fleet_load_selected(a) {
+        .Ok(v) => v
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Could not load fleet manifest.", "Create ~/.config/clot/fleet.json or pass --config FILE.")
+            return 2u8
+        }
+    }
+    let rep = fleet_collect_status(mpath, repos)
+    ext_emit(a, std.json.encode(rep), fleet_format_status_text(rep))
+    0u8
+}
+
+priv fn fleet_wait_watcher_up(state_dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..15u64 {
+        if fleet_watcher_running(state_dir) { return true }
+        std.time.sleep(std.time.millis(100i64))
+    }
+    fleet_watcher_running(state_dir)
+}
+
+priv fn fleet_check_one_watchdog(entry: FleetRepoEntry, heal: bool, genv: Option<Vec<str>>) -> FleetWatchdogRepo needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let item = FleetWatchdogRepo { name: entry.name.clone(), path: entry.path.clone() }
+    if !fleet_dir_exists(entry.path) {
+        item.action = "missing"
+        item.detail = "directory missing"
+        return item
+    }
+    let (_, common) = fleet_repo_git_dirs(entry.path, genv)
+    if common.is_empty() {
+        item.action = "missing"
+        item.detail = "not a git repository"
+        return item
+    }
+    let state_dir = fleet_repo_state_dir(common)
+    item.log_path = ci_watch_log_path(state_dir)
+    if fleet_watcher_running(state_dir) {
+        item.running = true
+        item.action = "running"
+        return item
+    }
+    if !heal {
+        item.action = "down"
+        item.detail = "watcher not running"
+        return item
+    }
+    match ci_start_watcher(entry.path, state_dir) {
+        .Err(msg) => {
+            item.action = "start_failed"
+            item.detail = msg
+        }
+        .Ok(_) => {
+            if fleet_wait_watcher_up(state_dir) {
+                item.running = true
+                item.action = "started"
+                item.detail = "acquired ci-watch.lock"
+            } else {
+                item.action = "start_failed"
+                item.detail = "watcher did not acquire ci-watch.lock within 1.5s"
+            }
+        }
+    }
+    item
+}
+
+pub fn fleet_run_watchdogs(manifest_path: str, repos: [FleetRepoEntry], heal: bool) -> FleetWatchdogReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let now_s = now_epoch_s()
+    let genv = px_git_env()
+    let out: Vec<FleetWatchdogRepo> = []
+    let totals = FleetWatchdogTotals { repos: repos.len() }
+    for r in repos {
+        let w = fleet_check_one_watchdog(r, heal, genv)
+        if w.action == "running" { totals.running = totals.running + 1u64 }
+        else if w.action == "started" { totals.started = totals.started + 1u64; totals.running = totals.running + 1u64 }
+        else if w.action == "down" { totals.down = totals.down + 1u64 }
+        else if w.action == "start_failed" { totals.start_failed = totals.start_failed + 1u64 }
+        else { totals.missing = totals.missing + 1u64 }
+        out.push(w)
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    FleetWatchdogReport {
+        version: 1u64, generated_at_s: now_s, manifest_path: manifest_path.clone(),
+        heal, elapsed_ms, totals, repos: out
+    }
+}
+
+pub fn fleet_format_watchdogs_text(rep: FleetWatchdogReport) -> str {
+    let b = std.text.Builder.new()
+    for r in rep.repos {
+        let det = if r.detail.is_empty() { "" } else { "  (${r.detail})" }
+        b.push_line("${r.name}  ${r.action}$det")
+    }
+    let t = rep.totals
+    b.push_line("fleet watchdogs: ${t.running} running (${t.started} started), ${t.down} down, ${t.start_failed} failed, ${t.missing} missing | ${std.text.fmt_f64_fixed(rep.elapsed_ms, 1u64)} ms")
+    b.finish()
+}
+
+priv fn fleet_cmd_watchdogs(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let (mpath, repos) = match fleet_load_selected(a) {
+        .Ok(v) => v
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Could not load fleet manifest.", "Create ~/.config/clot/fleet.json or pass --config FILE.")
+            return 2u8
+        }
+    }
+    let rep = fleet_run_watchdogs(mpath, repos, a.has("heal"))
+    ext_emit(a, std.json.encode(rep), fleet_format_watchdogs_text(rep))
+    if rep.totals.down == 0u64 && rep.totals.start_failed == 0u64 { 0u8 } else { 1u8 }
+}
+
+priv fn fleet_cmd_wt_gc(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let (mpath, repos) = match fleet_load_selected(a) {
+        .Ok(v) => v
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Could not load fleet manifest.", "Create ~/.config/clot/fleet.json or pass --config FILE.")
+            return 2u8
+        }
+    }
+    let max_age_override: Option<u64> = if a.has("max-age-min") {
+        let raw = a.get("max-age-min")
+        let parsed = try { Option.Some(std.num.parse_u64(raw)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+        if parsed is .None {
+            emit_cli_error(ext_format(a), "bad --max-age-min '$raw'", "Expected a non-negative integer in minutes.", "Run `clot fleet wt-gc --max-age-min 60 --dry-run`.")
+            return 2u8
+        }
+        parsed
+    } else {
+        Option.None
+    }
+    let rep = fleet_run_wt_gc(mpath, repos, max_age_override, a.has("dry-run"))
+    ext_emit(a, std.json.encode(rep), fleet_format_wt_gc_text(rep))
+    0u8
+}
+
+// --- `clot issue fleet` (read-only multi-repo issue aggregator) ---
+
+priv fn fleet_parse_priorities(raw: [str]) -> Result<Vec<i64>, str> {
+    let out: Vec<i64> = []
+    for tok in fleet_split_csv_list(raw) {
+        let p = issue_priority_of(tok, -1)
+        if p < 0 { return .Err("bad --priority '$tok' (use 0-4 or P0-P4)") }
+        if !out.contains(p) { out.push(p) }
+    }
+    .Ok(out)
+}
+
+priv fn fleet_issue_repos(a: ExtArgs) -> Result<(str, Vec<FleetRepoEntry>), str> needs { std.sys.Fs, std.sys.Env } {
+    let dirs = fleet_split_csv_list(a.all("dirs"))
+    if !dirs.is_empty() {
+        let out: Vec<FleetRepoEntry> = []
+        for d in dirs {
+            let p = fleet_expand_home(d)
+            let name = try { std.path.file_name(p)? } catch { std.NotFound { .. } => p.clone() }
+            out.push(FleetRepoEntry { name, path: p, layer: 0u64, agent: "", default_branch: "main" })
+        }
+        return .Ok(("", out))
+    }
+    fleet_load_selected(a)
+}
+
+priv fn fleet_read_repo_issues_list(entry: FleetRepoEntry, status_filter: str, include_all: bool, prios: [i64], now_ms: i64, genv: Option<Vec<str>>) -> (bool, Vec<FleetIssueItem>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !fleet_dir_exists(entry.path) { return (false, []) }
+    let (_, common) = fleet_repo_git_dirs(entry.path, genv)
+    if common.is_empty() { return (false, []) }
+    let db_path = std.path.join(fleet_repo_state_dir(common), "issues.db")
+    let .Some(db) = fleet_open_issues_ro(db_path) else { return (false, []) }
+    defer { bsqlite.Database.close(move db) }
+    match try fleet_query_repo_issues(mut db, entry, status_filter, include_all, prios, now_ms) {
+        .Ok(items) => (true, items)
+        .Err(_) => (true, [])
+    }
+}
+
+priv fn fleet_has_i64(xs: [i64], v: i64) -> bool {
+    for x in xs { if x == v { return true } }
+    false
+}
+
+priv fn fleet_query_repo_issues(mut db: bsqlite.Database, entry: FleetRepoEntry, status_filter: str, include_all: bool, prios: [i64], now_ms: i64) -> Vec<FleetIssueItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let blocked_ids: Set<str> = Set.new()
+    for r in db.query("SELECT d.issue FROM deps d JOIN issues b ON b.id = d.on_id WHERE d.kind = 'blocks' AND b.status != 'closed'")?.rows {
+        let _ = blocked_ids.insert(iq_str(r, 0u64))
+    }
+    let sql = if status_filter == "all" || (status_filter.is_empty() && include_all) {
+        "SELECT id, title, kind, status, priority, assignee, lease_ms, labels, parent, created_ms FROM issues ORDER BY priority, created_ms"
+    } else if !status_filter.is_empty() {
+        "SELECT id, title, kind, status, priority, assignee, lease_ms, labels, parent, created_ms FROM issues WHERE status = ? ORDER BY priority, created_ms"
+    } else {
+        "SELECT id, title, kind, status, priority, assignee, lease_ms, labels, parent, created_ms FROM issues WHERE status != 'closed' ORDER BY priority, created_ms"
+    }
+    let p: Vec<bsqlite.OwnedVal> = []
+    if !status_filter.is_empty() && status_filter != "all" { p.push(iq_text(status_filter)) }
+    let rs = db.query_params(sql, p.view_of())?
+    let out: Vec<FleetIssueItem> = []
+    for r in rs.rows {
+        let prio = iq_int(r, 4u64)
+        if !prios.is_empty() && !fleet_has_i64(prios, prio) { continue }
+        let id = iq_str(r, 0u64)
+        let kind = iq_str(r, 2u64)
+        let status = iq_str(r, 3u64)
+        let lease_ms = iq_int(r, 6u64)
+        let parent = iq_str(r, 8u64)
+        let expired = status == "in_progress" && lease_ms < now_ms
+        let is_blocked = blocked_ids.contains(id) || (!parent.is_empty() && blocked_ids.contains(parent))
+        let ready = !is_blocked && kind != "epic" && (status == "open" || expired)
+        out.push(FleetIssueItem {
+            repo: entry.name.clone(), repo_path: entry.path.clone(), id, title: iq_str(r, 1u64),
+            kind, status, priority: prio, assignee: iq_str(r, 5u64), lease_ms, expired, ready,
+            labels: issue_labels_of(iq_str(r, 7u64)), created_ms: iq_int(r, 9u64)
+        })
+    }
+    out
+}
+
+priv fn fleet_cmp_issue(a: FleetIssueItem, b: FleetIssueItem) -> std.Ordering {
+    let ac = if a.status == "closed" { 1i64 } else { 0i64 }
+    let bc = if b.status == "closed" { 1i64 } else { 0i64 }
+    if ac != bc { return ac.cmp(bc) }
+    if a.priority != b.priority { return a.priority.cmp(b.priority) }
+    if a.created_ms != b.created_ms { return a.created_ms.cmp(b.created_ms) }
+    let rc = std.text.cmp(a.repo, b.repo)
+    if rc != std.Ordering.Equal { return rc }
+    std.text.cmp(a.id, b.id)
+}
+
+pub fn fleet_collect_issues(manifest_path: str, repos: [FleetRepoEntry], status_filter: str, include_all: bool, prios: [i64], limit: u64) -> FleetIssueReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let now_s = now_epoch_s()
+    let now_ms = issue_now_ms()
+    let genv = px_git_env()
+    let all: Vec<FleetIssueItem> = []
+    let with_db = 0u64
+    for r in repos {
+        let (has_db, items) = fleet_read_repo_issues_list(r, status_filter, include_all, prios, now_ms, genv)
+        if has_db { with_db = with_db + 1u64 }
+        for it in items { all.push(it.clone()) }
+    }
+    all.sort_by(fleet_cmp_issue)
+    let total = all.len()
+    let capped: Vec<FleetIssueItem> = []
+    for it in all { if capped.len() < limit { capped.push(it.clone()) } }
+    FleetIssueReport {
+        version: 1u64, generated_at_s: now_s, manifest_path: manifest_path.clone(),
+        repos_scanned: repos.len(), repos_with_db: with_db, total, items: capped
+    }
+}
+
+pub fn fleet_format_issues_text(rep: FleetIssueReport) -> str {
+    let b = std.text.Builder.new()
+    for it in rep.items {
+        let who = if it.assignee.is_empty() { "" } else { "  @${it.assignee}" }
+        let exp = if it.expired { " (expired)" } else { "" }
+        let tags = if it.labels.is_empty() { "" } else { "  [${std.text.join(it.labels, ",")}]" }
+        b.push_line("[${it.repo}]  ${it.id}  P${it.priority} ${it.kind}  ${it.status}$exp  ${it.title}$who$tags")
+    }
+    if rep.items.is_empty() { b.push_line("no matching fleet issues") }
+    b.push_line("fleet issues: ${rep.items.len()}/${rep.total} across ${rep.repos_with_db}/${rep.repos_scanned} repos")
+    b.finish()
+}
+
+pub fn issue_cmd_fleet(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let (mpath, repos) = match fleet_issue_repos(a) {
+        .Ok(v) => v
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Could not load fleet repos.", "Create ~/.config/clot/fleet.json or pass --config / --dirs.")
+            return 2u8
+        }
+    }
+    let prios = match fleet_parse_priorities(a.all("priority")) {
+        .Ok(ps) => ps
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Invalid priority filter.", "Use 0-4, P0-P4, or comma-separated priorities like --priority 0,1.")
+            return 2u8
+        }
+    }
+    let rep = fleet_collect_issues(mpath, repos, a.get("status"), a.has("all"), prios, a.num("limit", 200u64))
+    ext_emit(a, std.json.encode(rep), fleet_format_issues_text(rep))
+    0u8
+}

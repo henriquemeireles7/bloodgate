@@ -1,0 +1,199 @@
+namespace clot
+
+// Canonical fleet manifest (`~/.config/clot/fleet.json`) and shared read-only repo helpers for
+// `clot fleet` and `clot issue fleet`.
+
+@derive(std.Json, Eq, Show)
+pub struct FleetRepoEntry {
+    pub name: str = ""
+    pub path: str = ""
+    pub layer: u64 = 0
+    pub agent: str = ""
+    pub default_branch: str = "main"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetManifest {
+    pub version: u64 = 1
+    pub repos: Vec<FleetRepoEntry> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct LegacyFleetEntryObj {
+    pub fleet_repos: Vec<FleetRepoEntry> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct LegacyFleetPathObj {
+    pub fleet_repos: Vec<str> = []
+}
+
+// Expands a leading `~` or `~/` using `$HOME`.
+pub fn fleet_expand_home(path: str) -> str needs { std.sys.Env } {
+    let t = std.text.trim(path)
+    if t != "~" && !t.starts_with("~/") { return t }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if home.is_empty() { return t }
+    if t == "~" { return home }
+    std.path.join(home, t[2u64..t.len()].clone())
+}
+
+// Resolves manifest path: `--config` -> `CLOT_FLEET_CONFIG` -> `~/.config/clot/fleet.json`.
+pub fn fleet_manifest_path(config_flag: str) -> str needs { std.sys.Env } {
+    if !std.text.trim(config_flag).is_empty() { return fleet_expand_home(config_flag) }
+    if std.sys.Env.var_non_empty("CLOT_FLEET_CONFIG") is .Some(v) { return fleet_expand_home(v) }
+    fleet_expand_home("~/.config/clot/fleet.json")
+}
+
+// Splits repeated or comma-separated CLI flag values into trimmed non-empty tokens.
+pub fn fleet_split_csv_list(raw: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in raw {
+        for part in std.text.split(item, ",") {
+            let t = std.text.trim(part)
+            if !t.is_empty() { out.push(t) }
+        }
+    }
+    out
+}
+
+priv fn fleet_entry_from_path(p: str) -> FleetRepoEntry {
+    let name = try { std.path.file_name(p)? } catch { std.NotFound { .. } => p.clone() }
+    FleetRepoEntry { name, path: p.clone(), layer: 0u64, agent: "", default_branch: "main" }
+}
+
+priv fn fleet_parse_array(trimmed: str) -> Result<FleetManifest, str> {
+    let paths: Option<Vec<str>> = try { Option.Some(std.json.decode<Vec<str>>(trimmed)?) } catch { std.json.Bad { .. } => Option.None }
+    if paths is .Some(ps) {
+        return .Ok(FleetManifest { version: 1u64, repos: [fleet_entry_from_path(p) for p in ps if !std.text.trim(p).is_empty()] })
+    }
+    let entries: Option<Vec<FleetRepoEntry>> = try { Option.Some(std.json.decode<Vec<FleetRepoEntry>>(trimmed)?) } catch { std.json.Bad { .. } => Option.None }
+    if entries is .Some(es) { return .Ok(FleetManifest { version: 1u64, repos: es }) }
+    .Err("invalid fleet manifest JSON array")
+}
+
+priv fn fleet_parse_legacy_obj(trimmed: str) -> Result<FleetManifest, str> {
+    let as_entries: Option<LegacyFleetEntryObj> = try { Option.Some(std.json.decode<LegacyFleetEntryObj>(trimmed)?) } catch { std.json.Bad { .. } => Option.None }
+    if as_entries is .Some(obj) && obj.fleet_repos.len() > 0u64 {
+        return .Ok(FleetManifest { version: 1u64, repos: obj.fleet_repos })
+    }
+    let as_paths: Option<LegacyFleetPathObj> = try { Option.Some(std.json.decode<LegacyFleetPathObj>(trimmed)?) } catch { std.json.Bad { .. } => Option.None }
+    if as_paths is .Some(obj) {
+        return .Ok(FleetManifest { version: 1u64, repos: [fleet_entry_from_path(p) for p in obj.fleet_repos if !std.text.trim(p).is_empty()] })
+    }
+    .Err("invalid legacy fleet_repos manifest JSON")
+}
+
+// Parses v1 object (`{"version":1,"repos":[...]}`), legacy `{"fleet_repos":[...]}`, or JSON array.
+pub fn fleet_parse_manifest(raw: str) -> Result<FleetManifest, str> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() { return .Err("fleet manifest is empty") }
+    if trimmed.starts_with("[") { return fleet_parse_array(trimmed) }
+    if !trimmed.starts_with("{") { return .Err("fleet manifest must be a JSON object or array") }
+    let parsed: Option<FleetManifest> = try { Option.Some(std.json.decode<FleetManifest>(trimmed)?) } catch { std.json.Bad { .. } => Option.None }
+    if parsed is .Some(m) {
+        if m.repos.len() > 0u64 || !trimmed.contains("\"fleet_repos\"") { return .Ok(m) }
+        return fleet_parse_legacy_obj(trimmed)
+    }
+    if trimmed.contains("\"fleet_repos\"") { return fleet_parse_legacy_obj(trimmed) }
+    .Err("invalid fleet manifest JSON")
+}
+
+priv fn fleet_normalize_entry(entry: FleetRepoEntry) -> FleetRepoEntry needs { std.sys.Env } {
+    let path = fleet_expand_home(entry.path)
+    let name = if std.text.trim(entry.name).is_empty() {
+        try { std.path.file_name(path)? } catch { std.NotFound { .. } => path.clone() }
+    } else {
+        std.text.trim(entry.name)
+    }
+    let branch = if std.text.trim(entry.default_branch).is_empty() { "main" } else { std.text.trim(entry.default_branch) }
+    FleetRepoEntry { name, path, layer: entry.layer, agent: std.text.trim(entry.agent), default_branch: branch }
+}
+
+// Loads and normalizes the fleet manifest from `--config`, `CLOT_FLEET_CONFIG`, or `~/.config/clot/fleet.json`.
+pub fn fleet_load_manifest(config_flag: str) -> Result<(str, FleetManifest), str> needs { std.sys.Fs, std.sys.Env } {
+    let path = fleet_manifest_path(config_flag)
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .Err("fleet manifest not found at '$path'") }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => { return .Err("could not read fleet manifest '$path'") } }
+    let manifest = match fleet_parse_manifest(raw) {
+        .Ok(m) => m
+        .Err(msg) => { return .Err("$msg ($path)") }
+    }
+    let repos: Vec<FleetRepoEntry> = [fleet_normalize_entry(r) for r in manifest.repos if !std.text.trim(r.path).is_empty()]
+    .Ok((path, FleetManifest { version: manifest.version, repos }))
+}
+
+// Filters manifest entries by optional `--repo` names while preserving manifest order.
+pub fn fleet_filter_repos(repos: [FleetRepoEntry], raw_filters: [str]) -> Result<Vec<FleetRepoEntry>, str> {
+    let names = fleet_split_csv_list(raw_filters)
+    if names.is_empty() { return .Ok(repos.to_vec()) }
+    let matched: Set<str> = Set.new()
+    let out: Vec<FleetRepoEntry> = []
+    for r in repos {
+        if list_has(names, r.name) {
+            let _ = matched.insert(r.name.clone())
+            out.push(r.clone())
+        }
+    }
+    for want in names {
+        if !matched.contains(want) { return .Err("unknown repo '$want' in fleet manifest") }
+    }
+    .Ok(out)
+}
+
+// Resolves a repository's git dir and git common dir without reading global `CLOT_STATE_DIR`/`CLOT_DB`.
+pub fn fleet_repo_git_dirs(root: str, genv: Option<Vec<str>>) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    let gd = git_dir_native(root)
+    if !gd.is_empty() {
+        let common = git_common_dir_native(gd)
+        if !common.is_empty() { return (gd, common) }
+    }
+    let (ok, out) = run_git_env(root, ["rev-parse", "--git-dir", "--git-common-dir"], genv)
+    if !ok { return ("", "") }
+    let ls = px_nonempty_lines(out)
+    if ls.len() < 2u64 { return ("", "") }
+    let d0 = if ls[0u64].starts_with("/") { ls[0u64].clone() } else { std.path.join(root, ls[0u64]) }
+    let d1 = if ls[1u64].starts_with("/") { ls[1u64].clone() } else { std.path.join(root, ls[1u64]) }
+    (d0, d1)
+}
+
+pub fn fleet_repo_state_dir(common_dir: str) -> str needs { std.sys.Fs } {
+    if common_dir.is_empty() { "" } else { state_dir_in(common_dir) }
+}
+
+pub fn fleet_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn fleet_is_internal_wt(path: str, state_dir: str) -> bool {
+    if !state_dir.is_empty() {
+        if path == std.path.join(state_dir, "ci-checkout") || path == std.path.join(state_dir, "train-wt") { return true }
+    }
+    path.contains("/.git/") && (path.ends_with("/ci-checkout") || path.ends_with("/train-wt"))
+}
+
+// Checks whether a repo's CI watcher holds `ci-watch.lock` without creating files when absent.
+// Note: `std.sys.Fs.try_lock_path(dir/ci-watch.lock)` places the OS flock on `dir/.ci-watch.lock.lock`.
+pub fn fleet_watcher_running(state_dir: str) -> bool needs { std.sys.Fs } {
+    if state_dir.is_empty() || !fleet_dir_exists(state_dir) { return false }
+    let has_dot = try { std.sys.Fs.exists(std.path.join(state_dir, ".ci-watch.lock.lock"))? } catch { std.sys.IoError { .. } => false }
+    let has_raw = try { std.sys.Fs.exists(std.path.join(state_dir, "ci-watch.lock"))? } catch { std.sys.IoError { .. } => false }
+    if !has_dot && !has_raw { return false }
+    ci_watcher_running(state_dir)
+}
+
+// Opens an existing `issues.db` strictly read-only; returns .None when absent or unreadable and NEVER creates files.
+pub fn fleet_open_issues_ro(db_path: str) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } {
+    let exists = try { std.sys.Fs.exists(db_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    for attempt in 0u64..20u64 {
+        match move try bsqlite.Database.open(db_path) {
+            .Ok(db) => { return .Some(move db) }
+            .Err(.Busy) => if attempt >= 19u64 { return .None }
+            .Err(_) => { return .None }
+        }
+        std.time.sleep(std.time.millis(5i64))
+    }
+    .None
+}
