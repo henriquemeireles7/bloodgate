@@ -29,6 +29,7 @@ pub struct ParsedArgs {
     pub remote: str = ""
     pub sha: str = ""
     pub check_baseline_ref: str = ""
+    pub editor: str = ""
     pub interval_override: Option<u64> = .None
     pub tries_override: Option<u64> = .None
     pub format: OutputFormat = .Text
@@ -63,6 +64,7 @@ pub struct ParsedArgs {
     pub remove: bool = false
     pub prune: bool = false
     pub dry_run: bool = false
+    pub apply: bool = false
     pub no_receipts: bool = false
     pub explain: bool = false
     pub stats: bool = false
@@ -225,6 +227,7 @@ priv fn apply_string_flag(flag: str, val: str, mut out: ParsedArgs) -> bool {
     if flag == "--remote" { out.remote = val.clone(); return true }
     if flag == "--sha" { out.sha = val.clone(); return true }
     if flag == "--check-baseline" { out.check_baseline_ref = val.clone(); return true }
+    if flag == "--editor" { out.editor = val.clone(); return true }
     false
 }
 
@@ -236,7 +239,7 @@ priv fn is_value_flag(flag: str) -> bool {
         || flag == "--dup-lines" || flag == "--workers"
         || flag == "--name" || flag == "--base" || flag == "--pool-dir" || flag == "--sparse" || flag == "--exec"
         || flag == "--size" || flag == "--max-age-min"
-        || flag == "--only" || flag == "--remote" || flag == "--sha" || flag == "--check-baseline"
+        || flag == "--only" || flag == "--remote" || flag == "--sha" || flag == "--check-baseline" || flag == "--editor"
         || flag == "--interval" || flag == "--tries" || flag == "--audit"
 }
 
@@ -298,6 +301,7 @@ priv fn apply_bool_flag(flag: str, mut out: ParsedArgs) -> bool {
     if flag == "--remove" { out.remove = true; return true }
     if flag == "--prune" { out.prune = true; return true }
     if flag == "--dry-run" { out.dry_run = true; return true }
+    if flag == "--apply" { out.apply = true; return true }
     if flag == "--no-receipts" { out.no_receipts = true; return true }
     if flag == "--explain" { out.explain = true; return true }
     if flag == "--stats" { out.stats = true; return true }

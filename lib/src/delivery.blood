@@ -1,0 +1,166 @@
+namespace clot.lib
+
+// One version covers the whole envelope, including its nested records.
+pub struct DeliveryChange {
+    pub schema_version: str
+    pub project: str
+    pub issue: str
+    pub target: str
+    pub resolved_revision: str
+    pub combined_tree: str
+    pub base_revision: str
+}
+
+pub struct DeliveryAttempt {
+    pub change: DeliveryChange
+    pub input_fingerprint: str
+    pub recipe_digest: str
+    pub policy_digest: str
+    pub fixture_clock: str
+    pub artifact_digest: str
+    pub environment: str
+    pub runner: str
+    pub attempt: u64
+}
+
+pub struct DeliveryRequiredCheck {
+    pub inputs: DeliveryAttempt
+    pub proof: str
+    pub selected_count: u64
+}
+
+pub struct DeliveryRun {
+    pub check: DeliveryRequiredCheck
+    pub run_ref: str
+    pub disposition: str
+    pub original_run_ref: str
+    pub executed_count: u64
+    pub reason: str
+}
+
+pub struct DeliveryVerdict {
+    pub disposition: str
+    pub code: str
+    pub message: str
+    pub next_action: str
+}
+
+priv fn delivery_token(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 256u64 { return false }
+    for i in 0u64..b.len() {
+        if b[i] < 33u8 || b[i] > 126u8 || b[i] == 124u8 { return false }
+    }
+    true
+}
+
+priv fn delivery_key(q: DeliveryRequiredCheck) -> Option<str> {
+    let a = q.inputs
+    let c = a.change
+    if c.schema_version != "1" || a.attempt == 0u64 || q.selected_count == 0u64 { return .None }
+    if q.proof != "source" && q.proof != "runtime" && q.proof != "staged" && q.proof != "production" { return .None }
+    let parts: Vec<str> = [
+        c.schema_version.clone(), c.project.clone(), c.issue.clone(), c.target.clone(),
+        c.resolved_revision.clone(), c.combined_tree.clone(), c.base_revision.clone(),
+        a.input_fingerprint.clone(), a.recipe_digest.clone(), a.policy_digest.clone(),
+        a.fixture_clock.clone(), a.artifact_digest.clone(), a.environment.clone(), a.runner.clone(),
+        "${a.attempt}", q.proof.clone(), "${q.selected_count}"
+    ]
+    for part in parts {
+        if !delivery_token(part) || part == "-" { return .None }
+    }
+    .Some(std.text.join(parts, "|"))
+}
+
+pub fn delivery_fingerprint(q: DeliveryRequiredCheck) -> Option<str> {
+    let key = delivery_key(q) ?? return .None
+    .Some(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(key))))
+}
+
+priv fn delivery_result(state: str, code: str, message: str, action: str) -> DeliveryVerdict {
+    DeliveryVerdict { disposition: state.clone(), code: code.clone(), message: message.clone(), next_action: action.clone() }
+}
+
+priv fn delivery_state(s: str) -> Option<DeliveryVerdict> {
+    match s {
+        "requested" => .Some(delivery_result(s, "queued", "Awaiting execution", "start"))
+        "running" => .Some(delivery_result(s, "active", "Execution in progress", "wait"))
+        "reused" => .Some(delivery_result(s, "cache_hit", "Original result matched", "run_fresh"))
+        "passed" => .Some(delivery_result(s, "complete", "Selected checks passed", "review"))
+        "failed" => .Some(delivery_result(s, "failure", "Execution failed", "repair"))
+        "blocked" => .Some(delivery_result(s, "blocked", "Prerequisite missing", "resolve"))
+        "held" => .Some(delivery_result(s, "hold", "Approval pending", "review"))
+        "canceled" => .Some(delivery_result(s, "canceled", "Execution canceled", "request"))
+        "reconciling" => .Some(delivery_result(s, "uncertain", "Outcome unknown", "reconcile"))
+        "observing" => .Some(delivery_result(s, "pending", "Observation incomplete", "observe"))
+        "recovering" => .Some(delivery_result(s, "recovery", "Recovery in progress", "wait"))
+        "restored" => .Some(delivery_result(s, "restored", "Recovery complete", "request"))
+        "superseded" => .Some(delivery_result(s, "obsolete", "Run replaced", "inspect_successor"))
+        "verified" => .Some(delivery_result(s, "verified", "Required evidence verified", "record"))
+        _ => .None
+    }
+}
+
+pub fn delivery_wire(r: DeliveryRun) -> Option<str> {
+    let key = delivery_key(r.check) ?? return .None
+    if delivery_state(r.disposition) is .None { return .None }
+    if !delivery_token(r.run_ref) || r.run_ref == "-" || !delivery_token(r.reason) || r.reason == "-" { return .None }
+    if !delivery_token(r.original_run_ref) || r.original_run_ref == r.run_ref { return .None }
+    if r.executed_count > r.check.selected_count { return .None }
+    if r.disposition == "requested" && r.executed_count != 0u64 { return .None }
+    if r.disposition == "reused" && (r.original_run_ref == "-" || r.executed_count != 0u64) { return .None }
+    if (r.disposition == "passed" || r.disposition == "verified") && r.executed_count != r.check.selected_count { return .None }
+    .Some("$key|${r.run_ref}|${r.disposition}|${r.original_run_ref}|${r.executed_count}|${r.reason}")
+}
+
+pub fn parse_delivery(wire: str) -> Option<DeliveryRun> {
+    if wire.len() > 5653u64 { return .None }
+    let p = std.text.split(wire, "|")
+    if p.len() != 22u64 { return .None }
+    let c = DeliveryChange {
+        schema_version: p[0].clone(), project: p[1].clone(), issue: p[2].clone(), target: p[3].clone(),
+        resolved_revision: p[4].clone(), combined_tree: p[5].clone(), base_revision: p[6].clone()
+    }
+    let a = DeliveryAttempt {
+        change: c, input_fingerprint: p[7].clone(), recipe_digest: p[8].clone(), policy_digest: p[9].clone(),
+        fixture_clock: p[10].clone(), artifact_digest: p[11].clone(), environment: p[12].clone(),
+        runner: p[13].clone(), attempt: std.text.parse_u64(p[14]) ?? return .None
+    }
+    let q = DeliveryRequiredCheck {
+        inputs: a, proof: p[15].clone(), selected_count: std.text.parse_u64(p[16]) ?? return .None
+    }
+    let r = DeliveryRun {
+        check: q, run_ref: p[17].clone(), disposition: p[18].clone(), original_run_ref: p[19].clone(),
+        executed_count: std.text.parse_u64(p[20]) ?? return .None, reason: p[21].clone()
+    }
+    let canonical = delivery_wire(r) ?? return .None
+    if wire != canonical { return .None }
+    .Some(r)
+}
+
+priv fn delivery_invalid() -> DeliveryVerdict {
+    delivery_result("blocked", "invalid_record", "Invalid delivery record", "correct_record")
+}
+
+priv fn delivery_miss() -> DeliveryVerdict {
+    delivery_result("blocked", "invalid_origin", "Matching fresh pass required", "run_fresh")
+}
+
+// Callers supply independently trusted requirements and authenticated receipts.
+pub fn evaluate_delivery(required: DeliveryRequiredCheck, run: DeliveryRun, original: Option<DeliveryRun>) -> DeliveryVerdict {
+    let expected = delivery_key(required) ?? return delivery_invalid()
+    if delivery_wire(run) is .None { return delivery_invalid() }
+    if run.check.proof != required.proof {
+        return delivery_result("held", "wrong_proof", "Required proof kind missing", "run_required")
+    }
+    if delivery_key(run.check) != .Some(expected.clone()) {
+        return delivery_result("blocked", "input_mismatch", "Required inputs changed", "request")
+    }
+    if run.disposition == "reused" {
+        let prior = original ?? return delivery_miss()
+        if delivery_wire(prior) is .None || prior.run_ref != run.original_run_ref { return delivery_miss() }
+        if prior.disposition != "passed" && prior.disposition != "verified" { return delivery_miss() }
+        if delivery_key(prior.check) != .Some(expected.clone()) { return delivery_miss() }
+    }
+    delivery_state(run.disposition) ?? delivery_invalid()
+}

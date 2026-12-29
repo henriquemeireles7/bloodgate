@@ -11,11 +11,11 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" || b == "doctor" }
     if a == "queue" { return b == "approve" || b == "train" || b == "pause" || b == "resume" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" || b == "checkpoint" || b == "restore" || b == "lease" || b == "sync" || wt_admin_sub(b) }
-    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "layer-wall" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "lineage" || a == "fleet" || a == "arch" || a == "pulse" || a == "tools" || a == "coverage" || a == "gen" || a == "bench" || a == "otel" || a == "verify" || a == "release" || a == "docs" || a == "mcp" || a == "lsp" || a == "explain" || is_ws_command(a)
+    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "layer-wall" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "lineage" || a == "fleet" || a == "arch" || a == "pulse" || a == "tools" || a == "coverage" || a == "gen" || a == "bench" || a == "otel" || a == "verify" || a == "release" || a == "docs" || a == "mcp" || a == "lsp" || a == "explain" || a == "quality" || a == "complexity" || a == "security" || is_ws_command(a)
 }
 
 pub fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "check-walls", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch", "skip-tests", "by-dir", "line-blocks", "stdin", "gate-only", "text", "fallback", "only", "fail-fast", "summarize", "watch", "graph", "mermaid", "docker", "heal", "ignore-pause", "allow-high", "apply", "verify", "only-verified", "check", "all-reaching", "vm"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "check-walls", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch", "skip-tests", "by-dir", "line-blocks", "stdin", "gate-only", "text", "fallback", "only", "fail-fast", "summarize", "watch", "graph", "mermaid", "docker", "heal", "ignore-pause", "allow-high", "apply", "verify", "only-verified", "check", "all-reaching", "vm", "complexity", "apps-only"]
 }
 
 // `--help` or `-h` before any `--` prints the help, as it does for the core commands.
@@ -519,7 +519,7 @@ priv fn cmd_workflow(first: str, a: ExtArgs, root: str) -> u8 needs { std.sys.Fs
 }
 
 // Task and branch names are not paths, even when a directory has the same name.
-priv fn takes_plain_words(first: str) -> bool { first == "test" || first == "issue" || first == "ready" || first == "task" || first == "ls" || first == "prune" || first == "branch-check" || first == "stack" || is_workflow_cmd(first) }
+priv fn takes_plain_words(first: str) -> bool { first == "test" || first == "security" || first == "quality" || first == "complexity" || first == "issue" || first == "ready" || first == "task" || first == "ls" || first == "prune" || first == "branch-check" || first == "stack" || is_workflow_cmd(first) }
 
 priv fn ext_load_cfg_or_emit(a: ExtArgs, first: str, root: str) -> Option<ExtConfig> needs { std.sys.Fs, std.sys.Stdio } {
     // `clot secrets --config FILE` names a gitleaks TOML (secrets_cfg.blood), not clot.json.
@@ -589,6 +589,9 @@ priv fn cmd_ext_tools(first: str, sub: str, a: ExtArgs, root: str, ext: ExtConfi
     if first == "test" { return cmd_test(a, root) }
     if first == "stack" { return cmd_stack(a, sub, root) }
     if first == "arch" { return cmd_arch(a, root, ext) }
+    if first == "quality" { return cmd_quality(a, root, false) }
+    if first == "complexity" { return cmd_quality(a, root, true) }
+    if first == "security" { return cmd_security(a, root) }
     if first == "otel" { return cmd_otel(a, sub, root) }
     emit_cli_error(ext_format(a), "unknown command '$first $sub'", "This command is not available.", "Run `clot --help`.")
     2u8

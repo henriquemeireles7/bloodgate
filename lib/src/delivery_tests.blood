@@ -1,0 +1,140 @@
+namespace clot.lib.delivery_tests
+
+priv fn fresh() -> str {
+    "1|demo|cl-57a8|main|rev|tree|base|inputs|recipe|policy|42|artifact|local|worker|1|runtime|2|r1|passed|-|2|ok"
+}
+
+priv fn cached() -> str {
+    "1|demo|cl-57a8|main|rev|tree|base|inputs|recipe|policy|42|artifact|local|worker|1|runtime|2|r2|reused|r1|0|hit"
+}
+
+priv fn edit(wire: str, index: u64, replacement: str) -> str {
+    let parts = std.text.split(wire, "|")
+    parts[index] = replacement.clone()
+    std.text.join(parts, "|")
+}
+
+test "delivery independent canonical encodings and known SHA-256" {
+    let a = clot.lib.parse_delivery(fresh())
+    let b = clot.lib.parse_delivery(edit(cached(), 17u64, "r3"))
+    assert a is .Some(_) && b is .Some(_)
+    let first = a ?? return
+    let second = b ?? return
+    let independent = clot.lib.DeliveryRun {
+        check: second.check, run_ref: "r1", disposition: "passed", original_run_ref: "-", executed_count: 2u64, reason: "ok"
+    }
+    assert clot.lib.delivery_wire(first) == .Some(fresh())
+    assert clot.lib.delivery_wire(independent) == clot.lib.delivery_wire(first)
+    assert clot.lib.delivery_fingerprint(first.check) == .Some("75a366ba1a70b1090c051ea26071674308e6d4fff9ebe8ea13902f920fc3f317")
+}
+
+test "delivery every field is mandatory and unknown versions fail closed" {
+    let parts = std.text.split(fresh(), "|")
+    for i in 0u64..22u64 {
+        let short: Vec<str> = []
+        for j in 0u64..22u64 {
+            if i != j { short.push(parts[j].clone()) }
+        }
+        assert clot.lib.parse_delivery(std.text.join(short, "|")) is .None
+        assert clot.lib.parse_delivery(edit(fresh(), i, "")) is .None
+    }
+    assert clot.lib.parse_delivery(edit(fresh(), 0u64, "2")) is .None
+    assert clot.lib.parse_delivery(edit(fresh(), 14u64, "01")) is .None
+    assert clot.lib.parse_delivery(edit(fresh(), 14u64, "0")) is .None
+    assert clot.lib.parse_delivery(edit(fresh(), 15u64, "unknown")) is .None
+    assert clot.lib.parse_delivery(edit(fresh(), 16u64, "0")) is .None
+    assert clot.lib.parse_delivery(edit(fresh(), 18u64, "green")) is .None
+    assert clot.lib.parse_delivery(edit(fresh(), 20u64, "1")) is .None
+    assert clot.lib.parse_delivery(edit(fresh(), 21u64, "ok|extra")) is .None
+    assert clot.lib.parse_delivery(edit(fresh(), 21u64, "ok\n")) is .None
+    assert clot.lib.parse_delivery(edit(cached(), 19u64, "-")) is .None
+    assert clot.lib.parse_delivery(edit(cached(), 20u64, "2")) is .None
+}
+
+test "delivery changed requirements invalidate fresh and reused evidence" {
+    let f = clot.lib.parse_delivery(fresh())
+    let h = clot.lib.parse_delivery(cached())
+    assert f is .Some(_) && h is .Some(_)
+    let live = f ?? return
+    let hit = h ?? return
+    for i in 1u64..17u64 {
+        let value = if i == 14u64 { "2" } else if i == 15u64 { "source" } else if i == 16u64 { "3" } else { "changed" }
+        let wire = edit(fresh(), i, value)
+        if i == 16u64 { wire = edit(wire, 20u64, "3") }
+        let parsed = clot.lib.parse_delivery(wire)
+        assert parsed is .Some(_)
+        let changed = parsed ?? return
+        assert clot.lib.delivery_fingerprint(changed.check) != clot.lib.delivery_fingerprint(live.check)
+        let code = if i == 15u64 { "wrong_proof" } else { "input_mismatch" }
+        assert clot.lib.evaluate_delivery(changed.check, live, .None).code == code
+        assert clot.lib.evaluate_delivery(changed.check, hit, f).code == code
+        assert clot.lib.evaluate_delivery(live.check, hit, parsed).code == "invalid_origin"
+    }
+}
+
+test "delivery green source staged and production cannot prove runtime" {
+    let f = clot.lib.parse_delivery(fresh())
+    assert f is .Some(_)
+    let live = f ?? return
+    let kinds: Vec<str> = ["source", "staged", "production"]
+    for kind in kinds {
+        let parsed = clot.lib.parse_delivery(edit(fresh(), 15u64, kind))
+        assert parsed is .Some(_)
+        let other = parsed ?? return
+        let v = clot.lib.evaluate_delivery(live.check, other, .None)
+        assert v.disposition == "held" && v.code == "wrong_proof" && v.next_action == "run_required"
+    }
+}
+
+test "delivery history alone is insufficient and reuse stays distinct" {
+    let f = clot.lib.parse_delivery(fresh())
+    let h = clot.lib.parse_delivery(cached())
+    assert f is .Some(_) && h is .Some(_)
+    let live = f ?? return
+    let hit = h ?? return
+    assert clot.lib.evaluate_delivery(live.check, hit, .None).code == "invalid_origin"
+    let failed = clot.lib.parse_delivery(edit(fresh(), 18u64, "failed"))
+    let unrelated = clot.lib.parse_delivery(edit(fresh(), 17u64, "r9"))
+    assert failed is .Some(_) && unrelated is .Some(_)
+    assert clot.lib.evaluate_delivery(live.check, hit, failed).code == "invalid_origin"
+    assert clot.lib.evaluate_delivery(live.check, hit, unrelated).code == "invalid_origin"
+    let v = clot.lib.evaluate_delivery(live.check, hit, f)
+    assert v.disposition == "reused" && v.code == "cache_hit" && v.next_action == "run_fresh"
+}
+
+test "delivery remaining states have deterministic actions" {
+    let states: Vec<str> = ["requested", "running", "passed", "failed", "blocked", "held", "canceled", "reconciling", "observing", "recovering", "restored", "superseded", "verified"]
+    let actions: Vec<str> = ["start", "wait", "review", "repair", "resolve", "review", "request", "reconcile", "observe", "wait", "request", "inspect_successor", "record"]
+    for i in 0u64..states.len() {
+        let wire = edit(fresh(), 18u64, states[i])
+        if states[i] == "requested" { wire = edit(wire, 20u64, "0") }
+        let parsed = clot.lib.parse_delivery(wire)
+        assert parsed is .Some(_)
+        let run = parsed ?? return
+        let v = clot.lib.evaluate_delivery(run.check, run, .None)
+        assert v.disposition == states[i] && v.next_action == actions[i]
+        assert !v.code.is_empty() && !v.message.is_empty()
+    }
+}
+
+test "delivery legacy traceparent reader remains independent" {
+    let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    assert clot.lib.parse_traceparent(header) is .Some(_)
+    assert clot.lib.parse_delivery(header) is .None
+}
+
+test "delivery typed invalid version cannot bypass parser checks" {
+    let f = clot.lib.parse_delivery(fresh())
+    let h = clot.lib.parse_delivery(cached())
+    assert f is .Some(_) && h is .Some(_)
+    let live = f ?? return
+    let hit = h ?? return
+    let bad = clot.lib.parse_delivery(fresh()) ?? return
+    bad.check.inputs.change.schema_version = "2"
+    assert clot.lib.delivery_fingerprint(bad.check) is .None
+    assert clot.lib.delivery_wire(bad) is .None
+    assert clot.lib.evaluate_delivery(bad.check, live, .None).code == "invalid_record"
+    assert clot.lib.evaluate_delivery(bad.check, hit, f).code == "invalid_record"
+    assert clot.lib.evaluate_delivery(live.check, bad, .None).code == "invalid_record"
+    assert clot.lib.parse_delivery(edit(fresh(), 18u64, "requested")) is .None
+}

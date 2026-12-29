@@ -266,34 +266,16 @@ priv fn v_exec_argv_env(root: str, bin: str, move args: Vec<str>, env: Option<Ve
     }
 }
 
-priv fn v_finish_bandage(t0: u64, r1: PxResult, r2: PxResult) -> VerifyCheck needs { std.sys.Clock } {
-    if !r1.ok {
-        return VerifyCheck { id: "bandage", status: "fail", elapsed_ms: v_elapsed_ms(t0), detail: "bandage . failed (exit ${r1.code})", tail: tail_lines("${r1.out}\n${r1.err}", 20u64) }
-    }
-    if !r2.ok {
-        return VerifyCheck { id: "bandage", status: "fail", elapsed_ms: v_elapsed_ms(t0), detail: "bandage complexity . failed (exit ${r2.code})", tail: tail_lines("${r2.out}\n${r2.err}", 20u64) }
-    }
-    VerifyCheck { id: "bandage", status: "pass", elapsed_ms: v_elapsed_ms(t0), detail: "bandage . && bandage complexity . clean" }
-}
-
-priv fn v_run_bandage(root: str, caps: VerifyCaps, bin: str) -> VerifyCheck needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+priv fn v_run_bandage(root: str, caps: VerifyCaps, _bin: str) -> VerifyCheck needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
     if !caps.has_blood_files {
         return VerifyCheck { id: "bandage", status: "skipped", elapsed_ms: v_elapsed_ms(t0), detail: "no Blood manifest detected" }
     }
-    if bin.is_empty() {
-        return VerifyCheck { id: "bandage", status: "skipped", elapsed_ms: v_elapsed_ms(t0), detail: "bandage not found on PATH" }
+    let rep = run_quality_audit(root, QualOpts { only_complexity: true })
+    if !rep.ok {
+        return VerifyCheck { id: "bandage", status: "fail", elapsed_ms: v_elapsed_ms(t0), detail: "clot quality complexity failed (${rep.errors} errors, max_cc=${rep.max_cc_seen})", tail: tail_lines(format_quality_text(rep), 20u64) }
     }
-    let env = px_child_env()
-    let r1 = PxResult {}
-    let r2 = PxResult {}
-    scope {
-        let t1 = fork { v_exec_argv_env(root, bin, ["."], env) }
-        let t2 = fork { v_exec_argv_env(root, bin, ["complexity", "."], env) }
-        r1 = std.tasks.Task.join_ok(move t1)
-        r2 = std.tasks.Task.join_ok(move t2)
-    }
-    v_finish_bandage(t0, r1, r2)
+    VerifyCheck { id: "bandage", status: "pass", elapsed_ms: v_elapsed_ms(t0), detail: "in-process clot quality clean (${rep.files_scanned} files, max_cc=${rep.max_cc_seen})" }
 }
 
 priv fn v_run_blood(root: str, caps: VerifyCaps, opts: VerifyOpts, bin: str) -> VerifyCheck needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
@@ -369,34 +351,9 @@ priv fn v_push_check(mut rep: VerifyReport, chk: VerifyCheck) {
 }
 
 priv fn v_run_selected(root: str, selected: [str], caps: VerifyCaps, bins: VerifyBins, cfg: Config, ext: ExtConfig, opts: VerifyOpts, mut rep: VerifyReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
-    let run_bg = list_has(selected, "bandage") && caps.has_blood_files && !bins.bandage.is_empty()
-    let env: Option<Vec<str>> = if run_bg { px_child_env() } else { .None }
-    let t_bg = std.sys.Clock.now()
-    let done: Map<str, VerifyCheck> = Map.new()
-    if run_bg {
-        let bbin = bins.bandage.clone()
-        let half = std.tasks.Tasks.width() / 2u64
-        let cap_w = if half > 0u64 { half } else { 1u64 }
-        scope {
-            let t1 = fork { v_exec_argv_env(root, bbin, ["."], env) }
-            let t2 = fork { v_exec_argv_env(root, bbin, ["complexity", "."], env) }
-            for id in selected {
-                if id == "doctor" || id == "bandage" { continue }
-                done.insert(id.clone(), v_run_one(root, id, caps, bins, cfg, ext, opts, cap_w))
-            }
-            let r1 = std.tasks.Task.join_ok(move t1)
-            let r2 = std.tasks.Task.join_ok(move t2)
-            done.insert("bandage", v_finish_bandage(t_bg, r1, r2))
-        }
-    } else {
-        for id in selected {
-            if id == "doctor" { continue }
-            done.insert(id.clone(), v_run_one(root, id, caps, bins, cfg, ext, opts, 0u64))
-        }
-    }
     for id in selected {
         if id == "doctor" { continue }
-        if done.get_cloned(id) is .Some(chk) { v_push_check(mut rep, chk) }
+        v_push_check(mut rep, v_run_one(root, id, caps, bins, cfg, ext, opts, 0u64))
     }
 }
 

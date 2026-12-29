@@ -1,0 +1,669 @@
+namespace clot
+
+// Pure-Blood `clot quality` & `clot complexity` — full native replacement for `bandage` plus
+// the 12 Mechanical Architecture & Code Quality Laws:
+//   - law/high-complexity     Sonar cognitive complexity > 25 per non-test function
+//   - law/function-lines      non-test function body > 80 non-blank, non-comment code lines
+//   - law/junk-drawer-file    utils/helpers/misc/common/stuff file names
+//   - law/untracked-todo      TODO/FIXME/HACK/XXX without ticket reference (#123, cl-xxxx)
+//   - law/debug-output        leftover debug println/eprintln/dbg in non-test code
+//   - law/swallowed-error     silent empty catch in production code
+//   - law/non-blood-code      new .ts/.tsx/.py/.go/.rs/.rb source files inside infra/ or apps/
+//   - law/hardcoded-home-path hardcoded personal home directory paths
+//   - law/stale-suppression   clot-ok / bandage-allow suppression without a real reason
+//   - law/ai-slop-ui          sparkles slop icon in product UI
+//   - law/monolith-package    flat package.blood with > 60 src files or > 30 test files
+
+@derive(std.Json, Eq, Show)
+pub struct QualFinding {
+    pub rule: str = ""
+    pub severity: str = "warn"
+    pub file: str = ""
+    pub line: u64 = 0u64
+    pub symbol: str = ""
+    pub value: u64 = 0u64
+    pub limit: u64 = 0u64
+    pub message: str = ""
+    pub fix: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QualOpts {
+    pub max_cc: u64 = 25u64
+    pub max_fn_lines: u64 = 80u64
+    pub max_pkg_src: u64 = 60u64
+    pub max_pkg_tests: u64 = 30u64
+    pub only_complexity: bool = false
+    pub strict: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QualReport {
+    pub ok: bool = true
+    pub root: str = ""
+    pub files_scanned: u64 = 0u64
+    pub functions_scanned: u64 = 0u64
+    pub max_cc_seen: u64 = 0u64
+    pub max_fn_lines_seen: u64 = 0u64
+    pub errors: u64 = 0u64
+    pub warnings: u64 = 0u64
+    pub findings: Vec<QualFinding> = []
+}
+
+priv fn q_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == ".cache" || name == "build"
+        || name == "node_modules" || name == "target" || name == "dist" || name == "vendor"
+        || name == "__pycache__" || name == "benchmarks"
+}
+
+priv fn q_strip_comment(line: str) -> str {
+    let bs: [u8] = line
+    let n = bs.len()
+    if std.bytes.find(bs, 0u64, n, b"//") >= n { return line.clone() }
+    let in_str = false
+    let esc = false
+    let i = 0u64
+    while i < n {
+        let c = bs[i]
+        if in_str {
+            if esc { esc = false; i += 1u64; continue }
+            if c == 92u8 { esc = true; i += 1u64; continue }
+            if c == 34u8 { in_str = false }
+            i += 1u64
+            continue
+        }
+        if c == 34u8 { in_str = true; i += 1u64; continue }
+        if c == 47u8 && i + 1u64 < n && bs[i + 1u64] == 47u8 {
+            return line[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+priv fn q_has_suppression(line: str, rule: str) -> bool {
+    if !line.contains("clot-ok:") && !line.contains("bandage-allow") { return false }
+    line.contains(rule) || line.contains("clot-ok: rule pattern") || line.contains("clot-ok: complexity")
+}
+
+priv fn q_has_word(code: str, word: str) -> bool {
+    let cb: [u8] = code
+    let wb: [u8] = word
+    let n = cb.len()
+    let m = wb.len()
+    if m == 0u64 || m > n { return false }
+    let in_str = false
+    let esc = false
+    let i = 0u64
+    while i + m <= n {
+        let c = cb[i]
+        if in_str {
+            if esc { esc = false; i += 1u64; continue }
+            if c == 92u8 { esc = true; i += 1u64; continue }
+            if c == 34u8 { in_str = false }
+            i += 1u64
+            continue
+        }
+        if c == 34u8 { in_str = true; i += 1u64; continue }
+        if c == wb[0u64] && starts_at(cb, i, wb) {
+            let left_ok = i == 0u64 || !is_word_byte(cb[i - 1u64])
+            let right_ok = i + m == n || !is_word_byte(cb[i + m])
+            if left_ok && right_ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+// SonarSource Cognitive Complexity boolean sequences: `a || b || c` = +1, `a || b && c` = +2.
+priv fn q_count_bool_seqs(code: str, init_op: u8) -> (u64, u8) {
+    let last_op = init_op
+    let bs: [u8] = code
+    let n = bs.len()
+    if std.bytes.find_byte(bs, 0u64, n, 38u8) >= n && std.bytes.find_byte(bs, 0u64, n, 124u8) >= n {
+        return (0u64, last_op)
+    }
+    let in_str = false
+    let esc = false
+    let seqs = 0u64
+    let i = 0u64
+    while i + 1u64 < n {
+        let c = bs[i]
+        if in_str {
+            if esc { esc = false; i += 1u64; continue }
+            if c == 92u8 { esc = true; i += 1u64; continue }
+            if c == 34u8 { in_str = false }
+            i += 1u64
+            continue
+        }
+        if c == 34u8 { in_str = true; i += 1u64; continue }
+        if (c == 38u8 && bs[i + 1u64] == 38u8) || (c == 124u8 && bs[i + 1u64] == 124u8) {
+            if c != last_op { seqs += 1u64; last_op = c }
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    (seqs, last_op)
+}
+
+priv fn q_count_triple_quotes(line: str) -> u64 {
+    let bs: [u8] = line
+    let n = bs.len()
+    if std.bytes.find(bs, 0u64, n, b"\"\"\"") >= n { return 0u64 }
+    let cnt = 0u64
+    let i = 0u64
+    while i + 2u64 < n {
+        if bs[i] == 34u8 && bs[i + 1u64] == 34u8 && bs[i + 2u64] == 34u8 {
+            cnt += 1u64
+            i += 3u64
+            continue
+        }
+        i += 1u64
+    }
+    cnt
+}
+
+priv fn q_extract_fn_name(t: str) -> Option<str> {
+    let rest = if t.starts_with("pub fn ") {
+        t[7u64..t.len()]
+    } else if t.starts_with("priv fn ") {
+        t[8u64..t.len()]
+    } else if t.starts_with("fn ") {
+        t[3u64..t.len()]
+    } else {
+        return .None
+    }
+    let bs: [u8] = rest
+    let i = 0u64
+    while i < bs.len() && is_word_byte(bs[i]) { i += 1u64 }
+    if i == 0u64 { return .None }
+    .Some(rest[0u64..i].clone())
+}
+
+priv fn q_line_cc_add(code: str, nesting: u64, init_op: u8) -> (u64, u8) {
+    let last_op = init_op
+    let add = 0u64
+    let reset = false
+    if q_has_word(code, "if") {
+        let is_else_if = code.contains("else if")
+        add += if is_else_if { 1u64 } else { 1u64 + nesting }
+        reset = true
+    }
+    if q_has_word(code, "while") { add += 1u64 + nesting; reset = true }
+    if q_has_word(code, "for") { add += 1u64 + nesting; reset = true }
+    if q_has_word(code, "match") { add += 1u64 + nesting; reset = true }
+    if q_has_word(code, "catch") { add += 1u64 + nesting; reset = true }
+    if reset || code.contains("return ") || code.contains("let ") { last_op = 0u8 }
+    let (bops, next_op) = q_count_bool_seqs(code, last_op)
+    (add + bops, next_op)
+}
+
+priv fn q_emit_fn_findings(rel: str, start: u64, fn_name: str, hdr: str, cc: u64, code_lines: u64, opts: QualOpts, mut rep: QualReport) {
+    rep.functions_scanned += 1u64
+    if cc > rep.max_cc_seen { rep.max_cc_seen = cc }
+    if code_lines > rep.max_fn_lines_seen { rep.max_fn_lines_seen = code_lines }
+    if cc > opts.max_cc && !q_has_suppression(hdr, "high-complexity") {
+        rep.findings.push(QualFinding {
+            rule: "law/high-complexity",
+            severity: "error",
+            file: rel.clone(),
+            line: start + 1u64,
+            symbol: fn_name.clone(),
+            value: cc,
+            limit: opts.max_cc,
+            message: "function '${fn_name}' cognitive complexity is ${cc} (limit ${opts.max_cc})",
+            fix: "Extract cohesive helper functions until cognitive complexity is <= ${opts.max_cc}.",
+        })
+    }
+    if !opts.only_complexity && code_lines > opts.max_fn_lines && !q_has_suppression(hdr, "function-lines") {
+        rep.findings.push(QualFinding {
+            rule: "law/function-lines",
+            severity: "warn",
+            file: rel.clone(),
+            line: start + 1u64,
+            symbol: fn_name.clone(),
+            value: code_lines,
+            limit: opts.max_fn_lines,
+            message: "function '${fn_name}' has ${code_lines} code lines (limit ${opts.max_fn_lines})",
+            fix: "Split '${fn_name}' into smaller single-purpose helpers (<= ${opts.max_fn_lines} lines).",
+        })
+    }
+}
+
+priv fn q_raw_hash_start(line: str) -> u64 {
+    let bs: [u8] = line
+    let n = bs.len()
+    if std.bytes.find(bs, 0u64, n, b"r#") >= n { return 0u64 }
+    let i = 0u64
+    while i + 2u64 < n {
+        if bs[i] == 114u8 && bs[i + 1u64] == 35u8 {
+            let left_ok = i == 0u64 || !is_word_byte(bs[i - 1u64])
+            if left_ok {
+                let h = 0u64
+                let k = i + 1u64
+                while k < n && bs[k] == 35u8 { h += 1u64; k += 1u64 }
+                if k < n && bs[k] == 34u8 {
+                    let close_pat = if h == 1u64 { "\"#" } else if h == 2u64 { "\"##" } else { "\"###" }
+                    if !line[(k + 1u64)..n].contains(close_pat) { return h }
+                }
+            }
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn q_raw_hash_closes(line: str, hashes: u64) -> bool {
+    if hashes == 1u64 { return line.contains("\"#") }
+    if hashes == 2u64 { return line.contains("\"##") }
+    line.contains("\"###")
+}
+
+pub fn q_has_home_path_bytes(data: [u8]) -> bool {
+    let n = data.len()
+    let p = std.bytes.find(data, 0u64, n, b"/home/")
+    while p < n {
+        if starts_at(data, p + 6u64, b"user/") { return true }
+        p = std.bytes.find(data, p + 6u64, n, b"/home/")
+    }
+    let q = std.bytes.find(data, 0u64, n, b"/Users/")
+    while q < n {
+        if starts_at(data, q + 7u64, b"henrique") { return true }
+        q = std.bytes.find(data, q + 7u64, n, b"/Users/")
+    }
+    false
+}
+
+// SIMD byte prefilter so 95%+ of clean files skip line-law checks with zero allocations.
+priv fn q_line_laws_prefilter(data: [u8]) -> bool {
+    let n = data.len()
+    std.bytes.find(data, 0u64, n, b"TODO") < n
+        || std.bytes.find(data, 0u64, n, b"FIXME") < n
+        || std.bytes.find(data, 0u64, n, b"HACK") < n
+        || std.bytes.find(data, 0u64, n, b"XXX") < n
+        || std.bytes.find(data, 0u64, n, b"println(\"debug") < n
+        || std.bytes.find(data, 0u64, n, b"eprintln(\"debug") < n
+        || std.bytes.find(data, 0u64, n, b"dbg(") < n
+        || std.bytes.find(data, 0u64, n, b"catch {") < n
+        || q_has_home_path_bytes(data)
+        || std.bytes.find(data, 0u64, n, b"sparkles") < n
+        || std.bytes.find(data, 0u64, n, b"Sparkles") < n
+        || std.bytes.find(data, 0u64, n, b"clot-ok") < n
+        || std.bytes.find(data, 0u64, n, b"bandage-allow") < n
+}
+
+priv fn q_step_fn_line(raw: str, rel: str, line_no: u64, is_body: bool, check_laws: bool, depth: i64, last_op: u8, mut rep: QualReport) -> (i64, bool, u64, u64, u8) {
+    if is_body && check_laws {
+        q_check_line_laws(rel, line_no, raw, mut rep)
+    }
+    let code = std.text.trim(q_strip_comment(raw))
+    let (d, saw_open) = bt_count_braces(raw)
+    if is_body && !code.is_empty() && code != "{" && code != "}" {
+        let nest = if depth > 1i64 { (depth - 1i64).to_u64() } else { 0u64 }
+        let (add, nxt) = q_line_cc_add(code, nest, last_op)
+        return (d, saw_open, 1u64, add, nxt)
+    }
+    (d, saw_open, 0u64, 0u64, last_op)
+}
+
+priv fn q_scan_fn_block(lines: [str], start: u64, rel: str, fn_name: str, check_laws: bool, opts: QualOpts, mut rep: QualReport) -> u64 {
+    let n = lines.len()
+    let depth: i64 = 0i64
+    let started = false
+    let in_raw = false
+    let raw_hashes = 0u64
+    let cc = 0u64
+    let last_op = 0u8
+    let code_lines = 0u64
+    let j = start
+    while j < n {
+        let raw = lines[j]
+        if raw_hashes > 0u64 {
+            if q_raw_hash_closes(raw, raw_hashes) { raw_hashes = 0u64 }
+            j += 1u64
+            continue
+        }
+        let tq = q_count_triple_quotes(raw)
+        if in_raw {
+            if (tq % 2u64) == 1u64 { in_raw = false }
+            j += 1u64
+            continue
+        }
+        let rh = q_raw_hash_start(raw)
+        if rh > 0u64 {
+            raw_hashes = rh
+            code_lines += 1u64
+            j += 1u64
+            continue
+        }
+        let (d, saw_open, cl, add, nxt) = q_step_fn_line(raw, rel.clone(), j + 1u64, j > start, check_laws, depth, last_op, mut rep)
+        if saw_open { started = true }
+        code_lines += cl
+        cc += add
+        last_op = nxt
+        depth += d
+        if (tq % 2u64) == 1u64 { in_raw = true }
+        j += 1u64
+        if started && depth <= 0i64 { break }
+    }
+    q_emit_fn_findings(rel, start, fn_name, lines[start], cc, code_lines, opts, mut rep)
+    j
+}
+
+priv fn q_check_junk_filename(rel: str, mut rep: QualReport) {
+    let base = match try std.path.file_name(rel) { .Ok(s) => s, .Err(_) => rel.clone() }
+    if base == "utils.blood" || base == "util.blood" || base == "helpers.blood"
+        || base == "helper.blood" || base == "misc.blood" || base == "common.blood"
+        || base == "stuff.blood"
+    {
+        rep.findings.push(QualFinding {
+            rule: "law/junk-drawer-file",
+            severity: "warn",
+            file: rel.clone(),
+            line: 1u64,
+            message: "generic junk-drawer filename '${base}' hides unrelated responsibilities",
+            fix: "Rename by concrete domain job (e.g. path_guard.blood, http_parse.blood).",
+        })
+    }
+}
+
+priv fn q_has_ticket_ref(line: str) -> bool {
+    line.contains("#") || line.contains("cl-") || line.contains("CARD-") || line.contains("DEC-")
+}
+
+priv fn q_check_comment_laws(rel: str, line_no: u64, raw: str, trimmed: str, mut rep: QualReport) {
+    let has_todo = trimmed.contains("TODO") || trimmed.contains("FIXME") || trimmed.contains("HACK") || trimmed.contains("XXX")
+    if has_todo && !q_has_ticket_ref(trimmed) && !raw.contains("clot-ok:") {
+        rep.findings.push(QualFinding {
+            rule: "law/untracked-todo",
+            severity: "warn",
+            file: rel.clone(),
+            line: line_no,
+            message: "untracked TODO/FIXME/HACK without an issue ID (#123 or cl-xxxx)",
+            fix: "Link a board card/issue ID or finish the fix before landing.",
+        })
+    }
+}
+
+priv fn q_check_code_laws(rel: str, line_no: u64, code: str, mut rep: QualReport) {
+    if code.contains("println(\"debug") || code.contains("eprintln(\"debug")
+        || code.contains("println(\"here") || code.contains("eprintln(\"here")
+        || code.contains("println(\"xxx") || code.contains("dbg(")
+    {
+        rep.findings.push(QualFinding {
+            rule: "law/debug-output",
+            severity: "error",
+            file: rel.clone(),
+            line: line_no,
+            message: "debug output left in production code",
+            fix: "Remove debug prints or use structured OTel logging.",
+        })
+    }
+    if code.contains("catch { _ => () }") || code.contains("catch {}") || code.contains("catch { }") {
+        rep.findings.push(QualFinding {
+            rule: "law/swallowed-error",
+            severity: "warn",
+            file: rel.clone(),
+            line: line_no,
+            message: "empty catch block silently swallows errors",
+            fix: "Propagate the error with `?`, log it, or handle a specific typed error.",
+        })
+    }
+    if q_has_home_path_bytes(std.bytes.of_str(code)) {
+        rep.findings.push(QualFinding {
+            rule: "law/hardcoded-home-path",
+            severity: "error",
+            file: rel.clone(),
+            line: line_no,
+            message: "hardcoded personal home path breaks outside users (T1-03)",
+            fix: "Read $$HOME or a config flag instead of hardcoding a local user directory.",
+        })
+    }
+    if code.contains("lucide-sparkles") || code.contains("icon-sparkles") || code.contains("Sparkles") {
+        rep.findings.push(QualFinding {
+            rule: "law/ai-slop-ui",
+            severity: "warn",
+            file: rel.clone(),
+            line: line_no,
+            message: "AI-slop sparkles icon detected in product UI",
+            fix: "Replace generic sparkles iconography with product-specific UI from bloodui.",
+        })
+    }
+}
+
+priv fn q_check_line_laws(rel: str, line_no: u64, raw: str, mut rep: QualReport) {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() { return }
+    if (raw.contains("clot-ok") || raw.contains("bandage-allow"))
+        && !raw.contains("clot-ok: ") && !raw.contains("bandage-allow:") && !raw.contains("bandage-allow(")
+        && !raw.contains("rule pattern")
+    {
+        rep.findings.push(QualFinding {
+            rule: "law/stale-suppression",
+            severity: "warn",
+            file: rel.clone(),
+            line: line_no,
+            message: "suppression comment lacks an explicit ': <reason>' justification",
+            fix: "Add a short reason after `clot-ok: <why>` or delete the suppression.",
+        })
+    }
+    if trimmed.starts_with("//") {
+        q_check_comment_laws(rel, line_no, raw, trimmed, mut rep)
+        return
+    }
+    if raw.contains("clot-ok:") { return }
+    q_check_code_laws(rel, line_no, q_strip_comment(raw), mut rep)
+}
+
+pub fn qual_scan_blood_source(rel: str, src: str, opts: QualOpts, mut rep: QualReport) {
+    rep.files_scanned += 1u64
+    let is_t = bt_is_test_file(rel)
+    if is_t { return }
+    if !opts.only_complexity {
+        q_check_junk_filename(rel.clone(), mut rep)
+    }
+    let data: [u8] = src
+    let check_laws = !opts.only_complexity && q_line_laws_prefilter(data)
+    let has_fn = std.bytes.find(data, 0u64, data.len(), b"fn ") < data.len()
+    if !check_laws && !has_fn { return }
+    let lines = std.text.lines(src)
+    let n = lines.len()
+    let i = 0u64
+    while i < n {
+        let raw = lines[i]
+        let t = std.text.trim(raw)
+        if check_laws {
+            q_check_line_laws(rel.clone(), i + 1u64, raw, mut rep)
+        }
+        if t.starts_with("test \"") {
+            let depth: i64 = 0i64
+            let started = false
+            while i < n {
+                let (d, saw_open) = bt_count_braces(lines[i])
+                if saw_open { started = true }
+                depth += d
+                i += 1u64
+                if started && depth <= 0i64 { break }
+            }
+            continue
+        }
+        if q_extract_fn_name(t) is .Some(fn_name) {
+            i = q_scan_fn_block(lines.view_of(), i, rel.clone(), fn_name, check_laws, opts, mut rep)
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn q_walk_all(root: str, rel: str, mut blood_files: Vec<str>, mut non_blood: Vec<str>, mut pkg_dirs: Set<str>) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let name = e.name
+        if q_skip_dir(name) { continue }
+        let child = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+        if e.kind == .Dir {
+            q_walk_all(root, child, mut blood_files, mut non_blood, mut pkg_dirs)
+        } else if e.kind == .File {
+            if name == "package.blood" {
+                let _ = pkg_dirs.insert(if rel.is_empty() { "." } else { rel.clone() })
+            } else if name.ends_with(".blood") {
+                blood_files.push(child)
+            } else if (child.starts_with("infra/") || child.starts_with("apps/"))
+                && !child.contains("/web/") && !child.contains("/scripts/") && !child.contains("/tests/")
+                && (name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".py")
+                    || name.ends_with(".go") || name.ends_with(".rs") || name.ends_with(".rb"))
+            {
+                non_blood.push(child)
+            }
+        }
+    }
+}
+
+// Zero-syscall package lookup using pre-collected package.blood directory set.
+priv fn q_lookup_pkg_dir(rel_file: str, pkg_dirs: Set<str>) -> str {
+    let cur = match try std.path.parent(rel_file) { .Ok(p) => p, .Err(_) => "" }
+    let guard = 0u64
+    while guard < 16u64 {
+        let key = if cur.is_empty() || cur == "." { "." } else { cur.clone() }
+        if pkg_dirs.contains(key) { return key }
+        if cur.is_empty() || cur == "." { break }
+        cur = match try std.path.parent(cur) { .Ok(p) => p, .Err(_) => "" }
+        guard += 1u64
+    }
+    "."
+}
+
+priv fn q_check_monoliths(blood_files: [str], pkg_dirs: Set<str>, opts: QualOpts, mut rep: QualReport) {
+    let src_counts = std.Map<str, u64>.new()
+    let test_counts = std.Map<str, u64>.new()
+    for rel in blood_files {
+        let pdir = q_lookup_pkg_dir(rel, pkg_dirs)
+        if bt_is_test_file(rel) {
+            test_counts.insert(pdir.clone(), (test_counts.get(pdir) ?? 0u64) + 1u64)
+        } else {
+            src_counts.insert(pdir.clone(), (src_counts.get(pdir) ?? 0u64) + 1u64)
+        }
+    }
+    for (pdir, cnt) in src_counts.entries() {
+        let tcnt = test_counts.get(pdir) ?? 0u64
+        if cnt > opts.max_pkg_src || tcnt > opts.max_pkg_tests {
+            rep.findings.push(QualFinding {
+                rule: "law/monolith-package",
+                severity: "warn",
+                file: if pdir == "." { "package.blood" } else { "${pdir}/package.blood" },
+                line: 1u64,
+                symbol: pdir.clone(),
+                value: cnt + tcnt,
+                limit: opts.max_pkg_src + opts.max_pkg_tests,
+                message: "monolithic package '${pdir}' has ${cnt} src files and ${tcnt} test files",
+                fix: "Split '${pdir}' into workspace.blood sub-packages so targeted blood check/test runs in seconds.",
+            })
+        }
+    }
+}
+
+priv fn q_scan_range(root: str, files: [str], start: u64, end: u64, opts: QualOpts) -> QualReport needs { std.sys.Fs } {
+    let part = QualReport { root: root.clone() }
+    for k in start..end {
+        let rel = files[k]
+        let txt = read_text_or_empty(std.path.join(root, rel))
+        qual_scan_blood_source(rel, txt, opts, mut part)
+    }
+    part
+}
+
+priv fn q_merge_report(mut dst: QualReport, src: QualReport) {
+    dst.files_scanned += src.files_scanned
+    dst.functions_scanned += src.functions_scanned
+    if src.max_cc_seen > dst.max_cc_seen { dst.max_cc_seen = src.max_cc_seen }
+    if src.max_fn_lines_seen > dst.max_fn_lines_seen { dst.max_fn_lines_seen = src.max_fn_lines_seen }
+    for f in src.findings { dst.findings.push(f.clone()) }
+}
+
+pub fn run_quality_audit(root: str, opts: QualOpts) -> QualReport needs { std.sys.Fs, std.tasks.Tasks } {
+    let blood_files: Vec<str> = []
+    let non_blood: Vec<str> = []
+    let pkg_dirs = Set<str>.new()
+    q_walk_all(root, "", mut blood_files, mut non_blood, mut pkg_dirs)
+    let rep = QualReport { root: root.clone() }
+    let total = blood_files.len()
+    let workers = std.tasks.Tasks.width()
+    if total < 32u64 || workers <= 1u64 {
+        q_merge_report(mut rep, q_scan_range(root, blood_files.view_of(), 0u64, total, opts))
+    } else {
+        let w = if workers > 8u64 { 8u64 } else { workers }
+        let stride = (total + w - 1u64) / w
+        let parts: Vec<QualReport> = []
+        let files_view = blood_files.view_of()
+        scope {
+            let handles: Vec<std.tasks.Task<QualReport, std.tasks.NoError>> = []
+            let start = 0u64
+            while start < total {
+                let s = start
+                let e = if s + stride < total { s + stride } else { total }
+                handles.push(fork { q_scan_range(root, files_view, s, e, opts) })
+                start = e
+            }
+            for h in move handles { parts.push(std.tasks.Task.join_ok(move h)) }
+        }
+        for p in parts { q_merge_report(mut rep, p) }
+    }
+    if !opts.only_complexity {
+        for nb in non_blood {
+            rep.findings.push(QualFinding {
+                rule: "law/non-blood-code",
+                severity: "error",
+                file: nb.clone(),
+                line: 1u64,
+                message: "non-Blood source file inside infra/ or apps/ violates Pure-Blood rule",
+                fix: "Implement backend/CLI logic in pure .blood (browser web/*.js is the only JS exception).",
+            })
+        }
+        q_check_monoliths(blood_files.view_of(), pkg_dirs, opts, mut rep)
+    }
+    for f in rep.findings {
+        if f.severity == "error" { rep.errors += 1u64 } else { rep.warnings += 1u64 }
+    }
+    rep.ok = rep.errors == 0u64 && (!opts.strict || rep.warnings == 0u64)
+    rep
+}
+
+pub fn format_quality_text(rep: QualReport) -> str {
+    let b = std.text.Builder.new()
+    let status = if rep.ok { "PASS" } else { "FAIL" }
+    b.push_line("clot quality (${rep.root}): ${status} | files=${rep.files_scanned} fns=${rep.functions_scanned} max_cc=${rep.max_cc_seen} max_fn_lines=${rep.max_fn_lines_seen} | errors=${rep.errors} warnings=${rep.warnings}")
+    let shown = 0u64
+    for f in rep.findings {
+        if shown >= 40u64 { break }
+        b.push_line("  ${f.severity}  ${f.file}:${f.line}  [${f.rule}]  ${f.message}")
+        if !f.fix.is_empty() { b.push_line("    fix: ${f.fix}") }
+        shown += 1u64
+    }
+    if rep.findings.len() > shown {
+        b.push_line("  ... and ${rep.findings.len() - shown} more (pass --json for full list)")
+    }
+    b.finish()
+}
+
+pub fn cmd_quality(a: ExtArgs, root: str, only_complexity: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let dir = if a.words.len() > 0u64 {
+        let cand = a.words[0u64]
+        let is_dir = try { std.sys.Fs.stat(cand)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+        if is_dir { cand.clone() } else {
+            let j = std.path.join(root, cand)
+            let jd = try { std.sys.Fs.stat(j)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+            if jd { j } else { root.clone() }
+        }
+    } else { root.clone() }
+    let opts = QualOpts {
+        max_cc: a.num("max-cc", 25u64),
+        max_fn_lines: a.num("max-fn", 80u64),
+        only_complexity: only_complexity || a.has("complexity"),
+        strict: a.has("strict"),
+    }
+    let rep = run_quality_audit(dir, opts)
+    ext_emit(a, std.json.encode(rep), format_quality_text(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}

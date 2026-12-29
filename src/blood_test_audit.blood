@@ -19,6 +19,9 @@ pub struct BtTestInfo {
     pub has_memfs: bool = false
     pub has_tag: bool = false
     pub heavy_io: bool = false
+    pub has_behavior_call: bool = false
+    pub has_struct_lit: bool = false
+    pub const_echo_asserts: u64 = 0u64
     pub weight: u64 = 1u64
     pub grade: str = "ok"
     pub reason: str = ""
@@ -193,6 +196,16 @@ priv fn bt_finalize_test(mut info: BtTestInfo) {
         info.reason = "trivial-assert"
         return
     }
+    if info.const_echo_asserts > 0u64 && info.const_echo_asserts >= info.assert_count && !info.has_behavior_call {
+        info.grade = "weak"
+        info.reason = "const-echo"
+        return
+    }
+    if info.has_struct_lit && !info.has_behavior_call && info.lines_count <= 8u64 {
+        info.grade = "weak"
+        info.reason = "mirror-struct"
+        return
+    }
     if info.loose_asserts > 0u64 && info.loose_asserts >= info.assert_count {
         info.grade = "weak"
         info.reason = "loose-only"
@@ -202,11 +215,30 @@ priv fn bt_finalize_test(mut info: BtTestInfo) {
     info.reason = ""
 }
 
+priv fn bt_is_const_echo(ln: str) -> bool {
+    if !ln.starts_with("assert ") { return false }
+    (ln.contains("VERSION ==") || ln.contains("version() ==") || ln.contains("package_name() =="))
+        && ln.contains("\"")
+}
+
+priv fn bt_line_has_call(ln: str) -> bool {
+    if ln.starts_with("test \"") || ln.starts_with("//") { return false }
+    let p = try { ln.find("(")? } catch { NotFound { .. } => return false }
+    if p == 0u64 { return false }
+    let prefix = std.text.trim(ln[0u64..p])
+    if prefix == "assert" || prefix == "if" || prefix == "while" { return false }
+    if ln.contains("version()") || ln.contains("package_name()") { return false }
+    true
+}
+
 priv fn bt_record_body_line(ln: str, mut info: BtTestInfo) {
     if ln.starts_with("//") { return }
     if bt_line_has_assert(ln) { info.assert_count += 1u64 }
     if bt_is_trivial_assert(ln) { info.trivial_asserts += 1u64 }
+    if bt_is_const_echo(ln) { info.const_echo_asserts += 1u64 }
     if bt_is_loose_assert(ln) { info.loose_asserts += 1u64 }
+    if bt_line_has_call(ln) { info.has_behavior_call = true }
+    if ln.starts_with("let ") && ln.contains("{") && ln.contains(":") { info.has_struct_lit = true }
     if bt_line_has_verify(ln) { info.has_verify = true }
     if ln.contains("MemFs") || ln.contains("Clock.Test") || ln.contains("Random.Fixed") { info.has_memfs = true }
     if ln.contains("TempDir") || ln.contains("std.sys.Process") || ln.contains("http://") || ln.contains("127.0.0.1") { info.heavy_io = true }
@@ -283,41 +315,143 @@ pub fn bt_find_pkg_dir(root: str, rel_file: str) -> str needs { std.sys.Fs } {
     "."
 }
 
-pub fn bt_audit_prune(root: str) -> BtPruneReport needs { std.sys.Fs } {
-    let files = bt_collect_files_by_ext(root, ".blood")
+priv fn bt_count_newlines(txt: str) -> u64 {
+    let bs: [u8] = txt
+    let n = bs.len()
+    if n == 0u64 { return 0u64 }
+    let lines = 1u64
+    let i = 0u64
+    while i < n {
+        let nl = std.bytes.find_byte(bs, i, n, 10u8)
+        if nl >= n { break }
+        lines += 1u64
+        i = nl + 1u64
+    }
+    lines
+}
+
+priv fn bt_walk_blood_and_pkgs(root: str, rel: str, mut files: Vec<str>, mut pkg_dirs: Set<str>) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let name = e.name
+        if bt_skip_dir(name) { continue }
+        let child = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+        if e.kind == .Dir {
+            bt_walk_blood_and_pkgs(root, child, mut files, mut pkg_dirs)
+        } else if e.kind == .File {
+            if name == "package.blood" {
+                let _ = pkg_dirs.insert(if rel.is_empty() { "." } else { rel.clone() })
+            } else if name.ends_with(".blood") {
+                files.push(child)
+            }
+        }
+    }
+}
+
+priv fn bt_lookup_pkg_dir(rel_file: str, pkg_dirs: Set<str>) -> str {
+    let cur = match try std.path.parent(rel_file) { .Ok(p) => p, .Err(_) => "" }
+    let guard = 0u64
+    while guard < 16u64 {
+        let key = if cur.is_empty() || cur == "." { "." } else { cur.clone() }
+        if pkg_dirs.contains(key) { return key }
+        if cur.is_empty() || cur == "." { break }
+        cur = match try std.path.parent(cur) { .Ok(p) => p, .Err(_) => "" }
+        guard += 1u64
+    }
+    "."
+}
+
+priv struct BtPruneChunk {
+    pub test_files: u64 = 0u64
+    pub src_files: u64 = 0u64
+    pub test_loc: u64 = 0u64
+    pub src_loc: u64 = 0u64
+    pub total_tests: u64 = 0u64
+    pub strong_tests: u64 = 0u64
+    pub ok_tests: u64 = 0u64
+    pub weak_tests: u64 = 0u64
+    pub pkg_hits: Vec<(str, u64)> = []
+    pub prune_candidates: Vec<BtTestInfo> = []
+}
+
+priv fn bt_prune_range(root: str, files: [str], start: u64, end: u64, pkg_dirs: Set<str>) -> BtPruneChunk needs { std.sys.Fs } {
+    let ch = BtPruneChunk {}
+    for k in start..end {
+        let rel = files[k]
+        let txt = read_text_or_empty(std.path.join(root, rel))
+        let loc = bt_count_newlines(txt)
+        if bt_is_test_file(rel) {
+            ch.test_files += 1u64
+            ch.test_loc += loc
+        } else if !rel.ends_with("_gen.blood") {
+            ch.src_files += 1u64
+            ch.src_loc += loc
+        }
+        let bs: [u8] = txt
+        if std.bytes.find(bs, 0u64, bs.len(), b"test \"") >= bs.len() { continue }
+        let tests = bt_scan_file_tests(rel, txt)
+        if tests.len() > 0u64 {
+            ch.pkg_hits.push((bt_lookup_pkg_dir(rel, pkg_dirs), tests.len()))
+        }
+        for t in tests {
+            ch.total_tests += 1u64
+            if t.grade == "strong" { ch.strong_tests += 1u64 }
+            else if t.grade == "weak" {
+                ch.weak_tests += 1u64
+                ch.prune_candidates.push(t.clone())
+            } else {
+                ch.ok_tests += 1u64
+            }
+        }
+    }
+    ch
+}
+
+priv fn bt_merge_prune_chunk(mut rep: BtPruneReport, ch: BtPruneChunk, mut pkg_tfiles: std.Map<str, u64>, mut pkg_tblocks: std.Map<str, u64>) {
+    rep.test_files += ch.test_files
+    rep.src_files += ch.src_files
+    rep.test_loc += ch.test_loc
+    rep.src_loc += ch.src_loc
+    rep.total_tests += ch.total_tests
+    rep.strong_tests += ch.strong_tests
+    rep.ok_tests += ch.ok_tests
+    rep.weak_tests += ch.weak_tests
+    for (pdir, cnt) in ch.pkg_hits {
+        pkg_tfiles.insert(pdir.clone(), (pkg_tfiles.get(pdir) ?? 0u64) + 1u64)
+        pkg_tblocks.insert(pdir.clone(), (pkg_tblocks.get(pdir) ?? 0u64) + cnt)
+    }
+    for c in ch.prune_candidates { rep.prune_candidates.push(c.clone()) }
+}
+
+pub fn bt_audit_prune(root: str) -> BtPruneReport needs { std.sys.Fs, std.tasks.Tasks } {
+    let files: Vec<str> = []
+    let pkg_dirs = Set<str>.new()
+    bt_walk_blood_and_pkgs(root, "", mut files, mut pkg_dirs)
     let rep = BtPruneReport { root: root.clone() }
     let pkg_tfiles = std.Map<str, u64>.new()
     let pkg_tblocks = std.Map<str, u64>.new()
-    for rel in files {
-        let abs = std.path.join(root, rel)
-        let txt = read_text_or_empty(abs)
-        let loc = std.text.lines(txt).len()
-        let is_t = bt_is_test_file(rel)
-        if is_t {
-            rep.test_files += 1u64
-            rep.test_loc += loc
-        } else if !rel.ends_with("_gen.blood") {
-            rep.src_files += 1u64
-            rep.src_loc += loc
-        }
-        let tests = bt_scan_file_tests(rel, txt)
-        if tests.len() > 0u64 {
-            let pdir = bt_find_pkg_dir(root, rel)
-            let prev_f = pkg_tfiles.get(pdir) ?? 0u64
-            let prev_b = pkg_tblocks.get(pdir) ?? 0u64
-            pkg_tfiles.insert(pdir.clone(), prev_f + 1u64)
-            pkg_tblocks.insert(pdir, prev_b + tests.len())
-        }
-        for t in tests {
-            rep.total_tests += 1u64
-            if t.grade == "strong" { rep.strong_tests += 1u64 }
-            else if t.grade == "weak" {
-                rep.weak_tests += 1u64
-                rep.prune_candidates.push(t.clone())
-            } else {
-                rep.ok_tests += 1u64
+    let total = files.len()
+    let workers = std.tasks.Tasks.width()
+    if total < 32u64 || workers <= 1u64 {
+        bt_merge_prune_chunk(mut rep, bt_prune_range(root, files.view_of(), 0u64, total, pkg_dirs), mut pkg_tfiles, mut pkg_tblocks)
+    } else {
+        let w = if workers > 8u64 { 8u64 } else { workers }
+        let stride = (total + w - 1u64) / w
+        let chunks: Vec<BtPruneChunk> = []
+        let files_view = files.view_of()
+        scope {
+            let handles: Vec<std.tasks.Task<BtPruneChunk, std.tasks.NoError>> = []
+            let start = 0u64
+            while start < total {
+                let s = start
+                let e = if s + stride < total { s + stride } else { total }
+                handles.push(fork { bt_prune_range(root, files_view, s, e, pkg_dirs) })
+                start = e
             }
+            for h in move handles { chunks.push(std.tasks.Task.join_ok(move h)) }
         }
+        for ch in chunks { bt_merge_prune_chunk(mut rep, ch, mut pkg_tfiles, mut pkg_tblocks) }
     }
     for (pdir, tf) in pkg_tfiles.entries() {
         let tb = pkg_tblocks.get(pdir) ?? 0u64

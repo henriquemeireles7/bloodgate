@@ -1,0 +1,104 @@
+namespace clot
+
+// Self-testing positive, negative, and adversarial evasion proofs for:
+//   - `clot quality` / `clot complexity` (bandage replacement + 12 mechanical laws)
+//   - `clot security` (audit rules, attack-surface mapper, duplicate-key privacy firewall)
+//   - `clot test prune` (const-echo + mirror-struct + weak test detection)
+
+test "clot_quality: clean code passes with zero findings" {
+    let clean = "namespace demo\n\npub fn add(a: i64, b: i64) -> i64 {\n    if a < 0i64 { return b }\n    a + b\n}\n"
+    let rep = QualReport { root: "." }
+    qual_scan_blood_source("src/math.blood", clean, QualOpts {}, mut rep)
+    assert rep.findings.len() == 0u64
+    assert rep.functions_scanned == 1u64
+    assert rep.max_cc_seen == 1u64
+}
+
+test "clot_quality: cognitive complexity > 25 fails and <= 25 passes" {
+    let b = std.text.Builder.new()
+    b.push_line("namespace demo")
+    b.push_line("pub fn nested_mess(a: bool, b: bool, c: bool) -> i64 {")
+    b.push_line("    if a {")
+    b.push_line("        if b {")
+    b.push_line("            if c {")
+    b.push_line("                while a {")
+    b.push_line("                    if a && b || c {")
+    b.push_line("                        if a && b && c { return 1i64 }")
+    b.push_line("                    }")
+    b.push_line("                }")
+    b.push_line("            }")
+    b.push_line("        }")
+    b.push_line("    }")
+    b.push_line("    0i64")
+    b.push_line("}")
+    let rep = QualReport { root: "." }
+    qual_scan_blood_source("src/bad_cc.blood", b.finish(), QualOpts { max_cc: 10u64 }, mut rep)
+    assert rep.max_cc_seen > 10u64
+    assert rep.findings.len() == 1u64
+    assert rep.findings[0u64].rule == "law/high-complexity"
+}
+
+test "clot_quality: catches junk-drawer, untracked todo, debug print, swallowed catch, home path, and slop ui" {
+    let home_ex = "${"/home"}/user/secret"
+    let bad = "namespace demo\n// TODO fix this someday\npub fn run() {\n    println(\"debug value\")\n    let p = \"${home_ex}\"\n    let icon = \"lucide-sparkles\"\n    let _ = try { ok() } catch { _ => () }\n}\n"
+    let rep = QualReport { root: "." }
+    qual_scan_blood_source("src/utils.blood", bad, QualOpts {}, mut rep)
+    let rules = Set<str>.new()
+    for f in rep.findings { let _ = rules.insert(f.rule.clone()) }
+    assert rules.contains("law/junk-drawer-file")
+    assert rules.contains("law/untracked-todo")
+    assert rules.contains("law/debug-output")
+    assert rules.contains("law/swallowed-error")
+    assert rules.contains("law/hardcoded-home-path")
+    assert rules.contains("law/ai-slop-ui")
+}
+
+test "clot_quality: tracked TODO with issue id does not trigger false positive" {
+    let ok = "namespace demo\n// TODO(#42): split parser\npub fn ok() -> i64 { 1i64 }\n"
+    let rep = QualReport { root: "." }
+    qual_scan_blood_source("src/parser.blood", ok, QualOpts {}, mut rep)
+    assert rep.findings.len() == 0u64
+}
+
+test "clot_security: clean webhook and cookie handler pass with zero findings" {
+    let clean = "namespace app\npub fn handle_webhook(raw: str, sig: str, event_id: str) -> bool {\n    if !constant_time_eq(hmac_sha256(raw), sig) { return false }\n    if seen_events.contains(event_id) { return false }\n    let h = \"Set-Cookie: sid=abc; HttpOnly; SameSite=Lax; Secure\"\n    true\n}\n"
+    let rep = SecAuditReport { root: "." }
+    sec_scan_source("apps/eddy/src/webhook.blood", clean, mut rep)
+    assert rep.findings.len() == 0u64
+}
+
+test "clot_security: fires payment, auth, tenant, injection, and privacy rules deterministically" {
+    let vuln = "namespace app\npub fn handle_checkout(req: Req) {\n    let key = \"sk_live_abc123456789\"\n    if webhook_sig == expected_sig { }\n    let price = req.amount_cents\n    let fallback = parse_int(x) ?? 0i64 // amount_cents\n    let ck = \"Set-Cookie: sid=123; Path=/\"\n    let c1 = \"Access-Control-Allow-Origin: *\"\n    let c2 = \"Access-Control-Allow-Credentials: true\"\n    let q = \"DELETE FROM users\"\n    let html = \"<script>$${user_input}</script>\"\n    let redir = \"Location: $${next_url}\"\n    let _ = http_get(url)\n    let _ = std.sys.Process.run(\"sh\", [\"-c\", cmd])\n    println(\"user=$${email}\")\n}\n"
+    let rep = SecAuditReport { root: "." }
+    sec_scan_source("apps/eddy/src/checkout_webhook.blood", vuln, mut rep)
+    let ids = Set<str>.new()
+    for f in rep.findings { let _ = ids.insert(f.id.clone()) }
+    assert ids.contains("SEC-PAY-WEBHOOK-SIG-RAW")
+    assert ids.contains("SEC-PAY-WEBHOOK-REPLAY")
+    assert ids.contains("SEC-PAY-LIVE-KEY-GUARD")
+    assert ids.contains("SEC-PAY-TIMING-COMPARE")
+    assert ids.contains("SEC-PAY-CLIENT-PRICE")
+    assert ids.contains("SEC-AUTH-COOKIE-FLAGS")
+    assert ids.contains("SEC-AUTH-CORS-WILDCARD-CREDS")
+    assert ids.contains("SEC-TENANT-UNSCOPED-MUTATION")
+    assert ids.contains("SEC-INJ-RAW-HTML-XSS")
+    assert ids.contains("SEC-INJ-OPEN-REDIRECT")
+    assert ids.contains("SEC-INJ-SSRF-UNVALIDATED")
+    assert ids.contains("SEC-INJ-CMD-EXEC")
+    assert ids.contains("SEC-PII-IN-LOGS")
+}
+
+test "clot_security: privacy firewall detects duplicate JSON key smuggling and passes clean JSON" {
+    assert sec_json_has_duplicate_key("{\"role\":\"user\",\"role\":\"admin\"}")
+    assert !sec_json_has_duplicate_key("{\"role\":\"user\",\"nested\":{\"role\":\"admin\"}}")
+}
+
+test "clot_test_prune: flags const-echo and mirror-struct change-detector tests" {
+    let bad_tests = "test \"version string\" {\n    assert VERSION == \"0.1.0\"\n}\n\ntest \"struct fields\" {\n    let cfg = Cfg { port: 8080u16, host: \"localhost\" }\n    assert cfg.port == 8080u16\n}\n"
+    let scanned = bt_scan_file_tests("src/slop_tests.blood", bad_tests)
+    assert scanned.len() == 2u64
+    assert scanned[0u64].grade == "weak"
+    assert scanned[0u64].reason == "const-echo"
+    assert scanned[1u64].grade == "weak"
+    assert scanned[1u64].reason == "mirror-struct"
+}

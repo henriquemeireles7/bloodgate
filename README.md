@@ -15,10 +15,11 @@ Written in <a href="https://blood-lang.org">Blood</a>. Zero <code>.Net</code> ca
 
 <p>
   <a href="#quickstart-60-seconds">Quickstart</a> ·
+  <a href="#auto-fix--proof-badges">Auto-fix &amp; badges</a> ·
   <a href="#zero-worktree-ci">Zero-worktree CI</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#local-issue-board--health-pulse">Issues &amp; pulse</a> ·
   <a href="#command-index--docs">Commands &amp; docs</a> ·
+  <a href="docs/INTEGRATIONS.md">Integrations</a> ·
   <a href="skills/clot/SKILL.md">Agent Skill</a> ·
   <a href="examples/README.md">Examples</a>
 </p>
@@ -26,16 +27,20 @@ Written in <a href="https://blood-lang.org">Blood</a>. Zero <code>.Net</code> ca
 </div>
 
 > [!NOTE]
-> **Status & Trust:** Pre-1.0 (`v0.9.0` prebuilt / `0.11.1` on `main`); CLI flags and JSON schemas follow semver-minor stabilization until `1.0`.
+> **Status & Trust:** Pre-1.0 (`v0.9.0` prebuilt / `0.12.0` on `main`); CLI flags and checked-in JSON schemas ([`schemas/`](schemas/check.schema.json)) follow semver-minor stabilization until `1.0`.
 > **Zero telemetry & compiler-proven offline:** `clot` never phones home, holds zero `.Net` capability across [`workspace.blood`](workspace.blood), and keeps `clot-scan` free of both `.Net` and `.Process` (`clot` itself uses `.Process` only for `git` and user-declared `clot.json` steps).
 
 ## Quickstart (60 seconds)
 
-### 1. Install (choose 1-line or inspectable strict-signature route)
+### 1. Install (Homebrew, 1-line script, or strict PQ signature route)
 
-**One-line install** (prebuilt binaries, no Blood or Clang needed):
+**Homebrew (macOS / Linux)** or **one-line install** (prebuilt binaries, no Blood or Clang needed):
 
 ```sh
+# Homebrew tap
+brew install henriquemeireles7/tap/clot
+
+# Or verified shell installer (Linux x86-64, macOS arm64, WSL2)
 curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/clot/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 clot version
@@ -57,11 +62,11 @@ clot version
 |---|---|---|
 | macOS 15+ Apple Silicon (`arm64`) | Shipped (`v0.9.0`+) | Optional OpenSSL 3.5+ for strict PQ signature checks |
 | Linux x86-64 | Shipped (`v0.9.0`+) | AVX2, glibc 2.28+ |
-| Linux arm64 (`aarch64`) | Source (`0.11.1`, next release) | Build from source with Blood `0.0.23` + Clang 16+ until `v0.11.1` ships |
+| Linux arm64 (`aarch64`) | Source (`0.12.0`, next release) | Build from source with Blood `0.0.23` + Clang 16+ until `v0.12.0` ships |
 | Windows WSL2 | Shipped via Linux x86-64 binary | WSL2 x86-64 with AVX2 |
 
-- **Cache / Update / Uninstall:** Per-repo state and caches live only in `.git/clot` (plus optional `clot.json`). Re-run `install.sh` to update; uninstall with `rm -f ~/.local/bin/clot ~/.local/bin/clot-scan ~/.local/bin/clot-issue`.
-- **Release vs. source honesty:** Latest prebuilt release **`v0.9.0`** runs `check`, `secrets`, `paths`, `loc`, `hash`, `gate`, `land`, `submit`, `wt`, `issue`, and `pulse`. Source `main` (**`0.11.1`**) adds `clot mcp`, `clot lsp`, `clot explain --json`, and enhanced multi-stack `init --dry-run` suite detection (labeled `(source / 0.11.1)` below).
+- **Cache / Update / Uninstall:** Per-repo state and caches live only in `.git/clot` (plus optional `clot.json`). Re-run `install.sh` (or `brew upgrade clot`) to update; uninstall with `rm -f ~/.local/bin/clot ~/.local/bin/clot-scan ~/.local/bin/clot-issue`.
+- **Release vs. source honesty:** Latest prebuilt release **`v0.9.0`** runs `check`, `secrets`, `paths`, `loc`, `hash`, `gate`, `land`, `submit`, `wt`, `issue`, and `pulse`. Source `main` (**`0.12.0`**) adds `clot fix`, `clot badge` / `clot report --share`, `clot completions`, `clot init --editor`, `NO_COLOR=1`, `clot mcp`, `clot lsp`, `clot explain --json`, and checked-in JSON schemas (labeled `(source / 0.12.0)` below).
 
 ### 2. First Value in 10 seconds (reversible, zero changes to your repo)
 
@@ -86,20 +91,34 @@ Creates a disposable directory, writes a skipped test, proves `clot check .` cat
 
 ```sh
 clot check .                  # anti-cheat, secrets, hygiene in <100 ms (exit 0 clean, 1 finding, 2 bad usage)
+clot fix . --dry-run --json   # preview deterministic auto-fixes without mutating files (0.12.0)
 clot doctor . --json          # inspect environment & next setup step without writing files
-clot init . --dry-run --json  # preview auto-detected Node, Bun, Python, Go, or Rust suites (0.11.1 expands stack detection)
+clot init . --dry-run --json  # preview auto-detected Node, Bun, Python, Go, or Rust suites
+clot badge .                  # emit measured Markdown proof badge + receipt (0.12.0)
 ```
 
 ### AI Agent prompt (paste into Claude Code, Codex, Gemini, or Cursor — read-only first)
 
 ```text
-Read skills/clot/SKILL.md first. Use the installed clot binary to run `clot version`, `clot doctor . --json`, `clot check . --format json`, and `clot init . --dry-run --json`. Summarize any findings with file, line, rule, and fix, plus the detected version. Stop before modifying files, writing clot.json, running test suites, or installing git hooks until I confirm.
+Read skills/clot/SKILL.md first. Use the installed clot binary to run `clot version`, `clot doctor . --json`, `clot check . --format json`, `clot fix . --dry-run --json`, and `clot init . --dry-run --json`. Summarize any findings with file, line, rule, and fix, plus the detected version. Stop before modifying files, writing clot.json, running test suites, or installing git hooks until I confirm.
 ```
 
-- Browse starter configs and workflows in [`examples/README.md`](examples/README.md) or try a [5-minute Node, Bun, Python, Go, or Rust quickstart](docs/QUICKSTART-STACKS.md).
+- Browse starter configs and workflows in [`examples/README.md`](examples/README.md), copy-paste editor & CI setups in [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md), or try a [5-minute Node, Bun, Python, Go, or Rust quickstart](docs/QUICKSTART-STACKS.md).
 - Want to contribute? Read [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (PRs from forks are welcome).
 
 <br>
+
+<div align="center">
+<img src="assets/demo-animated.svg" alt="clot catching test.skip in 11 ms, fixing it with clot fix --apply, passing clot check, and generating a clot badge" width="820">
+</div>
+
+## Auto-fix & Proof Badges _(source / `0.12.0`)_
+
+- **Open-source deterministic auto-fixer (`clot fix`):** Read-only preview by default (`--dry-run` exits `1` when fixable violations exist so CI/agents know repairs are ready). Pass `--apply` to deterministically fix `test.skip(` / `it.skip(` / `describe.skip(`, `test.only(` / `it.only(` / `describe.only(`, standalone JS/TS `debugger;` lines, and trailing whitespace on modified files — 100% Apache-2.0, never touching `.git/`, `node_modules/`, `target/`, `build/`, or binary files.
+- **Viral proof badge & shareable receipt (`clot badge` / `clot report --share`):** Runs a real local scan and outputs a Markdown badge + receipt table (`--format markdown`, default), standalone SVG (`--format svg`), or machine-readable JSON (`--format json`) showing real measured timing, skipped tests, and secret counts.
+- **Editor one-liners (`clot init --editor`):** Preview drop-in MCP/LSP configs read-only for `cursor`, `claude`, `codex`, `vscode`, `zed`, or `neovim` (`clot init --editor claude --dry-run`; write only with `--apply`). Full copy-paste snippets live in [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md).
+- **Shell completions & `NO_COLOR`:** Print ready-to-source completions with `clot completions bash|zsh|fish`. Setting `NO_COLOR=1` suppresses all ANSI escape sequences across text reports.
+- **Checked-in JSON Schemas:** Stable machine contracts for [`check`](schemas/check.schema.json), [`doctor`](schemas/doctor.schema.json), [`fix`](schemas/fix.schema.json), and [`badge`](schemas/badge.schema.json).
 
 <div align="center">
 <img src="assets/demo.svg" alt="clot scanning 6,607 files in 66.8 ms, opening a warm worktree in 2.6 ms, and hitting a 0.1 ms AVX2 suite receipt" width="820">
@@ -189,17 +208,17 @@ clot pulse: healthy
 
 Full reference: [docs/ISSUES-AND-PULSE.md](docs/ISSUES-AND-PULSE.md) (5-state queue, retries/waits, `--events`, beads JSONL import/export).
 
-### MCP server for agents _(source / `0.11.1`)_
+### MCP server for agents _(source / `0.12.0`)_
 
-`clot mcp` is a Model Context Protocol server on stdin/stdout (JSON-RPC 2.0, one message per line, protocol `2025-06-18`; available on `main` / `0.11.1`, not yet in the `v0.9.0` archive). It has no network code: no HTTP, no sockets. Discover the live tool catalog and schemas with `clot mcp --help` or the JSON-RPC `tools/list` request instead of a hardcoded list. Each tool response includes JSON text in `content` alongside parsed `structuredContent` (with top-level JSON arrays wrapped under `items`), matching the corresponding `--json` command. Every tool takes an optional `root`, which must be a worktree of the repository the server started in (outside a repository, `root` is required). For single-checkout per-folder `commit`, `verify`, and `watch`, see `clot folder --help`. Add it to Claude Code (`.mcp.json` or `claude mcp add clot -- clot mcp`):
+`clot mcp` is a Model Context Protocol server on stdin/stdout (JSON-RPC 2.0, one message per line, protocol `2025-06-18`; available on `main` / `0.12.0`, not yet in the `v0.9.0` archive). It has no network code: no HTTP, no sockets. Discover the live tool catalog and schemas with `clot mcp --help` or the JSON-RPC `tools/list` request instead of a hardcoded list. Each tool response includes JSON text in `content` alongside parsed `structuredContent` (with top-level JSON arrays wrapped under `items`), matching the corresponding `--json` command. Every tool takes an optional `root`, which must be a worktree of the repository the server started in (outside a repository, `root` is required). For single-checkout per-folder `commit`, `verify`, and `watch`, see `clot folder --help`. Add it to Claude Code (`.mcp.json` or `claude mcp add clot -- clot mcp`):
 
 ```json
 {"mcpServers":{"clot":{"command":"clot","args":["mcp"]}}}
 ```
 
-### Editor diagnostics _(source / `0.11.1`)_
+### Editor diagnostics _(source / `0.12.0`)_
 
-`clot lsp` is a Language Server Protocol server on stdin/stdout (available on `main` / `0.11.1`, not yet in the `v0.9.0` archive). It scans the open buffer (not the saved file) with the same `check` rules and `secrets` pack as the gate, so a finding shows as a red or yellow underline while you type, offline. It reads `clot.json`, `.clot-secrets-ignore` and the secrets baseline from the workspace root once at start. Point any LSP client at the command `clot lsp`; in Neovim:
+`clot lsp` is a Language Server Protocol server on stdin/stdout (available on `main` / `0.12.0`, not yet in the `v0.9.0` archive). It scans the open buffer (not the saved file) with the same `check` rules and `secrets` pack as the gate, so a finding shows as a red or yellow underline while you type, offline. It reads `clot.json`, `.clot-secrets-ignore` and the secrets baseline from the workspace root once at start. Point any LSP client at the command `clot lsp`; in Neovim:
 
 ```lua
 vim.lsp.start({ name = "clot", cmd = { "clot", "lsp" }, root_dir = vim.fs.root(0, ".git") })
@@ -213,7 +232,8 @@ Every command supports `--json`; finding commands also support `--sarif`. Genera
 
 | Command / Area | Purpose | Reference |
 |---|---|---|
-| `check`, `paths`, `loc`, `hash` | Anti-cheat, anti-slop, hygiene, broken paths, line budgets, AVX2 digests | [docs/RULES.md](docs/RULES.md) |
+| `check`, `fix`, `badge`, `paths`, `loc`, `hash` | Anti-cheat, deterministic auto-fixer, proof badges, broken paths, line budgets, AVX2 digests | [docs/RULES.md](docs/RULES.md) |
+| `init --editor`, `completions`, `mcp`, `lsp` | Editor MCP/LSP configs (Cursor, Claude, Codex, VS Code, Zed, Neovim), shell completions | [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) |
 | `gate`, `land`, `submit`, `ci` | Parallel input-cached steps, signed receipts, merge train, red-main bisect | [docs/GATE-LAND-CI.md](docs/GATE-LAND-CI.md) |
 | `verify-release`, `changelog` | SLH-DSA + Ed25519 release verification, Conventional Commit release notes | [docs/GATE-LAND-CI.md](docs/GATE-LAND-CI.md) |
 | `issue`, `ready`, `pulse` | Local SQLite task board (beads JSONL), 5-state work queue, self-healing pulse | [docs/ISSUES-AND-PULSE.md](docs/ISSUES-AND-PULSE.md) |
@@ -244,7 +264,8 @@ On a runner with a verified installation, scan first. Run configured steps only 
 | `core/` & `scan/` | Zero-`.Net`, zero-`.Process` scanner engine & `clot-scan` binary |
 | `issue/` | Local SQLite issue board (`clot-issue`) |
 | `lib/` | Pure `caps: []` zero-I/O helper library (`clot.lib`) |
-| `docs/` | Rule catalog, gate/CI reference, stack quickstarts, and zero-worktree recipe |
+| `docs/` | Rule catalog, editor/CI [integrations](docs/INTEGRATIONS.md), gate/CI reference, stack quickstarts, and zero-worktree recipe |
+| `schemas/` | Checked-in JSON Schemas for [`check`](schemas/check.schema.json), [`doctor`](schemas/doctor.schema.json), [`fix`](schemas/fix.schema.json), and [`badge`](schemas/badge.schema.json) |
 | `examples/` | Starter [`clot.json`](examples/clot.json) and runnable [examples index](examples/README.md) |
 | `skills/` | AI coding agent skill ([`skills/clot/SKILL.md`](skills/clot/SKILL.md)) |
 
@@ -282,4 +303,4 @@ All 10 core [Blood](https://blood-lang.org) infrastructure repositories are open
 
 ## License
 
-Current source (`0.11.1`+) is licensed under [Apache License 2.0](LICENSE). Earlier `v0.9.0` archives shipped under the MIT License; see [NOTICE](NOTICE) for retained MIT attribution.
+Current source (`0.12.0`+) is licensed under [Apache License 2.0](LICENSE). Earlier `v0.9.0` archives shipped under the MIT License; see [NOTICE](NOTICE) for retained MIT attribution.

@@ -6,7 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-29
+
 ### Added
+- `clot fix`: deterministic 100% Apache-2.0 auto-fixer with safe read-only `--dry-run` preview by default (`--apply` to write, `--json` / `--format json`, `--path <dir>`). Deterministically repairs `test.skip`/`it.skip`/`describe.skip`, `test.only`/`it.only`/`describe.only`, removes standalone JS/TS `debugger;` lines, and strips trailing whitespace on modified files while skipping `.git/`, `node_modules/`, `target/`, `build/`, symlinks, and binary files.
+- `clot badge` and `clot report --share`: measured local proof badge and shareable receipt in Markdown (`--format markdown`, default), standalone SVG (`--format svg`), and JSON (`--format json`).
+- `clot completions <bash|zsh|fish>`: native shell completion scripts covering top-level subcommands and flags.
+- `NO_COLOR=1` support: strips all ANSI escape sequences across text reports when `NO_COLOR` is set and non-empty.
+- `clot init --editor <cursor|claude|codex|vscode|zed|neovim>`: read-only preview by default (`--apply` to write) plus copy-paste editor and GitHub Actions snippets in `docs/INTEGRATIONS.md`.
+- Checked-in JSON Schemas (`schemas/check.schema.json`, `schemas/doctor.schema.json`, `schemas/fix.schema.json`, `schemas/badge.schema.json`).
+- Animated terminal demo SVG (`assets/demo-animated.svg`) and Homebrew tap install documentation (`brew install henriquemeireles7/tap/clot`).
 - 12 native Blood SIMD correctness rules in `clot check` (`482cebc`).
 - Standard open-source community files (`CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, and GitHub issue templates).
 
@@ -111,7 +120,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial open-source release (as `bloodgate`): sub-100 ms local gate, monotonic baseline ratchets, hardcoded-secret detection, custom `pattern`/`arch` rules, serialized local merge queue with SHA-256 receipt caching, and JSON/SARIF/text output with zero `.Net` capability.
 
-[Unreleased]: https://github.com/henriquemeireles7/clot/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/henriquemeireles7/clot/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/henriquemeireles7/clot/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/henriquemeireles7/clot/compare/v0.9.0...v0.11.0
 [0.9.0]: https://github.com/henriquemeireles7/clot/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/henriquemeireles7/clot/compare/v0.7.0...v0.8.0

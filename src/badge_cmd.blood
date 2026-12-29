@@ -1,0 +1,198 @@
+namespace clot
+
+// Viral Proof Badge & Shareable Receipt (`clot badge` / `clot report --share`).
+// Runs a real local scan with zero hardcoded personal paths or fake numbers.
+
+@derive(std.Json, Eq, Show)
+pub struct BadgeReport {
+    pub schema_version: str = "clot.badge.v1"
+    pub ok: bool = true
+    pub version: str = ""
+    pub status: str = "pass"
+    pub label: str = "Gated by clot"
+    pub message: str = ""
+    pub elapsed_ms: f64 = 0.0
+    pub files_scanned: u64 = 0u64
+    pub errors: u64 = 0u64
+    pub warnings: u64 = 0u64
+    pub skipped_tests: u64 = 0u64
+    pub secrets: u64 = 0u64
+    pub findings: u64 = 0u64
+    pub markdown: str = ""
+    pub svg: str = ""
+}
+
+priv fn badge_xml_escape(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16u64)
+    for c in b {
+        if c == 38u8 { out.push_str("&amp;") }
+        else if c == 60u8 { out.push_str("&lt;") }
+        else if c == 62u8 { out.push_str("&gt;") }
+        else if c == 34u8 { out.push_str("&quot;") }
+        else { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn badge_fmt_ms(ms: f64) -> str {
+    if ms < 1.0 { return "<1" }
+    "${ms.round().to_u64()}"
+}
+
+priv fn badge_count_categories(findings: [Finding]) -> (u64, u64) {
+    let skipped: u64 = 0u64
+    let secrets: u64 = 0u64
+    for f in findings {
+        if f.rule == "guard/test-tamper" || f.rule == "guard/test-skip" || f.rule == "guard/test-only" {
+            skipped = skipped + 1u64
+        }
+        if f.rule.starts_with("security/") || f.rule.starts_with("secrets/") || f.rule == "hygiene/sensitive-file" {
+            secrets = secrets + 1u64
+        }
+    }
+    (skipped, secrets)
+}
+
+pub fn render_badge_svg(ok: bool, label: str, message: str) -> str {
+    let left_w = label.len() * 7u64 + 20u64
+    let right_w = message.len() * 7u64 + 24u64
+    let total_w = left_w + right_w
+    let left_x = left_w / 2u64
+    let right_x = left_w + right_w / 2u64
+    let right_fill = if ok { "#16a34a" } else { "#dc2626" }
+    let esc_label = badge_xml_escape(label)
+    let esc_msg = badge_xml_escape(message)
+    let b = std.text.Builder.with_capacity(512u64)
+    b.push_line("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${total_w}\" height=\"24\" viewBox=\"0 0 ${total_w} 24\" role=\"img\" aria-label=\"${esc_label}: ${esc_msg}\">")
+    b.push_line("  <clipPath id=\"r\"><rect width=\"${total_w}\" height=\"24\" rx=\"4\" fill=\"#fff\"/></clipPath>")
+    b.push_line("  <g clip-path=\"url(#r)\">")
+    b.push_line("    <rect width=\"${left_w}\" height=\"24\" fill=\"#18191b\"/>")
+    b.push_line("    <rect x=\"${left_w}\" width=\"${right_w}\" height=\"24\" fill=\"${right_fill}\"/>")
+    b.push_line("  </g>")
+    b.push_line("  <g fill=\"#fff\" text-anchor=\"middle\" font-family=\"ui-monospace,SFMono-Regular,Menlo,Consolas,monospace\" font-size=\"11\">")
+    b.push_line("    <text x=\"${left_x}\" y=\"16\" font-weight=\"700\">${esc_label}</text>")
+    b.push_line("    <text x=\"${right_x}\" y=\"16\">${esc_msg}</text>")
+    b.push_line("  </g>")
+    b.push_line("</svg>")
+    b.finish()
+}
+
+priv fn badge_url_encode_segment(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 32u64)
+    for c in b {
+        if c == 32u8 { out.push_str("%20") }
+        else if c == 45u8 { out.push_str("--") }
+        else if c == 95u8 { out.push_str("__") }
+        else if c == 60u8 { out.push_str("%3C") }
+        else if c == 62u8 { out.push_str("%3E") }
+        else if c == 194u8 || c == 183u8 { out.push_byte(c) }
+        else { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn render_badge_markdown(rep: BadgeReport) -> str {
+    let color = if rep.ok { "16a34a" } else { "dc2626" }
+    let ms_s = badge_fmt_ms(rep.elapsed_ms)
+    let badge_lbl = badge_url_encode_segment(rep.label)
+    let badge_msg = badge_url_encode_segment(rep.message)
+    let verdict = if rep.ok { "PASS" } else { "FAIL" }
+    let b = std.text.Builder.with_capacity(512u64)
+    b.push_line("[![${rep.label}: ${rep.message}](https://img.shields.io/badge/${badge_lbl}-${badge_msg}-${color}?style=flat-square&labelColor=18191b)](https://github.com/henriquemeireles7/clot)")
+    b.push_line("")
+    b.push_line("> **${rep.label} · ${rep.message}**")
+    b.push_line("")
+    b.push_line("| Metric | Measured |")
+    b.push_line("|---|---|")
+    b.push_line("| Status | **${verdict}** |")
+    b.push_line("| Scan time | `${ms_s} ms` |")
+    b.push_line("| Files scanned | `${rep.files_scanned}` |")
+    b.push_line("| Skipped tests | `${rep.skipped_tests}` |")
+    b.push_line("| Secrets | `${rep.secrets}` |")
+    b.push_line("| Errors / Warnings | `${rep.errors}` / `${rep.warnings}` |")
+    b.push_line("| Engine | `clot ${rep.version}` (zero `.Net` capability) |")
+    b.finish()
+}
+
+pub fn build_badge_report(scan_rep: Report) -> BadgeReport {
+    let (skipped, secrets) = badge_count_categories(scan_rep.findings)
+    let ms_s = badge_fmt_ms(scan_rep.elapsed_ms)
+    let label = if scan_rep.ok { "Gated by clot" } else { "clot FAIL" }
+    let message = if scan_rep.ok {
+        "${ms_s} ms · ${skipped} skipped tests · ${secrets} secrets"
+    } else {
+        "${ms_s} ms · ${scan_rep.errors} finding(s) · ${skipped} skipped tests · ${secrets} secrets"
+    }
+    let rep = BadgeReport {
+        schema_version: "clot.badge.v1"
+        ok: scan_rep.ok
+        version: VERSION
+        status: if scan_rep.ok { "pass" } else { "fail" }
+        label: label.clone()
+        message: message.clone()
+        elapsed_ms: scan_rep.elapsed_ms
+        files_scanned: scan_rep.files_scanned
+        errors: scan_rep.errors
+        warnings: scan_rep.warnings
+        skipped_tests: skipped
+        secrets
+        findings: scan_rep.findings.len()
+        markdown: ""
+        svg: render_badge_svg(scan_rep.ok, label, message)
+    }
+    rep.markdown = render_badge_markdown(rep.clone())
+    rep
+}
+
+pub fn run_badge(target: str) -> Result<BadgeReport, CliError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let p = ParsedArgs { cmd: .Check, root: target.clone(), root_set: true }
+    let cfg = resolve_config(p)?
+    let scan_rep = try {
+        run_check_report(p, cfg, .None)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            return .Err(CliError { violation: "scan_failed", why: "Could not scan '$target'.", fix: "Verify the target directory exists and is readable." })
+        }
+    }
+    .Ok(build_badge_report(scan_rep))
+}
+
+pub fn cmd_badge_args(args: [str], is_report: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
+    if ext_wants_help(args) {
+        write_stdout(subcommand_help_text("badge"))
+        return 0u8
+    }
+    let a = parse_ext_args(args, 1u64, ["json", "share"])
+    if !a.error.is_empty() {
+        emit_cli_error(ext_format(a), a.error, "Invalid `clot badge` usage.", "Run `clot badge --help`.")
+        return 2u8
+    }
+    if is_report && !a.has("share") {
+        emit_cli_error(ext_format(a), "missing_flag", "`clot report` requires `--share`.", "Run `clot report --share [--format markdown|svg|json]` or `clot badge`.")
+        return 2u8
+    }
+    let fmt = if a.has("json") { "json" } else if a.get("format").is_empty() { "markdown" } else { a.get("format") }
+    if fmt != "markdown" && fmt != "md" && fmt != "svg" && fmt != "json" {
+        emit_cli_error(.Text, "invalid --format '$fmt'", "clot badge supports 'markdown', 'svg', or 'json'.", "Pass --format markdown, --format svg, or --format json.")
+        return 2u8
+    }
+    let target = if !a.get("path").is_empty() { a.get("path") } else { a.word(0u64, ".") }
+    match run_badge(target) {
+        .Err(e) => {
+            emit_cli_error(if fmt == "json" { .Json } else { .Text }, e.violation, e.why, e.fix)
+            2u8
+        }
+        .Ok(rep) => {
+            if fmt == "json" {
+                write_stdout("${std.json.encode(rep)}\n")
+            } else if fmt == "svg" {
+                write_stdout(rep.svg)
+            } else {
+                write_stdout(rep.markdown)
+            }
+            if rep.ok { 0u8 } else { 1u8 }
+        }
+    }
+}

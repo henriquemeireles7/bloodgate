@@ -97,10 +97,10 @@ pub fn build_report(p: ParsedArgs, move stats: ScanStats, workers: u64, elapsed_
     }
 }
 
-pub fn emit_report(p: ParsedArgs, rep: Report) needs { std.sys.Stdio } {
+pub fn emit_report(p: ParsedArgs, rep: Report) needs { std.sys.Stdio, std.sys.Env } {
     write_stdout(match p.format {
         .Json => "${std.json.encode(rep)}\n"
         .Sarif => format_sarif_report(rep)
-        .Text => format_text_report(rep)
+        .Text => format_text_report_colored(rep, should_use_color())
     })
 }

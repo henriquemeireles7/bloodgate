@@ -1,0 +1,171 @@
+namespace clot
+
+// Unit and end-to-end tests for `clot fix`, `clot badge` / `clot report --share`,
+// `clot completions`, `NO_COLOR=1`, and `clot init --editor`.
+
+priv fn fx_skip(head: str) -> str { "${head}.skip(" } // clot-ok: test fixture builder
+priv fn fx_only(head: str) -> str { "${head}.only(" } // clot-ok: test fixture builder
+
+test "fix dry-run previews fixes without mutating files and emits valid JSON" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-fix-dry")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let src = "${fx_only("describe")}'auth', () => {   \n  ${fx_skip("it")}'checks token', () => {})\n  debugger;\n  ${fx_only("test")}'runs', () => {})  \n})\n"
+        let file_path = tmp.join("auth.test.ts")?
+        std.sys.write_text(file_path, src)?
+
+        let .Ok(rep) = run_fix(root, true) else { assert false; return }
+        assert rep.schema_version == "clot.fix.v1"
+        assert rep.dry_run && !rep.ok
+        assert rep.files_scanned == 1u64
+        assert rep.files_changed == 1u64
+        assert rep.fixes_applied == 4u64
+        assert rep.fixes.len() == 4u64
+
+        // Dry-run must leave file completely untouched.
+        let on_disk = std.sys.Fs.read_text(file_path)?
+        assert on_disk == src
+
+        // JSON output parses cleanly with required schema fields.
+        let raw_json = std.json.encode(rep)
+        let v = std.json.Value.parse(raw_json)?
+        let .Some(sv) = v.get_view("schema_version") else { assert false; return }
+        assert (sv.as_str() ?? "") == "clot.fix.v1"
+        let .Some(dr) = v.get_view("dry_run") else { assert false; return }
+        assert (dr.as_bool() ?? false)
+        let .Some(fa) = v.get_view("fixes_applied") else { assert false; return }
+        assert (fa.as_i64() ?? 0i64) == 4i64
+    }
+}
+
+test "fix apply rewrites test.skip, it.only, debugger and trailing whitespace idempotently" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-fix-apply")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dirty = "${fx_skip("test")}'a', () => {})   \n${fx_only("it")}'b', () => {})\n${fx_skip("describe")}'c', () => {})\n  debugger;\nconst x = 1;   \n"
+        let fpath = tmp.join("suite.test.ts")?
+        std.sys.write_text(fpath, dirty)?
+
+        // Files in skipped dirs and binary files must never be touched.
+        std.sys.Fs.make_dir_all(tmp.join("node_modules/pkg")?)?
+        let nm_src = "${fx_skip("test")}'vendor', () => {})\n"
+        let nm_path = tmp.join("node_modules/pkg/index.test.ts")?
+        std.sys.write_text(nm_path, nm_src)?
+
+        let .Ok(rep1) = run_fix(root, false) else { assert false; return }
+        assert !rep1.dry_run && rep1.ok
+        assert rep1.files_scanned == 1u64
+        assert rep1.files_changed == 1u64
+        assert rep1.fixes_applied == 5u64
+
+        let expected = "test('a', () => {})\nit('b', () => {})\ndescribe('c', () => {})\nconst x = 1;\n"
+        assert std.sys.Fs.read_text(fpath)? == expected
+        assert std.sys.Fs.read_text(nm_path)? == nm_src
+
+        // Second run must be strictly idempotent (0 fixes, 0 files changed).
+        let .Ok(rep2) = run_fix(root, true) else { assert false; return }
+        assert rep2.ok && rep2.files_changed == 0u64 && rep2.fixes_applied == 0u64
+    }
+}
+
+test "fix respects clot-ok escape comments and does not break valid identifiers" {
+    let escaped = "const s = \"${fx_skip("test")}\" // clot-ok: test literal example\n"
+    let (out1, fixes1, ch1) = fix_transform_content("demo.ts", escaped)
+    assert !ch1 && fixes1.len() == 0u64 && out1 == escaped
+
+    let non_mod = "${fx_skip("mytest")}'x')\n${fx_only("submit")}'y')\nconst dbg = 'debugger;'\n"
+    let (out2, fixes2, ch2) = fix_transform_content("demo.ts", non_mod)
+    assert !ch2 && fixes2.len() == 0u64 && out2 == non_mod
+}
+
+test "badge generates passing and failing SVG, Markdown, and JSON from real local scans" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-badge")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(tmp.join("clean.test.ts")?, "test('ok', () => {})\n")?
+
+        let .Ok(pass_rep) = run_badge(root) else { assert false; return }
+        assert pass_rep.ok && pass_rep.status == "pass"
+        assert pass_rep.schema_version == "clot.badge.v1"
+        assert pass_rep.label == "Gated by clot"
+        assert pass_rep.skipped_tests == 0u64 && pass_rep.secrets == 0u64
+        assert pass_rep.svg.starts_with("<svg ") && pass_rep.svg.contains("Gated by clot") && pass_rep.svg.contains("#16a34a")
+        assert pass_rep.markdown.contains("Gated by clot") && pass_rep.markdown.contains("0 skipped tests") && pass_rep.markdown.contains("0 secrets")
+        assert !pass_rep.markdown.contains(root) && !pass_rep.svg.contains(root)
+
+        // Introduce a skipped test -> badge must flip to failing state.
+        std.sys.write_text(tmp.join("bad.test.ts")?, "${fx_skip("test")}'broken', () => {})\n")?
+        let .Ok(fail_rep) = run_badge(root) else { assert false; return }
+        assert !fail_rep.ok && fail_rep.status == "fail"
+        assert fail_rep.skipped_tests >= 1u64
+        assert fail_rep.svg.contains("clot FAIL") && fail_rep.svg.contains("#dc2626")
+        assert fail_rep.markdown.contains("FAIL")
+    }
+}
+
+test "completions generates scripts for bash, zsh, and fish covering required commands" {
+    let required = [
+        "check", "fix", "badge", "secrets", "doctor", "init", "setup-agent",
+        "completions", "mcp", "lsp", "hooks", "wt", "issue", "queue", "ci",
+        "folder", "pulse", "version",
+    ]
+    for sh in ["bash", "zsh", "fish"] {
+        let .Some(script) = completions_script(sh) else { assert false; return }
+        for cmd in required {
+            assert script.contains(cmd)
+        }
+    }
+    assert completions_script("powershell") is .None
+    assert completions_script("") is .None
+}
+
+test "NO_COLOR suppresses all ANSI escape sequences even when CLICOLOR_FORCE is set" {
+    assert !should_use_color_from(.Some("1"), .Some("1"))
+    assert !should_use_color_from(.Some("true"), .Some("1"))
+    assert should_use_color_from(.Some(""), .Some("1"))
+    assert should_use_color_from(.None, .Some("1"))
+    assert !should_use_color_from(.None, .None)
+
+    let rep = Report {
+        ok: false, version: VERSION, root: ".", elapsed_ms: 4.2,
+        files_scanned: 3, bytes_scanned: 2048, skipped_binary: 0, skipped_large: 0,
+        workers: 1, errors: 1, warnings: 0, ratchet_breaches: 0, ratchets: [],
+        findings: [Finding {
+            rule: "guard/test-tamper", file: "a.test.ts", line: 1, severity: "error",
+            violation: "skipped test", why: "hides failures", fix: "remove skip"
+        }]
+    }
+    let colored = format_text_report_colored(rep.clone(), true)
+    let plain = format_text_report_colored(rep, false)
+    let cb: [u8] = colored
+    let pb: [u8] = plain
+    assert std.bytes.find_byte(cb, 0u64, cb.len(), 27u8) < cb.len()
+    assert std.bytes.find_byte(pb, 0u64, pb.len(), 27u8) == pb.len()
+}
+
+test "init --editor previews read-only by default for all 6 editors and writes only on --apply" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-editor")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        for ed in ["cursor", "claude", "codex", "vscode", "zed", "neovim"] {
+            let .Some((canon, rel, content, _)) = editor_config_spec(ed) else { assert false; return }
+            assert canon == ed && !rel.is_empty() && content.contains("clot")
+            let p_dry = parse_args(["init", root.clone(), "--editor", ed.clone()])
+            assert p_dry.cmd == .Init && p_dry.editor == ed && !p_dry.apply
+            assert cmd_init_editor(p_dry) == 0u8
+            assert !(std.sys.Fs.exists(std.path.join(root, rel)) ?? false)
+        }
+        assert editor_config_spec("unknown-ide") is .None
+
+        // Explicit --apply writes .mcp.json for claude cleanly.
+        let p_apply = parse_args(["init", root.clone(), "--editor", "claude", "--apply"])
+        assert p_apply.apply && cmd_init_editor(p_apply) == 0u8
+        let written = std.sys.Fs.read_text(std.path.join(root, ".mcp.json"))?
+        assert written.contains("\"mcpServers\"") && written.contains("\"clot\"")
+    }
+}

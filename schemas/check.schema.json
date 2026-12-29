@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/henriquemeireles7/clot/blob/main/schemas/check.schema.json",
+  "title": "clot check JSON report",
+  "description": "Output schema for `clot check [DIR] --format json` (and `clot-scan [DIR] --format json`).",
+  "type": "object",
+  "required": [
+    "ok",
+    "version",
+    "root",
+    "elapsed_ms",
+    "files_scanned",
+    "bytes_scanned",
+    "skipped_binary",
+    "skipped_large",
+    "workers",
+    "errors",
+    "warnings",
+    "ratchet_breaches",
+    "ratchets",
+    "findings"
+  ],
+  "properties": {
+    "ok": { "type": "boolean" },
+    "version": { "type": "string" },
+    "root": { "type": "string" },
+    "elapsed_ms": { "type": "number", "minimum": 0 },
+    "files_scanned": { "type": "integer", "minimum": 0 },
+    "bytes_scanned": { "type": "integer", "minimum": 0 },
+    "skipped_binary": { "type": "integer", "minimum": 0 },
+    "skipped_large": { "type": "integer", "minimum": 0 },
+    "workers": { "type": "integer", "minimum": 1 },
+    "errors": { "type": "integer", "minimum": 0 },
+    "warnings": { "type": "integer", "minimum": 0 },
+    "ratchet_breaches": { "type": "integer", "minimum": 0 },
+    "ratchets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["rule", "baseline", "current", "delta", "status", "fix"],
+        "properties": {
+          "rule": { "type": "string" },
+          "baseline": { "type": "integer", "minimum": 0 },
+          "current": { "type": "integer", "minimum": 0 },
+          "delta": { "type": "integer" },
+          "status": { "type": "string", "enum": ["ok", "can_tighten", "breached"] },
+          "fix": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["rule", "file", "line", "severity", "violation", "why", "fix"],
+        "properties": {
+          "rule": { "type": "string" },
+          "file": { "type": "string" },
+          "line": { "type": "integer", "minimum": 0 },
+          "severity": { "type": "string", "enum": ["error", "warn", "info"] },
+          "violation": { "type": "string" },
+          "why": { "type": "string" },
+          "fix": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

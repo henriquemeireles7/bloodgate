@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/henriquemeireles7/clot/blob/main/schemas/fix.schema.json",
+  "title": "clot fix JSON report",
+  "description": "Output schema for `clot fix [PATH] [--dry-run|--apply] --json`.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "ok",
+    "version",
+    "root",
+    "dry_run",
+    "files_scanned",
+    "files_changed",
+    "fixes_applied",
+    "fixes"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "clot.fix.v1" },
+    "ok": { "type": "boolean" },
+    "version": { "type": "string" },
+    "root": { "type": "string" },
+    "dry_run": { "type": "boolean" },
+    "files_scanned": { "type": "integer", "minimum": 0 },
+    "files_changed": { "type": "integer", "minimum": 0 },
+    "fixes_applied": { "type": "integer", "minimum": 0 },
+    "fixes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["file", "line", "rule", "before", "after"],
+        "properties": {
+          "file": { "type": "string" },
+          "line": { "type": "integer", "minimum": 1 },
+          "rule": {
+            "type": "string",
+            "enum": [
+              "guard/test-skip",
+              "guard/test-only",
+              "hygiene/debugger",
+              "hygiene/trailing-whitespace"
+            ]
+          },
+          "before": { "type": "string" },
+          "after": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

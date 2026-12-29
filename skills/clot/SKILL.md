@@ -25,6 +25,9 @@ clot version
 If missing, install prebuilt binaries (or ask the user before downloading on restricted hosts):
 
 ```sh
+# Homebrew tap (macOS / Linux)
+brew install henriquemeireles7/tap/clot
+
 # Standard checksum + signature verified install
 curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/clot/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -43,11 +46,21 @@ Run these read-only commands first. They write nothing to the repository and ret
 clot version
 clot doctor . --json
 clot check . --format json
+clot fix . --dry-run --json
 clot secrets . --format json
+clot badge . --format json
 clot init . --dry-run --json
+clot init --editor claude --dry-run
 ```
 
-Summarize any findings by file, line, rule ID, severity, and fix before proposing edits.
+Summarize any findings by file, line, rule ID, severity, and fix before proposing edits. JSON schemas live in [`schemas/`](../../schemas/check.schema.json).
+
+## Deterministic Auto-Fix & Shareable Receipts
+
+- Preview high-confidence repairs safely (read-only): `clot fix . --dry-run --json` (exits `1` when fixes exist, `0` when clean).
+- Apply repairs only after user approval: `clot fix . --apply --json` (fixes `test.skip`/`it.only`/`describe.skip`/`describe.only`, removes standalone JS/TS `debugger;` lines, and trims trailing whitespace on modified files).
+- Emit a measured proof badge or PR receipt: `clot badge . --format markdown` (or `--format svg` / `--format json`, alias `clot report --share`).
+- Generate shell completions: `clot completions bash|zsh|fish`. Set `NO_COLOR=1` to guarantee zero ANSI escape sequences in logs.
 
 ## Exit Codes
 

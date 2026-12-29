@@ -149,7 +149,7 @@ pub fn lineage_write_scan(mut db: bsqlite.Database, scan: LineageScanResult, rep
 
 priv fn lineage_write_scan_in(mut db: bsqlite.Database, scan: LineageScanResult, replace_all: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     if replace_all {
-        let _ = db.exec("DELETE FROM lineage_edges; DELETE FROM lineage_nodes;")?
+        let _ = db.exec("DELETE FROM lineage_edges; DELETE FROM lineage_nodes;")? // clot-ok: full local index rebuild
     }
     batch_insert_nodes(mut db, scan.nodes, replace_all)?
     batch_insert_edges(mut db, scan.edges)?

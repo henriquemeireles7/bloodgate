@@ -98,6 +98,7 @@ priv fn cmd_doctor(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 }
 
 priv fn cmd_init(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !p.editor.is_empty() { return cmd_init_editor(p) }
     let cfg_path = if p.config_path.is_empty() { config_path_in(p.root) } else { p.config_path.clone() }
     let content = starter_config_for(starter_suites_for_repo(p.root))
     if p.dry_run { write_stdout(content); return 0u8 }
@@ -151,7 +152,7 @@ priv fn cmd_ratchet(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, st
         }
     }
     if p.update || p.adopt { return write_updated_baseline(p, base_path, existing, rep) }
-    let out_str = if p.format == .Json { "${std.json.encode(rep)}\n" } else { format_text_report(rep) }
+    let out_str = if p.format == .Json { "${std.json.encode(rep)}\n" } else { format_text_report_colored(rep, should_use_color()) }
     write_stdout(out_str)
     if rep.ratchet_breaches == 0u64 { 0u8 } else { 1u8 }
 }
@@ -171,7 +172,7 @@ priv fn cmd_check(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
     let out_str = match p.format {
         .Json => "${std.json.encode(rep)}\n"
         .Sarif => format_sarif_report(rep)
-        .Text => format_text_report(rep)
+        .Text => format_text_report_colored(rep, should_use_color())
     }
     write_stdout(out_str)
     if rep.ok { 0u8 } else { 1u8 }
@@ -616,7 +617,7 @@ priv fn cmd_queue(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
 
 pub fn all_clot_commands() -> Vec<str> {
     [
-        "check", "explain", "paths", "loc", "hash", "ratchet", "queue", "hooks", "commit-msg",
+        "check", "fix", "badge", "report", "completions", "explain", "paths", "loc", "hash", "ratchet", "queue", "hooks", "commit-msg",
         "run", "wt", "gate", "land", "ci", "setup-agent", "init", "doctor", "version", "help",
         "submit", "changelog", "prepare-commit-msg", "graph", "layer-wall", "cache", "affected",
         "secrets", "rules", "lint", "act", "train", "branch-check", "task", "ls", "prune",
@@ -653,13 +654,25 @@ priv fn emit_help_cmd(p: ParsedArgs) -> u8 needs { std.sys.Stdio } {
     }
 }
 
+priv fn dispatch_direct_cmd(argv: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    if argv.len() == 0u64 { return .None }
+    let cmd0 = argv[0]
+    if cmd0 == "fix" { return .Some(cmd_fix_args(argv)) }
+    if cmd0 == "badge" { return .Some(cmd_badge_args(argv, false)) }
+    if cmd0 == "report" { return .Some(cmd_badge_args(argv, true)) }
+    if cmd0 == "completions" { return .Some(cmd_completions_args(argv)) }
+    if is_ext_command(argv) { return .Some(cmd_ext(argv)) }
+    .None
+}
+
 pub fn main() {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         // Scripts first: a cached `clot x` starts its binary before any other command is parsed.
         let raw = std.os.args_bytes()
         if raw.len() > 0u64 && raw[0].view_range(0u64, raw[0].len()) == std.bytes.of_str("x") { let ec = cmd_x(raw); if ec != 0u8 { std.sys.Process.exit(ec) }; return }
-        if is_ext_command(std.os.args()) { let ec = cmd_ext(std.os.args()); if ec != 0u8 { std.sys.Process.exit(ec) }; return }
-        let p = parse_args(std.os.args())
+        let argv = std.os.args()
+        if dispatch_direct_cmd(argv) is .Some(ec) { if ec != 0u8 { std.sys.Process.exit(ec) }; return }
+        let p = parse_args(argv)
         if is_unknown_implicit_command(p) {
             let ec = emit_unknown_command(p.format, p.root)
             std.sys.Process.exit(ec)

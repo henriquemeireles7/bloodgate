@@ -1,0 +1,153 @@
+namespace clot
+
+// Shell completion generator (`clot completions <bash|zsh|fish>`).
+// Zero network or filesystem writes: prints ready-to-source completion scripts to stdout.
+
+priv const COMP_TOP_COMMANDS: str = "check fix badge report secrets doctor init setup-agent completions mcp lsp hooks wt issue queue ci folder pulse version explain gate land submit run paths loc hash ratchet commit-msg rules lint act train stack task graph affected dup flaky tools coverage bench verify release docs quality security otel x help"
+
+priv fn bash_completions() -> str {
+    let b = std.text.Builder.with_capacity(2048u64)
+    b.push_line("# bash completion for clot")
+    b.push_line("_clot_completions() {")
+    b.push_line("  local cur prev cmd")
+    b.push_line("  cur=\"$${COMP_WORDS[COMP_CWORD]}\"")
+    b.push_line("  prev=\"$${COMP_WORDS[COMP_CWORD-1]}\"")
+    b.push_line("  cmd=\"$${COMP_WORDS[1]}\"")
+    b.push_line("  if [[ $${COMP_CWORD} -eq 1 ]]; then")
+    b.push_line("    COMPREPLY=( $$(compgen -W \"${COMP_TOP_COMMANDS}\" -- \"$${cur}\") )")
+    b.push_line("    return 0")
+    b.push_line("  fi")
+    b.push_line("  case \"$${prev}\" in")
+    b.push_line("    --editor) COMPREPLY=( $$(compgen -W \"cursor claude codex vscode zed neovim\" -- \"$${cur}\") ); return 0 ;;")
+    b.push_line("    --format)")
+    b.push_line("      if [[ \"$${cmd}\" == \"badge\" || \"$${cmd}\" == \"report\" ]]; then")
+    b.push_line("        COMPREPLY=( $$(compgen -W \"markdown svg json\" -- \"$${cur}\") )")
+    b.push_line("      else")
+    b.push_line("        COMPREPLY=( $$(compgen -W \"text json sarif\" -- \"$${cur}\") )")
+    b.push_line("      fi")
+    b.push_line("      return 0 ;;")
+    b.push_line("  esac")
+    b.push_line("  case \"$${cmd}\" in")
+    b.push_line("    completions) COMPREPLY=( $$(compgen -W \"bash zsh fish\" -- \"$${cur}\") ); return 0 ;;")
+    b.push_line("    hooks) COMPREPLY=( $$(compgen -W \"install uninstall status run list migrate stats doctor --dry-run --json\" -- \"$${cur}\") ); return 0 ;;")
+    b.push_line("    wt) COMPREPLY=( $$(compgen -W \"open finish pool status env list gc cow conflicts checkpoint restore lease sync --json\" -- \"$${cur}\") ); return 0 ;;")
+    b.push_line("    queue) COMPREPLY=( $$(compgen -W \"status enqueue run approve pause resume train --dry-run --json\" -- \"$${cur}\") ); return 0 ;;")
+    b.push_line("    ci) COMPREPLY=( $$(compgen -W \"run status latest-green watch alive --once --start --json\" -- \"$${cur}\") ); return 0 ;;")
+    b.push_line("    folder) COMPREPLY=( $$(compgen -W \"commit verify watch --folder --sha --gate --json\" -- \"$${cur}\") ); return 0 ;;")
+    b.push_line("    fix) COMPREPLY=( $$(compgen -W \"--dry-run --apply --path --format --json --help\" -- \"$${cur}\") ); return 0 ;;")
+    b.push_line("    badge) COMPREPLY=( $$(compgen -W \"--path --format --json --help\" -- \"$${cur}\") ); return 0 ;;")
+    b.push_line("    init) COMPREPLY=( $$(compgen -W \"--dry-run --apply --editor --json --help\" -- \"$${cur}\") ); return 0 ;;")
+    b.push_line("    *) COMPREPLY=( $$(compgen -W \"--format --json --sarif --strict --staged --changed --dry-run --apply --help\" -- \"$${cur}\") ); return 0 ;;")
+    b.push_line("  esac")
+    b.push_line("}")
+    b.push_line("complete -F _clot_completions clot")
+    b.finish()
+}
+
+priv fn zsh_completions() -> str {
+    let b = std.text.Builder.with_capacity(2048u64)
+    b.push_line("#compdef clot")
+    b.push_line("_clot() {")
+    b.push_line("  local -a commands")
+    b.push_line("  commands=(")
+    b.push_line("    'check:Anti-cheat, secrets, hygiene and ratchet scan'")
+    b.push_line("    'fix:Deterministic auto-fixer (--dry-run default, --apply)'")
+    b.push_line("    'badge:Measured proof badge and shareable receipt'")
+    b.push_line("    'report:Shareable proof receipt (--share)'")
+    b.push_line("    'secrets:Secret scanner (tree, --staged, --history)'")
+    b.push_line("    'doctor:Read-only environment and config health check'")
+    b.push_line("    'init:Write starter clot.json or preview --editor config'")
+    b.push_line("    'setup-agent:Print agent onboarding prompt and AGENTS.md snippet'")
+    b.push_line("    'completions:Print bash, zsh, or fish completion script'")
+    b.push_line("    'mcp:Stdio MCP server for AI coding agents'")
+    b.push_line("    'lsp:Stdio Language Server for editor diagnostics'")
+    b.push_line("    'hooks:Install, run, migrate, or diagnose git hooks'")
+    b.push_line("    'wt:Fast multi-agent worktree pool'")
+    b.push_line("    'issue:Local SQLite issue board'")
+    b.push_line("    'queue:Serialized merge queue'")
+    b.push_line("    'ci:Local main CI runner and watcher'")
+    b.push_line("    'folder:Zero-worktree per-folder commit and RAM verify'")
+    b.push_line("    'pulse:Unified repo health check'")
+    b.push_line("    'version:Print clot version'")
+    b.push_line("  )")
+    b.push_line("  _arguments -C \\")
+    b.push_line("    '1:command:->cmd' \\")
+    b.push_line("    '*::arg:->args'")
+    b.push_line("  case $$state in")
+    b.push_line("    cmd) _describe -t commands 'clot command' commands ;;")
+    b.push_line("    args)")
+    b.push_line("      case $$words[1] in")
+    b.push_line("        completions) _values 'shell' bash zsh fish ;;")
+    b.push_line("        init) _arguments '--editor[Editor config]:editor:(cursor claude codex vscode zed neovim)' '--dry-run[Preview only]' '--apply[Write config]' '--json[JSON output]' ;;")
+    b.push_line("        fix) _arguments '--dry-run[Preview only]' '--apply[Apply fixes]' '--path[Target path]:dir:_files -/' '--format[Output format]:format:(text json)' '--json[JSON output]' ;;")
+    b.push_line("        badge) _arguments '--path[Target path]:dir:_files -/' '--format[Badge format]:format:(markdown svg json)' '--json[JSON output]' ;;")
+    b.push_line("        *) _arguments '--format[Output format]:format:(text json sarif)' '--json[JSON output]' '--strict[Fail on warnings]' '--staged[Staged files only]' '--dry-run[Preview only]' '--help[Show help]' ;;")
+    b.push_line("      esac")
+    b.push_line("      ;;")
+    b.push_line("  esac")
+    b.push_line("}")
+    b.push_line("compdef _clot clot")
+    b.finish()
+}
+
+priv fn fish_completions() -> str {
+    let b = std.text.Builder.with_capacity(2048u64)
+    b.push_line("# fish completion for clot")
+    b.push_line("set -l clot_cmds ${COMP_TOP_COMMANDS}")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'check' -d 'Anti-cheat, secrets, hygiene and ratchet scan'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'fix' -d 'Deterministic auto-fixer (--dry-run default, --apply)'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'badge' -d 'Measured proof badge and shareable receipt'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'report' -d 'Shareable receipt (--share)'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'secrets' -d 'Secret scanner'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'doctor' -d 'Read-only health check'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'init' -d 'Starter config or --editor setup'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'setup-agent' -d 'Agent onboarding prompt'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'completions' -d 'Print shell completion script'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'mcp' -d 'Stdio MCP server'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'lsp' -d 'Stdio LSP diagnostics server'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'hooks' -d 'Git hooks management'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'wt' -d 'Warm worktree pool'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'issue' -d 'Local SQLite issue board'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'queue' -d 'Serialized merge queue'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'ci' -d 'Local main CI runner'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'folder' -d 'Zero-worktree per-folder commit and verify'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'pulse' -d 'Unified repo health view'")
+    b.push_line("complete -c clot -f -n 'not __fish_seen_subcommand_from $$clot_cmds' -a 'version' -d 'Print clot version'")
+    b.push_line("complete -c clot -f -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'")
+    b.push_line("complete -c clot -f -n '__fish_seen_subcommand_from init' -l editor -xa 'cursor claude codex vscode zed neovim'")
+    b.push_line("complete -c clot -f -n '__fish_seen_subcommand_from fix' -l dry-run -d 'Preview fixes without writing'")
+    b.push_line("complete -c clot -f -n '__fish_seen_subcommand_from fix' -l apply -d 'Apply deterministic fixes'")
+    b.push_line("complete -c clot -f -n '__fish_seen_subcommand_from badge' -l format -xa 'markdown svg json'")
+    b.finish()
+}
+
+pub fn completions_script(shell: str) -> Option<str> {
+    let key = std.text.trim(shell)
+    if key == "bash" { return .Some(bash_completions()) }
+    if key == "zsh" { return .Some(zsh_completions()) }
+    if key == "fish" { return .Some(fish_completions()) }
+    .None
+}
+
+pub fn cmd_completions_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if ext_wants_help(args) {
+        write_stdout(subcommand_help_text("completions"))
+        return 0u8
+    }
+    let a = parse_ext_args(args, 1u64, ["json"])
+    if !a.error.is_empty() {
+        emit_cli_error(ext_format(a), a.error, "Invalid `clot completions` usage.", "Run `clot completions bash|zsh|fish`.")
+        return 2u8
+    }
+    let shell = a.word(0u64, "")
+    match completions_script(shell) {
+        .Some(script) => {
+            write_stdout(script)
+            0u8
+        }
+        .None => {
+            emit_cli_error(ext_format(a), "unsupported_shell: '$shell'", "Expected one of: bash, zsh, fish.", "Run `clot completions bash`, `clot completions zsh`, or `clot completions fish`.")
+            2u8
+        }
+    }
+}

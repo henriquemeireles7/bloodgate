@@ -1,0 +1,138 @@
+namespace clot
+
+// Editor & agent integration generator for `clot init --editor <cursor|claude|codex|vscode|zed|neovim>`.
+// Strictly read-only preview by default; never mutates files unless explicit `--apply` is passed.
+
+@derive(std.Json, Eq, Show)
+pub struct EditorInitReport {
+    pub ok: bool = true
+    pub editor: str = ""
+    pub dry_run: bool = true
+    pub applied: bool = false
+    pub target_path: str = ""
+    pub content: str = ""
+    pub next_step: str = ""
+}
+
+priv fn editor_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for c in b { out.push_byte(to_lower(c)) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn editor_parent_dir(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if b[i] == 47u8 {
+            return if i == 0u64 { "/" } else { std.text.from_utf8_lossy(b[0u64..i]) }
+        }
+    }
+    ""
+}
+
+pub fn editor_config_spec(raw_editor: str) -> Option<(str, str, str, str)> {
+    let ed = editor_ascii_lower(std.text.trim(raw_editor))
+    if ed == "cursor" {
+        return .Some((
+            "cursor",
+            ".cursor/mcp.json",
+            "{\n  \"mcpServers\": {\n    \"clot\": {\n      \"command\": \"clot\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}\n",
+            "Re-run with --apply to write .cursor/mcp.json, or paste into Cursor MCP settings."
+        ))
+    }
+    if ed == "claude" || ed == "claude-code" {
+        return .Some((
+            "claude",
+            ".mcp.json",
+            "{\n  \"mcpServers\": {\n    \"clot\": {\n      \"command\": \"clot\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}\n",
+            "Re-run with --apply to write .mcp.json, or run `claude mcp add clot -- clot mcp`."
+        ))
+    }
+    if ed == "codex" {
+        return .Some((
+            "codex",
+            ".codex/config.toml",
+            "[mcp_servers.clot]\ncommand = \"clot\"\nargs = [\"mcp\"]\n",
+            "Re-run with --apply to write .codex/config.toml, or append to ~/.codex/config.toml."
+        ))
+    }
+    if ed == "vscode" || ed == "vs-code" {
+        return .Some((
+            "vscode",
+            ".vscode/mcp.json",
+            "{\n  \"servers\": {\n    \"clot\": {\n      \"type\": \"stdio\",\n      \"command\": \"clot\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}\n",
+            "Re-run with --apply to write .vscode/mcp.json, then reload VS Code MCP servers."
+        ))
+    }
+    if ed == "zed" {
+        return .Some((
+            "zed",
+            ".zed/settings.json",
+            "{\n  \"context_servers\": {\n    \"clot\": {\n      \"command\": {\n        \"path\": \"clot\",\n        \"args\": [\"mcp\"]\n      }\n    }\n  },\n  \"lsp\": {\n    \"clot\": {\n      \"binary\": {\n        \"path\": \"clot\",\n        \"arguments\": [\"lsp\"]\n      }\n    }\n  }\n}\n",
+            "Re-run with --apply to write .zed/settings.json for both clot MCP and LSP."
+        ))
+    }
+    if ed == "neovim" || ed == "nvim" {
+        return .Some((
+            "neovim",
+            ".nvim/clot.lua",
+            "vim.api.nvim_create_autocmd(\"FileType\", {\n  callback = function(ev)\n    local root = vim.fs.root(ev.buf, { \"clot.json\", \".git\" })\n    if root then\n      vim.lsp.start({\n        name = \"clot\",\n        cmd = { \"clot\", \"lsp\" },\n        root_dir = root,\n      })\n    end\n  end,\n})\n",
+            "Re-run with --apply to write .nvim/clot.lua, or paste directly into your init.lua."
+        ))
+    }
+    .None
+}
+
+pub fn format_editor_init_text(rep: EditorInitReport) -> str {
+    let mode = if rep.applied { "wrote" } else { "preview (dry-run)" }
+    let b = std.text.Builder.with_capacity(512u64)
+    b.push_line("# clot init --editor ${rep.editor} [${mode}] -> ${rep.target_path}")
+    b.push_str(rep.content)
+    if !rep.applied {
+        b.push_line("# ${rep.next_step}")
+    }
+    b.finish()
+}
+
+pub fn cmd_init_editor(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((editor, rel_target, content, next_step)) = editor_config_spec(p.editor) else {
+        emit_cli_error(p.format, "unsupported_editor: '${p.editor}'", "Supported editors: cursor, claude, codex, vscode, zed, neovim.", "Run `clot init --editor claude --dry-run`.")
+        return 2u8
+    }
+    let target_path = if p.root == "." { rel_target.clone() } else { std.path.join(p.root, rel_target) }
+    let dry_run = p.dry_run || !p.apply
+    let rep = EditorInitReport {
+        ok: true, editor, dry_run, applied: false, target_path: target_path.clone(), content: content.clone(), next_step
+    }
+    if dry_run {
+        if p.format == .Json { write_stdout("${std.json.encode(rep)}\n") }
+        else { write_stdout(format_editor_init_text(rep)) }
+        return 0u8
+    }
+    let exists = try { std.sys.Fs.exists(target_path)? } catch { std.sys.IoError { .. } => false }
+    if exists && !p.force {
+        emit_cli_error(p.format, "config_already_exists: $target_path", "Refusing to overwrite an existing editor config.", "Preview with --dry-run or pass --force to overwrite.")
+        return 2u8
+    }
+    let parent = editor_parent_dir(target_path)
+    if !parent.is_empty() {
+        let mk_ok = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+        if !mk_ok {
+            emit_cli_error(p.format, "mkdir_failed: $parent", "Could not create parent directory.", "Check write permissions for ${p.root}.")
+            return 2u8
+        }
+    }
+    let written = try { std.sys.write_text(target_path, content)?; true } catch { std.sys.IoError { .. } => false }
+    if !written {
+        emit_cli_error(p.format, "write_failed: $target_path", "Could not write editor configuration file.", "Check directory permissions for ${p.root}.")
+        return 2u8
+    }
+    rep.applied = true
+    rep.next_step = "Configuration written to ${target_path}."
+    if p.format == .Json { write_stdout("${std.json.encode(rep)}\n") }
+    else { write_stdout(format_editor_init_text(rep)) }
+    0u8
+}

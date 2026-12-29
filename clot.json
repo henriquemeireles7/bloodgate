@@ -39,102 +39,263 @@
     {
       "id": "caps",
       "cmd": "! grep -n 'caps:.*\\.Net' package.blood workspace.blood core/package.blood scan/package.blood issue/package.blood lib/package.blood benchmarks/lib/package.blood && ! grep -n 'caps:.*\\.Process' core/package.blood scan/package.blood lib/package.blood",
-      "inputs": ["package.blood", "workspace.blood", "core/package.blood", "scan/package.blood", "issue/package.blood", "lib/package.blood", "benchmarks/lib/package.blood"],
+      "inputs": [
+        "package.blood",
+        "workspace.blood",
+        "core/package.blood",
+        "scan/package.blood",
+        "issue/package.blood",
+        "lib/package.blood",
+        "benchmarks/lib/package.blood"
+      ],
       "timeout_s": 10
     },
     {
       "id": "layer-wall",
       "cmd": "sh scripts/check-layer-wall.sh",
-      "inputs": ["scripts/check-layer-wall.sh", "workspace.blood", "package.blood", "core/", "scan/", "issue/", "lib/", "benchmarks/lib/package.blood", "src/"],
+      "inputs": [
+        "scripts/check-layer-wall.sh",
+        "workspace.blood",
+        "package.blood",
+        "core/",
+        "scan/",
+        "issue/",
+        "lib/",
+        "benchmarks/lib/package.blood",
+        "src/"
+      ],
       "timeout_s": 10
     },
     {
       "id": "blood-check",
       "cmd": "blood check --slot check",
-      "inputs": ["src/", "core/", "scan/", "issue/", "lib/", "benchmarks/lib/", "package.blood", "package.lock", "workspace.blood", "blood-toolchain.toml"],
+      "inputs": [
+        "src/",
+        "core/",
+        "scan/",
+        "issue/",
+        "lib/",
+        "benchmarks/lib/",
+        "package.blood",
+        "package.lock",
+        "workspace.blood",
+        "blood-toolchain.toml"
+      ],
       "timeout_s": 300
     },
     {
       "id": "test-lib",
       "cmd": "blood test --slot lib lib",
-      "inputs": ["lib/", "package.lock", "workspace.blood", "blood-toolchain.toml"],
+      "inputs": [
+        "lib/",
+        "package.lock",
+        "workspace.blood",
+        "blood-toolchain.toml"
+      ],
       "timeout_s": 300,
       "min_tests": 146
     },
     {
       "id": "test-issue",
       "cmd": "blood test --slot issue issue",
-      "inputs": ["issue/", "src/", "core/", "lib/", "package.blood", "package.lock", "workspace.blood", "blood-toolchain.toml"],
+      "inputs": [
+        "issue/",
+        "src/",
+        "core/",
+        "lib/",
+        "package.blood",
+        "package.lock",
+        "workspace.blood",
+        "blood-toolchain.toml"
+      ],
       "timeout_s": 300,
       "min_tests": 43
     },
     {
       "id": "test-cli",
       "cmd": "blood test --slot cli src",
-      "inputs": ["src/", "core/", "lib/", "package.blood", "package.lock", "workspace.blood", "blood-toolchain.toml"],
+      "inputs": [
+        "src/",
+        "core/",
+        "lib/",
+        "package.blood",
+        "package.lock",
+        "workspace.blood",
+        "blood-toolchain.toml"
+      ],
       "timeout_s": 600,
       "min_tests": 505
     },
     {
-      "id": "bandage",
-      "cmd": "bandage . && bandage complexity .",
-      "inputs": ["bandage.toml", "src/", "core/", "scan/", "issue/", "lib/", "benchmarks/"],
+      "id": "quality",
+      "cmd": "clot quality . --complexity",
+      "inputs": [
+        "src/",
+        "core/",
+        "scan/",
+        "issue/",
+        "lib/",
+        "benchmarks/"
+      ],
       "timeout_s": 300
     },
     {
       "id": "build",
       "cmd": "sh scripts/build-all.sh build clot",
-      "inputs": ["scripts/build-all.sh", "src/", "core/", "lib/", "package.blood", "package.lock", "workspace.blood", "blood-toolchain.toml"],
-      "outputs": ["build/clot-next"],
+      "inputs": [
+        "scripts/build-all.sh",
+        "src/",
+        "core/",
+        "lib/",
+        "package.blood",
+        "package.lock",
+        "workspace.blood",
+        "blood-toolchain.toml"
+      ],
+      "outputs": [
+        "build/clot-next"
+      ],
       "timeout_s": 900
     },
     {
       "id": "build-scan",
       "cmd": "sh scripts/build-all.sh build scan",
-      "inputs": ["scripts/build-all.sh", "scan/", "core/", "package.blood", "package.lock", "workspace.blood", "blood-toolchain.toml"],
-      "outputs": ["build/clot-scan-next"],
+      "inputs": [
+        "scripts/build-all.sh",
+        "scan/",
+        "core/",
+        "package.blood",
+        "package.lock",
+        "workspace.blood",
+        "blood-toolchain.toml"
+      ],
+      "outputs": [
+        "build/clot-scan-next"
+      ],
       "timeout_s": 900
     },
     {
       "id": "build-issue",
       "cmd": "sh scripts/build-all.sh build issue",
-      "inputs": ["scripts/build-all.sh", "issue/", "src/", "core/", "lib/", "package.blood", "package.lock", "workspace.blood", "blood-toolchain.toml"],
-      "outputs": ["build/clot-issue-next"],
+      "inputs": [
+        "scripts/build-all.sh",
+        "issue/",
+        "src/",
+        "core/",
+        "lib/",
+        "package.blood",
+        "package.lock",
+        "workspace.blood",
+        "blood-toolchain.toml"
+      ],
+      "outputs": [
+        "build/clot-issue-next"
+      ],
       "timeout_s": 900
     },
     {
       "id": "machine-contract",
       "cmd": "set -eu; proof=$(mktemp); trap 'rm -f \"$proof\"' EXIT; BLOOD_FORCE_LOCAL=1 BLOOD_NO_VERDICT_CACHE=1 CLOT_CONTRACT_BIN=\"$PWD/build/clot-next\" CLOT_CONTRACT_PROOF=\"$proof\" blood test --slot machine -k machine_contract src; grep -qx passed \"$proof\"",
-      "after": ["build"],
-      "inputs": ["src/", "core/", "lib/", "package.blood", "package.lock", "workspace.blood", "blood-toolchain.toml", "clot.json"],
+      "after": [
+        "build"
+      ],
+      "inputs": [
+        "src/",
+        "core/",
+        "lib/",
+        "package.blood",
+        "package.lock",
+        "workspace.blood",
+        "blood-toolchain.toml",
+        "clot.json"
+      ],
       "timeout_s": 300
     },
     {
       "id": "self-check",
       "cmd": "./build/clot-next check . --strict && ./build/clot-scan-next . --strict && ./build/clot-next secrets . && ./build/clot-next doctor . && ./build/clot-next setup-agent --json >/dev/null",
-      "after": ["build", "build-scan"],
-      "inputs": ["src/", "core/", "scan/", "issue/", "lib/", "benchmarks/", "scripts/", "package.blood", "package.lock", "workspace.blood", "clot.json"],
+      "after": [
+        "build",
+        "build-scan"
+      ],
+      "inputs": [
+        "src/",
+        "core/",
+        "scan/",
+        "issue/",
+        "lib/",
+        "benchmarks/",
+        "scripts/",
+        "package.blood",
+        "package.lock",
+        "workspace.blood",
+        "clot.json"
+      ],
       "timeout_s": 120
     },
     {
       "id": "perf",
       "cmd": "sh scripts/perf-gate.sh ./build/clot-next",
-      "after": ["build"],
-      "inputs": ["scripts/perf-gate.sh", "src/", "core/", "lib/", "package.blood", "package.lock", "workspace.blood"],
+      "after": [
+        "build"
+      ],
+      "inputs": [
+        "scripts/perf-gate.sh",
+        "src/",
+        "core/",
+        "lib/",
+        "package.blood",
+        "package.lock",
+        "workspace.blood"
+      ],
       "timeout_s": 60
     },
     {
       "id": "install",
       "cmd": "sh scripts/test-install.sh ./build/clot-next ./build/clot-scan-next ./build/clot-issue-next && sh scripts/test-release-guards.sh",
-      "after": ["build", "build-scan", "build-issue"],
-      "inputs": ["install.sh", "scripts/install-local.sh", "scripts/test-install.sh", "scripts/release.sh", "scripts/test-release-guards.sh", "scripts/zig-cc-linux-arm64.sh", "scripts/zig-cc-macos.sh", "src/", "core/", "scan/", "issue/", "lib/", "package.blood", "package.lock", "workspace.blood"],
+      "after": [
+        "build",
+        "build-scan",
+        "build-issue"
+      ],
+      "inputs": [
+        "install.sh",
+        "scripts/install-local.sh",
+        "scripts/test-install.sh",
+        "scripts/release.sh",
+        "scripts/test-release-guards.sh",
+        "scripts/zig-cc-linux-arm64.sh",
+        "scripts/zig-cc-macos.sh",
+        "src/",
+        "core/",
+        "scan/",
+        "issue/",
+        "lib/",
+        "package.blood",
+        "package.lock",
+        "workspace.blood"
+      ],
       "timeout_s": 60
     }
   ],
   "queue_policies": [
     {
       "branch": "main",
-      "required": ["caps", "layer-wall", "blood-check", "test-lib", "test-issue", "test-cli", "bandage", "build", "build-scan", "build-issue", "self-check", "perf", "install"],
+      "required": [
+        "caps",
+        "layer-wall",
+        "blood-check",
+        "test-lib",
+        "test-issue",
+        "test-cli",
+        "bandage",
+        "build",
+        "build-scan",
+        "build-issue",
+        "self-check",
+        "perf",
+        "install"
+      ],
       "min_tests": 694
     }
   ],
