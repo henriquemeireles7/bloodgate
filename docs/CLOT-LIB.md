@@ -15,7 +15,7 @@ bytes and it hands bytes back. Add `Dep { name: "clot.lib" }` from a package in 
 | `domain` | Public Suffix List lookups (`registrable`, `same_site`), IDNA `to_ascii`/`to_unicode`, punycode |
 | `schema` | JSON Schema checks with JSON pointers in each error (types, enums, ranges, patterns, formats, `$ref`) |
 | `sanitize` | HTML allow-list cleaner, entity decoding, safe URL check (no `javascript:` or `data:` links) |
-| `redact` | Find and mask secrets in text: provider token shapes plus a Shannon entropy check |
+| `redact` | Find and mask secrets, emails (`pii`), and Luhn payment cards (`cards`) with `[REDACTED:<kind>]` or plain `[REDACTED]` (`redact_with`, `UrlUserinfoMode.Whole`) |
 | `acp` | Agent Client Protocol client: framing, requests, session updates, permission replies |
 | `jobq` | Retry queue with an explicit state table, backoff, dedupe and wake times (you pass the clock in) |
 | `mime` | Build and parse email: multipart, quoted-printable, base64, RFC 2047 words, RFC 2231 file names |
@@ -28,14 +28,14 @@ bytes and it hands bytes back. Add `Dep { name: "clot.lib" }` from a package in 
 | Module | What it does |
 |---|---|
 | `otel` | Zero-capability OTel payload types, secret + PII redaction, `freewill.otel.v1` JSONL & OTLP/JSON serializers, W3C `traceparent` |
-| `authcrypto` | Constant-time comparison, RFC 2104 HMAC-SHA256, webhook signature verification |
-| `cron` | 5-field UTC cron expression parser and next-occurrence scheduler (`*`, `*/n`, ranges, `@hourly`..`@monthly`) |
-| `datetime` | O(1) calendar math, RFC 3339, RFC 7231 HTTP-date, and RFC 5545 ICS formatter (zero clock access) |
+| `authcrypto` | Zero-copy constant-time comparison (`ct_eq`), RFC 2104 HMAC-SHA256, zero-alloc webhook signature verification, JWT HS256, PKCE S256 |
+| `cron` | 5-field UTC cron expression parser and next-occurrence scheduler (`*`, `*/n`, ranges, month/weekday names, `@hourly`..`@monthly`, `parse_cron_github`) |
+| `datetime` | O(1) calendar math, RFC 3339 format/parse (`parse_rfc3339`, `parse_rfc3339_ms`), RFC 7231 HTTP-date, and RFC 5545 ICS formatter (zero clock access) |
 | `markdown_tpl` | HTML-safe Markdown-to-HTML renderer and auto-escaped `{{key}}` / `{{#if key}}` template engine |
 | `netguard` | Strict URL parser, SSRF validator, and Host/Origin DNS-rebinding guard |
 | `pathguard` | Fail-closed path, slug, git-ref, secret-path, and environment-key validation |
 | `ratelimit` | Deterministic `TokenBucket`, O(1) `SlidingWindow`, `CircuitBreaker`, and jittered `backoff_ms` |
-| `sqlguard` | SQL security tokenizer, read-only query guard, strict identifier validator, and `LIKE` escaper |
+| `sqlguard` | Zero-alloc SQL security tokenizer, read-only query guard (`is_safe_readonly_sql`, `is_safe_readonly_sql_with`, `SqlGuardOptions.sqlite_readonly`), strict identifier validator, and `LIKE` escaper |
 | `structured` | Pure structured-data helpers (RFC 4180 CSV parser/encoder and related formats) |
 | `textsec` | Security text canonicalizer, fail-closed Four Stops (money/spend) detector, and XSS/unsafe-HTML scanner |
 
