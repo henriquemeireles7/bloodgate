@@ -84,3 +84,63 @@ test "add_unique follows retries, duplicates from add, and forgetting" {
     assert q.cancel(b)
     assert q.add_unique("k") != b
 }
+
+test "delayed FIFO ordering, lazy cancel, multi-timeout sort, and forget_finished counts" {
+    let q = clot.lib.jobq.Queue.new(clot.lib.jobq.Config { concurrency: 1u64, timeout_ms: 100u64, max_attempts: 2u64, backoff_ms: 50u64 })
+    let j1 = q.add("j1")
+    assert q.start(0u64) == [j1]
+    assert q.fail(j1, "e1", 0u64) == .Some(clot.lib.jobq.JobState.Queued)
+    let j2 = q.add("j2")
+    let j3 = q.add("j3")
+    // j1 is delayed until 50; at t=10 j2 starts while j1 stays ahead of j3 in FIFO order.
+    assert q.start(10u64) == [j2]
+    assert q.succeed(j2)
+    // At t=60 j1 is ready and was queued before j3, so j1 must start before j3.
+    assert q.start(60u64) == [j1]
+    assert q.succeed(j1)
+    assert q.cancel(j3)
+    assert q.is_idle()
+    assert q.next_wake() is .None
+    let c1 = q.counts()
+    assert c1.queued == 0u64 && c1.running == 0u64 && c1.done == 2u64 && c1.cancelled == 1u64
+    assert q.forget_finished() == 3u64
+    let c2 = q.counts()
+    assert c2.done == 0u64 && c2.cancelled == 0u64 && c2.queued == 0u64 && c2.running == 0u64
+
+    // Multi-timeout ordering must stay ascending by id even after out-of-order completions.
+    let q2 = clot.lib.jobq.Queue.new(clot.lib.jobq.Config { concurrency: 4u64, timeout_ms: 50u64, max_attempts: 1u64 })
+    let a = q2.add("a")
+    let b = q2.add("b")
+    let c = q2.add("c")
+    let d = q2.add("d")
+    assert q2.start(0u64) == [a, b, c, d]
+    assert q2.succeed(a)
+    let e = q2.add("e")
+    assert q2.start(0u64) == [e]
+    assert q2.tick(50u64) == [b, c, d, e]
+    assert q2.is_idle() && q2.counts().timed_out == 4u64 && q2.counts().done == 1u64
+}
+
+test "stress drain with backoff job preserves counts and completes cleanly" {
+    let q = clot.lib.jobq.Queue.new(clot.lib.jobq.Config { concurrency: 4u64, timeout_ms: 0u64, max_attempts: 2u64, backoff_ms: 1000u64 })
+    let slow = q.add("slow")
+    assert q.start(0u64) == [slow]
+    assert q.fail(slow, "retry", 0u64) == .Some(clot.lib.jobq.JobState.Queued)
+    for i in 0u64..120u64 { let _ = q.add("w$i") }
+    let done = 0u64
+    let now = 1u64
+    while done < 120u64 {
+        let batch = q.start(now)
+        assert !batch.is_empty()
+        for id in batch {
+            assert id != slow
+            assert q.succeed(id)
+            done = done + 1u64
+        }
+        now = now + 1u64
+    }
+    assert q.next_wake() == .Some(1000u64)
+    assert q.start(1000u64) == [slow]
+    assert q.succeed(slow)
+    assert q.is_idle() && q.counts().done == 121u64
+}

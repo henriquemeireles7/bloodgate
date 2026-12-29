@@ -82,17 +82,72 @@ priv fn is_safe_md_href_range(b: [u8], from: u64, to: u64) -> bool {
     b[a] == 47u8 && !(e - a >= 2u64 && b[a + 1u64] == 47u8)
 }
 
-priv fn try_render_link_into(mut out: std.text.Builder, s: str, b: [u8], start: u64, to: u64) -> Option<u64> {
+priv struct InlineScanState {
+    limit: u64
+    dirty: bool
+    no_tick_from: u64
+    no_bold_from: u64
+    no_star_from: u64
+    no_link_mid_from: u64
+    no_link_close_from: u64
+}
+
+priv fn reset_inline_state(mut st: InlineScanState) {
+    let lim = st.limit
+    st.dirty = false
+    st.no_tick_from = lim
+    st.no_bold_from = lim
+    st.no_star_from = lim
+    st.no_link_mid_from = lim
+    st.no_link_close_from = lim
+}
+
+priv fn render_nested_inline(mut out: std.text.Builder, s: str, b: [u8], from: u64, to: u64, mut st: InlineScanState) {
+    if !st.dirty {
+        render_inline_into(mut out, s, b, from, to, mut st)
+        if st.dirty { reset_inline_state(mut st) }
+        return
+    }
+    let s_tick = st.no_tick_from
+    let s_bold = st.no_bold_from
+    let s_star = st.no_star_from
+    let s_mid = st.no_link_mid_from
+    let s_close = st.no_link_close_from
+    render_inline_into(mut out, s, b, from, to, mut st)
+    st.no_tick_from = s_tick
+    st.no_bold_from = s_bold
+    st.no_star_from = s_star
+    st.no_link_mid_from = s_mid
+    st.no_link_close_from = s_close
+    st.dirty = true
+}
+
+priv fn try_render_link_into(mut out: std.text.Builder, s: str, b: [u8], start: u64, to: u64, mut st: InlineScanState) -> Option<u64> {
+    if start + 1u64 >= st.no_link_mid_from { return .None }
     let mid = std.bytes.find(b, start + 1u64, to, b"](")
-    if mid >= to { return .None }
+    if mid >= to {
+        st.no_link_mid_from = start + 1u64
+        st.dirty = true
+        return .None
+    }
+    if mid + 2u64 >= st.no_link_close_from {
+        st.no_link_mid_from = start + 1u64
+        st.dirty = true
+        return .None
+    }
     let close = std.bytes.find_byte(b, mid + 2u64, to, 41u8)
-    if close >= to { return .None }
+    if close >= to {
+        st.no_link_close_from = mid + 2u64
+        st.no_link_mid_from = start + 1u64
+        st.dirty = true
+        return .None
+    }
     let (ua, ue) = trim_bounds(b, mid + 2u64, close)
     if is_safe_md_href_range(b, ua, ue) {
         out.push_str("<a href=\"")
         push_escaped_range(mut out, s, b, ua, ue)
         out.push_str("\" rel=\"noopener noreferrer\">")
-        render_inline_into(mut out, s, b, start + 1u64, mid)
+        render_nested_inline(mut out, s, b, start + 1u64, mid, mut st)
         out.push_str("</a>")
     } else {
         push_escaped_range(mut out, s, b, start + 1u64, mid)
@@ -104,9 +159,10 @@ priv fn is_inline_special(c: u8) -> bool {
     c == 96u8 || c == 42u8 || c == 91u8 || is_html_esc(c)
 }
 
-priv fn try_inline_markup(mut out: std.text.Builder, s: str, b: [u8], i: u64, to: u64) -> Option<u64> {
+priv fn try_inline_markup(mut out: std.text.Builder, s: str, b: [u8], i: u64, to: u64, mut st: InlineScanState) -> Option<u64> {
     let c = b[i]
     if c == 96u8 {
+        if i + 1u64 >= st.no_tick_from { return .None }
         let end = std.bytes.find_byte(b, i + 1u64, to, 96u8)
         if end < to {
             out.push_str("<code>")
@@ -114,33 +170,43 @@ priv fn try_inline_markup(mut out: std.text.Builder, s: str, b: [u8], i: u64, to
             out.push_str("</code>")
             return .Some(end + 1u64)
         }
+        st.no_tick_from = i + 1u64
+        st.dirty = true
         return .None
     }
     if c == 42u8 && i + 1u64 < to && b[i + 1u64] == 42u8 {
+        if i + 2u64 >= st.no_bold_from { return .None }
         let end = std.bytes.find(b, i + 2u64, to, b"**")
         if end < to {
             out.push_str("<strong>")
-            render_inline_into(mut out, s, b, i + 2u64, end)
+            render_nested_inline(mut out, s, b, i + 2u64, end, mut st)
             out.push_str("</strong>")
             return .Some(end + 2u64)
         }
+        st.no_bold_from = i + 2u64
+        st.dirty = true
         return .None
     }
     if c == 42u8 {
+        if i + 1u64 >= st.no_star_from { return .None }
         let end = std.bytes.find_byte(b, i + 1u64, to, 42u8)
         if end < to && end > i + 1u64 {
             out.push_str("<em>")
-            render_inline_into(mut out, s, b, i + 1u64, end)
+            render_nested_inline(mut out, s, b, i + 1u64, end, mut st)
             out.push_str("</em>")
             return .Some(end + 1u64)
         }
+        if end >= to {
+            st.no_star_from = i + 1u64
+            st.dirty = true
+        }
         return .None
     }
-    if c == 91u8 { return try_render_link_into(mut out, s, b, i, to) }
+    if c == 91u8 { return try_render_link_into(mut out, s, b, i, to, mut st) }
     .None
 }
 
-priv fn render_inline_into(mut out: std.text.Builder, s: str, b: [u8], from: u64, to: u64) {
+priv fn render_inline_into(mut out: std.text.Builder, s: str, b: [u8], from: u64, to: u64, mut st: InlineScanState) {
     let run = from
     let i = from
     while i < to {
@@ -156,7 +222,7 @@ priv fn render_inline_into(mut out: std.text.Builder, s: str, b: [u8], from: u64
             run = i
             continue
         }
-        if try_inline_markup(mut out, s, b, i, to) is .Some(next) {
+        if try_inline_markup(mut out, s, b, i, to, mut st) is .Some(next) {
             i = next
             run = i
             continue
@@ -217,7 +283,7 @@ priv fn push_h_close(mut out: std.text.Builder, lvl: u64) {
     out.push_str(">\n")
 }
 
-priv fn render_md_block_range(mut out: std.text.Builder, md: str, b: [u8], l0: u64, l1: u64, t0: u64, t1: u64, list_kind: u8) -> u8 {
+priv fn render_md_block_range(mut out: std.text.Builder, md: str, b: [u8], l0: u64, l1: u64, t0: u64, t1: u64, list_kind: u8, mut st: InlineScanState) -> u8 {
     if is_hr_range(b, t0, t1) {
         let _ = close_list(mut out, list_kind)
         out.push_str("<hr>\n")
@@ -227,14 +293,14 @@ priv fn render_md_block_range(mut out: std.text.Builder, md: str, b: [u8], l0: u
     if h_lvl > 0u64 {
         let _ = close_list(mut out, list_kind)
         push_h_open(mut out, h_lvl)
-        render_inline_into(mut out, md, b, ha, he)
+        render_inline_into(mut out, md, b, ha, he, mut st)
         push_h_close(mut out, h_lvl)
         return 0u8
     }
     if t1 - t0 >= 2u64 && (b[t0] == 45u8 || b[t0] == 42u8) && b[t0 + 1u64] == 32u8 {
         if list_kind != 1u8 { let _ = close_list(mut out, list_kind); out.push_str("<ul>\n") }
         out.push_str("<li>")
-        render_inline_into(mut out, md, b, t0 + 2u64, t1)
+        render_inline_into(mut out, md, b, t0 + 2u64, t1, mut st)
         out.push_str("</li>\n")
         return 1u8
     }
@@ -242,18 +308,18 @@ priv fn render_md_block_range(mut out: std.text.Builder, md: str, b: [u8], l0: u
     if ord_s <= t1 {
         if list_kind != 2u8 { let _ = close_list(mut out, list_kind); out.push_str("<ol>\n") }
         out.push_str("<li>")
-        render_inline_into(mut out, md, b, ord_s, t1)
+        render_inline_into(mut out, md, b, ord_s, t1, mut st)
         out.push_str("</li>\n")
         return 2u8
     }
     let _ = close_list(mut out, list_kind)
     if t1 - t0 >= 2u64 && b[t0] == 62u8 && b[t0 + 1u64] == 32u8 {
         out.push_str("<blockquote>")
-        render_inline_into(mut out, md, b, t0 + 2u64, t1)
+        render_inline_into(mut out, md, b, t0 + 2u64, t1, mut st)
         out.push_str("</blockquote>\n")
     } else {
         out.push_str("<p>")
-        render_inline_into(mut out, md, b, l0, l1)
+        render_inline_into(mut out, md, b, l0, l1, mut st)
         out.push_str("</p>\n")
     }
     0u8
@@ -265,6 +331,16 @@ pub fn render_markdown_safe(md: str) -> str {
     let b: [u8] = md
     let n = b.len()
     let out = std.text.Builder.with_capacity(n + n / 2u64 + 64u64)
+    let lim = n + 1u64
+    let st = InlineScanState {
+        limit: lim,
+        dirty: false,
+        no_tick_from: lim,
+        no_bold_from: lim,
+        no_star_from: lim,
+        no_link_mid_from: lim,
+        no_link_close_from: lim
+    }
     let in_code = false
     let list_kind: u8 = 0u8
     let pos: u64 = 0
@@ -281,7 +357,8 @@ pub fn render_markdown_safe(md: str) -> str {
         } else if t0 >= t1 {
             list_kind = close_list(mut out, list_kind)
         } else {
-            list_kind = render_md_block_range(mut out, md, b, pos, l1, t0, t1, list_kind)
+            list_kind = render_md_block_range(mut out, md, b, pos, l1, t0, t1, list_kind, mut st)
+            if st.dirty { reset_inline_state(mut st) }
         }
         pos = if nl < n { nl + 1u64 } else { n }
     }
@@ -307,31 +384,99 @@ priv fn tag_is_if(b: [u8], a: u64, e: u64) -> bool {
     e - a >= 4u64 && b[a] == 35u8 && b[a + 1u64] == 105u8 && b[a + 2u64] == 102u8 && b[a + 3u64] == 32u8
 }
 
-// Finds matching `{{/if}}` (and optional top-level `{{else}}`) for an `{{#if ...}}` inside `b[from..to]`.
-priv fn find_if_bounds_range(b: [u8], from: u64, to: u64) -> Option<(Option<(u64, u64)>, u64, u64)> {
-    let depth: u64 = 1u64
-    let else_span: Option<(u64, u64)> = .None
-    let at = from
-    while at < to {
-        let open = std.bytes.find(b, at, to, b"{{")
-        if open >= to { return .None }
-        let close = std.bytes.find(b, open + 2u64, to, b"}}")
-        if close >= to { return .None }
+priv struct IfBounds {
+    has_else: bool
+    else_open: u64
+    else_close: u64
+    end_open: u64
+    end_close: u64
+}
+
+priv struct IfOpen {
+    body_start: u64
+    has_else: bool
+    else_open: u64
+    else_close: u64
+}
+
+priv struct IfIndex {
+    by_body: Map<u64, u64>
+    spans: Vec<IfBounds>
+}
+
+// Pre-matches all `{{#if ...}}` / `{{else}}` / `{{/if}}` spans in a single O(N) pass so unclosed
+// or deeply nested conditionals never re-scan the remaining template.
+priv fn build_if_index(b: [u8]) -> IfIndex {
+    let n = b.len()
+    let by_body: Map<u64, u64> = Map.new()
+    let spans: Vec<IfBounds> = []
+    let stack: Vec<IfOpen> = []
+    let at: u64 = 0u64
+    while at < n {
+        let open = std.bytes.find(b, at, n, b"{{")
+        if open >= n { break }
+        let close = std.bytes.find(b, open + 2u64, n, b"}}")
+        if close >= n { break }
         let (t0, t1) = trim_bounds(b, open + 2u64, close)
         if tag_is_if(b, t0, t1) {
-            depth = depth + 1u64
+            stack.push(IfOpen { body_start: close + 2u64, has_else: false, else_open: 0u64, else_close: 0u64 })
         } else if tag_eq_lit(b, t0, t1, b"/if") {
-            depth = depth - 1u64
-            if depth == 0u64 { return .Some((else_span, open, close + 2u64)) }
-        } else if depth == 1u64 && else_span is .None && tag_eq_lit(b, t0, t1, b"else") {
-            else_span = .Some((open, close + 2u64))
+            if !stack.is_empty() {
+                let top_i = stack.len() - 1u64
+                let top = stack[top_i]
+                stack.truncate(top_i)
+                let slot = spans.len()
+                spans.push(IfBounds {
+                    has_else: top.has_else,
+                    else_open: top.else_open,
+                    else_close: top.else_close,
+                    end_open: open,
+                    end_close: close + 2u64
+                })
+                by_body.insert(top.body_start, slot)
+            }
+        } else if !stack.is_empty() && tag_eq_lit(b, t0, t1, b"else") {
+            let top_i = stack.len() - 1u64
+            if !stack[top_i].has_else {
+                stack[top_i].has_else = true
+                stack[top_i].else_open = open
+                stack[top_i].else_close = close + 2u64
+            }
         }
         at = close + 2u64
     }
-    .None
+    IfIndex { by_body, spans }
 }
 
-priv fn render_tpl_range(mut out: std.text.Builder, tpl: str, b: [u8], from: u64, to: u64, vars: Map<str, str>) {
+priv fn push_tpl_var(mut out: std.text.Builder, tpl: str, t0: u64, t1: u64, vars: Map<str, str>) {
+    if vars.lookup_str(tpl[t0..t1]) is .Some(val) {
+        let vb: [u8] = val
+        push_escaped_range(mut out, val, vb, 0u64, vb.len())
+    }
+}
+
+priv fn render_tpl_plain(mut out: std.text.Builder, tpl: str, b: [u8], vars: Map<str, str>) {
+    let n = b.len()
+    let at: u64 = 0u64
+    while at < n {
+        let open = std.bytes.find(b, at, n, b"{{")
+        if open >= n {
+            out.push_str(tpl[at..n])
+            break
+        }
+        if open > at { out.push_str(tpl[at..open]) }
+        let close = std.bytes.find(b, open + 2u64, n, b"}}")
+        if close >= n {
+            out.push_str(tpl[open..n])
+            break
+        }
+        let (t0, t1) = trim_bounds(b, open + 2u64, close)
+        push_tpl_var(mut out, tpl, t0, t1, vars)
+        at = close + 2u64
+    }
+}
+
+priv fn render_tpl_range(mut out: std.text.Builder, tpl: str, b: [u8], from: u64, to: u64, vars: Map<str, str>, idx: IfIndex) {
     let at = from
     while at < to {
         let open = std.bytes.find(b, at, to, b"{{")
@@ -347,23 +492,21 @@ priv fn render_tpl_range(mut out: std.text.Builder, tpl: str, b: [u8], from: u64
         }
         let (t0, t1) = trim_bounds(b, open + 2u64, close)
         if tag_is_if(b, t0, t1) {
-            let (k0, k1) = trim_bounds(b, t0 + 4u64, t1)
             let body_start = close + 2u64
-            if find_if_bounds_range(b, body_start, to) is .Some((else_span, end_open, end_close)) {
+            if idx.by_body.lookup(body_start) is .Some(slot) {
+                let (k0, k1) = trim_bounds(b, t0 + 4u64, t1)
+                let sp = idx.spans[slot]
                 if is_truthy(vars, tpl[k0..k1]) {
-                    let then_end = match else_span { .Some((eo, _)) => eo, .None => end_open }
-                    render_tpl_range(mut out, tpl, b, body_start, then_end, vars)
-                } else if else_span is .Some((_, else_body)) {
-                    render_tpl_range(mut out, tpl, b, else_body, end_open, vars)
+                    let then_end = if sp.has_else { sp.else_open } else { sp.end_open }
+                    render_tpl_range(mut out, tpl, b, body_start, then_end, vars, idx)
+                } else if sp.has_else {
+                    render_tpl_range(mut out, tpl, b, sp.else_close, sp.end_open, vars, idx)
                 }
-                at = end_close
+                at = sp.end_close
                 continue
             }
         }
-        if vars.lookup_str(tpl[t0..t1]) is .Some(val) {
-            let vb: [u8] = val
-            push_escaped_range(mut out, val, vb, 0u64, vb.len())
-        }
+        push_tpl_var(mut out, tpl, t0, t1, vars)
         at = close + 2u64
     }
 }
@@ -372,6 +515,11 @@ priv fn render_tpl_range(mut out: std.text.Builder, tpl: str, b: [u8], from: u64
 pub fn render_template_html(tpl: str, vars: Map<str, str>) -> str {
     let b: [u8] = tpl
     let out = std.text.Builder.with_capacity(b.len() + 64u64)
-    render_tpl_range(mut out, tpl, b, 0u64, b.len(), vars)
+    if std.bytes.find(b, 0u64, b.len(), b"#if ") >= b.len() {
+        render_tpl_plain(mut out, tpl, b, vars)
+    } else {
+        let idx = build_if_index(b)
+        render_tpl_range(mut out, tpl, b, 0u64, b.len(), vars, idx)
+    }
     out.finish()
 }

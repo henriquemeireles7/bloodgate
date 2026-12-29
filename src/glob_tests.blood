@@ -22,3 +22,33 @@ test "glob: lists with negation" {
     assert matches_list([], "anything")
     assert !matches_list(["*.md"], "a.ts")
 }
+
+test "glob: adversarial multi-wildcards and mixed double-star parity" {
+    let a64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert !matches("*a*a*a*a*a*a*a*a*a*a*a*b", a64)
+    assert matches("*a*a*a*a*a*a*a*a*a*a*a*b", "${a64}b")
+    assert !matches("**/a/**/a/**/a/**/a/**/b", "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/c")
+    assert matches("**/a/**/a/**/a/**/a/**/b", "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/b")
+
+    assert matches("foo/**/", "foo/")
+    assert matches("foo/**/", "foo/a/")
+    assert matches("foo/**/", "foo/a/b/")
+    assert !matches("foo/**/", "foo/a/b")
+    assert !matches("foo/**/", "foo")
+
+    assert matches("**/a", "a")
+    assert matches("**/a", "/a")
+    assert matches("**/a", "x/y/a")
+    assert !matches("**/a", "xa")
+
+    assert matches("**a*b", "ax/a1b")
+    assert matches("**a**/b", "a1ab")
+    assert matches("*a[/a]*c", "aa/c")
+    assert matches("a\\*b", "a*b")
+    assert !matches("a\\*b", "axb")
+    assert !matches("a?c", "a/c")
+
+    let long_pat = "prefix/segment/one/two/three/four/five/*a*a*a*a*a*a*a*a*a*a*a*b"
+    assert !matches(long_pat, "prefix/segment/one/two/three/four/five/${a64}")
+    assert matches(long_pat, "prefix/segment/one/two/three/four/five/${a64}b")
+}

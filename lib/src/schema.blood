@@ -137,6 +137,9 @@ priv fn check_type(mut r: Run, s: std.json.Value, v: std.json.Value, path: str) 
 pub fn same(a: std.json.Value, b: std.json.Value) -> bool {
     if a.is_number() && b.is_number() { return a.as_f64() == b.as_f64() }
     if a.kind() != b.kind() { return false }
+    if a is .Null { return true }
+    if a is .Bool { value: ba } { return ba == (b.as_bool() ?? !ba) }
+    if a is .Str { value: sa } { return sa == (b.as_str() ?? "") }
     if a is .List { items } {
         if b.len() != items.len() { return false }
         for i in 0u64..items.len() { if !same(items[i], b.at_view(i) ?? return false) { return false } }
@@ -244,11 +247,72 @@ priv fn check_contains(mut r: Run, s: std.json.Value, items: buf<std.json.Value>
     if num(s, "maxContains") is .Some(hi) { if hits.to_f64() > hi { add(mut r, path, "maxContains", "must contain at most $hi matching items") } }
 }
 
-priv fn check_unique(mut r: Run, items: buf<std.json.Value>, path: str) {
-    for i in 0u64..items.len() {
-        for j in (i + 1u64)..items.len() {
-            if same(items[i], items[j]) { return add(mut r, path, "uniqueItems", "items $i and $j are equal") }
+priv fn mix64(x: u64) -> u64 {
+    let z = std.u64.wrapping_add(x, 0x9E3779B97F4A7C15u64)
+    let z1 = std.u64.wrapping_mul(z ^ (z >> 30u64), 0xBF58476D1CE4E5B9u64)
+    let z2 = std.u64.wrapping_mul(z1 ^ (z1 >> 27u64), 0x94D049BB133111EBu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+priv fn hash_str(s: str) -> u64 {
+    let b: [u8] = s
+    let h: u64 = 14695981039346656037u64
+    for c in b { h = std.u64.wrapping_mul(h ^ c.to_u64(), 1099511628211u64) }
+    mix64(h ^ b.len())
+}
+
+// Structural hash consistent with `same`: numbers hash by normalized f64 bits (1 == 1.0, -0.0 == 0.0)
+// and objects combine entries commutatively so key order does not affect the hash.
+priv fn value_hash(v: std.json.Value) -> u64 {
+    if v.is_number() {
+        let x = v.as_f64() ?? 0.0
+        let norm = if x == 0.0 { 0.0 } else { x }
+        return mix64(0x243F6A8885A308D3u64 ^ norm.to_bits())
+    }
+    if v is .Null { return 0x517CC1B727220A95u64 }
+    if v is .Bool { value } { return if value { 0x13198A2E03707344u64 } else { 0xA4093822299F31D0u64 } }
+    if v is .Str { value } { return mix64(0x082EFA98EC4E6C89u64 ^ hash_str(value)) }
+    if v is .List { items } {
+        let h = mix64(0x452821E638D01377u64 ^ items.len())
+        for x in items.view_of() {
+            h = std.u64.wrapping_mul(h ^ value_hash(x), 0x9E3779B97F4A7C15u64)
+            h = h ^ (h >> 30u64)
         }
+        return mix64(h)
+    }
+    if v is .Object { keys, values } {
+        let sum: u64 = 0u64
+        for i in 0u64..keys.len() {
+            let eh = mix64(hash_str(keys[i]) ^ mix64(value_hash(values[i])))
+            sum = std.u64.wrapping_add(sum, eh)
+        }
+        return mix64(0xBE5466CF34E90C6Cu64 ^ std.u64.wrapping_mul(keys.len(), 0x9E3779B97F4A7C15u64) ^ sum)
+    }
+    hash_str(v.encode())
+}
+
+priv fn check_unique(mut r: Run, items: buf<std.json.Value>, path: str) {
+    let n = items.len()
+    if n <= 16u64 {
+        for i in 0u64..n {
+            for j in (i + 1u64)..n {
+                if same(items[i], items[j]) { return add(mut r, path, "uniqueItems", "items $i and $j are equal") }
+            }
+        }
+        return
+    }
+    let heads: Map<u64, u64> = Map.with_capacity(n)
+    let prev: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let h = value_hash(items[i])
+        let head = heads.lookup(h) ?? NO_MATCHER
+        let cur = head
+        while cur != NO_MATCHER {
+            if same(items[cur], items[i]) { return add(mut r, path, "uniqueItems", "items $cur and $i are equal") }
+            cur = prev[cur]
+        }
+        prev.push(head)
+        heads.insert(h, i)
     }
 }
 

@@ -33,3 +33,46 @@ test "render_template_html auto-escapes values and evaluates nested conditionals
     assert out == "Hi &lt;img src=x onerror=alert(1)&gt;! [OK] "
     assert !std.text.contains(out, "<img")
 }
+
+priv fn repeat_str(chunk: str, n: u64) -> str {
+    let out = std.text.Builder.with_capacity(chunk.len() * n)
+    for _ in 0u64..n { out.push_str(chunk) }
+    out.finish()
+}
+
+test "render_markdown_safe handles unmatched delimiters and adversarial links in linear time" {
+    let brackets = repeat_str("[", 4096u64)
+    assert clot.lib.markdown_tpl.render_markdown_safe(brackets) == "<p>${brackets}</p>\n"
+    let half_links = repeat_str("[a](", 1024u64)
+    assert clot.lib.markdown_tpl.render_markdown_safe(half_links) == "<p>${half_links}</p>\n"
+    let prefix_unclosed = "${repeat_str("[", 1024u64)}](no-close"
+    assert clot.lib.markdown_tpl.render_markdown_safe(prefix_unclosed) == "<p>${prefix_unclosed}</p>\n"
+    let unsafe_nested = "${repeat_str("[", 512u64)}](javascript:alert(1))"
+    assert clot.lib.markdown_tpl.render_markdown_safe(unsafe_nested) == "<p>${repeat_str("[", 511u64)})</p>\n"
+    let safe_nested = "${repeat_str("[", 256u64)}](https://ok.test)"
+    assert clot.lib.markdown_tpl.render_markdown_safe(safe_nested) == "<p><a href=\"https://ok.test\" rel=\"noopener noreferrer\">${repeat_str("[", 255u64)}</a></p>\n"
+    assert clot.lib.markdown_tpl.render_markdown_safe("**a*b*") == "<p>*<em>a</em>b*</p>\n"
+    assert clot.lib.markdown_tpl.render_markdown_safe("x *** y") == "<p>x *** y</p>\n"
+    assert clot.lib.markdown_tpl.render_markdown_safe("*a**b") == "<p><em>a</em>*b</p>\n"
+    assert clot.lib.markdown_tpl.render_markdown_safe("[unclosed **bold *x** *ok*") == "<p>[unclosed <strong>bold *x</strong> <em>ok</em></p>\n"
+    assert clot.lib.markdown_tpl.render_markdown_safe("x ${repeat_str("`", 1025u64)}") == "<p>x ${repeat_str("<code></code>", 512u64)}`</p>\n"
+}
+
+test "render_template_html matches exact semantics on unclosed, malformed, and deeply nested ifs" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("a", "1")
+    vars.insert("b", "1")
+    vars.insert("else", "E")
+
+    let unclosed = repeat_str("{{#if a}}x", 4000u64)
+    assert clot.lib.markdown_tpl.render_template_html(unclosed, vars) == repeat_str("x", 4000u64)
+
+    assert clot.lib.markdown_tpl.render_template_html("{{#if a}}1{{else}}2{{#if b}}3{{/if}}4", vars) == "1E234"
+    assert clot.lib.markdown_tpl.render_template_html("{{#if a}}1{{else}}2{{else}}3{{/if}}", vars) == "1"
+    assert clot.lib.markdown_tpl.render_template_html("{{#if off}}1{{else}}2{{else}}3{{/if}}", vars) == "2E3"
+    assert clot.lib.markdown_tpl.render_template_html("{{/if}}hi{{#if a}}ok{{/if}}{{/if}}{{unclosed", vars) == "hiok{{unclosed"
+    assert clot.lib.markdown_tpl.render_template_html("plain {{a}} & {{b}}", vars) == "plain 1 & 1"
+
+    let deep = "${repeat_str("{{#if a}}", 200u64)}ok${repeat_str("{{/if}}", 200u64)}"
+    assert clot.lib.markdown_tpl.render_template_html(deep, vars) == "ok"
+}

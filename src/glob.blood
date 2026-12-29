@@ -73,38 +73,23 @@ priv fn class_hit(p: [u8], pi: u64, end: u64, c: u8) -> bool {
     hit != neg
 }
 
-priv fn match_double_star(p: [u8], pi: u64, s: [u8], si: u64) -> bool {
-    let next = pi + 2u64
-    if next < p.len() && p[next] == 47u8 {
-        if match_from(p, next + 1u64, s, si) { return true }
-        for k in si..s.len() {
-            if s[k] == 47u8 && match_from(p, next + 1u64, s, k + 1u64) { return true }
-        }
-        return false
-    }
-    for k in si..(s.len() + 1u64) {
-        if match_from(p, next, s, k) { return true }
-    }
-    false
+priv struct GlobMasks {
+    star: u64
+    dstar: u64
+    ds_slash: u64
+    non_wild: u64
 }
 
-priv fn match_star(p: [u8], pi: u64, s: [u8], si: u64) -> bool {
-    for k in si..(s.len() + 1u64) {
-        if match_from(p, pi + 1u64, s, k) { return true }
-        if k < s.len() && s[k] == 47u8 { return false }
-    }
-    false
+priv struct GlobTok {
+    pi: u64
+    // 0 = non-wildcard, 1 = *, 2 = **, 3 = **/
+    kind: u8
 }
 
-priv fn match_from(p: [u8], pi0: u64, s: [u8], si0: u64) -> bool {
-    let pi = pi0
-    let si = si0
+priv fn match_no_star(p: [u8], s: [u8]) -> bool {
+    let pi = 0u64
+    let si = 0u64
     while pi < p.len() {
-        let c = p[pi]
-        if c == 42u8 {
-            if pi + 1u64 < p.len() && p[pi + 1u64] == 42u8 { return match_double_star(p, pi, s, si) }
-            return match_star(p, pi, s, si)
-        }
         if si >= s.len() { return false }
         let last = match_one(p, pi, s[si])
         if last >= p.len() { return false }
@@ -112,6 +97,165 @@ priv fn match_from(p: [u8], pi0: u64, s: [u8], si0: u64) -> bool {
         si = si + 1u64
     }
     si == s.len()
+}
+
+priv fn next_non_wild_pi(p: [u8], pi: u64) -> u64 {
+    let c = p[pi]
+    if c == 91u8 {
+        let end = class_end(p, pi)
+        return if end < p.len() { end + 1u64 } else { pi + 1u64 }
+    }
+    if c == 92u8 && pi + 1u64 < p.len() { return pi + 2u64 }
+    pi + 1u64
+}
+
+priv fn build_glob_masks(p: [u8]) -> GlobMasks {
+    let plen = p.len()
+    let m = GlobMasks { star: 0u64, dstar: 0u64, ds_slash: 0u64, non_wild: 0u64 }
+    let pi = 0u64
+    while pi < plen {
+        let bit = 1u64 << pi
+        if p[pi] == 42u8 {
+            if pi + 1u64 < plen && p[pi + 1u64] == 42u8 {
+                if pi + 2u64 < plen && p[pi + 2u64] == 47u8 {
+                    m.ds_slash = m.ds_slash | bit
+                    pi = pi + 3u64
+                } else {
+                    m.dstar = m.dstar | bit
+                    pi = pi + 2u64
+                }
+            } else {
+                m.star = m.star | bit
+                pi = pi + 1u64
+            }
+            continue
+        }
+        m.non_wild = m.non_wild | bit
+        pi = next_non_wild_pi(p, pi)
+    }
+    m
+}
+
+priv fn eps_close64(m: GlobMasks, s0: u64) -> u64 {
+    let st = s0
+    let prev = 0u64
+    while st != prev {
+        prev = st
+        st = st | ((st & m.star) << 1u64) | ((st & m.dstar) << 2u64) | ((st & m.ds_slash) << 3u64)
+    }
+    st
+}
+
+// Exact bit-parallel Thompson NFA over byte indices for patterns up to 63 bytes (zero allocations).
+priv fn match_nfa64(p: [u8], s: [u8]) -> bool {
+    let plen = p.len()
+    let m = build_glob_masks(p)
+    let states = eps_close64(m, 1u64)
+    let mid_ds = 0u64
+    for si in 0u64..s.len() {
+        let sc = s[si]
+        let is_slash = sc == 47u8
+        let active_ds = (states & m.ds_slash) | mid_ds
+        let next_states = states & m.dstar
+        if !is_slash { next_states = next_states | (states & m.star) }
+        if is_slash { next_states = next_states | (active_ds << 3u64) }
+        let nw = states & m.non_wild
+        while nw != 0u64 {
+            let pi = std.u64.trailing_zeros(nw)
+            nw = nw & (nw - 1u64)
+            let last = match_one(p, pi, sc)
+            if last < plen { next_states = next_states | (1u64 << (last + 1u64)) }
+        }
+        mid_ds = active_ds
+        states = eps_close64(m, next_states)
+        if states == 0u64 && mid_ds == 0u64 { return false }
+    }
+    (states & (1u64 << plen)) != 0u64
+}
+
+priv fn tokenize_glob(p: [u8]) -> Vec<GlobTok> {
+    let plen = p.len()
+    let toks: Vec<GlobTok> = []
+    let pi = 0u64
+    while pi < plen {
+        if p[pi] == 42u8 {
+            if pi + 1u64 < plen && p[pi + 1u64] == 42u8 {
+                if pi + 2u64 < plen && p[pi + 2u64] == 47u8 {
+                    toks.push(GlobTok { pi, kind: 3u8 })
+                    pi = pi + 3u64
+                } else {
+                    toks.push(GlobTok { pi, kind: 2u8 })
+                    pi = pi + 2u64
+                }
+            } else {
+                toks.push(GlobTok { pi, kind: 1u8 })
+                pi = pi + 1u64
+            }
+            continue
+        }
+        toks.push(GlobTok { pi, kind: 0u8 })
+        pi = next_non_wild_pi(p, pi)
+    }
+    toks
+}
+
+priv fn eps_close_vec(toks: Vec<GlobTok>, mut st: Vec<u8>) {
+    for ti in 0u64..toks.len() {
+        if st[ti] != 0u8 && toks[ti].kind != 0u8 { st[ti + 1u64] = 1u8 }
+    }
+}
+
+priv fn step_nfa_long(p: [u8], toks: Vec<GlobTok>, sc: u8, states: Vec<u8>, mid_ds: Vec<u8>, mut next: Vec<u8>, mut next_mid: Vec<u8>) -> bool {
+    let nt = toks.len()
+    let is_slash = sc == 47u8
+    let any = false
+    for i in 0u64..(nt + 1u64) { next[i] = 0u8 }
+    for ti in 0u64..nt {
+        let kind = toks[ti].kind
+        let active = states[ti] != 0u8
+        let ds_on = kind == 3u8 && (active || mid_ds[ti] != 0u8)
+        next_mid[ti] = if ds_on { 1u8 } else { 0u8 }
+        if ds_on {
+            any = true
+            if is_slash { next[ti + 1u64] = 1u8 }
+        }
+        if !active { continue }
+        if kind == 2u8 || (kind == 1u8 && !is_slash) {
+            next[ti] = 1u8
+            any = true
+        } else if kind == 0u8 && match_one(p, toks[ti].pi, sc) < p.len() {
+            next[ti + 1u64] = 1u8
+            any = true
+        }
+    }
+    any
+}
+
+// Exact linear-space Thompson NFA fallback for patterns longer than 63 bytes.
+priv fn match_nfa_long(p: [u8], s: [u8]) -> bool {
+    let toks = tokenize_glob(p)
+    let nt = toks.len()
+    let states: Vec<u8> = Vec.with_capacity(nt + 1u64)
+    let next: Vec<u8> = Vec.with_capacity(nt + 1u64)
+    let mid_ds: Vec<u8> = Vec.with_capacity(nt)
+    let next_mid: Vec<u8> = Vec.with_capacity(nt)
+    for _ in 0u64..(nt + 1u64) { states.push(0u8); next.push(0u8) }
+    for _ in 0u64..nt { mid_ds.push(0u8); next_mid.push(0u8) }
+    states[0] = 1u8
+    eps_close_vec(toks, mut states)
+    for si in 0u64..s.len() {
+        if !step_nfa_long(p, toks, s[si], states, mid_ds, mut next, mut next_mid) { return false }
+        for i in 0u64..(nt + 1u64) { states[i] = next[i] }
+        for i in 0u64..nt { mid_ds[i] = next_mid[i] }
+        eps_close_vec(toks, mut states)
+    }
+    states[nt] != 0u8
+}
+
+priv fn match_from(p: [u8], s: [u8]) -> bool {
+    if std.bytes.find_byte(p, 0u64, p.len(), 42u8) >= p.len() { return match_no_star(p, s) }
+    if p.len() <= 63u64 { return match_nfa64(p, s) }
+    match_nfa_long(p, s)
 }
 
 // Matches one path byte against the pattern token at pi (?, [class], \x or a literal).
@@ -134,22 +278,24 @@ pub fn drop_bytes(s: str, k: u64) -> str {
     std.text.from_utf8_lossy(b[k..b.len()])
 }
 
-priv fn basename_of(path: str) -> str {
-    let b: [u8] = path
-    match std.bytes.rfind_byte(b, 47u8) {
-        .Some(i) => std.text.from_utf8_lossy(b[(i + 1u64)..b.len()])
-        .None => path.clone()
-    }
-}
-
 priv fn match_plain(pat: str, path: str) -> bool {
-    let p = if pat.starts_with("./") { drop_bytes(pat, 2u64) } else { pat.clone() }
-    let target = if p.contains("/") { path.clone() } else { basename_of(path) }
-    let tb: [u8] = target
-    match_from(p, 0u64, tb, 0u64)
+    let pb: [u8] = pat
+    let p = if pb.len() >= 2u64 && pb[0] == 46u8 && pb[1] == 47u8 { pb[2u64..pb.len()] } else { pb }
+    let tb: [u8] = path
+    let target = if std.bytes.find_byte(p, 0u64, p.len(), 47u8) < p.len() {
+        tb
+    } else {
+        match std.bytes.rfind_byte(tb, 47u8) {
+            .Some(i) => tb[(i + 1u64)..tb.len()]
+            .None => tb
+        }
+    }
+    match_from(p, target)
 }
 
 pub fn matches(pat: str, path: str) -> bool {
+    let b: [u8] = pat
+    if std.bytes.find_byte(b, 0u64, b.len(), 123u8) >= b.len() { return match_plain(pat, path) }
     for e in expand_braces(pat) {
         if match_plain(e, path) { return true }
     }

@@ -56,34 +56,92 @@ pub struct Counts {
     pub cancelled: u64 = 0
 }
 
+priv struct ReadyEntry {
+    id: u64
+    seq: u64
+}
+
+priv struct DelayedEntry {
+    id: u64
+    seq: u64
+    not_before_ms: u64
+}
+
 pub struct Queue {
     priv cfg: Config
     priv jobs: Vec<Job>
     // id -> position in `jobs`.
     priv index: Map<u64, u64>
-    // Queued ids in arrival order (retries go to the back).
-    priv waiting: Vec<u64>
-    // Ids before this index in `waiting` were already started.
-    priv wait_head: u64
-    priv running: u64
+    // Ready queued ids (not_before_ms == 0) in arrival order.
+    priv ready: Vec<ReadyEntry>
+    // Entries before this index in `ready` were already popped.
+    priv ready_head: u64
+    // Delayed queued ids (not_before_ms > 0) in arrival/retry order.
+    priv delayed: Vec<DelayedEntry>
+    // Lower bound on not_before_ms across `delayed` (u64.MAX when empty).
+    priv min_delayed_ms: u64
+    // Currently running job ids (length == counts.running <= concurrency).
+    priv running_ids: Vec<u64>
+    // Live state counts maintained in O(1) across add/apply/forget_finished.
+    priv counts: Counts
     priv next_id: u64
+    priv next_seq: u64
     // key -> the oldest queued or running job with it, and how many such jobs share the key.
     priv live: Map<str, u64>
     priv live_count: Map<str, u64>
 }
 
 pub fn Queue.new(move cfg: Config) -> Queue {
-    Queue { cfg, jobs: [], index: Map.new(), waiting: [], wait_head: 0u64, running: 0u64, next_id: 1u64, live: Map.new(), live_count: Map.new() }
+    Queue {
+        cfg,
+        jobs: [],
+        index: Map.new(),
+        ready: [],
+        ready_head: 0u64,
+        delayed: [],
+        min_delayed_ms: std.u64.MAX,
+        running_ids: [],
+        counts: Counts {},
+        next_id: 1u64,
+        next_seq: 1u64,
+        live: Map.new(),
+        live_count: Map.new()
+    }
+}
+
+priv fn inc_count(mut c: Counts, s: JobState) {
+    match s {
+        .Queued => c.queued = c.queued + 1u64
+        .Running => c.running = c.running + 1u64
+        .Done => c.done = c.done + 1u64
+        .Failed => c.failed = c.failed + 1u64
+        .TimedOut => c.timed_out = c.timed_out + 1u64
+        .Cancelled => c.cancelled = c.cancelled + 1u64
+    }
+}
+
+priv fn dec_count(mut c: Counts, s: JobState) {
+    match s {
+        .Queued => c.queued = c.queued - 1u64
+        .Running => c.running = c.running - 1u64
+        .Done => c.done = c.done - 1u64
+        .Failed => c.failed = c.failed - 1u64
+        .TimedOut => c.timed_out = c.timed_out - 1u64
+        .Cancelled => c.cancelled = c.cancelled - 1u64
+    }
 }
 
 pub fn Queue.add(mut q: Queue, key: str) -> u64 {
     let id = q.next_id
     q.next_id = id + 1u64
+    let seq = q.next_seq
+    q.next_seq = seq + 1u64
     q.index.insert(id, q.jobs.len())
     if q.live.lookup_str(key) is .None { q.live.insert(key.clone(), id) }
     q.live_count.insert(key.clone(), (q.live_count.lookup_str(key) ?? 0u64) + 1u64)
     q.jobs.push(Job { id, key: key.clone(), state: JobState.Queued, attempts: 0u64, started_ms: 0u64, not_before_ms: 0u64, error: "" })
-    q.waiting.push(id)
+    q.ready.push(ReadyEntry { id, seq })
+    q.counts.queued = q.counts.queued + 1u64
     id
 }
 
@@ -99,12 +157,27 @@ pub fn Queue.get(q: Queue, id: u64) -> Option<Job> { .Some(q.jobs[q.slot(id) ?? 
 
 pub fn Queue.state(q: Queue, id: u64) -> Option<JobState> { .Some(q.jobs[q.slot(id) ?? return .None].state.clone()) }
 
+priv fn Queue.remove_running_id(mut q: Queue, id: u64) {
+    let n = q.running_ids.len()
+    for i in 0u64..n {
+        if q.running_ids[i] == id {
+            let last = n - 1u64
+            if i != last { q.running_ids[i] = q.running_ids[last] }
+            q.running_ids.truncate(last)
+            return
+        }
+    }
+}
+
 priv fn Queue.apply(mut q: Queue, id: u64, e: Event) -> bool {
     let i = q.slot(id) ?? return false
-    let to = transition(q.jobs[i].state, e) ?? return false
-    if q.jobs[i].state is .Running { q.running = q.running - 1u64 }
-    if to is .Running { q.running = q.running + 1u64 }
-    let was_final = is_final(q.jobs[i].state)
+    let from = q.jobs[i].state
+    let to = transition(from, e) ?? return false
+    dec_count(mut q.counts, from)
+    inc_count(mut q.counts, to)
+    if from is .Running { q.remove_running_id(id) }
+    if to is .Running { q.running_ids.push(id) }
+    let was_final = is_final(from)
     let now_final = is_final(to)
     q.jobs[i].state = to
     if now_final && !was_final { q.retire(i) }
@@ -138,38 +211,97 @@ priv fn Queue.retire(mut q: Queue, i: u64) {
     }
 }
 
+priv fn Queue.is_queued_id(q: Queue, id: u64) -> bool {
+    let i = q.slot(id) ?? return false
+    q.jobs[i].state is .Queued
+}
+
+priv fn Queue.try_start_id(mut q: Queue, id: u64, now_ms: u64, mut started: Vec<u64>) {
+    let i = q.slot(id) ?? return
+    if !q.apply(id, Event.Start) { return }
+    q.jobs[i].attempts = q.jobs[i].attempts + 1u64
+    q.jobs[i].started_ms = now_ms
+    started.push(id)
+}
+
+priv fn Queue.skip_stale_ready(mut q: Queue) {
+    while q.ready_head < q.ready.len() && !q.is_queued_id(q.ready[q.ready_head].id) {
+        q.ready_head = q.ready_head + 1u64
+    }
+}
+
+priv fn Queue.start_merged(mut q: Queue, now_ms: u64, mut started: Vec<u64>) {
+    let kept: Vec<DelayedEntry> = []
+    let new_min = std.u64.MAX
+    let di = 0u64
+    while q.counts.running < q.cfg.concurrency {
+        while di < q.delayed.len() {
+            let d = q.delayed[di]
+            if !q.is_queued_id(d.id) { di = di + 1u64; continue }
+            if d.not_before_ms > now_ms {
+                new_min = std.num.min(new_min, d.not_before_ms)
+                kept.push(d)
+                di = di + 1u64
+                continue
+            }
+            break
+        }
+        q.skip_stale_ready()
+        let has_d = di < q.delayed.len()
+        let has_r = q.ready_head < q.ready.len()
+        if !has_d && !has_r { break }
+        if has_d && (!has_r || q.delayed[di].seq < q.ready[q.ready_head].seq) {
+            let id = q.delayed[di].id
+            di = di + 1u64
+            q.try_start_id(id, now_ms, mut started)
+        } else {
+            let id = q.ready[q.ready_head].id
+            q.ready_head = q.ready_head + 1u64
+            q.try_start_id(id, now_ms, mut started)
+        }
+    }
+    while di < q.delayed.len() {
+        let d = q.delayed[di]
+        di = di + 1u64
+        if q.is_queued_id(d.id) {
+            new_min = std.num.min(new_min, d.not_before_ms)
+            kept.push(d)
+        }
+    }
+    q.delayed = kept
+    q.min_delayed_ms = new_min
+}
+
 // Starts as many waiting jobs as the limit allows (skipping ones still in backoff) and returns
 // their ids in start order. The scan stops once the limit is reached.
 pub fn Queue.start(mut q: Queue, now_ms: u64) -> Vec<u64> {
     let started: Vec<u64> = []
-    let skipped: Vec<u64> = []
-    let k = q.wait_head
-    while k < q.waiting.len() && q.running < q.cfg.concurrency {
-        let id = q.waiting[k]
-        k = k + 1u64
-        let i = q.slot(id) ?? continue
-        if q.jobs[i].not_before_ms > now_ms { skipped.push(id); continue }
-        if !q.apply(id, Event.Start) { continue }
-        q.jobs[i].attempts = q.jobs[i].attempts + 1u64
-        q.jobs[i].started_ms = now_ms
-        started.push(id)
+    if q.counts.running >= q.cfg.concurrency || q.counts.queued == 0u64 { return started }
+    if q.delayed.is_empty() || now_ms < q.min_delayed_ms {
+        while q.ready_head < q.ready.len() && q.counts.running < q.cfg.concurrency {
+            let id = q.ready[q.ready_head].id
+            q.ready_head = q.ready_head + 1u64
+            q.try_start_id(id, now_ms, mut started)
+        }
+    } else {
+        q.start_merged(now_ms, mut started)
     }
-    if skipped.is_empty() { q.wait_head = k } else {
-        for j in k..q.waiting.len() { skipped.push(q.waiting[j]) }
-        q.waiting = skipped
-        q.wait_head = 0u64
+    if q.ready_head >= q.ready.len() {
+        q.ready.clear()
+        q.ready_head = 0u64
+    } else if q.ready_head * 2u64 >= q.ready.len() {
+        q.compact_ready()
     }
-    if q.wait_head * 2u64 >= q.waiting.len() { q.compact_waiting() }
     started
 }
 
-// Drops the already-started ids before `wait_head`.
-priv fn Queue.compact_waiting(mut q: Queue) {
-    if q.wait_head == 0u64 { return }
-    let rest: Vec<u64> = []
-    for j in q.wait_head..q.waiting.len() { rest.push(q.waiting[j]) }
-    q.waiting = rest
-    q.wait_head = 0u64
+// Drops the already-started entries before `ready_head`.
+priv fn Queue.compact_ready(mut q: Queue) {
+    if q.ready_head == 0u64 { return }
+    let rest: Vec<ReadyEntry> = Vec.with_capacity(q.ready.len() - q.ready_head)
+    for j in q.ready_head..q.ready.len() { rest.push(q.ready[j].clone()) }
+    q.ready = rest
+    q.ready_head = 0u64
 }
 
 pub fn Queue.succeed(mut q: Queue, id: u64) -> bool { q.apply(id, Event.Succeed) }
@@ -196,18 +328,28 @@ priv fn Queue.backoff(q: Queue, attempts: u64) -> u64 {
 priv fn Queue.maybe_retry(mut q: Queue, id: u64, now_ms: u64) {
     let i = q.slot(id) ?? return
     if q.jobs[i].attempts >= q.cfg.max_attempts || !q.apply(id, Event.Retry) { return }
-    q.jobs[i].not_before_ms = now_ms + q.backoff(q.jobs[i].attempts)
-    q.waiting.push(id)
+    let not_before = now_ms + q.backoff(q.jobs[i].attempts)
+    q.jobs[i].not_before_ms = not_before
+    let seq = q.next_seq
+    q.next_seq = seq + 1u64
+    if not_before == 0u64 {
+        q.ready.push(ReadyEntry { id, seq })
+    } else {
+        q.delayed.push(DelayedEntry { id, seq, not_before_ms: not_before })
+        q.min_delayed_ms = std.num.min(q.min_delayed_ms, not_before)
+    }
 }
 
 // Times out running jobs past their deadline (retrying them when tries remain) and returns
 // their ids. Call it whenever time moves on, or at `next_wake`.
 pub fn Queue.tick(mut q: Queue, now_ms: u64) -> Vec<u64> {
     let late: Vec<u64> = []
-    if q.cfg.timeout_ms == 0u64 { return late }
-    for j in q.jobs {
-        if j.state is .Running && now_ms >= j.started_ms + q.cfg.timeout_ms { late.push(j.id) }
+    if q.cfg.timeout_ms == 0u64 || q.running_ids.is_empty() { return late }
+    for id in q.running_ids {
+        let i = q.slot(id) ?? continue
+        if now_ms >= q.jobs[i].started_ms + q.cfg.timeout_ms { late.push(id) }
     }
+    if late.len() > 1u64 { std.Vec.sort_u64(mut late) }
     for id in late {
         q.apply(id, Event.Timeout)
         q.set_error(id, "timed out after ${q.cfg.timeout_ms} ms")
@@ -218,16 +360,30 @@ pub fn Queue.tick(mut q: Queue, now_ms: u64) -> Vec<u64> {
 
 pub fn Queue.cancel(mut q: Queue, id: u64) -> bool {
     if !q.apply(id, Event.Cancel) { return false }
-    q.compact_waiting()
-    q.waiting.retain(|w| w != id)
+    if q.counts.queued == 0u64 {
+        q.ready.clear()
+        q.ready_head = 0u64
+        q.delayed.clear()
+        q.min_delayed_ms = std.u64.MAX
+    }
     true
 }
 
 // The earliest time something changes on its own: a deadline or a retry becoming ready.
 pub fn Queue.next_wake(q: Queue) -> Option<u64> {
     let best: Option<u64> = .None
-    for j in q.jobs {
-        let t = if j.state is .Running && q.cfg.timeout_ms > 0u64 { j.started_ms + q.cfg.timeout_ms } else if j.state is .Queued && j.not_before_ms > 0u64 { j.not_before_ms } else { continue }
+    if q.cfg.timeout_ms > 0u64 {
+        for id in q.running_ids {
+            let i = q.slot(id) ?? continue
+            let t = q.jobs[i].started_ms + q.cfg.timeout_ms
+            if best is .Some(b) { if t >= b { continue } }
+            best = .Some(t)
+        }
+    }
+    for d in q.delayed {
+        let i = q.slot(d.id) ?? continue
+        if !(q.jobs[i].state is .Queued) || q.jobs[i].not_before_ms == 0u64 { continue }
+        let t = q.jobs[i].not_before_ms
         if best is .Some(b) { if t >= b { continue } }
         best = .Some(t)
     }
@@ -235,21 +391,17 @@ pub fn Queue.next_wake(q: Queue) -> Option<u64> {
 }
 
 pub fn Queue.counts(q: Queue) -> Counts {
-    let c = Counts {}
-    for j in q.jobs {
-        match j.state {
-            .Queued => c.queued = c.queued + 1u64
-            .Running => c.running = c.running + 1u64
-            .Done => c.done = c.done + 1u64
-            .Failed => c.failed = c.failed + 1u64
-            .TimedOut => c.timed_out = c.timed_out + 1u64
-            .Cancelled => c.cancelled = c.cancelled + 1u64
-        }
+    Counts {
+        queued: q.counts.queued,
+        running: q.counts.running,
+        done: q.counts.done,
+        failed: q.counts.failed,
+        timed_out: q.counts.timed_out,
+        cancelled: q.counts.cancelled
     }
-    c
 }
 
-pub fn Queue.is_idle(q: Queue) -> bool { q.running == 0u64 && q.wait_head >= q.waiting.len() }
+pub fn Queue.is_idle(q: Queue) -> bool { q.counts.running == 0u64 && q.counts.queued == 0u64 }
 
 // Drops finished jobs from memory; their ids are never reused.
 pub fn Queue.forget_finished(mut q: Queue) -> u64 {
@@ -257,5 +409,9 @@ pub fn Queue.forget_finished(mut q: Queue) -> u64 {
     q.jobs.retain(|j| !is_final(j.state))
     q.index = Map.new()
     for i in 0u64..q.jobs.len() { q.index.insert(q.jobs[i].id, i) }
+    q.counts.done = 0u64
+    q.counts.failed = 0u64
+    q.counts.timed_out = 0u64
+    q.counts.cancelled = 0u64
     before - q.jobs.len()
 }

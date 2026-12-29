@@ -82,3 +82,30 @@ test "combinators, conditionals and refs" {
     assert issues("{\"$$ref\":\"#\"}", "1").len() == 1u64
     assert issues("{", "1") == [" json"]
 }
+
+priv fn make_unique_items_doc(n: u64, extra: str) -> str {
+    let out = std.text.Builder.with_capacity(n * 24u64 + 64u64)
+    out.push_byte(91u8)
+    for i in 0u64..n {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"k\":$i,\"s\":\"v$i\"}")
+    }
+    if !extra.is_empty() {
+        out.push_byte(44u8)
+        out.push_str(extra)
+    }
+    out.push_byte(93u8)
+    out.finish()
+}
+
+test "uniqueItems hash-bucketed parity across numbers, key order, nested arrays, and strings" {
+    let s = "{\"uniqueItems\":true}"
+    assert ok(s, make_unique_items_doc(40u64, ""))
+    // Reordered keys + 1 vs 1.0 parity
+    assert issues(s, make_unique_items_doc(40u64, "{\"s\":\"v17\",\"k\":17.0}")) == [" uniqueItems"]
+    // Distinct values with different array orders stay unique; equal nested arrays collide
+    assert ok(s, make_unique_items_doc(20u64, "[1,2],[2,1],\"v1\",true,false,null,0"))
+    assert issues(s, make_unique_items_doc(20u64, "[1,2],[1.0,2]")) == [" uniqueItems"]
+    assert issues(s, make_unique_items_doc(20u64, "-0.0,0")) == [" uniqueItems"]
+    assert issues(s, make_unique_items_doc(20u64, "\"dup\",\"dup\"")) == [" uniqueItems"]
+}
