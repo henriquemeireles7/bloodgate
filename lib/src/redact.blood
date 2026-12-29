@@ -2,10 +2,11 @@ namespace clot.lib.redact
 
 // Masks secrets in text before it reaches a log, a transcript or a model: known token
 // formats (OpenAI, Anthropic, GitHub, Slack, AWS, Google, Stripe and more), JWTs, PEM private
-// keys, Bearer/Basic credentials, passwords inside URLs, values of secret-named keys
-// (password=..., "api_key": "...") and long high-entropy tokens. Each secret becomes
-// "[REDACTED:<kind>]". This is a log filter tuned to over-mask; for repository scanning with
-// allow-lists use `clot secrets`.
+// keys, Bearer/Basic/Key/Token credentials, explicit API-key headers/query params (`x-key`,
+// `?key=`, `x-api-key`), passwords inside URLs, values of secret-named keys (password=...,
+// "api_key": "...") and long high-entropy tokens. Each secret becomes "[REDACTED:<kind>]" (or
+// "[REDACTED]" with `plain_marker: true`). For repository scanning with allow-lists use
+// `clot secrets`.
 
 pub struct Hit {
     pub from: u64
@@ -24,6 +25,24 @@ pub struct RedactOptions {
     pub cards: bool = false
     pub plain_marker: bool = false
     pub url_userinfo: UrlUserinfoMode = .PasswordOnly
+    pub keyed: bool = true
+    pub entropy: bool = true
+    pub short_prefixes: bool = false
+}
+
+// Vault parity preset: PII emails, Luhn cards, plain `[REDACTED]`, whole URL userinfo,
+// explicit API-key headers/query (`x-key`, `?key=`, `Authorization: Key|Token`), short
+// 6-char prefix tails, with general keyed (`password=...`) and high-entropy modes off.
+pub fn RedactOptions.vault() -> RedactOptions {
+    RedactOptions {
+        pii: true,
+        cards: true,
+        plain_marker: true,
+        url_userinfo: .Whole,
+        keyed: false,
+        entropy: false,
+        short_prefixes: true,
+    }
 }
 
 priv struct StagedHit {
@@ -33,100 +52,6 @@ priv struct StagedHit {
     kind: str
 }
 
-// Byte flags: 1=word [0-9A-Za-z_-], 2=b64 [+ /], 4=token [. =], 8=digit, 16=alpha,
-// 32=email-local, 64=email-domain, 128=url-userinfo.
-const F_WORD: u8 = 1u8
-const F_B64: u8 = 2u8
-const F_TOKEN: u8 = 4u8
-const F_DIGIT_ALPHA: u8 = 24u8
-const F_ELOCAL: u8 = 32u8
-const F_EDOM: u8 = 64u8
-const F_UINFO: u8 = 128u8
-
-const CHAR_FLAGS: [u8; 256] = [
-    0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 128, 0, 0, 128, 160, 128, 0, 128, 128, 128, 166, 128, 231, 228, 6,
-    239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 128, 128, 0, 132, 0, 0,
-    0, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247,
-    247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 128, 0, 128, 128, 167,
-    128, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247,
-    247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 128, 128, 128, 128, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-]
-
-const PREFIX_TEXTS: [str; 32] = [
-    // 's' (0..6)
-    "sk-ant-", "sk-proj-", "sk-", "sk_live_", "sk_test_", "shpat_",
-    // 'g' (6..14)
-    "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "glpat-", "glc_",
-    // 'x' (14..20)
-    "xoxb-", "xoxp-", "xoxa-", "xoxe-", "xoxs-", "xapp-",
-    // 'A' (20..23)
-    "AKIA", "ASIA", "AIza",
-    // singletons (23..32): y, r, w, n, p, h, S, d, l
-    "ya29.", "rk_live_", "whsec_", "npm_", "pypi-", "hf_", "SG.", "dop_v1_", "lin_api_"
-]
-
-const PREFIX_KINDS: [str; 32] = [
-    "anthropic-key", "openai-key", "openai-key", "stripe-key", "stripe-key", "shopify-token",
-    "github-token", "github-token", "github-token", "github-token", "github-token", "github-token", "gitlab-token", "grafana-token",
-    "slack-token", "slack-token", "slack-token", "slack-token", "slack-token", "slack-token",
-    "aws-key-id", "aws-key-id", "google-key",
-    "google-token", "stripe-key", "webhook-secret", "npm-token", "pypi-token", "huggingface-token", "sendgrid-key", "digitalocean-token", "linear-key"
-]
-
-const PREFIX_MINS: [u64; 32] = [
-    20u64, 20u64, 20u64, 16u64, 16u64, 20u64,
-    20u64, 20u64, 20u64, 20u64, 20u64, 20u64, 16u64, 30u64,
-    10u64, 10u64, 10u64, 10u64, 10u64, 10u64,
-    16u64, 16u64, 30u64,
-    20u64, 16u64, 16u64, 30u64, 30u64, 30u64, 30u64, 40u64, 30u64
-]
-
-const PREFIX_B1: [u8; 32] = [
-    107u8, 107u8, 107u8, 107u8, 107u8, 104u8,
-    105u8, 104u8, 104u8, 104u8, 104u8, 104u8, 108u8, 108u8,
-    111u8, 111u8, 111u8, 111u8, 111u8, 97u8,
-    75u8, 83u8, 73u8,
-    97u8, 107u8, 104u8, 112u8, 121u8, 102u8, 71u8, 111u8, 105u8
-]
-
-// Packed (lo << 8) | hi index span in PREFIX_* tables for each ASCII byte 0..127.
-// 0 means no prefix starts with that byte.
-const PREFIX_SPAN: [u16; 128] = [
-    0u16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 5143, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 7454, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 7711, 0, 0, 1550, 7197, 0, 0, 0, 7968, 0, 6683, 0,
-    6940, 0, 6169, 6, 0, 0, 0, 6426, 3604, 5912, 0, 0, 0, 0, 0, 0
-]
-
-// Secret key suffixes grouped by last ASCII lowercase letter.
-const KEYS_D: [str; 5] = ["password", "passwd", "pwd", "session_id", "sessionid"]
-const KEYS_Y: [str; 7] = ["apikey", "api_key", "api-key", "access_key", "private_key", "secret_key", "auth_key"]
-const NOT_SECRET: [str; 7] = ["null", "none", "true", "false", "undefined", "[redacted]", "***"]
-
-priv fn is_token_byte(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_TOKEN) != 0u8 }
-
-priv fn token_end(b: [u8], from: u64) -> u64 {
-    let i = from
-    while i < b.len() && is_token_byte(b[i]) { i = i + 1u64 }
-    // A sentence's final '.' or '=' padding run is not usually part of the secret's boundary.
-    while i > from && b[i - 1u64] == 46u8 { i = i - 1u64 }
-    i
-}
-
 // Every secret found, sorted by position; spans never overlap.
 pub fn find(text: str) -> Vec<Hit> { find_with(text, RedactOptions {}) }
 
@@ -134,7 +59,10 @@ pub fn find_with(text: str, opts: RedactOptions) -> Vec<Hit> {
     let hits: Vec<Hit> = []
     let b: [u8] = text
     if b.len() < 5u64 { return hits }
-    if b.len() >= 27u64 { find_pem(text, mut hits) }
+    if !opts.keyed && !opts.entropy {
+        scan_fast_find(text, b, opts, mut hits)
+        return hits
+    }
     scan_single_pass(text, b, opts, mut hits)
     hits
 }
@@ -142,10 +70,15 @@ pub fn find_with(text: str, opts: RedactOptions) -> Vec<Hit> {
 pub fn redact(text: str) -> str { redact_with(text, RedactOptions {}) }
 
 pub fn redact_with(text: str, opts: RedactOptions) -> str {
+    let b: [u8] = text
+    if b.len() < 5u64 { return text.clone() }
+    if !opts.keyed && !opts.entropy {
+        return scan_fast_redact(text, b, opts)
+    }
     let hits = find_with(text, opts)
     if hits.is_empty() { return text.clone() }
     let out = std.text.Builder.with_capacity(text.len())
-    let at: u64 = 0
+    let at: u64 = 0u64
     for h in hits {
         out.push_str(text[at..h.from])
         if opts.plain_marker { out.push_str("[REDACTED]") } else { out.push_str("[REDACTED:${h.kind}]") }
@@ -160,21 +93,28 @@ pub fn has_secret(text: str) -> bool { has_secret_with(text, RedactOptions {}) }
 pub fn has_secret_with(text: str, opts: RedactOptions) -> bool {
     let b: [u8] = text
     if b.len() < 5u64 { return false }
-    if b.len() >= 27u64 && has_pem(text) { return true }
+    if !opts.keyed && !opts.entropy {
+        return scan_fast_has_secret(text, b, opts)
+    }
     scan_has_secret(text, b, opts)
 }
 
 // Earlier detectors win: a span that overlaps one already found is dropped. `hits` stays sorted
-// and never overlaps, so the first hit ending after `from` is the only one that can clash.
+// and never overlaps, with an O(1) append fast path when hits arrive in ascending order.
 priv fn add(mut hits: Vec<Hit>, from: u64, to: u64, kind: str) {
     if to <= from { return }
-    let lo: u64 = 0
-    let hi = hits.len()
+    let n = hits.len()
+    if n == 0u64 || hits[n - 1u64].to <= from {
+        hits.push(Hit { from, to, kind: kind.clone() })
+        return
+    }
+    let lo: u64 = 0u64
+    let hi = n
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
         if hits[mid].to <= from { lo = mid + 1u64 } else { hi = mid }
     }
-    if lo < hits.len() && hits[lo].from < to { return }
+    if lo < n && hits[lo].from < to { return }
     hits.insert(lo, Hit { from, to, kind: kind.clone() }) ?? return
 }
 
@@ -210,17 +150,26 @@ priv fn word_may_have_card(b: [u8], i: u64, w_end: u64) -> bool {
 priv fn check_non_word_at(b: [u8], i: u64, c: u8, opts: RedactOptions, mut extra: Vec<StagedHit>) {
     if c == 58u8 { check_url_colon(b, i, opts.url_userinfo, mut extra) }
     else if opts.pii && c == 64u8 { check_email_at(b, i, mut extra) }
+    else if c == 63u8 || c == 38u8 {
+        let (qs, qe, qk) = match_header_or_query_secret(b, i, 0u64)
+        if qe > qs { stage(mut extra, 5u8, qs, qe, qk) }
+    }
 }
 
 @inline
 priv fn non_word_has_secret(b: [u8], i: u64, c: u8, opts: RedactOptions) -> bool {
     if c == 58u8 && url_has_colon_password(b, i, opts.url_userinfo) { return true }
-    opts.pii && c == 64u8 && email_has_at(b, i)
+    if opts.pii && c == 64u8 && email_has_at(b, i) { return true }
+    if c == 63u8 || c == 38u8 {
+        let (qs, qe, _) = match_header_or_query_secret(b, i, 0u64)
+        if qe > qs { return true }
+    }
+    false
 }
 
 @inline
-priv fn finish_b64_run(b: [u8], b64_start: u64, end: u64, mut extra: Vec<StagedHit>) {
-    if b64_start <= b.len() && end - b64_start >= 30u64 {
+priv fn finish_b64_run(b: [u8], b64_start: u64, end: u64, opts: RedactOptions, mut extra: Vec<StagedHit>) {
+    if opts.entropy && b64_start <= b.len() && end - b64_start >= 30u64 {
         maybe_add_entropic(b, b64_start, end, mut extra)
     }
 }
@@ -230,8 +179,15 @@ priv fn step_word_scan(
     text: str, b: [u8], i: u64, opts: RedactOptions, card_skip: u64,
     mut hits: Vec<Hit>, mut extra: Vec<StagedHit>
 ) -> (u64, u64) {
+    if b[i] == 45u8 && i + 26u64 < b.len() && b[i + 1u64] == 45u8 {
+        let pem_end = match_pem_end(b, i)
+        if pem_end > i {
+            add(mut hits, i, pem_end, "private-key")
+            return (pem_end, card_skip)
+        }
+    }
     let we = find_word_end(b, i)
-    check_word_at(text, b, i, we, mut hits, mut extra)
+    check_word_at(text, b, i, we, opts, mut hits, mut extra)
     if opts.cards && i >= card_skip && word_may_have_card(b, i, we) {
         let (cs, ce) = find_card_in_word(b, i, we)
         if ce > cs {
@@ -244,8 +200,12 @@ priv fn step_word_scan(
 
 @inline
 priv fn step_word_has_secret(text: str, b: [u8], i: u64, opts: RedactOptions) -> (u64, bool) {
+    if b[i] == 45u8 && i + 26u64 < b.len() && b[i + 1u64] == 45u8 {
+        let pem_end = match_pem_end(b, i)
+        if pem_end > i { return (pem_end, true) }
+    }
     let we = find_word_end(b, i)
-    if word_has_secret(text, b, i, we) { return (we, true) }
+    if word_has_secret(text, b, i, we, opts) { return (we, true) }
     if opts.cards && word_may_have_card(b, i, we) {
         let (cs, ce) = find_card_in_word(b, i, we)
         if ce > cs { return (we, true) }
@@ -253,17 +213,15 @@ priv fn step_word_has_secret(text: str, b: [u8], i: u64, opts: RedactOptions) ->
     (we, false)
 }
 
-// One pass over `b` for prefixed/JWT, Bearer/Basic/Token schemes, URL credentials, secret-named
-// keys, high-entropy base64 runs, and optional Luhn cards / PII emails. Lower-priority hits wait
-// in one staging buffer and merge in exact priority order:
-// pem -> prefixed -> schemes -> url -> keyed -> entropic -> card -> email.
+// General single-pass scanner used when `opts.keyed` or `opts.entropy` is enabled.
+// Exact priority order: pem -> prefixed -> schemes -> url -> keyed -> entropic -> card -> email.
 priv fn scan_single_pass(text: str, b: [u8], opts: RedactOptions, mut hits: Vec<Hit>) {
     let extra: Vec<StagedHit> = []
     let len = b.len()
     let no_run = len + 1u64
     let b64_start = no_run
     let card_skip: u64 = 0u64
-    let i: u64 = 0
+    let i: u64 = 0u64
     while i < len {
         let c = b[i]
         let fl = CHAR_FLAGS[c.to_u64()]
@@ -279,21 +237,20 @@ priv fn scan_single_pass(text: str, b: [u8], opts: RedactOptions, mut hits: Vec<
             i = i + 1u64
             continue
         }
-        finish_b64_run(b, b64_start, i, mut extra)
+        finish_b64_run(b, b64_start, i, opts, mut extra)
         b64_start = no_run
         check_non_word_at(b, i, c, opts, mut extra)
         i = i + 1u64
     }
-    finish_b64_run(b, b64_start, len, mut extra)
+    finish_b64_run(b, b64_start, len, opts, mut extra)
     if !extra.is_empty() { flush_staged(mut hits, extra.view_of()) }
 }
 
-// Zero-allocation, early-exit fast path for `has_secret` / `has_secret_with`.
 priv fn scan_has_secret(text: str, b: [u8], opts: RedactOptions) -> bool {
     let len = b.len()
     let no_run = len + 1u64
     let b64_start = no_run
-    let i: u64 = 0
+    let i: u64 = 0u64
     while i < len {
         let c = b[i]
         let fl = CHAR_FLAGS[c.to_u64()]
@@ -309,12 +266,12 @@ priv fn scan_has_secret(text: str, b: [u8], opts: RedactOptions) -> bool {
             i = i + 1u64
             continue
         }
-        if b64_start <= len && i - b64_start >= 30u64 && is_entropic_span(b, b64_start, i) { return true }
+        if opts.entropy && b64_start <= len && i - b64_start >= 30u64 && is_entropic_span(b, b64_start, i) { return true }
         b64_start = no_run
         if non_word_has_secret(b, i, c, opts) { return true }
         i = i + 1u64
     }
-    b64_start <= len && len - b64_start >= 30u64 && is_entropic_span(b, b64_start, len)
+    opts.entropy && b64_start <= len && len - b64_start >= 30u64 && is_entropic_span(b, b64_start, len)
 }
 
 priv fn check_url_colon(b: [u8], i: u64, mode: UrlUserinfoMode, mut extra: Vec<StagedHit>) {
@@ -327,79 +284,72 @@ priv fn url_has_colon_password(b: [u8], i: u64, mode: UrlUserinfoMode) -> bool {
     i + 2u64 < b.len() && b[i + 1u64] == 47u8 && b[i + 2u64] == 47u8 && url_has_userinfo(b, i, mode)
 }
 
-priv fn word_has_secret(text: str, b: [u8], i: u64, w_end: u64) -> bool {
+priv fn word_has_secret(text: str, b: [u8], i: u64, w_end: u64, opts: RedactOptions) -> bool {
     let len = b.len()
-    if i + 15u64 <= len && has_prefixed_at(text, b, i) { return true }
-    let wlen = w_end - i
+    let c0 = b[i]
+    if c0 < 128u8 && (c0 == 101u8 || PREFIX_SPAN[c0.to_u64()] != 0u16) {
+        let min_rem = if opts.short_prefixes { 9u64 } else { 15u64 }
+        if i + min_rem <= len && has_prefixed_at(text, b, i, opts.short_prefixes) { return true }
+    }
     if w_end >= len { return false }
+    let wlen = w_end - i
     let next = b[w_end]
-    if next == 32u8 {
-        if (wlen == 5u64 || wlen == 6u64) && has_scheme_at(text, b, i, w_end) { return true }
-        if wlen >= 3u64 && w_end + 1u64 < len && is_space_or_delim(b[w_end + 1u64]) && has_keyed_at(text, b, i, w_end) { return true }
+    if next == 32u8 || next == 9u8 {
+        if (wlen == 5u64 || wlen == 6u64) && has_scheme_at(text, b, i, w_end, opts.short_prefixes) { return true }
+        if wlen >= 3u64 && w_end + 1u64 < len && is_space_or_delim(b[w_end + 1u64]) {
+            return has_word_keyed_or_hdr(text, b, i, w_end, opts.keyed)
+        }
         return false
     }
-    wlen >= 3u64 && (next == 61u8 || next == 58u8 || next == 34u8 || next == 39u8) && has_keyed_at(text, b, i, w_end)
+    wlen >= 3u64 && (next == 61u8 || next == 58u8 || next == 34u8 || next == 39u8)
+        && has_word_keyed_or_hdr(text, b, i, w_end, opts.keyed)
 }
 
 priv fn check_word_at(
-    text: str, b: [u8], i: u64, w_end: u64,
+    text: str, b: [u8], i: u64, w_end: u64, opts: RedactOptions,
     mut hits: Vec<Hit>, mut extra: Vec<StagedHit>
 ) {
     let len = b.len()
-    if i + 15u64 <= len { check_prefixed_at(text, b, i, mut hits) }
+    let c0 = b[i]
+    if c0 < 128u8 && (c0 == 101u8 || PREFIX_SPAN[c0.to_u64()] != 0u16) {
+        let min_rem = if opts.short_prefixes { 9u64 } else { 15u64 }
+        if i + min_rem <= len { check_prefixed_at(text, b, i, opts.short_prefixes, mut hits) }
+    }
     if w_end >= len { return }
     let wlen = w_end - i
     let next = b[w_end]
-    if next == 32u8 {
-        if wlen == 5u64 || wlen == 6u64 { check_scheme_at(text, b, i, w_end, mut extra) }
-        if wlen >= 3u64 && w_end + 1u64 < len && is_space_or_delim(b[w_end + 1u64]) { check_keyed_at(text, b, i, w_end, mut extra) }
+    if next == 32u8 || next == 9u8 {
+        if wlen == 5u64 || wlen == 6u64 { check_scheme_at(text, b, i, w_end, opts.short_prefixes, mut extra) }
+        if wlen >= 3u64 && w_end + 1u64 < len && is_space_or_delim(b[w_end + 1u64]) {
+            check_word_keyed_or_hdr(text, b, i, w_end, opts.keyed, mut extra)
+        }
         return
     }
     if wlen >= 3u64 && (next == 61u8 || next == 58u8 || next == 34u8 || next == 39u8) {
-        check_keyed_at(text, b, i, w_end, mut extra)
+        check_word_keyed_or_hdr(text, b, i, w_end, opts.keyed, mut extra)
     }
 }
 
-priv fn is_space_or_delim(c: u8) -> bool { c == 32u8 || c == 61u8 || c == 58u8 }
+priv fn is_space_or_delim(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 61u8 || c == 58u8 }
 
-priv fn match_prefix_idx(text: str, b: [u8], i: u64) -> (u64, u64) {
-    let c = b[i]
-    if c == 101u8 {
-        return if is_jwt_at(b, i) { (token_end(b, i), 32u64) } else { (0u64, 0u64) }
+priv fn check_prefixed_at(text: str, b: [u8], i: u64, short_prefixes: bool, mut hits: Vec<Hit>) {
+    if b[i] == 101u8 {
+        if is_jwt_at(b, i) { add(mut hits, i, token_end(b, i), "jwt") }
+        return
     }
-    if c >= 128u8 { return (0u64, 0u64) }
-    let span = PREFIX_SPAN[c.to_u64()]
-    if span == 0u16 { return (0u64, 0u64) }
-    let lo = (span >> 8u16).to_u64()
-    let hi = (span & 255u16).to_u64()
-    let b1 = b[i + 1u64]
-    for k in lo..hi {
-        if PREFIX_B1[k] != b1 { continue }
-        let ptext = PREFIX_TEXTS[k]
-        if !std.text.matches_at(text, i, ptext) { continue }
-        let end = token_end(b, i + ptext.len())
-        return if end - i - ptext.len() >= PREFIX_MINS[k] { (end, k) } else { (0u64, 0u64) }
-    }
-    (0u64, 0u64)
+    let (end, kind) = match_prefixed_fast(text, b, i, 0u64, short_prefixes)
+    if end > i { add(mut hits, i, end, kind) }
 }
 
-priv fn check_prefixed_at(text: str, b: [u8], i: u64, mut hits: Vec<Hit>) {
-    let (end, idx) = match_prefix_idx(text, b, i)
-    if end > i {
-        let kind = if idx == 32u64 { "jwt" } else { PREFIX_KINDS[idx] }
-        add(mut hits, i, end, kind)
-    }
-}
-
-priv fn has_prefixed_at(text: str, b: [u8], i: u64) -> bool {
-    let (end, _) = match_prefix_idx(text, b, i)
+priv fn has_prefixed_at(text: str, b: [u8], i: u64, short_prefixes: bool) -> bool {
+    if b[i] == 101u8 { return is_jwt_at(b, i) }
+    let (end, _) = match_prefixed_fast(text, b, i, 0u64, short_prefixes)
     end > i
 }
 
-// "eyJ" header, a dot, an "eyJ" payload, a dot and a signature: the shape of every JWT.
 priv fn is_jwt_at(b: [u8], i: u64) -> bool {
     if i + 30u64 > b.len() || b[i + 1u64] != 121u8 || b[i + 2u64] != 74u8 { return false }
-    let dots: u64 = 0
+    let dots: u64 = 0u64
     let j = i
     while j < b.len() && is_token_byte(b[j]) {
         if b[j] == 46u8 { dots = dots + 1u64 }
@@ -408,52 +358,18 @@ priv fn is_jwt_at(b: [u8], i: u64) -> bool {
     dots >= 2u64 && j - i >= 30u64
 }
 
-priv fn find_pem(text: str, mut hits: Vec<Hit>) {
-    let from: u64 = 0
-    let len = text.len()
-    loop {
-        let Some(start) = std.text.find_sub_in(text, from, len, "-----BEGIN ") else { break }
-        let Some(head_end) = std.text.find_sub_in(text, start + 11u64, len, "-----") else { break }
-        if !text[start..head_end].ends_with("PRIVATE KEY") { from = head_end; continue }
-        let close = match std.text.find_sub_in(text, head_end, len, "-----END ") {
-            .Some(end_at) => skip_past_dashes(text, end_at + 9u64)
-            .None => len
-        }
-        add(mut hits, start, close, "private-key")
-        from = close
-    }
-}
-
-priv fn has_pem(text: str) -> bool {
-    let from: u64 = 0
-    let len = text.len()
-    loop {
-        let Some(start) = std.text.find_sub_in(text, from, len, "-----BEGIN ") else { return false }
-        let Some(head_end) = std.text.find_sub_in(text, start + 11u64, len, "-----") else { return false }
-        if text[start..head_end].ends_with("PRIVATE KEY") { return true }
-        from = head_end
-    }
-}
-
-priv fn skip_past_dashes(text: str, from: u64) -> u64 {
-    let Some(i) = std.text.find_sub_in(text, from, text.len(), "-----") else { return text.len() }
-    i + 5u64
-}
-
-// "Bearer <token>", "Basic <base64>" and "Token <token>", in any case.
-priv fn is_scheme_word(text: str, b: [u8], i: u64, w_end: u64) -> bool {
-    let c0 = std.text.ascii_lower(b[i])
+// "Bearer <token>", "Basic <base64>" and (in default mode) "Token <token>", in any case.
+priv fn is_scheme_word(text: str, b: [u8], i: u64, w_end: u64, short_prefixes: bool) -> bool {
+    let c0 = clot.lib.ascii_lower_byte(b[i])
     if c0 != 98u8 && c0 != 116u8 { return false }
     let w = text[i..w_end]
     if w.len() == 6u64 { std.text.eq_ignore_ascii_case(w, "bearer") }
+    else if short_prefixes { std.text.eq_ignore_ascii_case(w, "basic") }
     else { std.text.eq_ignore_ascii_case(w, "basic") || std.text.eq_ignore_ascii_case(w, "token") }
 }
 
-priv fn scheme_span_end(b: [u8], w_end: u64) -> (u64, u64) {
-    let v = w_end + 1u64
-    while v < b.len() && b[v] == 32u8 { v = v + 1u64 }
-    let end = token_end(b, v)
-    if end - v >= 8u64 && has_credential_shape(b, v, end) { (v, end) } else { (0u64, 0u64) }
+priv fn scheme_span_end(b: [u8], w_end: u64, short_prefixes: bool) -> (u64, u64) {
+    auth_token_span(b, w_end + 1u64, short_prefixes)
 }
 
 priv fn has_credential_shape(b: [u8], from: u64, to: u64) -> bool {
@@ -470,92 +386,34 @@ priv fn has_credential_shape(b: [u8], from: u64, to: u64) -> bool {
     false
 }
 
-priv fn check_scheme_at(text: str, b: [u8], i: u64, w_end: u64, mut extra: Vec<StagedHit>) {
-    if !is_scheme_word(text, b, i, w_end) { return }
-    let (v, end) = scheme_span_end(b, w_end)
+priv fn check_scheme_at(text: str, b: [u8], i: u64, w_end: u64, short_prefixes: bool, mut extra: Vec<StagedHit>) {
+    if !is_scheme_word(text, b, i, w_end, short_prefixes) { return }
+    let (v, end) = scheme_span_end(b, w_end, short_prefixes)
     if end > v { stage(mut extra, 3u8, v, end, "auth-credential") }
 }
 
-priv fn has_scheme_at(text: str, b: [u8], i: u64, w_end: u64) -> bool {
-    if !is_scheme_word(text, b, i, w_end) { return false }
-    let (v, end) = scheme_span_end(b, w_end)
+priv fn has_scheme_at(text: str, b: [u8], i: u64, w_end: u64, short_prefixes: bool) -> bool {
+    if !is_scheme_word(text, b, i, w_end, short_prefixes) { return false }
+    let (v, end) = scheme_span_end(b, w_end, short_prefixes)
     end > v
 }
 
-priv fn has_digit_and_alpha(b: [u8], from: u64, to: u64) -> bool {
-    let seen: u8 = 0u8
-    for i in from..to {
-        seen = seen | CHAR_FLAGS[b[i].to_u64()]
-        if (seen & F_DIGIT_ALPHA) == F_DIGIT_ALPHA { return true }
-    }
-    false
-}
-
-priv fn is_redacted_marker_bytes(b: [u8], from: u64, to: u64) -> bool {
-    let n = to - from
-    if n < 10u64 || b[from] != 91u8 || b[to - 1u64] != 93u8 { return false }
-    if !clot.lib.ascii_eq_ci_bytes(b[from..(from + 9u64)], b"[redacted") { return false }
-    if n == 10u64 { return true }
-    if b[from + 9u64] != 58u8 { return false }
-    let k = from + 10u64
-    while k + 1u64 < to {
-        if b[k] == 93u8 { return false }
-        k = k + 1u64
-    }
-    true
-}
-
-priv fn is_url_scheme_char(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_DIGIT_ALPHA) != 0u8 || c == 43u8 || c == 45u8 || c == 46u8 }
-@inline
-priv fn is_url_userinfo_char(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_UINFO) != 0u8 }
-priv fn is_url_host_start(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_DIGIT_ALPHA) != 0u8 || c == 91u8 || c == 45u8 || c == 95u8 }
-
-// scheme://user:password@host keeps the user and masks the password.
-priv fn url_password_span(b: [u8], start: u64) -> (u64, u64) {
-    let j = start
-    let colon: u64 = 0
-    while j < b.len() && b[j] != 64u8 && b[j] != 47u8 && b[j] > 32u8 {
-        if b[j] == 58u8 && colon == 0u64 { colon = j }
-        j = j + 1u64
-    }
-    if j < b.len() && b[j] == 64u8 && colon > 0u64 && !is_redacted_marker_bytes(b, colon + 1u64, j) { (colon + 1u64, j) } else { (0u64, 0u64) }
-}
-
-// scheme://userinfo@host masks the entire userinfo span before '@'.
-priv fn url_whole_span(b: [u8], colon_pos: u64) -> (u64, u64) {
-    if colon_pos == 0u64 || !is_url_scheme_char(b[colon_pos - 1u64]) { return (0u64, 0u64) }
-    let start = colon_pos + 3u64
-    let j = start
-    while j < b.len() && is_url_userinfo_char(b[j]) { j = j + 1u64 }
-    if j == start || j + 1u64 >= b.len() || b[j] != 64u8 || !is_url_host_start(b[j + 1u64]) { return (0u64, 0u64) }
-    if is_redacted_marker_bytes(b, start, j) { return (0u64, 0u64) }
-    (start, j)
-}
-
-priv fn url_userinfo_span(b: [u8], colon_pos: u64, mode: UrlUserinfoMode) -> (u64, u64, str) {
-    match mode {
-        .PasswordOnly => { let (f, t) = url_password_span(b, colon_pos + 3u64); (f, t, "url-password") }
-        .Whole => { let (f, t) = url_whole_span(b, colon_pos); (f, t, "url-credentials") }
-    }
-}
-
-priv fn check_url_userinfo_at(b: [u8], colon_pos: u64, mode: UrlUserinfoMode, mut extra: Vec<StagedHit>) {
-    let (from, to, kind) = url_userinfo_span(b, colon_pos, mode)
-    if to > from { stage(mut extra, 4u8, from, to, kind) }
-}
-
-priv fn url_has_userinfo(b: [u8], colon_pos: u64, mode: UrlUserinfoMode) -> bool {
-    let (from, to, _) = url_userinfo_span(b, colon_pos, mode)
-    to > from
-}
-
+// Requires a non-alphanumeric boundary before `suffix` so `compassword` does not match `password`,
+// while `db_password`, `x-api-key`, `CLIENT_SECRET`, and `password` still match.
 priv fn ends_with_ci(word: str, suffix: str) -> bool {
-    word.len() >= suffix.len() && std.text.eq_ignore_ascii_case(word[(word.len() - suffix.len())..word.len()], suffix)
+    let wl = word.len()
+    let sl = suffix.len()
+    if wl < sl { return false }
+    if wl > sl {
+        let wb: [u8] = word
+        if is_alnum_byte(wb[wl - sl - 1u64]) { return false }
+    }
+    std.text.eq_ignore_ascii_case(word[(wl - sl)..wl], suffix)
 }
 
 priv fn key_is_secret(word: str) -> bool {
     let w: [u8] = word
-    let last = std.text.ascii_lower(w[w.len() - 1u64])
+    let last = clot.lib.ascii_lower_byte(w[w.len() - 1u64])
     match last {
         100u8 => any_ends_with_ci(word, KEYS_D)
         116u8 => ends_with_ci(word, "secret")
@@ -572,32 +430,70 @@ priv fn any_ends_with_ci(word: str, list: [str]) -> bool {
     false
 }
 
-// password=..., token: ..., "api_key": "...", api-key='...'.
-priv fn keyed_value_span(text: str, b: [u8], i: u64, w_end: u64) -> (u64, u64) {
-    let j = w_end
-    if j < b.len() && (b[j] == 34u8 || b[j] == 39u8) { j = j + 1u64 }
-    while j < b.len() && b[j] == 32u8 { j = j + 1u64 }
-    if j >= b.len() || (b[j] != 61u8 && b[j] != 58u8) { return (0u64, 0u64) }
+// Handles both `x-key` / `Authorization: Key|Token` (always on) and general keyed secrets.
+priv fn word_keyed_or_hdr_span(text: str, b: [u8], i: u64, w_end: u64, keyed: bool) -> (u64, u64, str) {
+    let wlen = w_end - i
+    if wlen == 5u64 && (b[i] | 32u8) == 120u8 && b[i + 1u64] == 45u8 {
+        return match_header_or_query_secret(b, i, 0u64)
+    }
+    if keyed {
+        let last = b[w_end - 1u64] | 32u8
+        if last != 100u8 && last != 116u8 && last != 110u8 && last != 121u8 && last != 101u8 && last != 115u8 {
+            return (0u64, 0u64, "")
+        }
+    }
     let key = text[i..w_end]
-    if !key_is_secret(key) { return (0u64, 0u64) }
+    if !keyed {
+        let c0 = clot.lib.ascii_lower_byte(b[i])
+        if c0 == 120u8 || c0 == 97u8 { return match_header_or_query_secret(b, i, 0u64) }
+        return (0u64, 0u64, "")
+    }
+    keyed_value_span(text, b, i, w_end, key)
+}
+
+priv fn check_word_keyed_or_hdr(text: str, b: [u8], i: u64, w_end: u64, keyed: bool, mut extra: Vec<StagedHit>) {
+    let (from, to, kind) = word_keyed_or_hdr_span(text, b, i, w_end, keyed)
+    if to > from {
+        let prio = if kind == "auth-credential" { 3u8 } else { 5u8 }
+        stage(mut extra, prio, from, to, kind)
+    }
+}
+
+priv fn has_word_keyed_or_hdr(text: str, b: [u8], i: u64, w_end: u64, keyed: bool) -> bool {
+    let (from, to, _) = word_keyed_or_hdr_span(text, b, i, w_end, keyed)
+    to > from
+}
+
+priv fn keyed_value_start(b: [u8], w_end: u64) -> (u64, u8) {
+    let n = b.len()
+    let j = w_end
+    if j < n && (b[j] == 34u8 || b[j] == 39u8) { j = j + 1u64 }
+    while j < n && (b[j] == 32u8 || b[j] == 9u8) { j = j + 1u64 }
+    if j >= n || (b[j] != 61u8 && b[j] != 58u8) { return (0u64, 0u8) }
     j = j + 1u64
-    while j < b.len() && b[j] == 32u8 { j = j + 1u64 }
-    let quote = if j < b.len() && (b[j] == 34u8 || b[j] == 39u8) { b[j] } else { 0u8 }
-    if quote != 0u8 { j = j + 1u64 }
-    let whole_line = quote == 0u8 && (ends_with_ci(key, "authorization") || ends_with_ci(key, "cookie"))
+    while j < n && (b[j] == 32u8 || b[j] == 9u8) { j = j + 1u64 }
+    if j < n && (b[j] == 34u8 || b[j] == 39u8) { return (j + 1u64, b[j]) }
+    (j, 0u8)
+}
+
+// password=..., token: ..., "api_key": "...", api-key='...', Authorization: Key fal_...
+priv fn keyed_value_span(text: str, b: [u8], i: u64, w_end: u64, key: str) -> (u64, u64, str) {
+    if !key_is_secret(key) { return (0u64, 0u64, "") }
+    let (j, quote) = keyed_value_start(b, w_end)
+    if j == 0u64 { return (0u64, 0u64, "") }
+    let is_auth = ends_with_ci(key, "authorization")
+    if is_auth {
+        if skip_auth_key_or_token_scheme(b, j) is .Some(after_scheme) {
+            return scan_header_value_span(b, after_scheme, HDR_AUTH_SCHEME)
+        }
+        if starts_with_ci_at(b, j, b"bearer") || starts_with_ci_at(b, j, b"basic") {
+            return (0u64, 0u64, "")
+        }
+    }
+    let whole_line = quote == 0u8 && ends_with_ci(key, "cookie")
     let end = j
     while end < b.len() && !value_stops(b[end], quote, whole_line) { end = end + 1u64 }
-    if end > j && !is_not_secret(text[j..end]) { (j, end) } else { (0u64, 0u64) }
-}
-
-priv fn check_keyed_at(text: str, b: [u8], i: u64, w_end: u64, mut extra: Vec<StagedHit>) {
-    let (from, to) = keyed_value_span(text, b, i, w_end)
-    if to > from { stage(mut extra, 5u8, from, to, "secret-value") }
-}
-
-priv fn has_keyed_at(text: str, b: [u8], i: u64, w_end: u64) -> bool {
-    let (from, to) = keyed_value_span(text, b, i, w_end)
-    to > from
+    if end > j && !is_not_secret(text[j..end]) { (j, end, "secret-value") } else { (0u64, 0u64, "") }
 }
 
 priv fn value_stops(c: u8, quote: u8, whole_line: bool) -> bool {
@@ -616,178 +512,10 @@ priv fn is_not_secret(x: str) -> bool {
 
 priv fn is_redacted_scheme_val(b: [u8]) -> bool {
     let n = b.len()
-    let off = if n > 16u64 && clot.lib.ascii_starts_ci_bytes(b, b"bearer ") { 7u64 }
-        else if n > 15u64 && (clot.lib.ascii_starts_ci_bytes(b, b"basic ") || clot.lib.ascii_starts_ci_bytes(b, b"token ")) { 6u64 }
+    let off = if n > 16u64 && starts_with_ci_at(b, 0u64, b"bearer") && (b[6u64] == 32u8 || b[6u64] == 9u8) { 7u64 }
+        else if n > 15u64 && (starts_with_ci_at(b, 0u64, b"basic") || starts_with_ci_at(b, 0u64, b"token")) && (b[5u64] == 32u8 || b[5u64] == 9u8) { 6u64 }
+        else if n > 13u64 && starts_with_ci_at(b, 0u64, b"key") && (b[3u64] == 32u8 || b[3u64] == 9u8) { 4u64 }
         else { return false }
-    while off < n && b[off] == 32u8 { off = off + 1u64 }
+    while off < n && (b[off] == 32u8 || b[off] == 9u8) { off = off + 1u64 }
     is_redacted_marker_bytes(b, off, n)
-}
-
-// Bits per character of the byte distribution.
-pub fn entropy(b: [u8], from: u64, to: u64) -> f64 {
-    let counts: [u64; 256] = [0u64; 256]
-    for i in from..to { counts[b[i].to_u64()] = counts[b[i].to_u64()] + 1u64 }
-    let n = (to - from).to_f64()
-    let h = 0.0
-    for c in counts {
-        if c == 0u64 { continue }
-        let p = c.to_f64() / n
-        h = h - p * std.f64.log2(p)
-    }
-    h
-}
-
-// Runs of 32+ base64/hex-style characters with letters, digits and 4.2+ bits per character.
-// Hex digests (at most 4 bits) and UUIDs stay visible.
-priv fn entropic_end(b: [u8], from: u64, run_end: u64) -> u64 {
-    let pad_limit = std.num.min(run_end + 2u64, b.len())
-    let end = run_end
-    while end < pad_limit && b[end] == 61u8 { end = end + 1u64 }
-    if end - from >= 32u64 && has_digit_and_alpha(b, from, end) && entropy(b, from, end) >= 4.2 { end } else { 0u64 }
-}
-
-priv fn maybe_add_entropic(b: [u8], from: u64, run_end: u64, mut extra: Vec<StagedHit>) {
-    let end = entropic_end(b, from, run_end)
-    if end > from { stage(mut extra, 6u8, from, end, "high-entropy") }
-}
-
-priv fn is_entropic_span(b: [u8], from: u64, run_end: u64) -> bool {
-    entropic_end(b, from, run_end) > from
-}
-
-// --- Email PII detection (opts.pii) ---
-@inline
-priv fn is_email_local_byte(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_ELOCAL) != 0u8 }
-@inline
-priv fn is_email_dom_byte(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_EDOM) != 0u8 }
-
-priv fn email_domain_end(b: [u8], dom_start: u64) -> u64 {
-    let len = b.len()
-    let hi = dom_start
-    while hi < len && is_email_dom_byte(b[hi]) {
-        if b[hi] == 46u8 && hi > dom_start && b[hi - 1u64] == 46u8 { break }
-        hi = hi + 1u64
-    }
-    while hi > dom_start && (b[hi - 1u64] == 46u8 || b[hi - 1u64] == 45u8) { hi = hi - 1u64 }
-    if hi <= dom_start || b[dom_start] == 46u8 || b[dom_start] == 45u8 { return 0u64 }
-    let last_dot: u64 = 0u64
-    let k = dom_start
-    while k < hi {
-        if b[k] == 46u8 {
-            if b[k - 1u64] == 45u8 || (k + 1u64 < hi && b[k + 1u64] == 45u8) { return 0u64 }
-            last_dot = k
-        }
-        k = k + 1u64
-    }
-    if last_dot == 0u64 || hi - last_dot < 3u64 { return 0u64 }
-    for t in (last_dot + 1u64)..hi { if (CHAR_FLAGS[b[t].to_u64()] & 16u8) == 0u8 { return 0u64 } }
-    hi
-}
-
-priv fn email_span_at(b: [u8], at: u64) -> (u64, u64) {
-    if at == 0u64 || at + 4u64 >= b.len() || b[at - 1u64] == 46u8 { return (0u64, 0u64) }
-    let lo = at
-    while lo > 0u64 && is_email_local_byte(b[lo - 1u64]) {
-        if b[lo - 1u64] == 46u8 && lo < at && b[lo] == 46u8 { break }
-        lo = lo - 1u64
-    }
-    while lo < at && b[lo] == 46u8 { lo = lo + 1u64 }
-    if lo >= at { return (0u64, 0u64) }
-    let hi = email_domain_end(b, at + 1u64)
-    if hi > at + 1u64 { (lo, hi) } else { (0u64, 0u64) }
-}
-
-priv fn check_email_at(b: [u8], at: u64, mut extra: Vec<StagedHit>) {
-    let (lo, hi) = email_span_at(b, at)
-    if hi > lo { stage(mut extra, 8u8, lo, hi, "email") }
-}
-
-priv fn email_has_at(b: [u8], at: u64) -> bool { let (lo, hi) = email_span_at(b, at); hi > lo }
-
-// --- Luhn payment-card detection (opts.cards, zero-alloc parity sums) ---
-@inline
-priv fn luhn_boundary_valid(first: u8, dlen: u64, p4: u64, sum_even: u64, sum_odd: u64) -> bool {
-    if dlen < 13u64 || dlen > 19u64 { return false }
-    if first == 50u8 && (dlen != 16u64 || p4 < 2221u64 || p4 > 2720u64) { return false }
-    let lsum = if (dlen & 1u64) == 0u64 { sum_even } else { sum_odd }
-    (lsum % 10u64) == 0u64
-}
-
-@inline
-priv fn luhn_add_digit(d: u64, dlen: u64, sum_even: u64, sum_odd: u64) -> (u64, u64) {
-    let dbl = if d >= 5u64 { d * 2u64 - 9u64 } else { d * 2u64 }
-    if (dlen & 1u64) == 0u64 { (sum_even + dbl, sum_odd + d) } else { (sum_even + d, sum_odd + dbl) }
-}
-
-@inline
-priv fn is_card_sep_at(b: [u8], i: u64, c: u8) -> bool {
-    (c == 32u8 || c == 45u8) && i + 1u64 < b.len() && b[i + 1u64] >= 48u8 && b[i + 1u64] <= 57u8
-}
-
-priv fn scan_luhn_span(b: [u8], pos: u64, first: u8) -> u64 {
-    let len = b.len()
-    let dlen: u64 = 0u64
-    let sum_even: u64 = 0u64
-    let sum_odd: u64 = 0u64
-    let p4: u64 = 0u64
-    let sep: u8 = 0u8
-    let i = pos
-    let best: u64 = 0u64
-    while i < len && dlen < 20u64 {
-        let c = b[i]
-        if c >= 48u8 && c <= 57u8 {
-            let d = (c - 48u8).to_u64()
-            if dlen < 4u64 { p4 = p4 * 10u64 + d }
-            let (ne, no) = luhn_add_digit(d, dlen, sum_even, sum_odd)
-            sum_even = ne
-            sum_odd = no
-            dlen = dlen + 1u64
-            i = i + 1u64
-            let at_end = i >= len || (CHAR_FLAGS[b[i].to_u64()] & F_DIGIT_ALPHA) == 0u8
-            if at_end && luhn_boundary_valid(first, dlen, p4, sum_even, sum_odd) { best = i }
-            continue
-        }
-        if !is_card_sep_at(b, i, c) { break }
-        if sep == 0u8 { sep = c } else if c != sep { break }
-        i = i + 1u64
-    }
-    best
-}
-
-priv fn card_end_at(b: [u8], pos: u64) -> u64 {
-    let len = b.len()
-    if pos + 13u64 > len { return 0u64 }
-    let first = b[pos]
-    if first < 50u8 || first > 54u8 { return 0u64 }
-    if pos > 0u64 && (CHAR_FLAGS[b[pos - 1u64].to_u64()] & F_DIGIT_ALPHA) != 0u8 { return 0u64 }
-    let b1 = b[pos + 1u64]
-    if (b1 < 48u8 || b1 > 57u8) && b1 != 32u8 && b1 != 45u8 { return 0u64 }
-    if first == 50u8 && b1 >= 48u8 && b1 <= 57u8 && (b1 < 50u8 || b1 > 55u8) { return 0u64 }
-    scan_luhn_span(b, pos, first)
-}
-
-@inline
-priv fn card_scan_limit(b: [u8], w_end: u64) -> u64 {
-    let space_digit = w_end + 1u64 < b.len() && b[w_end] == 32u8 && b[w_end + 1u64] >= 48u8 && b[w_end + 1u64] <= 57u8
-    if space_digit { w_end } else if w_end >= 13u64 { w_end - 12u64 } else { 0u64 }
-}
-
-priv fn find_card_in_word(b: [u8], start: u64, w_end: u64) -> (u64, u64) {
-    if start + 13u64 > b.len() { return (0u64, 0u64) }
-    let c0 = b[start]
-    if c0 >= 50u8 && c0 <= 54u8 {
-        let end = card_end_at(b, start)
-        if end > start { return (start, end) }
-    }
-    let lim = card_scan_limit(b, w_end)
-    let j = start + 1u64
-    while j < lim {
-        let prev = b[j - 1u64]
-        if (prev == 45u8 || prev == 95u8) && b[j] >= 50u8 && b[j] <= 54u8 {
-            let e2 = card_end_at(b, j)
-            if e2 > j { return (j, e2) }
-        }
-        j = j + 1u64
-    }
-    (0u64, 0u64)
 }

@@ -1,0 +1,286 @@
+namespace clot.lib.redact
+
+// Byte flags: 1=word [0-9A-Za-z_-], 2=b64 [+ /], 4=token [. =], 8=digit, 16=alpha,
+// 32=email-local, 64=email-domain, 128=url-userinfo.
+const F_WORD: u8 = 1u8
+const F_B64: u8 = 2u8
+const F_TOKEN: u8 = 4u8
+const F_DIGIT_ALPHA: u8 = 24u8
+const F_ELOCAL: u8 = 32u8
+const F_EDOM: u8 = 64u8
+const F_UINFO: u8 = 128u8
+
+const CHAR_FLAGS: [u8; 256] = [
+    0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 128, 0, 0, 128, 160, 128, 0, 128, 128, 128, 166, 128, 231, 228, 6,
+    239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 128, 128, 0, 132, 0, 0,
+    0, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247,
+    247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 128, 0, 128, 128, 167,
+    128, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247,
+    247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 128, 128, 128, 128, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+// 16-bit 2-byte trigger masks for the fast byte scanner (`!opts.keyed && !opts.entropy`).
+const TB_HDR_X: u16 = 1u16
+const TB_HDR_A: u16 = 2u16
+const TB_QKEY: u16 = 4u16
+const TB_PEM: u16 = 8u16
+const TB_AUTH_B: u16 = 16u16
+const TB_AUTH_T: u16 = 32u16
+const TB_JWT: u16 = 64u16
+const TB_KEYS: u16 = 0x3f80u16
+const TB_CARD_ALL: u16 = 0xc000u16
+const TB_HDR_ANY: u16 = 7u16
+const TB_AUTH_ANY: u16 = 48u16
+
+// Unified 256-byte fast-scan class: bit 0 = ASCII alnum, bit 1 = FAST_TRIG0 nonzero.
+const SCAN_CLASS: [u8; 256] = [
+    0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 2, 0, 0,
+    1, 1, 3, 3, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 2,
+    0, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 3, 3, 1, 1, 1, 3, 1, 1, 0, 0, 0, 0, 0,
+    0, 3, 3, 1, 3, 3, 1, 3, 3, 1, 1, 1, 3, 1, 3, 1,
+    3, 1, 3, 3, 3, 1, 1, 3, 3, 3, 1, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+const FAST_TRIG0: [u16; 256] = [
+    0u16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 8, 0, 0,
+    0, 0, 32768, 16384, 16384, 16384, 16384, 0, 0, 0, 0, 0, 0, 0, 0, 4,
+    0, 1026, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 4096, 32, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    0, 2, 16, 0, 8192, 64, 0, 256, 4096, 0, 0, 0, 8192, 0, 4096, 0,
+    2048, 0, 2048, 128, 32, 0, 0, 4096, 513, 8192, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+const FAST_TRIG1: [u16; 256] = [
+    0u16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    16384, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16393, 0, 0,
+    16384, 16384, 49152, 49152, 49152, 49152, 49152, 49152, 16384, 16384, 0, 0, 0, 0, 0, 0,
+    0, 16, 0, 0, 0, 16, 0, 4096, 0, 1025, 0, 1028, 0, 0, 0, 32,
+    2, 0, 0, 1024, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 8720, 0, 0, 0, 16, 4096, 0, 4480, 8449, 0, 2180, 256, 0, 0, 8736,
+    4098, 0, 0, 0, 0, 2, 0, 0, 0, 2112, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+const PREFIX_TEXTS: [str; 42] = [
+    // 's' (0..10)
+    "sk-ant-", "sk-svcacct-", "sk-admin-", "sk-proj-", "sk-or-", "sk-",
+    "sk_live_", "sk_test_", "sk_", "shpat_",
+    // 'g' (10..18)
+    "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "glpat-", "glc_",
+    // 'x' (18..25)
+    "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxe-", "xoxs-", "xapp-",
+    // 'A' (25..28)
+    "AKIA", "ASIA", "AIza",
+    // 'p' (28..32)
+    "pypi-", "pk_live_", "pk_test_", "pk_",
+    // 'r' (32..35)
+    "rk_live_", "rk_test_", "rk_",
+    // singletons (35..42): y, w, n, h, S, d, l
+    "ya29.", "whsec_", "npm_", "hf_", "SG.", "dop_v1_", "lin_api_"
+]
+
+const PREFIX_KINDS: [str; 42] = [
+    "anthropic-key", "openai-key", "openai-key", "openai-key", "openrouter-key", "openai-key",
+    "stripe-key", "stripe-key", "stripe-key", "shopify-token",
+    "github-token", "github-token", "github-token", "github-token", "github-token", "github-token",
+    "gitlab-token", "grafana-token",
+    "slack-token", "slack-token", "slack-token", "slack-token", "slack-token", "slack-token", "slack-token",
+    "aws-key-id", "aws-key-id", "google-key",
+    "pypi-token", "stripe-key", "stripe-key", "stripe-key",
+    "stripe-key", "stripe-key", "stripe-key",
+    "google-token", "webhook-secret", "npm-token", "huggingface-token", "sendgrid-key",
+    "digitalocean-token", "linear-key"
+]
+
+// 0u64 means only enabled when `opts.short_prefixes` is true (vault mode, min tail 6).
+const PREFIX_MINS: [u64; 42] = [
+    20u64, 20u64, 20u64, 20u64, 20u64, 20u64,
+    16u64, 16u64, 0u64, 20u64,
+    20u64, 20u64, 20u64, 20u64, 20u64, 20u64,
+    16u64, 30u64,
+    10u64, 10u64, 10u64, 10u64, 10u64, 10u64, 10u64,
+    16u64, 16u64, 30u64,
+    30u64, 0u64, 0u64, 0u64,
+    16u64, 0u64, 0u64,
+    20u64, 16u64, 30u64, 30u64, 30u64,
+    40u64, 30u64
+]
+
+const PREFIX_B1: [u8; 42] = [
+    107u8, 107, 107, 107, 107, 107, 107, 107, 107, 104,
+    105, 104, 104, 104, 104, 104, 108, 108,
+    111, 111, 111, 111, 111, 111, 97,
+    75, 83, 73,
+    121, 107, 107, 107,
+    107, 107, 107,
+    97, 104, 112, 102, 71, 111, 105
+]
+
+const PREFIX_ALLOW_US: [bool; 42] = [
+    true, true, true, true, true, true, true, true, false, true,
+    true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true,
+    true, true, true,
+    true, true, true, false,
+    true, true, false,
+    true, true, true, true, true, true, true
+]
+
+// Packed (lo << 8) | hi index span in PREFIX_* tables for each ASCII byte 0..127.
+const PREFIX_SPAN: [u16; 128] = [
+    0u16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 6428, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 10024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 10281, 0, 0, 2578, 9767, 0, 0, 0, 10538, 0, 9510, 0,
+    7200, 0, 8227, 10, 0, 0, 0, 9253, 4633, 8996, 0, 0, 0, 0, 0, 0
+]
+
+// Secret key suffixes grouped by last ASCII lowercase letter.
+const KEYS_D: [str; 5] = ["password", "passwd", "pwd", "session_id", "sessionid"]
+const KEYS_Y: [str; 7] = ["apikey", "api_key", "api-key", "access_key", "private_key", "secret_key", "auth_key"]
+const NOT_SECRET: [str; 7] = ["null", "none", "true", "false", "undefined", "[redacted]", "***"]
+
+@inline
+priv fn is_token_byte(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_TOKEN) != 0u8 }
+
+@inline
+priv fn is_alnum_byte(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_DIGIT_ALPHA) != 0u8 }
+
+@inline
+priv fn is_word_byte(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_WORD) != 0u8 }
+
+@inline
+priv fn is_param_val_stop(c: u8) -> bool {
+    c <= 32u8 || c == 127u8 || c == 34u8 || c == 39u8 || c == 44u8 || c == 59u8
+        || c == 38u8 || c == 35u8 || c == 125u8 || c == 93u8 || c == 41u8
+        || c == 60u8 || c == 62u8 || c == 92u8
+}
+
+@inline
+priv fn is_boundary_before(b: [u8], pos: u64, floor: u64) -> bool {
+    if pos <= floor { return true }
+    let prev = b[pos - 1u64]
+    !(is_alnum_byte(prev) || prev == 95u8)
+}
+
+@inline
+priv fn is_token_boundary_before(b: [u8], pos: u64, floor: u64, allow_underscore: bool) -> bool {
+    if pos <= floor { return true }
+    let prev = b[pos - 1u64]
+    if allow_underscore { !is_alnum_byte(prev) } else { !(is_alnum_byte(prev) || prev == 95u8) }
+}
+
+@inline
+priv fn is_header_boundary_before(b: [u8], pos: u64, floor: u64) -> bool {
+    if pos <= floor { return true }
+    let prev = b[pos - 1u64]
+    !(is_alnum_byte(prev) || prev == 95u8 || prev == 45u8)
+}
+
+@inline
+priv fn starts_with_ci_at(b: [u8], pos: u64, lit: [u8]) -> bool {
+    let n = lit.len()
+    if pos + n > b.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let a = b[pos + i]
+        let t = lit[i]
+        if a != t && (a < 65u8 || a > 90u8 || (a | 32u8) != t) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline
+priv fn starts_with_exact_at(b: [u8], pos: u64, lit: [u8]) -> bool {
+    let n = lit.len()
+    if pos + n > b.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if b[pos + i] != lit[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn token_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_token_byte(b[i]) { i = i + 1u64 }
+    while i > from && b[i - 1u64] == 46u8 { i = i - 1u64 }
+    i
+}
+
+priv fn key_word_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_word_byte(b[i]) { i = i + 1u64 }
+    i
+}
+
+// Recognizes `[REDACTED]`, `[REDACTED:kind]`, and `[REDACTED_KIND]` (ASCII case-insensitive).
+// Returns the exclusive end offset if a closed marker starts at `pos`, else `pos`.
+priv fn redacted_marker_end(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    if pos + 10u64 > n || b[pos] != 91u8 { return pos }
+    if !starts_with_ci_at(b, pos, b"[redacted") { return pos }
+    let next = pos + 9u64
+    let sep = b[next]
+    if sep == 93u8 { return next + 1u64 }
+    if sep != 58u8 && sep != 95u8 { return pos }
+    let k = next + 1u64
+    let limit = std.num.min(n, next + 64u64)
+    while k < limit {
+        let c = b[k]
+        if c == 93u8 { return if k > next + 1u64 { k + 1u64 } else { pos } }
+        if is_param_val_stop(c) || c == 91u8 { return pos }
+        k = k + 1u64
+    }
+    pos
+}
+
+// True iff the exact byte slice `b[from..to]` is a valid `[REDACTED...]`, `[REDACTED:...]`,
+// or `[REDACTED_...]` marker with no trailing unredacted bytes.
+priv fn is_redacted_marker_bytes(b: [u8], from: u64, to: u64) -> bool {
+    if to <= from || to > b.len() { return false }
+    redacted_marker_end(b, from) == to
+}

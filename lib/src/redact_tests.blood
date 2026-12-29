@@ -261,3 +261,237 @@ test "has_secret_with agrees with find_with across all option modes" {
         }
     }
 }
+
+test "cl-f4de: BFL x-key header, ?key=/&key= query, and Authorization Key/Token parity" {
+    let vopts = clot.lib.redact.RedactOptions.vault()
+    let def_plain = clot.lib.redact.RedactOptions { plain_marker: true }
+    let bfl1 = glue("bfl_", "0123456789abcdef")
+    let bfl2 = glue("bfl", "0123456789abcdef")
+    let fal = glue("fal_", "0123456789abcdef")
+    let fal_pair = glue("12345678-abcd:", "deadbeefcafebabe")
+    let rep = glue("r8_", "0123456789abcdef")
+
+    // (1) BFL x-key header in both vault mode and default mode
+    for opts in [vopts.clone(), def_plain.clone()] {
+        assert clot.lib.redact.redact_with("x-key: $bfl1", opts) == "x-key: [REDACTED]"
+        assert clot.lib.redact.redact_with("X-Key: $bfl1", opts) == "X-Key: [REDACTED]"
+        assert clot.lib.redact.redact_with("X-KEY=$bfl2", opts) == "X-KEY=[REDACTED]"
+        assert clot.lib.redact.redact_with("{\"x-key\":\"$bfl1\"}", opts) == "{\"x-key\":\"[REDACTED]\"}"
+        assert clot.lib.redact.redact_with("{\"X-Key\": \"$bfl1\"}", opts) == "{\"X-Key\": \"[REDACTED]\"}"
+        assert clot.lib.redact.has_secret_with("x-key: $bfl1", opts)
+        assert clot.lib.redact.redact_with("x-key: ab", opts) == "x-key: ab"
+        assert !clot.lib.redact.has_secret_with("x-key: ab", opts)
+        assert clot.lib.redact.redact_with("my-x-key: $bfl1", opts) == "my-x-key: $bfl1"
+        assert !clot.lib.redact.has_secret_with("my-x-key: $bfl1", opts)
+    }
+
+    // (2) Query ?key= and &key= params (min len 4, non-query key= stays untouched)
+    for opts in [vopts.clone(), def_plain.clone()] {
+        assert clot.lib.redact.redact_with("https://api.test/v1?key=qkeyval7788&ok=1", opts) == "https://api.test/v1?key=[REDACTED]&ok=1"
+        assert clot.lib.redact.redact_with("https://api.test/v1?a=1&KEY=akeyval8899#top", opts) == "https://api.test/v1?a=1&KEY=[REDACTED]#top"
+        assert clot.lib.redact.redact_with("https://api.test/v1?key=abc&ok=1", opts) == "https://api.test/v1?key=abc&ok=1"
+        assert !clot.lib.redact.has_secret_with("https://api.test/v1?key=abc&ok=1", opts)
+        assert !clot.lib.redact.has_secret_with("key=plainval1234", opts)
+    }
+
+    // (4) Authorization: Key / Token preserves scheme, handles id:secret colons, skips short ab
+    for opts in [vopts.clone(), def_plain.clone()] {
+        assert clot.lib.redact.redact_with("Authorization: Key $fal", opts) == "Authorization: Key [REDACTED]"
+        assert clot.lib.redact.redact_with("authorization: key $fal", opts) == "authorization: key [REDACTED]"
+        assert clot.lib.redact.redact_with("Authorization: Key\t$fal", opts) == "Authorization: Key\t[REDACTED]"
+        assert clot.lib.redact.redact_with("Authorization: Key  $fal_pair", opts) == "Authorization: Key  [REDACTED]"
+        assert clot.lib.redact.redact_with("Authorization: Token $rep", opts) == "Authorization: Token [REDACTED]"
+        assert clot.lib.redact.redact_with("Authorization=Key $fal", opts) == "Authorization=Key [REDACTED]"
+        assert clot.lib.redact.redact_with("{\"authorization\":\"Key $fal\"}", opts) == "{\"authorization\":\"Key [REDACTED]\"}"
+        assert clot.lib.redact.redact_with("{\"Authorization\": \"Key $fal_pair\"}", opts) == "{\"Authorization\": \"Key [REDACTED]\"}"
+        assert clot.lib.redact.redact_with("Authorization: Key ab", opts) == "Authorization: Key ab"
+        assert !clot.lib.redact.has_secret_with("Authorization: Key ab", opts)
+        assert clot.lib.redact.redact_with("Authorization: None", opts) == "Authorization: None"
+        assert !clot.lib.redact.has_secret_with("Authorization: None", opts)
+        let eng = "Key value is 42; Token count = 100; primary key rotation; token bucket ok"
+        assert !clot.lib.redact.has_secret_with(eng, opts)
+        assert clot.lib.redact.redact_with(eng, opts) == eng
+    }
+    // Tagged default mode preserves Authorization: Key scheme with auth-credential kind
+    assert r("Authorization: Key $fal") == "Authorization: Key [REDACTED:auth-credential]"
+    assert r("Authorization: Key ab") == "Authorization: Key ab"
+}
+
+test "cl-f4de: short prefix tails (6..19), [REDACTED_KIND] idempotency, and opt-out keyed/entropy" {
+    let vopts = clot.lib.redact.RedactOptions.vault()
+    let def_opts = clot.lib.redact.RedactOptions {}
+
+    // (3) Short prefix tails of len 6..19 match in vault/short_prefixes mode, not len 5
+    let short_cases = [
+        glue("sk-proj-", "bench9988776655"),
+        glue("sk-", "legacy991122"),
+        glue("sk-ant-", "anthro556677"),
+        glue("sk-or-", "openrt667788"),
+        glue("sk-svcacct-", "svcact778899"),
+        glue("sk-admin-", "admint889900"),
+        glue("sk_live_", "stripe223344"),
+        glue("sk_test_", "sttest334455"),
+        glue("pk_live_", "publiv112233"),
+        glue("rk_live_", "restlv223344"),
+        glue("ghp_", "ghpat112233a"),
+        glue("AKIA", "AWSKEY11223344"),
+        glue("AIza", "GOOGKY33445566"),
+        glue("xoxr-", "slkref445566"),
+        glue("whsec_", "hooksc44556677"),
+        glue("sk-", "123456"),
+        glue("sk-proj-", "123456")
+    ]
+    for tok in short_cases {
+        assert clot.lib.redact.has_secret_with("k=$tok end", vopts)
+        assert clot.lib.redact.redact_with("k=$tok end", vopts) == "k=[REDACTED] end"
+    }
+    // Too-short (5 chars) and underscore-prefixed sk_/pk_/rk_ stay safe
+    for safe in ["sk-short", "sk-12345", "ghp_12345", "my_pk_users_id", "idx_rk_orders"] {
+        assert !clot.lib.redact.has_secret_with(safe, vopts)
+        assert clot.lib.redact.redact_with(safe, vopts) == safe
+    }
+
+    // (5) [REDACTED_KIND] underscore markers and [REDACTED:kind] markers are not re-redacted
+    let markers = [
+        "api_key=[REDACTED_API_KEY]",
+        "api_key = '[REDACTED:api-key]'",
+        "x-key: [REDACTED:x-key]",
+        "x-key: [REDACTED_X_KEY]",
+        "Authorization: Key [REDACTED]",
+        "Authorization: Key [REDACTED:fal]",
+        "Authorization: Key [REDACTED_FAL]",
+        "Authorization: Token [REDACTED:replicate]",
+        "postgres://[REDACTED:url]@db.internal:5432/app",
+        "postgres://[REDACTED_URL]@db.internal:5432/app",
+        "e=[REDACTED_EMAIL] c=[REDACTED_CARD] password=[REDACTED_SECRET]"
+    ]
+    for m in markers {
+        for opts in [vopts.clone(), def_opts.clone()] {
+            assert !clot.lib.redact.has_secret_with(m, opts)
+            assert clot.lib.redact.redact_with(m, opts) == m
+        }
+    }
+    // Bypass attempts after markers are STILL redacted
+    for opts in [vopts.clone(), def_opts.clone()] {
+        assert clot.lib.redact.has_secret_with("api_key=[REDACTED:unclosedsecret123", opts)
+        assert clot.lib.redact.has_secret_with("api_key=[REDACTED]leak123", opts)
+        assert clot.lib.redact.has_secret_with("postgres://[REDACTED]:realpass99@db.internal:5432/app", opts)
+    }
+
+    // (6) keyed: false and entropy: false disable password=... and high-entropy runs cleanly
+    let blob = glue("Zx9Qp2Lm7Rt4Vb8Nc1Kd5Wf3", "Hy6Js0Ga8Ue2Io4Pq")
+    assert clot.lib.redact.has_secret("password=hunter2 blob=$blob")
+    assert !clot.lib.redact.has_secret_with("password=hunter2 secret=abc token=xyz cookie: sid=1 blob=$blob", vopts)
+    assert clot.lib.redact.redact_with("password=hunter2 blob=$blob", vopts) == "password=hunter2 blob=$blob"
+    // Selective toggles: keyed only (entropy off) vs entropy only (keyed off)
+    let no_ent = clot.lib.redact.RedactOptions { keyed: true, entropy: false }
+    assert clot.lib.redact.has_secret_with("password=hunter2", no_ent)
+    assert !clot.lib.redact.has_secret_with("blob $blob end", no_ent)
+    let no_key = clot.lib.redact.RedactOptions { keyed: false, entropy: true }
+    assert !clot.lib.redact.has_secret_with("password=hunter2", no_key)
+    assert clot.lib.redact.has_secret_with("blob $blob end", no_key)
+    // compassword=safe is not flagged in either mode
+    assert !clot.lib.redact.has_secret("compassword=safe my_secret_note=ok token_id=fat_03")
+    assert !clot.lib.redact.has_secret_with("compassword=safe my_secret_note=ok token_id=fat_03", vopts)
+}
+
+test "cl-f4de: find_with, redact_with, has_secret_with exact agreement and idempotency in vault mode" {
+    let vopts = clot.lib.redact.RedactOptions.vault()
+    let vopts_tagged = clot.lib.redact.RedactOptions {
+        pii: true, cards: true, plain_marker: false, url_userinfo: .Whole,
+        keyed: false, entropy: false, short_prefixes: true
+    }
+    let skp = glue("sk-proj-", "bench9988776655")
+    let bfl = glue("bfl_", "0123456789abcdef")
+    let fal = glue("fal_", "0123456789abcdef")
+    let visa = glue("4111-1111-", "1111-1111")
+    let pem = "-----BEGIN RSA ${"PRIVATE"} KEY-----\nMIIEpAIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----"
+    let samples = [
+        "", "ok", "2026-12-29T00:00:01Z INFO status=200 ts=1766894400000 compassword=safe",
+        "x-key: $bfl Authorization: Key $fal",
+        "err $skp email=ops@example.com card=$visa",
+        "https://api.test/v1?key=qkeyval7788&api_key=akval9900&ok=1",
+        "postgres://admin:s3cr3t@db.internal:5432/app",
+        "x-api-key: $pem",
+        "café $skp 🚀 ops@example.com — x-key: $bfl",
+        "api_key=[REDACTED_API_KEY] x-key: [REDACTED:x-key] Authorization: Key [REDACTED]"
+    ]
+    for opts in [vopts, vopts_tagged] {
+        for s in samples {
+            let hits = clot.lib.redact.find_with(s, opts)
+            let has = clot.lib.redact.has_secret_with(s, opts)
+            let red = clot.lib.redact.redact_with(s, opts)
+            assert has == !hits.is_empty()
+            assert has == (red != s)
+            // Rebuilding from find_with hits must equal redact_with byte-for-byte
+            let bld = std.text.Builder.with_capacity(s.len())
+            let at: u64 = 0u64
+            for h in hits {
+                assert h.from >= at && h.to > h.from && h.to <= s.len()
+                bld.push_str(s[at..h.from])
+                if opts.plain_marker { bld.push_str("[REDACTED]") } else { bld.push_str("[REDACTED:${h.kind}]") }
+                at = h.to
+            }
+            bld.push_str(s[at..s.len()])
+            assert bld.finish() == red
+            // Idempotent
+            assert clot.lib.redact.redact_with(red, opts) == red
+            assert !clot.lib.redact.has_secret_with(red, opts)
+        }
+    }
+}
+
+priv fn fuzz_next(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+test "cl-f4de: deterministic composite fuzz verifies parity, idempotency, and UTF-8 safety" {
+    let vopts = clot.lib.redact.RedactOptions.vault()
+    let def_opts = clot.lib.redact.RedactOptions {}
+    let skp = glue("sk-proj-", "fuzz998877")
+    let ghp = glue("ghp_", "fuzz112233")
+    let bfl = glue("bfl_", "0123456789abcdef")
+    let fal = glue("fal_", "0123456789abcdef")
+    let visa = glue("4111-1111-", "1111-1111")
+    let atoms = [
+        "INFO ", "status=200 ", "ts=1766894400000 ", "compassword=safe ",
+        "x-key: $bfl ", "x-key: ab ", "my-x-key: $bfl ",
+        "Authorization: Key $fal ", "Authorization: Key ab ", "Authorization: None ",
+        "https://api.test/v1?key=qkeyval7788&ok=1 ", "https://api.test/v1?key=abc ",
+        "$skp ", "$ghp ", "sk-short ", "my_pk_users_id ",
+        "alice@example.com ", "a-a-a@bad ", "postgres://u:p@db.internal/app ",
+        "postgres://[REDACTED:url]@db.internal/app ", "postgres://[REDACTED_URL]@db.internal/app ",
+        "api_key=[REDACTED_API_KEY] ", "x-key: [REDACTED:x-key] ",
+        "$visa ", "café ", "🚀 ", "— ", "\n"
+    ]
+    let seps = ["", " ", ",", "-", "_", ".", "=", ":", "/", "@", "\n"]
+    let rng: u64 = 0xF4DE_2026_1229_CAFEu64
+    let r_idx: u64 = 0u64
+    while r_idx < 160u64 {
+        let parts = 1u64 + (fuzz_next(mut rng) % 10u64)
+        let bld = std.text.Builder.with_capacity(256u64)
+        let j: u64 = 0u64
+        while j < parts {
+            if j > 0u64 { bld.push_str(seps[fuzz_next(mut rng) % seps.len()]) }
+            bld.push_str(atoms[fuzz_next(mut rng) % atoms.len()])
+            j = j + 1u64
+        }
+        let s = bld.finish()
+        for opts in [vopts.clone(), def_opts.clone()] {
+            let hits = clot.lib.redact.find_with(s, opts)
+            let has = clot.lib.redact.has_secret_with(s, opts)
+            let red = clot.lib.redact.redact_with(s, opts)
+            assert has == !hits.is_empty()
+            assert has == (red != s)
+            assert clot.lib.redact.redact_with(red, opts) == red
+            assert !clot.lib.redact.has_secret_with(red, opts)
+            assert (try std.text.from_utf8_slice(red)).is_ok()
+        }
+        r_idx = r_idx + 1u64
+    }
+}

@@ -1,0 +1,496 @@
+namespace clot.lib.redact
+
+// Header/query API-key kinds used by both the fast vault path and the general scanner.
+const HDR_NONE: u8 = 0u8
+const HDR_PLAIN: u8 = 1u8
+const HDR_EQ_ONLY: u8 = 2u8
+const HDR_AUTH_SCHEME: u8 = 3u8
+
+priv struct FastMemo {
+    email_skip: u64 = 0u64
+    jwt_skip: u64 = 0u64
+    at_win_start: u64 = 0u64
+    at_pos: u64 = 0u64
+}
+
+// Skips `Key ` / `Key\t` / `Token ` / `Token\t` scheme prefix inside an Authorization header.
+priv fn skip_auth_key_or_token_scheme(b: [u8], pos: u64) -> Option<u64> {
+    let n = b.len()
+    let after = if starts_with_ci_at(b, pos, b"key") && pos + 3u64 < n && (b[pos + 3u64] == 32u8 || b[pos + 3u64] == 9u8) {
+        pos + 4u64
+    } else if starts_with_ci_at(b, pos, b"token") && pos + 5u64 < n && (b[pos + 5u64] == 32u8 || b[pos + 5u64] == 9u8) {
+        pos + 6u64
+    } else {
+        return .None
+    }
+    while after < n && (b[after] == 32u8 || b[after] == 9u8) { after = after + 1u64 }
+    .Some(after)
+}
+
+priv fn match_x_header_name(b: [u8], pos: u64) -> (u64, u8) {
+    if starts_with_ci_at(b, pos, b"x-goog-api-key") { return (14u64, HDR_PLAIN) }
+    if starts_with_ci_at(b, pos, b"xi-api-key") { return (10u64, HDR_PLAIN) }
+    if starts_with_ci_at(b, pos, b"x-api-key") { return (9u64, HDR_PLAIN) }
+    if starts_with_ci_at(b, pos, b"x-key") { return (5u64, HDR_PLAIN) }
+    (0u64, HDR_NONE)
+}
+
+priv fn match_a_header_name(b: [u8], pos: u64) -> (u64, u8) {
+    if starts_with_ci_at(b, pos, b"authorization") { return (13u64, HDR_AUTH_SCHEME) }
+    if starts_with_ci_at(b, pos, b"api-key") || starts_with_ci_at(b, pos, b"api_key") { return (7u64, HDR_PLAIN) }
+    if starts_with_ci_at(b, pos, b"apikey") { return (6u64, HDR_PLAIN) }
+    (0u64, HDR_NONE)
+}
+
+priv fn match_header_name_len(b: [u8], pos: u64, floor: u64) -> (u64, u8) {
+    let c0 = b[pos]
+    if c0 == 63u8 || c0 == 38u8 {
+        if starts_with_ci_at(b, pos + 1u64, b"key=") { return (4u64, HDR_EQ_ONLY) }
+        return (0u64, HDR_NONE)
+    }
+    let lb = clot.lib.ascii_lower_byte(c0)
+    if lb == 120u8 {
+        return if is_header_boundary_before(b, pos, floor) { match_x_header_name(b, pos) } else { (0u64, HDR_NONE) }
+    }
+    if lb == 97u8 {
+        return if is_header_boundary_before(b, pos, floor) { match_a_header_name(b, pos) } else { (0u64, HDR_NONE) }
+    }
+    (0u64, HDR_NONE)
+}
+
+priv fn scan_header_value_span(b: [u8], val_start: u64, kind_tag: u8) -> (u64, u64, str) {
+    let n = b.len()
+    let m_end = redacted_marker_end(b, val_start)
+    if m_end > val_start && (m_end >= n || is_param_val_stop(b[m_end])) {
+        return (0u64, 0u64, "")
+    }
+    if val_start < n && b[val_start] == 45u8 {
+        let pem_end = match_pem_end(b, val_start)
+        if pem_end > val_start { return (val_start, pem_end, "private-key") }
+    }
+    let i = val_start
+    while i < n && !is_param_val_stop(b[i]) { i = i + 1u64 }
+    if i - val_start < 4u64 { return (0u64, 0u64, "") }
+    let kind = if kind_tag == HDR_AUTH_SCHEME { "auth-credential" } else { "secret-value" }
+    (val_start, i, kind)
+}
+
+// Matches explicit API-key headers (`x-key`, `x-api-key`, `x-goog-api-key`, `xi-api-key`,
+// `api-key`, `api_key`, `apikey`), query `?key=`/`&key=`, and `Authorization: Key|Token <val>`.
+priv fn match_header_or_query_secret(b: [u8], pos: u64, floor: u64) -> (u64, u64, str) {
+    let (nlen, hkind) = match_header_name_len(b, pos, floor)
+    if hkind == HDR_NONE { return (0u64, 0u64, "") }
+    let n = b.len()
+    let i = pos + nlen
+    let eq_only = hkind == HDR_EQ_ONLY
+    if !eq_only {
+        if i < n && (b[i] == 34u8 || b[i] == 39u8) { i = i + 1u64 }
+        while i < n && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+        if i >= n || (b[i] != 58u8 && b[i] != 61u8) { return (0u64, 0u64, "") }
+        i = i + 1u64
+    } else {
+        if i >= n || b[i] != 61u8 { return (0u64, 0u64, "") }
+        i = i + 1u64
+    }
+    while i < n && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+    if i < n && (b[i] == 34u8 || b[i] == 39u8) { i = i + 1u64 }
+    if hkind == HDR_AUTH_SCHEME {
+        let .Some(after_scheme) = skip_auth_key_or_token_scheme(b, i) else { return (0u64, 0u64, "") }
+        i = after_scheme
+    }
+    scan_header_value_span(b, i, hkind)
+}
+
+// Matches `Bearer <tok>` / `Basic <tok>` (and standalone `Token <tok>` when `!short_prefixes`).
+priv fn auth_token_span(b: [u8], start: u64, short_prefixes: bool) -> (u64, u64) {
+    let v = start
+    while v < b.len() && (b[v] == 32u8 || b[v] == 9u8) { v = v + 1u64 }
+    let end = token_end(b, v)
+    let min_len = if short_prefixes { 6u64 } else { 8u64 }
+    if end - v < min_len { return (0u64, 0u64) }
+    if !short_prefixes && !has_credential_shape(b, v, end) { return (0u64, 0u64) }
+    (v, end)
+}
+
+priv fn match_auth_fast(b: [u8], pos: u64, floor: u64, short_prefixes: bool) -> (u64, u64) {
+    if !is_boundary_before(b, pos, floor) { return (0u64, 0u64) }
+    let n = b.len()
+    let plen = if starts_with_ci_at(b, pos, b"bearer") && pos + 6u64 < n && (b[pos + 6u64] == 32u8 || b[pos + 6u64] == 9u8) {
+        7u64
+    } else if starts_with_ci_at(b, pos, b"basic") && pos + 5u64 < n && (b[pos + 5u64] == 32u8 || b[pos + 5u64] == 9u8) {
+        6u64
+    } else if !short_prefixes && starts_with_ci_at(b, pos, b"token") && pos + 5u64 < n && (b[pos + 5u64] == 32u8 || b[pos + 5u64] == 9u8) {
+        6u64
+    } else {
+        return (0u64, 0u64)
+    }
+    auth_token_span(b, pos + plen, short_prefixes)
+}
+
+// Forward JWT match returning `(end, run_end)` so failed `eyJ...` runs are skipped in O(1).
+priv fn match_jwt_fast(b: [u8], pos: u64, floor: u64) -> (u64, u64) {
+    if !is_boundary_before(b, pos, floor) { return (pos, pos) }
+    if !starts_with_exact_at(b, pos, b"eyJ") { return (pos, pos) }
+    let n = b.len()
+    let i = pos + 3u64
+    while i < n && (is_word_byte(b[i]) || b[i] == 61u8) { i = i + 1u64 }
+    let run_end = i
+    if i - pos < 10u64 || i >= n || b[i] != 46u8 { return (pos, run_end) }
+    let s2 = i + 1u64
+    i = s2
+    while i < n && (is_word_byte(b[i]) || b[i] == 61u8) { i = i + 1u64 }
+    if i - s2 < 6u64 || i >= n || b[i] != 46u8 { return (pos, run_end) }
+    let s3 = i + 1u64
+    i = s3
+    while i < n && (is_word_byte(b[i]) || b[i] == 61u8) { i = i + 1u64 }
+    if i - pos >= 30u64 { (i, run_end) } else { (pos, run_end) }
+}
+
+// Prefixed API key matcher supporting both strict (`PREFIX_MINS`) and vault (`short_prefixes: true`, min tail 6).
+priv fn match_prefixed_fast(text: str, b: [u8], pos: u64, floor: u64, short_prefixes: bool) -> (u64, str) {
+    let c = b[pos]
+    if c >= 128u8 || pos + 1u64 >= b.len() { return (0u64, "") }
+    let span = PREFIX_SPAN[c.to_u64()]
+    if span == 0u16 { return (0u64, "") }
+    let lo = (span >> 8u16).to_u64()
+    let hi = (span & 255u16).to_u64()
+    let b1 = b[pos + 1u64]
+    for k in lo..hi {
+        if PREFIX_B1[k] != b1 { continue }
+        let std_min = PREFIX_MINS[k]
+        if !short_prefixes && std_min == 0u64 { continue }
+        let ptext = PREFIX_TEXTS[k]
+        if !std.text.matches_at(text, pos, ptext) { continue }
+        let allow_us = PREFIX_ALLOW_US[k]
+        if !is_token_boundary_before(b, pos, floor, allow_us) { return (0u64, "") }
+        let body_start = pos + ptext.len()
+        let end = if short_prefixes && b[body_start - 1u64] != 46u8 {
+            key_word_end(b, body_start)
+        } else {
+            token_end(b, body_start)
+        }
+        let need = if short_prefixes { 6u64 } else { std_min }
+        return if end - body_start >= need { (end, PREFIX_KINDS[k]) } else { (0u64, "") }
+    }
+    (0u64, "")
+}
+
+// Advances the SIMD `@` window so URL userinfo and email checks only run inside `[at_win_start, at_pos)`.
+priv fn advance_at_window(mut memo: FastMemo, b: [u8], from: u64) {
+    let n = b.len()
+    if from >= n {
+        memo.at_pos = n
+        memo.at_win_start = n
+        return
+    }
+    let at = std.bytes.find_byte(b, from, n, 64u8)
+    memo.at_pos = at
+    if at >= n {
+        memo.at_win_start = n
+        return
+    }
+    let k = at
+    while k > from && is_url_userinfo_char(b[k - 1u64]) { k = k - 1u64 }
+    if k >= 3u64 && b[k - 3u64] == 58u8 && b[k - 2u64] == 47u8 && b[k - 1u64] == 47u8 { k = k - 3u64 }
+    memo.at_win_start = k
+}
+
+@inline
+priv fn fast_active_mask(opts: RedactOptions) -> u16 {
+    let m: u16 = 0xffffu16
+    if !opts.cards { m = m & (0xffffu16 ^ TB_CARD_ALL) }
+    if opts.short_prefixes { m = m & (0xffffu16 ^ TB_AUTH_T) }
+    m
+}
+
+@cold
+priv fn match_flagged_fast(
+    text: str, b: [u8], pos: u64, floor: u64, flags: u16,
+    opts: RedactOptions, mut memo: FastMemo
+) -> (u64, u64, str) {
+    if (flags & TB_HDR_ANY) != 0u16 {
+        let (hs, he, hk) = match_header_or_query_secret(b, pos, floor)
+        if he > hs { return (hs, he, hk) }
+    }
+    if (flags & TB_PEM) != 0u16 {
+        let pe = match_pem_end(b, pos)
+        if pe > pos { return (pos, pe, "private-key") }
+    }
+    if (flags & TB_AUTH_ANY) != 0u16 {
+        let (as_, ae) = match_auth_fast(b, pos, floor, opts.short_prefixes)
+        if ae > as_ { return (as_, ae, "auth-credential") }
+    }
+    if (flags & TB_JWT) != 0u16 && pos >= memo.jwt_skip {
+        let (je, jrun) = match_jwt_fast(b, pos, floor)
+        if je > pos { return (pos, je, "jwt") }
+        memo.jwt_skip = jrun
+    }
+    if (flags & TB_KEYS) != 0u16 {
+        let (ke, kk) = match_prefixed_fast(text, b, pos, floor, opts.short_prefixes)
+        if ke > pos { return (pos, ke, kk) }
+    }
+    if (flags & TB_CARD_ALL) != 0u16 {
+        let ce = card_end_at(b, pos)
+        if ce > pos { return (pos, ce, "card") }
+    }
+    (0u64, 0u64, "")
+}
+
+@cold
+priv fn match_at_win_fast(
+    text: str, b: [u8], pos: u64, floor: u64, flags: u16,
+    opts: RedactOptions, mut memo: FastMemo
+) -> (u64, u64, str) {
+    if flags != 0u16 {
+        let (s, e, k) = match_flagged_fast(text, b, pos, floor, flags, opts, mut memo)
+        if e > s { return (s, e, k) }
+    }
+    let c = b[pos]
+    if c == 58u8 && pos + 2u64 < b.len() && b[pos + 1u64] == 47u8 && b[pos + 2u64] == 47u8 {
+        let (us, ue, uk) = url_userinfo_span(b, pos, opts.url_userinfo)
+        if ue > us { return (us, ue, uk) }
+    }
+    if opts.pii && pos >= memo.email_skip && is_email_local_byte(c) {
+        let (ee, erun) = match_email_forward(b, pos, floor)
+        if ee > pos { return (pos, ee, "email") }
+        memo.email_skip = erun
+    }
+    (0u64, 0u64, "")
+}
+
+@inline
+priv fn skip_alnum_tail(b: [u8], start: u64, limit: u64) -> u64 {
+    let p = start
+    while p < limit && (SCAN_CLASS[b[p].to_u64()] & 1u8) != 0u8 {
+        p = p + 1u64
+    }
+    p
+}
+
+@inline
+priv fn card_flags_plausible(b: [u8], pos: u64, flags: u16) -> bool {
+    if flags < TB_CARD_ALL && (flags & TB_CARD_ALL) == 0u16 { return true }
+    if (flags & (0xffffu16 ^ TB_CARD_ALL)) != 0u16 { return true }
+    if pos + 13u64 > b.len() { return false }
+    if pos > 0u64 && (CHAR_FLAGS[b[pos - 1u64].to_u64()] & F_DIGIT_ALPHA) != 0u8 { return false }
+    is_card_pos_digit_or_sep(b, pos + 4u64)
+}
+
+priv fn find_first_fast_range(
+    text: str, b: [u8], opts: RedactOptions, mask: u16,
+    mut memo: FastMemo, start: u64, fast_end: u64
+) -> (u64, u64, str) {
+    let i = start
+    while i < fast_end {
+        let c = b[i]
+        let cls = SCAN_CLASS[c.to_u64()]
+        if cls >= 2u8 {
+            let flags = FAST_TRIG0[c.to_u64()] & FAST_TRIG1[b[i + 1u64].to_u64()] & mask
+            if flags != 0u16 && card_flags_plausible(b, i, flags) {
+                let (s, e, k) = match_flagged_fast(text, b, i, 0u64, flags, opts, mut memo)
+                if e > s { return (s, e, k) }
+            }
+        }
+        i = if (cls & 1u8) != 0u8 { skip_alnum_tail(b, i + 1u64, fast_end) } else { i + 1u64 }
+    }
+    (0u64, 0u64, "")
+}
+
+priv fn find_first_at_range(
+    text: str, b: [u8], opts: RedactOptions, mask: u16,
+    mut memo: FastMemo, start: u64, win_end: u64
+) -> (u64, u64, str) {
+    let i = start
+    while i < win_end {
+        let flags = FAST_TRIG0[b[i].to_u64()] & FAST_TRIG1[b[i + 1u64].to_u64()] & mask
+        let (s, e, k) = match_at_win_fast(text, b, i, 0u64, flags, opts, mut memo)
+        if e > s { return (s, e, k) }
+        i = i + 1u64
+    }
+    (0u64, 0u64, "")
+}
+
+priv fn find_first_fast(
+    text: str, b: [u8], opts: RedactOptions, mask: u16, mut memo: FastMemo
+) -> (u64, u64, str) {
+    let n_m1 = b.len() - 1u64
+    advance_at_window(mut memo, b, 0u64)
+    let i: u64 = 0u64
+    while i < n_m1 {
+        let fast_end = std.num.min(memo.at_win_start, n_m1)
+        let (fs, fe, fk) = find_first_fast_range(text, b, opts, mask, mut memo, i, fast_end)
+        if fe > fs { return (fs, fe, fk) }
+        i = fast_end
+        if i >= n_m1 { break }
+        let win_end = memo.at_pos
+        let (as_, ae, ak) = find_first_at_range(text, b, opts, mask, mut memo, i, win_end)
+        if ae > as_ { return (as_, ae, ak) }
+        i = win_end + 1u64
+        if i < n_m1 { advance_at_window(mut memo, b, i) }
+    }
+    (0u64, 0u64, "")
+}
+
+@inline
+priv fn emit_fast_span(
+    mut out: std.bytes.Bytes, b: [u8], mut copy_from: u64,
+    start: u64, end: u64, kind: str, plain_marker: bool
+) -> u64 {
+    if start > copy_from { out.push_bytes(b[copy_from..start]) }
+    if plain_marker {
+        out.push_str("[REDACTED]")
+    } else {
+        out.push_str("[REDACTED:")
+        out.push_str(kind)
+        out.push_byte(93u8)
+    }
+    copy_from = end
+    end
+}
+
+priv fn redact_fast_chunk(
+    text: str, b: [u8], opts: RedactOptions, mask: u16,
+    mut out: std.bytes.Bytes, mut memo: FastMemo, mut i: u64, mut copy_from: u64, fast_end: u64
+) {
+    let pos = i
+    let cf = copy_from
+    let scan_end = std.num.min(fast_end, b.len() - 1u64)
+    while pos < scan_end {
+        let c = b[pos]
+        let cls = SCAN_CLASS[c.to_u64()]
+        if cls >= 2u8 {
+            let flags = FAST_TRIG0[c.to_u64()] & FAST_TRIG1[b[pos + 1u64].to_u64()] & mask
+            if flags != 0u16 && card_flags_plausible(b, pos, flags) {
+                let (s, e, k) = match_flagged_fast(text, b, pos, cf, flags, opts, mut memo)
+                if e > s {
+                    pos = emit_fast_span(mut out, b, mut cf, s, e, k, opts.plain_marker)
+                    continue
+                }
+            }
+        }
+        pos = if (cls & 1u8) != 0u8 { skip_alnum_tail(b, pos + 1u64, scan_end) } else { pos + 1u64 }
+    }
+    if pos < fast_end { pos = fast_end }
+    i = pos
+    copy_from = cf
+}
+
+priv fn redact_at_chunk(
+    text: str, b: [u8], opts: RedactOptions, mask: u16,
+    mut out: std.bytes.Bytes, mut memo: FastMemo, mut i: u64, mut copy_from: u64, win_end: u64
+) {
+    let pos = i
+    let cf = copy_from
+    let n_m1 = b.len() - 1u64
+    while pos < win_end {
+        let flags = if pos < n_m1 { FAST_TRIG0[b[pos].to_u64()] & FAST_TRIG1[b[pos + 1u64].to_u64()] & mask } else { 0u16 }
+        let (s, e, k) = match_at_win_fast(text, b, pos, cf, flags, opts, mut memo)
+        if e > s {
+            pos = emit_fast_span(mut out, b, mut cf, s, e, k, opts.plain_marker)
+            continue
+        }
+        pos = pos + 1u64
+    }
+    i = pos
+    copy_from = cf
+}
+
+priv fn scan_fast_has_secret(text: str, b: [u8], opts: RedactOptions) -> bool {
+    let memo = FastMemo {}
+    let mask = fast_active_mask(opts)
+    let (s, e, _) = find_first_fast(text, b, opts, mask, mut memo)
+    e > s
+}
+
+priv fn scan_fast_redact(text: str, b: [u8], opts: RedactOptions) -> str {
+    let n = b.len()
+    let memo = FastMemo {}
+    let mask = fast_active_mask(opts)
+    let (fs, fe, fk) = find_first_fast(text, b, opts, mask, mut memo)
+    if fe <= fs { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let copy_from: u64 = 0u64
+    let i = emit_fast_span(mut out, b, mut copy_from, fs, fe, fk, opts.plain_marker)
+    advance_at_window(mut memo, b, i)
+    while i < n {
+        redact_fast_chunk(text, b, opts, mask, mut out, mut memo, mut i, mut copy_from, memo.at_win_start)
+        if i >= n { break }
+        let win_end = memo.at_pos
+        redact_at_chunk(text, b, opts, mask, mut out, mut memo, mut i, mut copy_from, win_end)
+        if i == win_end && i < n { i = i + 1u64 }
+        if i < n { advance_at_window(mut memo, b, i) }
+    }
+    if copy_from < n { out.push_bytes(b[copy_from..n]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn find_fast_chunk(
+    text: str, b: [u8], opts: RedactOptions, mask: u16,
+    mut hits: Vec<Hit>, mut memo: FastMemo, mut i: u64, mut floor: u64, fast_end: u64
+) {
+    let pos = i
+    let fl = floor
+    let scan_end = std.num.min(fast_end, b.len() - 1u64)
+    while pos < scan_end {
+        let c = b[pos]
+        let cls = SCAN_CLASS[c.to_u64()]
+        if cls >= 2u8 {
+            let flags = FAST_TRIG0[c.to_u64()] & FAST_TRIG1[b[pos + 1u64].to_u64()] & mask
+            if flags != 0u16 && card_flags_plausible(b, pos, flags) {
+                let (s, e, k) = match_flagged_fast(text, b, pos, fl, flags, opts, mut memo)
+                if e > s {
+                    hits.push(Hit { from: s, to: e, kind: k.clone() })
+                    pos = e
+                    fl = e
+                    continue
+                }
+            }
+        }
+        pos = if (cls & 1u8) != 0u8 { skip_alnum_tail(b, pos + 1u64, scan_end) } else { pos + 1u64 }
+    }
+    if pos < fast_end { pos = fast_end }
+    i = pos
+    floor = fl
+}
+
+priv fn find_at_chunk(
+    text: str, b: [u8], opts: RedactOptions, mask: u16,
+    mut hits: Vec<Hit>, mut memo: FastMemo, mut i: u64, mut floor: u64, win_end: u64
+) {
+    let pos = i
+    let fl = floor
+    let n_m1 = b.len() - 1u64
+    while pos < win_end {
+        let flags = if pos < n_m1 { FAST_TRIG0[b[pos].to_u64()] & FAST_TRIG1[b[pos + 1u64].to_u64()] & mask } else { 0u16 }
+        let (s, e, k) = match_at_win_fast(text, b, pos, fl, flags, opts, mut memo)
+        if e > s {
+            hits.push(Hit { from: s, to: e, kind: k.clone() })
+            pos = e
+            fl = e
+            continue
+        }
+        pos = pos + 1u64
+    }
+    i = pos
+    floor = fl
+}
+
+priv fn scan_fast_find(text: str, b: [u8], opts: RedactOptions, mut hits: Vec<Hit>) {
+    let n = b.len()
+    let memo = FastMemo {}
+    let mask = fast_active_mask(opts)
+    let (fs, fe, fk) = find_first_fast(text, b, opts, mask, mut memo)
+    if fe <= fs { return }
+    hits.push(Hit { from: fs, to: fe, kind: fk.clone() })
+    let i = fe
+    let floor = fe
+    advance_at_window(mut memo, b, i)
+    while i < n {
+        find_fast_chunk(text, b, opts, mask, mut hits, mut memo, mut i, mut floor, memo.at_win_start)
+        if i >= n { break }
+        let win_end = memo.at_pos
+        find_at_chunk(text, b, opts, mask, mut hits, mut memo, mut i, mut floor, win_end)
+        if i == win_end && i < n { i = i + 1u64 }
+        if i < n { advance_at_window(mut memo, b, i) }
+    }
+}
