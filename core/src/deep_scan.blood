@@ -16,6 +16,112 @@ priv fn trim_ascii_slice(line: [u8]) -> [u8] {
     line[s..e]
 }
 
+priv fn comment_body_start(line: [u8]) -> Option<u64> {
+    let n = line.len()
+    let s: u64 = 0
+    while s < n && (line[s] == 32u8 || line[s] == 9u8 || line[s] == 13u8) { s = s + 1u64 }
+    if s >= n { return .None }
+    if line[s] == 35u8 { return .Some(s + 1u64) }
+    if line[s] == 47u8 && s + 1u64 < n && (line[s + 1u64] == 47u8 || line[s + 1u64] == 42u8) {
+        let p = s + 2u64
+        while p < n && (line[p] == 47u8 || line[p] == 42u8) { p = p + 1u64 }
+        return .Some(p)
+    }
+    .None
+}
+
+priv fn line_is_generated_marker(body: [u8]) -> bool {
+    let p: u64 = 0
+    while p < body.len() && (body[p] == 32u8 || body[p] == 9u8) { p = p + 1u64 }
+    if starts_at(body, p, b"GENERATED") {
+        let after = p + 9u64
+        if after >= body.len() || !is_word_byte(body[after]) { return true }
+    }
+    contains_bytes(body, b"@generated", true)
+        || contains_bytes(body, b"generated from", true)
+        || contains_bytes(body, b"do not edit", true)
+}
+
+// Zero-alloc check for generated-file markers in comment headers within the first 3 lines.
+pub fn is_generated_header_bytes(data: [u8]) -> bool {
+    let n = data.len()
+    let start: u64 = if n >= 3u64 && data[0] == 239u8 && data[1] == 187u8 && data[2] == 191u8 { 3u64 } else { 0u64 }
+    for _ln in 0u64..3u64 {
+        if start >= n { break }
+        let end = std.bytes.find_byte(data, start, n, 10u8)
+        let line = data[start..end]
+        if comment_body_start(line) is .Some(body_at) {
+            if line_is_generated_marker(line[body_at..line.len()]) { return true }
+        }
+        if end >= n { break }
+        start = end + 1u64
+    }
+    false
+}
+
+priv fn has_unsafe_dir_segment(p: [u8]) -> bool {
+    let n = p.len()
+    let seg_start: u64 = 0
+    for i in 0u64..(n + 1u64) {
+        if i < n && p[i] == 92u8 { return true }
+        if i == n || p[i] == 47u8 {
+            let seg = p[seg_start..i]
+            if seg.len() == 0u64 || eq_bytes(seg, b".") || eq_bytes(seg, b"..") { return true }
+            seg_start = i + 1u64
+        }
+    }
+    false
+}
+
+// Normalize a dup_skip_dirs entry to a safe relative dir slice, or empty if blank/unsafe.
+priv fn normalize_dup_skip_entry(entry: [u8]) -> [u8] {
+    let n = entry.len()
+    if n == 0u64 || std.bytes.find_byte(entry, 0u64, n, 0u8) < n { return entry[0u64..0u64] }
+    let s: u64 = 0
+    let e = n
+    while s < e && (entry[s] == 32u8 || entry[s] == 9u8) { s = s + 1u64 }
+    while e > s && (entry[e - 1u64] == 32u8 || entry[e - 1u64] == 9u8) { e = e - 1u64 }
+    while s + 2u64 <= e && entry[s] == 46u8 && entry[s + 1u64] == 47u8 { s = s + 2u64 }
+    while s < e && entry[s] == 47u8 { s = s + 1u64 }
+    while e > s && entry[e - 1u64] == 47u8 { e = e - 1u64 }
+    let trimmed = entry[s..e]
+    if trimmed.len() == 0u64 || has_unsafe_dir_segment(trimmed) { return entry[0u64..0u64] }
+    trimmed
+}
+
+priv fn path_has_dir_segment(rel: [u8], dir: [u8]) -> bool {
+    let seg_start: u64 = 0
+    for i in 0u64..rel.len() {
+        if rel[i] == 47u8 {
+            if eq_bytes(rel[seg_start..i], dir) { return true }
+            seg_start = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn matches_dup_skip_entry(rel: [u8], raw_entry: str) -> bool {
+    let dir = normalize_dup_skip_entry(raw_entry)
+    if dir.len() == 0u64 { return false }
+    if std.bytes.find_byte(dir, 0u64, dir.len(), 47u8) < dir.len() {
+        return rel.len() > dir.len() && starts_at(rel, 0u64, dir) && rel[dir.len()] == 47u8
+    }
+    path_has_dir_segment(rel, dir)
+}
+
+// True when `rel` falls under any directory listed in `dup_skip_dirs`.
+// Single-segment entries match any directory component; multi-segment entries match that relative prefix.
+pub fn is_dup_skipped_path(rel: str, dup_skip_dirs: [str]) -> bool {
+    if dup_skip_dirs.len() == 0u64 { return false }
+    let rb: [u8] = rel
+    let start: u64 = if rb.len() >= 2u64 && rb[0] == 46u8 && rb[1] == 47u8 { 2u64 } else { 0u64 }
+    let norm_rel = rb[start..rb.len()]
+    for entry in dup_skip_dirs {
+        if matches_dup_skip_entry(norm_rel, entry) { return true }
+    }
+    false
+}
+
 priv fn is_trivial_dup_line(t: [u8]) -> bool {
     let n = t.len()
     if n < 4u64 { return true }

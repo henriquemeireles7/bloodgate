@@ -30,42 +30,123 @@ pub struct DupReport {
     pub ms: u64 = 0
 }
 
+@derive(Copy, Eq, Show)
+pub enum DupSkipMode {
+    FromConfig
+    Explicit
+}
+
 pub struct DupOpts {
     pub min_tokens: u64 = 50
     pub min_lines: u64 = 5
     pub renamed: bool = false
     pub skip_tests: bool = false
     pub threshold: f64 = -1.0  // percent; below 0 means any copy fails
+    pub skip_mode: DupSkipMode = .FromConfig
+    pub dup_skip_dirs: Vec<str> = []
 }
 
 priv fn dup_p1() -> u64 { 2147483647u64 }
 priv fn dup_p2() -> u64 { 2147483629u64 }
 
-pub fn dup_code_file(f: str) -> bool {
-    let exts: Vec<str> = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rs", "java", "kt", "swift", "rb", "php", "c", "h", "cc", "cpp", "hpp", "cs", "blood", "scala", "dart", "vue", "svelte"]
-    let skip: Vec<str> = ["node_modules/", "dist/", "build/", "vendor/", ".min.", "generated", "__snapshots__/"]
-    for s in skip {
-        if std.text.contains(f, s) { return false }
+priv fn dup_ext_ok(ext: [u8]) -> bool {
+    let n = ext.len()
+    if n == 1u64 { return ext[0] == 99u8 || ext[0] == 104u8 }
+    if n == 2u64 {
+        return eq_bytes(ext, b"ts") || eq_bytes(ext, b"js") || eq_bytes(ext, b"py") || eq_bytes(ext, b"go")
+            || eq_bytes(ext, b"rs") || eq_bytes(ext, b"kt") || eq_bytes(ext, b"rb") || eq_bytes(ext, b"cc") || eq_bytes(ext, b"cs")
     }
-    list_has(exts, sg_file_ext(f))
+    if n == 3u64 {
+        return eq_bytes(ext, b"tsx") || eq_bytes(ext, b"jsx") || eq_bytes(ext, b"mjs") || eq_bytes(ext, b"cjs")
+            || eq_bytes(ext, b"php") || eq_bytes(ext, b"cpp") || eq_bytes(ext, b"hpp") || eq_bytes(ext, b"vue")
+    }
+    if n == 4u64 { return eq_bytes(ext, b"java") || eq_bytes(ext, b"dart") }
+    if n == 5u64 { return eq_bytes(ext, b"blood") || eq_bytes(ext, b"swift") || eq_bytes(ext, b"scala") }
+    n == 6u64 && eq_bytes(ext, b"svelte")
 }
 
-priv fn dup_keyword(s: str) -> bool {
-    list_has(["if", "else", "for", "while", "do", "return", "const", "let", "var", "function", "class", "import", "export", "from", "new", "await", "async", "def", "fn", "pub", "priv", "match", "try", "catch", "throw", "break", "continue", "switch", "case", "default", "yield", "in", "of", "typeof", "true", "false", "null", "undefined", "None", "True", "False", "self", "this", "struct", "enum", "interface", "type", "impl"], s)
+priv fn dup_ext_slice(b: [u8]) -> [u8] {
+    let i = b.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if b[i] == 46u8 { return b[(i + 1u64)..b.len()] }
+        if b[i] == 47u8 || b[i] == 92u8 { break }
+    }
+    b[0u64..0u64]
 }
 
-// FNV-1a over the token text, reduced below the first modulus; renamed mode folds names and literals.
-pub fn dup_tok_hash(t: SgTok, renamed: bool) -> u64 {
-    if renamed && t.kind == 1u8 && !dup_keyword(t.text) { return 11u64 }
-    if renamed && (t.kind == 2u8 || t.kind == 3u8) { return 13u64 + t.kind.to_u64() }
+priv fn dup_path_skipped_builtin(b: [u8]) -> bool {
+    let n = b.len()
+    std.bytes.find(b, 0u64, n, b"node_modules/") < n
+        || std.bytes.find(b, 0u64, n, b"dist/") < n
+        || std.bytes.find(b, 0u64, n, b"build/") < n
+        || std.bytes.find(b, 0u64, n, b"vendor/") < n
+        || std.bytes.find(b, 0u64, n, b".min.") < n
+        || std.bytes.find(b, 0u64, n, b"generated") < n
+        || std.bytes.find(b, 0u64, n, b"__snapshots__/") < n
+}
+
+pub fn dup_code_file(f: str) -> bool {
+    let b: [u8] = f
+    if !dup_ext_ok(dup_ext_slice(b)) { return false }
+    !dup_path_skipped_builtin(b)
+}
+
+priv fn dup_kw_short(t: [u8]) -> bool {
+    let n = t.len()
+    if n == 2u64 { return eq_bytes(t, b"if") || eq_bytes(t, b"do") || eq_bytes(t, b"fn") || eq_bytes(t, b"in") || eq_bytes(t, b"of") }
+    if n == 3u64 { return eq_bytes(t, b"for") || eq_bytes(t, b"let") || eq_bytes(t, b"var") || eq_bytes(t, b"new") || eq_bytes(t, b"def") || eq_bytes(t, b"pub") || eq_bytes(t, b"try") }
+    n == 4u64 && (eq_bytes(t, b"else") || eq_bytes(t, b"priv") || eq_bytes(t, b"case") || eq_bytes(t, b"true") || eq_bytes(t, b"null") || eq_bytes(t, b"None") || eq_bytes(t, b"True") || eq_bytes(t, b"self") || eq_bytes(t, b"this") || eq_bytes(t, b"enum") || eq_bytes(t, b"type") || eq_bytes(t, b"impl"))
+}
+
+priv fn dup_kw_mid(t: [u8]) -> bool {
+    let n = t.len()
+    if n == 5u64 { return eq_bytes(t, b"while") || eq_bytes(t, b"const") || eq_bytes(t, b"class") || eq_bytes(t, b"await") || eq_bytes(t, b"async") || eq_bytes(t, b"match") || eq_bytes(t, b"catch") || eq_bytes(t, b"throw") || eq_bytes(t, b"break") || eq_bytes(t, b"yield") || eq_bytes(t, b"false") || eq_bytes(t, b"False") }
+    n == 6u64 && (eq_bytes(t, b"return") || eq_bytes(t, b"import") || eq_bytes(t, b"export") || eq_bytes(t, b"switch") || eq_bytes(t, b"typeof") || eq_bytes(t, b"struct"))
+}
+
+priv fn dup_kw_long(t: [u8]) -> bool {
+    let n = t.len()
+    if n == 7u64 { return eq_bytes(t, b"default") }
+    if n == 8u64 { return eq_bytes(t, b"function") || eq_bytes(t, b"continue") }
+    n == 9u64 && (eq_bytes(t, b"undefined") || eq_bytes(t, b"interface"))
+}
+
+priv fn dup_keyword_bytes(t: [u8]) -> bool {
+    let n = t.len()
+    if n < 2u64 || n > 9u64 { return false }
+    if n == 4u64 && eq_bytes(t, b"from") { return true }
+    if n <= 4u64 { return dup_kw_short(t) }
+    if n <= 6u64 { return dup_kw_mid(t) }
+    dup_kw_long(t)
+}
+
+// FNV-1a over token bytes, reduced below p1; renamed mode folds identifiers and literals without allocating.
+priv fn dup_tok_hash_bytes(tok: [u8], kind: u8, renamed: bool) -> u32 {
+    if renamed && kind == 1u8 && !dup_keyword_bytes(tok) { return 11u32 }
+    if renamed && (kind == 2u8 || kind == 3u8) { return (13u64 + kind.to_u64()).to_u32() }
     let h = 2166136261u64
-    let b: [u8] = t.text
-    for c in b { h = ((h ^ c.to_u64()) * 16777619u64) & 4294967295u64 }
-    (h ^ (t.kind.to_u64() << 24u64)) % dup_p1()
+    for c in tok { h = ((h ^ c.to_u64()) * 16777619u64) & 4294967295u64 }
+    let v = h ^ (kind.to_u64() << 24u64)
+    let p1 = dup_p1()
+    (if v >= p1 { v - p1 } else { v }).to_u32()
 }
 
-priv fn dup_minified(text: str) -> bool {
-    let b: [u8] = text
+// Division-free reduction mod p1 = 2^31 - 1 (exact for x < 2^62).
+priv fn dup_mod_p1(x: u64) -> u64 {
+    let s = (x & 2147483647u64) + (x >> 31u64)
+    let r = (s & 2147483647u64) + (s >> 31u64)
+    if r >= 2147483647u64 { r - 2147483647u64 } else { r }
+}
+
+// Division-free reduction mod p2 = 2^31 - 19 (exact for x < 2^62).
+priv fn dup_mod_p2(x: u64) -> u64 {
+    let s = (x & 2147483647u64) + (x >> 31u64) * 19u64
+    let r = (s & 2147483647u64) + (s >> 31u64) * 19u64
+    if r >= 2147483629u64 { r - 2147483629u64 } else { r }
+}
+
+priv fn dup_minified_bytes(b: [u8]) -> bool {
     let at = 0u64
     while at < b.len() {
         let e = std.bytes.find_byte(b, at, b.len(), 10u8)
@@ -86,8 +167,10 @@ priv fn dup_window(toks: [u32], at: u64, w: u64) -> (u64, u64) {
     let a = 0u64
     let b = 0u64
     for k in at..(at + w) {
-        a = (a * 131u64 + toks[k].to_u64()) % dup_p1()
-        b = (b * 137u64 + toks[k].to_u64() % dup_p2()) % dup_p2()
+        let tk = toks[k].to_u64()
+        let t2 = if tk >= 2147483629u64 { dup_mod_p2(tk) } else { tk }
+        a = dup_mod_p1(a * 131u64 + tk)
+        b = dup_mod_p2(b * 137u64 + t2)
     }
     (a, b)
 }
@@ -95,9 +178,14 @@ priv fn dup_window(toks: [u32], at: u64, w: u64) -> (u64, u64) {
 priv fn dup_roll(h: (u64, u64), out_tok: u64, in_tok: u64, pw: (u64, u64)) -> (u64, u64) {
     let p1 = dup_p1()
     let p2 = dup_p2()
-    let a = (h.0 + p1 - (out_tok * pw.0) % p1) % p1
-    let b = (h.1 + p2 - ((out_tok % p2) * pw.1) % p2) % p2
-    ((a * 131u64 + in_tok) % p1, (b * 137u64 + in_tok % p2) % p2)
+    let out1 = if out_tok >= p1 { dup_mod_p1(out_tok) } else { out_tok }
+    let t1 = dup_mod_p1(out1 * pw.0)
+    let a = if h.0 >= t1 { h.0 - t1 } else { h.0 + p1 - t1 }
+    let out2 = if out_tok >= p2 { dup_mod_p2(out_tok) } else { out_tok }
+    let t2 = dup_mod_p2(out2 * pw.1)
+    let b = if h.1 >= t2 { h.1 - t2 } else { h.1 + p2 - t2 }
+    let in2 = if in_tok >= p2 { dup_mod_p2(in_tok) } else { in_tok }
+    (dup_mod_p1(a * 131u64 + in_tok), dup_mod_p2(b * 137u64 + in2))
 }
 
 // Length of the common run from (fa, pa) and (fb, pb); a copy inside one file may not overlap itself.
@@ -145,17 +233,18 @@ priv fn dup_slot(t: DupTable, tag: u64) -> u64 {
     i * 2u64
 }
 
-// Tag of every window toks[j..j+w]; a window's hash does not depend on how the scan reached it.
-priv fn dup_tags(toks: [u32], w: u64, pw: (u64, u64)) -> Vec<u64> {
+// Fill `out` with the tag of every window toks[j..j+w], reusing its backing allocation.
+priv fn dup_fill_tags(toks: [u32], w: u64, pw: (u64, u64), mut out: Vec<u64>) {
+    out.clear()
     let n = toks.len() - w + 1u64
-    let out: Vec<u64> = Vec.with_capacity(n)
     let h = dup_window(toks, 0u64, w)
     for j in 0u64..n {
         out.push((h.0 << 31u64) | h.1 | 9223372036854775808u64)
         if j + w < toks.len() { h = dup_roll(h, toks[j].to_u64(), toks[j + w].to_u64(), pw) }
     }
-    out
 }
+
+
 
 // The copy starting at window j of file fi, if its tag was seen before and the run reaches w tokens.
 // A first sighting is recorded; a tag seen before whose run falls short records nothing.
@@ -222,9 +311,9 @@ priv fn dup_seen2_may_repeat(s: DupSeen2, tag: u64) -> bool {
     s.words[slot >> 5u64] & (2u64 << ((slot & 31u64) * 2u64)) != 0u64
 }
 
-priv fn dup_scan_file(all: [Vec<u32>], fi: u64, w: u64, pw: (u64, u64), mut s2: DupSeen2, mut seen: DupTable, mut hits: Vec<DupHit>) {
+priv fn dup_scan_file(all: [Vec<u32>], fi: u64, w: u64, pw: (u64, u64), mut tags: Vec<u64>, mut s2: DupSeen2, mut seen: DupTable, mut hits: Vec<DupHit>) {
     if all[fi].len() < w { return }
-    let tags = dup_tags(all[fi], w, pw)
+    dup_fill_tags(all[fi], w, pw, mut tags)
     let n = tags.len()
     let j = 0u64
     let touch = 0u64
@@ -249,28 +338,65 @@ pub fn dup_find(all: [Vec<u32>], w: u64) -> Vec<DupHit> {
     for t in all { total = total + t.len() }
     let pw = (dup_pow(131u64, w - 1u64, dup_p1()), dup_pow(137u64, w - 1u64, dup_p2()))
     let s2 = dup_seen2(total)
+    let tags: Vec<u64> = []
     for t in all {
-        if t.len() >= w { dup_seen2_file(mut s2, dup_tags(t, w, pw)) }
+        if t.len() >= w {
+            dup_fill_tags(t, w, pw, mut tags)
+            dup_seen2_file(mut s2, tags)
+        }
     }
     // Each repeat lets through itself and at most one first sighting: sized once, the table never fills.
     let seen = dup_table(s2.repeats * 2u64)
-    for fi in 0u64..all.len() { dup_scan_file(all, fi, w, pw, mut s2, mut seen, mut hits) }
+    for fi in 0u64..all.len() { dup_scan_file(all, fi, w, pw, mut tags, mut s2, mut seen, mut hits) }
     hits
 }
 
-// Line runs: one (first token << 32) | line entry per line that holds tokens, not one per token.
-priv fn dup_lines(text: str, toks: [SgTok]) -> Vec<u64> {
-    let b: [u8] = text
-    let out: Vec<u64> = []
+priv fn dup_regex_kw(t: [u8]) -> bool {
+    let n = t.len()
+    if n == 2u64 { return eq_bytes(t, b"do") || eq_bytes(t, b"in") || eq_bytes(t, b"of") }
+    if n == 3u64 { return eq_bytes(t, b"new") }
+    if n == 4u64 { return eq_bytes(t, b"case") || eq_bytes(t, b"else") || eq_bytes(t, b"void") }
+    if n == 5u64 { return eq_bytes(t, b"throw") || eq_bytes(t, b"yield") || eq_bytes(t, b"await") }
+    if n == 6u64 { return eq_bytes(t, b"return") || eq_bytes(t, b"typeof") || eq_bytes(t, b"delete") }
+    n == 10u64 && eq_bytes(t, b"instanceof")
+}
+
+priv fn dup_regex_may_start(b: [u8], prev_kind: u8, prev_s: u64, prev_e: u64) -> bool {
+    if prev_kind == 0u8 { return true }
+    let t = b[prev_s..prev_e]
+    if prev_kind == 1u8 { return dup_regex_kw(t) }
+    prev_kind == 4u8 && !eq_bytes(t, b")") && !eq_bytes(t, b"]") && !eq_bytes(t, b"}") && !eq_bytes(t, b"++") && !eq_bytes(t, b"--")
+}
+
+// Single-pass zero-alloc token hasher + line-run builder over raw UTF-8 bytes.
+pub fn dup_lex_bytes(b: [u8], hash_comments: bool, renamed: bool) -> (Vec<u32>, Vec<u64>) {
+    let n = b.len()
+    let toks: Vec<u32> = Vec.with_capacity(n / 6u64 + 8u64)
+    let lines: Vec<u64> = Vec.with_capacity(n / 32u64 + 8u64)
+    let i = 0u64
     let line = 1u64
-    let at = 0u64
-    for k in 0u64..toks.len() {
-        let next = line + std.bytes.count_byte(b[at..toks[k].off], 10u8)
-        at = toks[k].off
-        if k == 0u64 || next != line { out.push((k << 32u64) | next) }
-        line = next
+    let last_line = 0u64
+    let prev_kind = 0u8
+    let prev_s = 0u64
+    let prev_e = 0u64
+    while i < n {
+        let c = b[i]
+        if c == 10u8 { line = line + 1u64; i = i + 1u64; continue }
+        if c == 32u8 || c == 9u8 || c == 13u8 { i = i + 1u64; continue }
+        let regex_ok = c == 47u8 && dup_regex_may_start(b, prev_kind, prev_s, prev_e)
+        let (kind, end) = sg_token_at(b, i, hash_comments, false, regex_ok)
+        let next_i = if end > i { end } else { i + 1u64 }
+        if kind != 0u8 {
+            if line != last_line { lines.push((toks.len() << 32u64) | line); last_line = line }
+            toks.push(dup_tok_hash_bytes(b[i..end], kind, renamed))
+            prev_kind = kind
+            prev_s = i
+            prev_e = end
+        }
+        if kind == 0u8 || kind == 3u8 { line = line + std.bytes.count_byte(b[i..next_i], 10u8) }
+        i = next_i
     }
-    out
+    (toks, lines)
 }
 
 // The line of token p: the last run starting at or before p.
@@ -290,17 +416,23 @@ priv struct DupFile {
     lines: Vec<u64> = []
 }
 
-// Reads, lexes and hashes files[i] for every index the shared counter hands out; minified or empty
-// files come back with no tokens.
+// Reads, lexes and hashes files[i] for every index the shared counter hands out, reusing one
+// byte buffer per worker; empty, binary, generated, or minified files come back with no tokens.
 priv fn dup_load_worker(root: str, files: [str], renamed: bool, next_idx: std.sync.Atomic<u64>) -> Vec<DupFile> needs { std.sys.Fs } {
+    let root_slash = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
     let out: Vec<DupFile> = []
     loop {
         let i = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
         if i >= files.len() { break }
-        let text = read_text_or_empty(std.path.join(root, files[i]))
-        if text.is_empty() || dup_minified(text) { out.push(DupFile { idx: i }); continue }
-        let toks = sg_lex(text, sg_hash_comments(sg_file_ext(files[i])), false)
-        out.push(DupFile { idx: i, toks: [dup_tok_hash(t, renamed).to_u32() for t in toks], lines: dup_lines(text, toks) })
+        if !read_into_ok("${root_slash}${files[i]}", mut buf) { out.push(DupFile { idx: i }); continue }
+        let data = buf.view_of()
+        if data.len() == 0u64 || looks_binary(data) || is_generated_header_bytes(data) || dup_minified_bytes(data) {
+            out.push(DupFile { idx: i })
+            continue
+        }
+        let (toks, lines) = dup_lex_bytes(data, sg_hash_comments(sg_file_ext(files[i])), renamed)
+        out.push(DupFile { idx: i, toks, lines })
     }
     out
 }
@@ -340,11 +472,29 @@ pub fn dup_is_test_path(f: str) -> bool {
     base.contains(".test.") || base.contains(".spec.") || base.starts_with("test_")
 }
 
+pub fn load_dup_skip_dirs(root: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let path = config_path_in(root)
+    try {
+        match load_config_if_exists(path)? {
+            .Some(cfg) => Result.Ok(cfg.dup_skip_dirs)
+            .None => Result.Ok([])
+        }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Result.Err("could not read $path")
+        std.json.Bad { field, expected, .. } => {
+            match field {
+                .Some(f) => Result.Err("$path: '$f' must be $expected")
+                .None => Result.Err("$path is not valid JSON")
+            }
+        }
+    }
+}
+
 // Tracked and untracked (not ignored) code files under the filters, sorted.
-priv fn dup_files(root: str, filters: [str], skip_tests: bool) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn dup_files(root: str, filters: [str], skip_tests: bool, dup_skip_dirs: [str]) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let files: Vec<str> = []
     for f in px_nul_paths(px_git_out(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])) {
-        if dup_code_file(f) && (!skip_tests || !dup_is_test_path(f)) && dup_in_filters(f, filters) { files.push(f.clone()) }
+        if dup_code_file(f) && !is_dup_skipped_path(f, dup_skip_dirs) && (!skip_tests || !dup_is_test_path(f)) && dup_in_filters(f, filters) { files.push(f.clone()) }
     }
     files.sort()
     files
@@ -352,7 +502,20 @@ priv fn dup_files(root: str, filters: [str], skip_tests: bool) -> Vec<str> needs
 
 pub fn run_dup(root: str, filters: [str], opts: DupOpts) -> DupReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
-    let files = dup_files(root, filters, opts.skip_tests)
+    let skip_dirs = match opts.skip_mode {
+        .Explicit => opts.dup_skip_dirs.clone()
+        .FromConfig => {
+            if opts.dup_skip_dirs.len() > 0u64 {
+                opts.dup_skip_dirs.clone()
+            } else {
+                match load_dup_skip_dirs(root) {
+                    .Ok(ds) => ds
+                    .Err(_) => []
+                }
+            }
+        }
+    }
+    let files = dup_files(root, filters, opts.skip_tests, skip_dirs)
     let all: Vec<Vec<u32>> = []
     let lines: Vec<Vec<u64>> = []
     let kept: Vec<str> = []
@@ -449,10 +612,17 @@ priv fn format_dup_by_dir_json(counts: Map<str, u64>, targets: [str]) -> str {
 }
 
 pub fn cmd_dup(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let dup_skip_dirs = match load_dup_skip_dirs(root) {
+        .Ok(ds) => ds
+        .Err(msg) => {
+            emit_cli_error(ext_format(a), msg, "Invalid clot.json configuration.", "Fix clot.json (dup_skip_dirs must be an array of directory paths).")
+            return 2u8
+        }
+    }
     if a.has("line-blocks") {
         let min_l = a.num("min-lines", 8u64)
         let min_c = a.num("min-chars", 200u64)
-        let blocks = run_dup_line_blocks(root, min_l, min_c)
+        let blocks = run_dup_line_blocks(root, min_l, min_c, dup_skip_dirs)
         if a.has("by-dir") || !a.get("targets").is_empty() {
             let targets = dup_parse_targets(root, a.get("targets"))
             targets.sort()
@@ -470,7 +640,9 @@ pub fn cmd_dup(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process,
     let opts = DupOpts {
         min_tokens: a.num("min-tokens", 50u64), min_lines: a.num("min-lines", 5u64), renamed: a.has("renamed"),
         skip_tests: a.has("skip-tests"),
-        threshold: if th.is_empty() { -1.0 } else { a.num("threshold", 0u64).to_f64() }
+        threshold: if th.is_empty() { -1.0 } else { a.num("threshold", 0u64).to_f64() },
+        skip_mode: .Explicit,
+        dup_skip_dirs
     }
     let rep = run_dup(root, a.words, opts)
     if a.has("by-dir") || !a.get("targets").is_empty() {

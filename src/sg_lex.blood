@@ -113,7 +113,7 @@ priv fn sg_number_end(b: [u8], i: u64) -> u64 {
 }
 
 // (kind, end) of the token at i; kind 0 means skip (a comment).
-priv fn sg_token_at(b: [u8], i: u64, hash: bool, pattern: bool, regex_ok: bool) -> (u8, u64) {
+pub fn sg_token_at(b: [u8], i: u64, hash: bool, pattern: bool, regex_ok: bool) -> (u8, u64) {
     let ce = sg_comment_end(b, i, hash)
     if ce > i { return (0u8, ce) }
     let c = b[i]
@@ -133,6 +133,7 @@ priv fn sg_token_at(b: [u8], i: u64, hash: bool, pattern: bool, regex_ok: bool) 
         let re = sg_regex_end(b, i)
         if re > i { return (7u8, re) }
     }
+    if c == 40u8 || c == 41u8 || c == 123u8 || c == 125u8 || c == 91u8 || c == 93u8 || c == 44u8 || c == 59u8 { return (4u8, i + 1u64) }
     if sg_has_op(b, i, b"===!==...**=<<=>>=??=&&=||=", 3u64) { return (if pattern && c == 46u8 { 6u8 } else { 4u8 }, i + 3u64) }
     if sg_has_op(b, i, b"=>==!=<=>=&&||???.++--+=-=*=/=%=::-><<>>**:=//", 2u64) { return (4u8, i + 2u64) }
     (4u8, i + 1u64)

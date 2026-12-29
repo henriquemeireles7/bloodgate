@@ -43,7 +43,7 @@ priv fn scan_one_file(lits: DefaultLits, root_slash: str, idx: u64, rel: str, cf
     stats.kinds.push(idx * 4u64 + 3u64)
     stats.bytes_scanned = stats.bytes_scanned + data.len()
     scan_file_bytes_with(lits, rel, data, cfg, mut stats.findings)
-    if cfg.duplication && !is_test_path(rel) && !rel.ends_with(".json") && !rel.ends_with(".lock") {
+    if cfg.duplication && !is_test_path(rel) && !rel.ends_with(".json") && !rel.ends_with(".lock") && !is_dup_skipped_path(rel, cfg.dup_skip_dirs) && !is_generated_header_bytes(data) {
         extract_dup_windows(idx.to_u32(), data, cfg.duplication_min_lines, pow_top, mut stats.dup_windows)
     }
     if cfg.unused_exports && !is_test_path(rel) && !is_entrypoint_file(rel) && (has_js_ext(rel) || rel.ends_with(".blood")) {

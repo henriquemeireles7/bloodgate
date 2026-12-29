@@ -68,26 +68,9 @@ pub fn dl_is_dup_path(path: str) -> bool {
     !(path.contains("/tests/") || path.contains("/test/") || path.contains("/__tests__/") || path.contains("/fixtures/") || path.contains("/__fixtures__/"))
 }
 
-// Zero-split, zero-alloc header check: only inspects lines starting with `//` or `#` in the first 3 lines.
+// Zero-split, zero-alloc header check: delegates to shared core generated-header detector.
 priv fn dl_is_generated_header(text: str) -> bool {
-    let b: [u8] = text
-    let start = 0u64
-    for _ln in 0u64..3u64 {
-        if start >= b.len() { break }
-        let end = std.bytes.find_byte(b, start, b.len(), 10u8)
-        let s = start
-        while s < end && (b[s] == 32u8 || b[s] == 9u8 || b[s] == 13u8) { s = s + 1u64 }
-        let is_cmt = s < end && (b[s] == 35u8 || (b[s] == 47u8 && s + 1u64 < end && b[s + 1u64] == 47u8))
-        if is_cmt {
-            let low = std.text.lower(std.text.from_utf8_lossy(b[s..end]))
-            if low.contains("@generated") || low.contains("generated from") || low.contains("do not edit") {
-                return true
-            }
-        }
-        if end >= b.len() { break }
-        start = end + 1u64
-    }
-    false
+    is_generated_header_bytes(text)
 }
 
 // Zero-allocation single-pass byte scanner: computes non-space count and FNV-1a hash directly on `[u8]`.
@@ -370,10 +353,10 @@ priv fn dl_build_blocks(groups: [Vec<DlHit>], min_lines: u64, code: [Vec<DupCode
     blocks
 }
 
-pub fn run_dup_line_blocks(root: str, min_lines: u64, min_chars: u64) -> Vec<DupLineBlock> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+pub fn run_dup_line_blocks(root: str, min_lines: u64, min_chars: u64, dup_skip_dirs: [str]) -> Vec<DupLineBlock> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let raw_paths: Vec<str> = []
     for p in px_nul_paths(px_git_out(root, ["ls-files", "-z"])) {
-        if dl_is_dup_path(p) { raw_paths.push(p.clone()) }
+        if dl_is_dup_path(p) && !is_dup_skipped_path(p, dup_skip_dirs) { raw_paths.push(p.clone()) }
     }
     raw_paths.sort()
     let w = std.tasks.Tasks.width()
