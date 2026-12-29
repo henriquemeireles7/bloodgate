@@ -1,6 +1,6 @@
 # Agent Contract (`clot`)
 
-Instructions for coding agents (Claude Code, Codex, Gemini, Cursor, OpenCode) working in this repository. For human contributor guidelines and fork PR workflow, see [CONTRIBUTING.md](CONTRIBUTING.md).
+Read [`skills/clot/SKILL.md`](skills/clot/SKILL.md) first for safe read-only diagnostics, exit codes (`0`/`1`/`2`), and zero-worktree CI rules. For human contributor guidelines and fork PR workflow, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Build & Verify Commands
 
