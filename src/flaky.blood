@@ -31,7 +31,7 @@ pub fn flaky_ledger(state_dir: str) -> str { std.path.join(state_dir, "flaky.jso
 
 // Re-runs a failed step; returns the run to report and how many retries it took (0 = none). Takes the
 // child env already built, so gate workers never reach the host env.
-pub fn flaky_retry(root: str, step: StepConfig, first: StepRun, env: Option<Vec<str>>, offload_cmd: str) -> (StepRun, u64) needs { std.sys.Process } {
+pub fn flaky_retry(root: str, step: StepConfig, first: StepRun, env: Option<Vec<str>>, offload_cmd: str) -> (StepRun, u64) needs { std.sys.Process, std.sys.Clock } {
     // A run that never finished gets one retry even without `retries`: on a loaded host it usually sat
     // queued for a build slot, and a real hang still fails after the second timeout.
     let budget = if first.timed_out && step.retries == 0u64 { 1u64 } else { step.retries }

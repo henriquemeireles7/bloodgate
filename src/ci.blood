@@ -137,18 +137,16 @@ pub fn self_binary_stamp() -> i64 needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
+priv fn ci_verified_line(tk: [u8], line: str) -> Option<CiResult> {
+    let r = try { std.json.decode<CiResult>(line)? } catch { std.json.Bad { .. } => { return .None } }
+    if ci_result_ok(tk, r) { .Some(move r) } else { .None }
+}
+
 pub fn load_ci_results(state_dir: str) -> Vec<CiResult> needs { std.sys.Fs, std.sys.Env } {
     let tk = trust_key()
     let out: Vec<CiResult> = []
-    let text = try {
-        std.sys.Fs.read_text(ci_ledger_path(state_dir))?
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => { return out }
-    }
-    for ln in move text.lines() {
-        if ln.trim().is_empty() { continue }
-        let rec: Option<CiResult> = try { Option.Some(std.json.decode<CiResult>(ln)?) } catch { std.json.Bad { .. } => Option.None }
-        if rec is .Some(r) && ci_result_ok(tk, r) { out.push(move r) }
+    for line in move read_text_or_empty(ci_ledger_path(state_dir)).lines() {
+        if ci_verified_line(tk, line) is .Some(r) { out.push(move r) }
     }
     out
 }
@@ -164,7 +162,14 @@ pub fn ci_status_in(results: [CiResult], sha: str) -> str {
 
 pub fn ci_status_of(state_dir: str, sha: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if sha.is_empty() { return "" }
-    ci_status_in(load_ci_results(state_dir), sha)
+    let lines = read_text_or_empty(ci_ledger_path(state_dir)).lines()
+    let tk = trust_key()
+    let i = lines.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if ci_verified_line(tk, lines[i]) is .Some(r) && r.sha == sha { return r.status.clone() }
+    }
+    ""
 }
 
 // Walk first-parent history from `rev` and return the newest commit CI passed.

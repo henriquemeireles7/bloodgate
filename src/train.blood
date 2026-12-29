@@ -291,6 +291,7 @@ priv fn tr_run_locked(root: str, state_dir: str, branches: [str], opts: TrainOpt
     rep.parallel = parallel
     rep.partitions = ctx.chains
     rep.cars = cars
+    if ctx.post_wt is .Some(wt) { maybe_train_post_land(wt, opts.post_land_cmd, mut rep) }
 }
 
 pub fn run_train(root: str, branches: [str], opts: TrainOptions) -> TrainReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
@@ -324,16 +325,14 @@ pub fn run_train(root: str, branches: [str], opts: TrainOptions) -> TrainReport 
         record_ci_result(root, state_dir, opts.ci_hook, CiResult {
             sha: rep.tip.clone(), status: "pass", seconds: rep.elapsed_ms / 1000.0, at_s: now_epoch_s(), ran: 0, cached: 0, source: "train"
         })
-        maybe_train_post_land(root, mq_wt_path(state_dir, 0u64), opts.post_land_cmd, mut rep)
     }
     rep
 }
 
-// The last push may come from another window slot's worktree, so the command runs on train-wt moved to that tip.
-priv fn maybe_train_post_land(root: str, cwd: str, cmd: str, mut rep: TrainReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    if cmd.is_empty() { return }
-    if git_rev(cwd, "HEAD") != rep.tip && !mq_prepare_wt(root, cwd, rep.tip) {
-        rep.detail = "${rep.detail}${if rep.detail.is_empty() { "" } else { "; " }}post_land_cmd skipped: could not move $cwd to the landed tip"
+// Under land.lock, only the slot that passed for this exact tip owns its build products.
+priv fn maybe_train_post_land(cwd: str, cmd: str, mut rep: TrainReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if mq_wt_head(cwd) != rep.tip {
+        rep.detail = append_detail(rep.detail, "post_land_cmd skipped: gated worktree moved")
         return
     }
     let res = px_run(PxJob { id: "post_land", cwd: cwd.clone(), script: cmd.clone(), timeout_ms: 120000u64 })

@@ -195,20 +195,38 @@ priv fn queue_files_sig(state_dir: str) -> str needs { std.sys.Fs } {
     "$a/$b"
 }
 
-// Sleep `interval` seconds, waking within 0.1 s of a submit the queue would take now: not while a pause holds
-// it or a batch is still gathering, so a waiting queue does not spin. A 0.1 s tick only stats the two queue
-// files; it parses them when one changed, and once a second anyway (a batch window or a pause can expire).
+@derive(Copy, Eq, Show)
+priv enum QueueWake {
+    Idle
+    Delayed
+    Ready
+}
+
+priv fn queue_wake(state_dir: str, cfg: MergeQueueCfg) -> QueueWake needs { std.sys.Fs, std.sys.Clock } {
+    let q = load_submits(state_dir)
+    for it in q.items {
+        if is_waiting(it) {
+            return if submit_ready_lane(q.items, cfg, load_queue_pause(state_dir), now_epoch_s()).is_some() { .Ready } else { .Delayed }
+        }
+    }
+    .Idle
+}
+
+// Poll file signatures every 100 ms. Only a pause or a gathering batch can expire
+// without a write. Recheck idle queues every 30 s even for long watcher intervals.
 priv fn idle_until_work(state_dir: str, interval: u64, cfg: MergeQueueCfg) needs { std.sys.Fs, std.sys.Clock } {
     let ticks = 0u64
     let seen = ""
-    let due = false
+    let wake = QueueWake.Idle
     while ticks < interval * 10u64 {
         let sig = queue_files_sig(state_dir)
-        if sig != seen || ticks % 10u64 == 0u64 {
-            due = submit_due(state_dir, cfg)
+        if sig != seen || ticks % 300u64 == 0u64 {
+            wake = queue_wake(state_dir, cfg)
             seen = sig
+        } else if wake == .Delayed && ticks % 10u64 == 0u64 && submit_due(state_dir, cfg) {
+            return
         }
-        if due { return }
+        if wake == .Ready { return }
         std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
         ticks = ticks + 1u64
     }

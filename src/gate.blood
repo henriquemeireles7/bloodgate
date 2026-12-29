@@ -60,7 +60,7 @@ pub struct StepRun {
     pub ok: bool
     pub output: str
     pub ms: f64
-    // The step never finished: it could not start or ran past timeout_s. Under a busy host that is often
+    // The step ran past timeout_s. Under a busy host that is often
     // time spent queued for a build slot, not a red test, so the gate retries it once (see flaky_retry).
     pub timed_out: bool = false
 }
@@ -240,18 +240,14 @@ pub fn tail_lines(text: str, n: u64) -> str {
     std.text.join(out, "\n")
 }
 
-priv fn exec_step_with(root: str, step: StepConfig, env: Option<Vec<str>>, offload_cmd: str) -> StepRun needs { std.sys.Process } {
+priv fn exec_step_with(root: str, step: StepConfig, env: Option<Vec<str>>, offload_cmd: str) -> StepRun needs { std.sys.Process, std.sys.Clock } {
     let full_cmd = if offload_cmd.is_empty() { step.cmd.clone() } else { "$offload_cmd ${sh_quote(step.cmd)}" }
     let cmd = px_command_env("sh", root, env)
     cmd.args = ["-c", full_cmd]
     cmd.timeout_ns = step.timeout_s * 1000000000u64
-    try {
-        let res = std.sys.Process.run_status(cmd)?
-        let ok = res.status is .Code(0)
-        StepRun { ok, output: "${res.stdout}\n${res.stderr}", ms: res.elapsed_ms.to_f64() }
-    } catch {
-        std.sys.IoError { .. } => StepRun { ok: false, output: "could not start `${step.cmd}` or it ran past timeout_s (${step.timeout_s}s, which includes any wait for a host build slot)", ms: 0.0, timed_out: true }
-    }
+    // Include failed attempts in elapsed time. Only actual timeouts get the slot-wait retry.
+    let r = px_exec(cmd, step.id, step.timeout_s * 1000u64)
+    StepRun { ok: r.ok, output: "${r.out}\n${r.err}", ms: r.ms.to_f64(), timed_out: r.timed_out }
 }
 
 priv fn step_result(id: str, status: str, detail: str) -> StepResult {
@@ -295,6 +291,8 @@ priv fn finish_step(root: str, state_dir: str, tk: [u8], pack: SecretPack, step:
         "exited 0 but a declared output is missing"
     } else if passed {
         if audited { "audit re-run matched its signed receipt" } else { "passed" }
+    } else if run.timed_out {
+        "timed out after ${step.timeout_s}s including any build slot wait"
     } else {
         "exited non-zero"
     }

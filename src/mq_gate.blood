@@ -1,0 +1,56 @@
+namespace clot
+
+priv fn mq_verdict(rep: GateReport, pol: BranchPolicyCfg) -> MqGate {
+    if !rep.ok {
+        let ids = failed_ids(rep)
+        return MqGate { why: "gate failed: ${std.text.join(ids, ", ")}", failed: ids }
+    }
+    let breach = tr_policy_breach(pol, rep)
+    MqGate { ok: breach.is_empty(), why: breach }
+}
+
+pub fn mq_gate_at(wt: str, pol: BranchPolicyCfg, gate: GateOptions) -> MqGate needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let steps = load_steps_at(wt)
+    if steps.len() == 0u64 { return MqGate { why: "no gate steps declared in clot.json on the train tip" } }
+    mq_verdict(run_gate(wt, steps, gate), pol)
+}
+
+// The binary that gates window slots side by side, one process per tip: $CLOT_GATE_BIN, else this clot.
+// "" inside a test build or a renamed copy, where the slots are gated one after another instead.
+priv fn mq_gate_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("CLOT_GATE_BIN") is .Some(b) { return b }
+    let exe = self_exe()
+    if exe.ends_with("/clot") || exe.ends_with("/bloodgate") { exe } else { "" }
+}
+
+priv fn mq_gate_script(bin: str, gate: GateOptions) -> str {
+    let only = if gate.only.len() == 0u64 { "" } else { " --only ${sh_quote(std.text.join(gate.only, ","))}" }
+    "${sh_quote(bin)} gate . --json --workers ${gate.jobs}${if gate.use_receipts { "" } else { " --no-receipts" }}$only"
+}
+
+priv fn mq_gate_child(r: PxResult, pol: BranchPolicyCfg) -> MqGate {
+    let rep: Option<GateReport> = try { .Some(std.json.decode<GateReport>(std.text.trim(r.out))?) } catch { std.json.Bad { .. } => .None }
+    if rep is .Some(g) && g.ok && !r.ok { return MqGate { why: "gate process failed despite reporting success" } }
+    match rep {
+        .Some(g) => if g.steps.len() == 0u64 { MqGate { why: "no gate steps declared in clot.json on the train tip" } } else { mq_verdict(g, pol) }
+        .None => MqGate { why: "the gate did not run: ${tail_lines(if r.err.is_empty() { r.out } else { r.err }, 3u64)}" }
+    }
+}
+
+// Gates every slot that has cars: side by side in child processes when there are several, else in process.
+priv fn mq_gate_all(mut ctx: TrainCtx, mut slots: Vec<MqSlot>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let todo: Vec<u64> = []
+    for k in 0u64..slots.len() {
+        if slots[k].applied.len() > 0u64 { todo.push(k) } else { slots[k].gate = MqGate { ok: true } }
+    }
+    ctx.gate_runs = ctx.gate_runs + todo.len()
+    let bin = if todo.len() > 1u64 { mq_gate_bin() } else { "" }
+    if bin.is_empty() {
+        for k in todo { slots[k].gate = mq_gate_at(slots[k].wt, ctx.policy, ctx.opts.gate) }
+        return
+    }
+    let script = mq_gate_script(bin, ctx.opts.gate)
+    let jobs: Vec<PxJob> = [PxJob { id: slots[k].wt.clone(), cwd: slots[k].wt.clone(), script: script.clone() } for k in todo]
+    let res = px_run_all(jobs, jobs.len())
+    for i in 0u64..todo.len() { slots[todo[i]].gate = mq_gate_child(res[i], ctx.policy) }
+}

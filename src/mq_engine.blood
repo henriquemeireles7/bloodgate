@@ -17,6 +17,7 @@ priv struct TrainCtx {
     root: str
     state_dir: str
     base: str
+    post_wt: Option<str> = .None
     stop: bool = false
     gate_runs: u64 = 0
     pushes: u64 = 0
@@ -395,66 +396,13 @@ priv fn mq_apply_group(ctx: TrainCtx, wt: str, mut cars: Vec<TrainCar>, idx: [u6
     (applied, tip)
 }
 
-priv fn mq_verdict(rep: GateReport, pol: BranchPolicyCfg) -> MqGate {
-    if !rep.ok {
-        let ids = failed_ids(rep)
-        return MqGate { why: "gate failed: ${std.text.join(ids, ", ")}", failed: ids }
-    }
-    let breach = tr_policy_breach(pol, rep)
-    MqGate { ok: breach.is_empty(), why: breach }
-}
-
-pub fn mq_gate_at(wt: str, pol: BranchPolicyCfg, gate: GateOptions) -> MqGate needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
-    let steps = load_steps_at(wt)
-    if steps.len() == 0u64 { return MqGate { why: "no gate steps declared in clot.json on the train tip" } }
-    mq_verdict(run_gate(wt, steps, gate), pol)
-}
-
-// The binary that gates window slots side by side, one process per tip: $CLOT_GATE_BIN, else this clot.
-// "" inside a test build or a renamed copy, where the slots are gated one after another instead.
-priv fn mq_gate_bin() -> str needs { std.sys.Fs, std.sys.Env } {
-    if std.sys.Env.var_non_empty("CLOT_GATE_BIN") is .Some(b) { return b }
-    let exe = self_exe()
-    if exe.ends_with("/clot") || exe.ends_with("/bloodgate") { exe } else { "" }
-}
-
-priv fn mq_gate_script(bin: str, gate: GateOptions) -> str {
-    let only = if gate.only.len() == 0u64 { "" } else { " --only ${sh_quote(std.text.join(gate.only, ","))}" }
-    "${sh_quote(bin)} gate . --json --workers ${gate.jobs}${if gate.use_receipts { "" } else { " --no-receipts" }}$only"
-}
-
-priv fn mq_gate_child(r: PxResult, pol: BranchPolicyCfg) -> MqGate {
-    let rep: Option<GateReport> = try { .Some(std.json.decode<GateReport>(std.text.trim(r.out))?) } catch { std.json.Bad { .. } => .None }
-    match rep {
-        .Some(g) => if g.steps.len() == 0u64 { MqGate { why: "no gate steps declared in clot.json on the train tip" } } else { mq_verdict(g, pol) }
-        .None => MqGate { why: "the gate did not run: ${tail_lines(if r.err.is_empty() { r.out } else { r.err }, 3u64)}" }
-    }
-}
-
-// Gates every slot that has cars: side by side in child processes when there are several, else in process.
-priv fn mq_gate_all(mut ctx: TrainCtx, mut slots: Vec<MqSlot>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
-    let todo: Vec<u64> = []
-    for k in 0u64..slots.len() {
-        if slots[k].applied.len() > 0u64 { todo.push(k) } else { slots[k].gate = MqGate { ok: true } }
-    }
-    ctx.gate_runs = ctx.gate_runs + todo.len()
-    let bin = if todo.len() > 1u64 { mq_gate_bin() } else { "" }
-    if bin.is_empty() {
-        for k in todo { slots[k].gate = mq_gate_at(slots[k].wt, ctx.policy, ctx.opts.gate) }
-        return
-    }
-    let script = mq_gate_script(bin, ctx.opts.gate)
-    let jobs: Vec<PxJob> = [PxJob { id: slots[k].wt.clone(), cwd: slots[k].wt.clone(), script: script.clone() } for k in todo]
-    let res = px_run_all(jobs, jobs.len())
-    for i in 0u64..todo.len() { slots[todo[i]].gate = mq_gate_child(res[i], ctx.policy) }
-}
-
 // Creates the window's missing worktrees one by one (git worktree add is not safe side by side), checked
 // out clean at the train tip and recorded in `fresh`; returns the first that could not be made, or n.
-priv fn mq_ensure_wts(ctx: TrainCtx, n: u64, mut fresh: Vec<u64>) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn mq_ensure_wts(ctx: TrainCtx, slots: [MqSlot], mut fresh: Vec<u64>) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let n = slots.len()
     let pruned = false
     for k in 0u64..n {
-        let wt = mq_wt_path(ctx.state_dir, k)
+        let wt = slots[k].wt.clone()
         if std.sys.Fs.exists(std.path.join(wt, ".git")) ?? false { continue }
         if !pruned {
             let _ = run_git_ok(ctx.root, ["worktree", "prune"])
@@ -539,12 +487,19 @@ priv fn mq_build_failed(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, slots: [MqSl
     []
 }
 
+// Keep the last green build untouched through later windows, including a final red window.
+priv fn mq_free_wt(ctx: TrainCtx, k: u64, n: u64) -> str {
+    let path = mq_wt_path(ctx.state_dir, k)
+    if ctx.post_wt is .Some(held) && held == path { return mq_wt_path(ctx.state_dir, n) }
+    path
+}
+
 // Builds the window: each chain's slots are applied in one worktree, then the other slots' worktrees are
 // moved to their tips at once, so only the picks themselves run one after another.
 priv fn mq_build(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, win: [MqGroup]) -> Vec<MqSlot> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
-    let slots: Vec<MqSlot> = [MqSlot { group: win[k].clone(), wt: mq_wt_path(ctx.state_dir, k), start: ctx.base.clone(), tip: ctx.base.clone() } for k in 0u64..win.len()]
+    let slots: Vec<MqSlot> = [MqSlot { group: win[k].clone(), wt: mq_free_wt(ctx, k, win.len()), start: ctx.base.clone(), tip: ctx.base.clone() } for k in 0u64..win.len()]
     let fresh: Vec<u64> = []
-    let made = mq_ensure_wts(ctx, slots.len(), mut fresh)
+    let made = mq_ensure_wts(ctx, slots, mut fresh)
     if made < slots.len() { return mq_build_failed(mut ctx, mut cars, slots, made) }
     let builders: Vec<u64> = []
     for c in mq_chain_ids(slots) {
@@ -574,7 +529,7 @@ priv fn mq_push(mut ctx: TrainCtx, sha: str) -> str needs { std.sys.Process, std
 }
 
 // Pushes `tip` and marks `ids` landed on it. False when the push was refused.
-priv fn mq_land(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, tip: str, ids: [u64]) -> bool needs { std.sys.Process, std.sys.Env } {
+priv fn mq_land(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, wt: str, tip: str, ids: [u64]) -> bool needs { std.sys.Process, std.sys.Env } {
     let err = mq_push(mut ctx, tip)
     if !err.is_empty() {
         tr_mark(mut cars, ids, "raced", "push rejected, the target moved: $err")
@@ -583,6 +538,7 @@ priv fn mq_land(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, tip: str, ids: [u64]
     tr_mark(mut cars, ids, if ctx.opts.dry_run { "would-land" } else { "landed" }, "gated together with ${ids.len()} car(s)")
     ctx.pushes = ctx.pushes + 1u64
     ctx.base = tip.clone()
+    if !ctx.opts.dry_run && full_gate(ctx.opts.gate) && !ctx.opts.post_land_cmd.is_empty() { ctx.post_wt = .Some(wt.clone()) }
     for i in ids { ctx.landed.push(cars[i].head.clone()) }
     true
 }
@@ -613,7 +569,7 @@ priv fn mq_replay(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, wt: str, g: MqGrou
         mq_requeue(mut cars, g, mut back)
         return
     }
-    let _ = mq_land(mut ctx, mut cars, tip, applied)
+    let _ = mq_land(mut ctx, mut cars, wt, tip, applied)
 }
 
 // Lands the first `land` slots of a chain: their tip as gated, or replayed when another chain moved first.
@@ -624,7 +580,8 @@ priv fn mq_land_chain(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, slots: [MqSlot
     }
     let first = slots[seq[0]]
     if ctx.base == first.start {
-        if !mq_land(mut ctx, mut cars, slots[seq[land - 1u64]].tip, ids) { return }
+        let winner = slots[seq[land - 1u64]]
+        if !mq_land(mut ctx, mut cars, winner.wt, winner.tip, ids) { return }
     } else {
         mq_replay(mut ctx, mut cars, first.wt, MqGroup { cars: ids, chain: first.group.chain }, mut back)
     }
@@ -659,7 +616,7 @@ priv fn mq_retry(mut ctx: TrainCtx, mut cars: Vec<TrainCar>, slot: MqSlot, mut b
             mq_requeue(mut cars, slot.group, mut back)
             return true
         }
-        if mq_land(mut ctx, mut cars, slot.tip, slot.applied) {
+        if mq_land(mut ctx, mut cars, slot.wt, slot.tip, slot.applied) {
             let i = slot.applied[0]
             cars[i].detail = "landed on queue retry $t (first gate: ${slot.gate.why})"
         }

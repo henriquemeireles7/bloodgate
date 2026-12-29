@@ -140,7 +140,7 @@ priv fn dag_launch(work: std.sync.Channel<(u64, StepConfig)>, mut st: DagState) 
 }
 
 // One worker: takes jobs until the queue closes; a failed run is retried here, off the scheduler.
-priv fn dag_worker(root: str, env: Option<Vec<str>>, offload_cmd: str, work: std.sync.Channel<(u64, StepConfig)>, out: std.sync.Channel<DagDone>) needs { std.sys.Process } {
+priv fn dag_worker(root: str, env: Option<Vec<str>>, offload_cmd: str, work: std.sync.Channel<(u64, StepConfig)>, out: std.sync.Channel<DagDone>) needs { std.sys.Process, std.sys.Clock } {
     loop {
         let (i, s) = try { work.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         let first = exec_step_with(root, s, env, offload_cmd)

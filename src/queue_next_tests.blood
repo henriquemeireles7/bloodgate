@@ -62,10 +62,12 @@ test "flaky: a step that never finished (slot wait/timeout) is retried once with
         let r = run_gate(repo, [slow_once], GateOptions { use_receipts: false })
         assert r.ok && r.failed == 0u64 && qn_status(r, "build") == "flaky"
         assert r.steps[0].detail.contains("timeout retry")
+        assert r.steps[0].elapsed_ms >= 995.0
         // A real hang still fails, after exactly one retry, and says why.
         let hang = StepConfig { id: "hang", cmd: "exec sleep 5", timeout_s: 1u64 }
         let r2 = run_gate(repo, [hang], GateOptions { use_receipts: false })
         assert !r2.ok && qn_status(r2, "hang") == "fail" && r2.steps[0].detail.contains("failed 2 times")
+        assert r2.steps[0].elapsed_ms >= 1990.0 && r2.steps[0].detail.contains("timed out")
         // A step that ran and exited non-zero is not retried without `retries`.
         let red = StepConfig { id: "red", cmd: "exit 1", timeout_s: 30u64 }
         let r3 = run_gate(repo, [red], GateOptions { use_receipts: false })

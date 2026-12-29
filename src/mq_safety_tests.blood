@@ -1,0 +1,93 @@
+namespace clot
+
+priv fn slot_fixture(tmp: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let rules = "{\"steps\":[{\"id\":\"build\",\"cmd\":\"mkdir -p build && git rev-parse HEAD > build/verified && test ! -f bad.txt\"}]}"
+    mq_fx(tmp, rules)
+}
+
+test "train hook consumes the actual winning parallel slot and only that build" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-slot-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let root = slot_fixture(base)
+        assert !root.is_empty() && mq_car(root, "first", "a.txt") && mq_car(root, "second", "b.txt")
+        let stamp = std.path.join(base, "stamp")
+        let opts = TrainOptions { parallel: 2u64, batch: 1u64, post_land_cmd: "cat build/verified >> '$stamp'" }
+        let r = run_train(root, ["first", "second"], opts)
+        assert r.ok && r.gate_runs == 2u64 && r.pushes == 1u64
+        assert read_text_or_empty(stamp) == "${r.tip}\n"
+        assert r.tip == mq_origin(base, "refs/heads/main")
+    }
+}
+
+test "a later red window cannot overwrite the last green build before the train hook" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-last-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let root = slot_fixture(base)
+        assert !root.is_empty() && mq_car(root, "good", "a.txt") && mq_car(root, "broken", "bad.txt")
+        let stamp = std.path.join(base, "stamp")
+        let opts = TrainOptions { parallel: 1u64, batch: 1u64, post_land_cmd: "cat build/verified >> '$stamp'" }
+        let r = run_train(root, ["good", "broken"], opts)
+        assert !r.ok && r.pushes == 1u64 && r.cars[1].status == "failed"
+        assert read_text_or_empty(stamp) == "${r.tip}\n"
+        assert r.tip == mq_origin(base, "refs/heads/main")
+        let moved = TrainReport { tip: "unexpected" }
+        maybe_train_post_land(root, "echo wrong >> '$stamp'", mut moved)
+        assert moved.detail.contains("skipped") && read_text_or_empty(stamp) == "${r.tip}\n"
+    }
+}
+
+test "a gate process that fails or times out cannot pass via green output" {
+    let good = GateReport { ok: true, version: "1", root: ".", head: "a", clean: true, receipts: false, elapsed_ms: 1.0, ran: 1u64, cached: 0u64, failed: 0u64, steps: [step_result("build", "pass", "")] }
+    let raw = std.json.encode(good)
+    let pol = BranchPolicyCfg {}
+    assert mq_gate_child(PxResult { ok: true, out: raw.clone() }, pol).ok
+    assert !mq_gate_child(PxResult { code: 1u64, out: raw.clone() }, pol).ok
+    assert !mq_gate_child(PxResult { timed_out: true, out: raw.clone() }, pol).ok
+    assert !mq_gate_child(PxResult { ok: true, out: "{" }, pol).ok
+}
+
+test "the watcher distinguishes idle, paused, gathering and immediately runnable work" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/q")?
+        let cfg = MergeQueueCfg {}
+        assert queue_wake("/q", cfg) == .Idle
+        let it = SubmitItem { branch: "topic", head: "abc", at_s: now_epoch_s() }
+        save_submits("/q", SubmitQueue { items: [it.clone()] })
+        assert queue_wake("/q", cfg) == .Ready
+        assert queue_wake("/q", MergeQueueCfg { batch_min: 2u64 }) == .Delayed
+        assert save_queue_pause("/q", QueuePause { paused: true, allow_high: true })
+        assert queue_wake("/q", cfg) == .Delayed
+        it.priority = "high"
+        save_submits("/q", SubmitQueue { items: [it.clone()] })
+        assert queue_wake("/q", cfg) == .Ready
+        it.status = "landed"
+        save_submits("/q", SubmitQueue { items: [it.clone()] })
+        assert queue_wake("/q", cfg) == .Idle
+    }
+}
+
+test "active queue estimates use the latest twenty signed trains, with signed lands as fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-eta-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let r = CiResult { sha: "abc", source: "land", status: "pass", seconds: 42.0, at_s: 1u64, ran: 1u64, cached: 0u64 }
+        append_ci_result(dir, r)
+        assert queue_train_secs(dir) == 42u64
+        r.source = "train"
+        for i in 1u64..26u64 {
+            r.seconds = i.to_f64()
+            append_ci_result(dir, r)
+        }
+        append_line(ci_ledger_path(dir), std.json.encode(r))
+        append_line(ci_ledger_path(dir), "{")
+        assert queue_train_secs(dir) == 15u64
+        assert queue_train_secs(dir) == submit_train_secs(load_ci_results(dir))
+        assert ci_status_of(dir, "abc") == "pass"
+        assert ci_status_of(dir, "unknown").is_empty()
+    }
+}

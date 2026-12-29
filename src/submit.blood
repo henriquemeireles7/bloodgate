@@ -283,6 +283,23 @@ pub fn submit_train_secs(results: [CiResult]) -> u64 {
     if m < 1.0 { 1u64 } else { m.to_u64() }
 }
 
+// A median does not depend on order. Scan backwards, retaining at most 20
+// signed samples of each kind. An older train still outranks any recent land.
+priv fn queue_train_secs(state_dir: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let lines = read_text_or_empty(ci_ledger_path(state_dir)).lines()
+    let tk = trust_key()
+    let trains: Vec<CiResult> = []
+    let lands: Vec<CiResult> = []
+    let i = lines.len()
+    while i > 0u64 && trains.len() < 20u64 {
+        i = i - 1u64
+        let .Some(r) = ci_verified_line(tk, lines[i]) else { continue }
+        if r.source == "train" { trains.push(move r); continue }
+        if r.source == "land" && lands.len() < 20u64 { lands.push(move r) }
+    }
+    if trains.is_empty() { submit_train_secs(lands) } else { submit_train_secs(trains) }
+}
+
 // Fills eta_s for each waiting branch: what is left of the train running now, the high lane ahead of a normal
 // branch, and its own train.
 pub fn submit_with_eta(q: SubmitQueue, train_s: u64, now: u64) -> SubmitQueue {
@@ -349,7 +366,11 @@ priv fn cmd_submit_cancel(a: ExtArgs, root: str, state_dir: str) -> u8 needs { s
 
 // The submit queue with an ETA on each entry (`clot submit --status`, the mcp submit_status tool).
 pub fn submit_status_queue(state_dir: str) -> SubmitQueue needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
-    submit_with_eta(load_submits(state_dir), submit_train_secs(load_ci_results(state_dir)), now_epoch_s())
+    let q = load_submits(state_dir)
+    for it in q.items {
+        if is_waiting(it) { return submit_with_eta(q, queue_train_secs(state_dir), now_epoch_s()) }
+    }
+    q
 }
 
 priv fn submit_status(a: ExtArgs, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
