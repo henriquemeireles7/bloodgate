@@ -23,13 +23,30 @@ pub struct LspMsg {
     pub problem: str = ""
 }
 
-// What the server keeps between messages: the rules it scans with and the open documents.
+// One diagnostic produced for an open buffer, keeping whether it came from a secret rule so
+// `textDocument/codeAction` never offers an inline suppression quick-fix for a secret, plus the
+// pre-sliced line text so `codeAction` never splits or clones the full document buffer.
+pub struct LspFinding {
+    pub line: u64 = 0
+    pub severity: str = "error"
+    pub rule: str = ""
+    pub message: str = ""
+    pub is_secret: bool = false
+    pub line_text: str = ""
+    pub has_line: bool = false
+}
+
+// What the server keeps between messages: the rules it scans with, precompiled matchers, and the
+// open documents with their cached findings.
 pub struct LspState {
     pub root: str = ""
     pub cfg: Config = default_config()
     pub ext: ExtConfig = ExtConfig {}
     pub ignore: Set<str> = Set.new()
+    pub lits: Option<DefaultLits> = .None
+    pub pack: Option<SecretPack> = .None
     pub docs: Map<str, str> = Map.new()
+    pub doc_findings: Map<str, Vec<LspFinding>> = Map.new()
     pub shutdown: bool = false
     pub exit: bool = false
 }
@@ -166,24 +183,48 @@ priv fn lsp_check_msg(f: Finding) -> str {
     "${f.violation}${sep}Fix: ${f.fix}"
 }
 
-// The diagnostics for one buffer as a JSON array: check findings, then secrets the check did not
-// already flag on the same line. Secrets honour .clot-secrets-ignore and the secrets baseline.
-pub fn lsp_diagnostics(st: LspState, rel: str, text: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    if lsp_in_skipped_dir(rel, st.cfg.skip_dirs) { return "[]" }
+priv fn lsp_is_secret_rule(rule: str) -> bool {
+    let low = std.text.lower(rule)
+    low.starts_with("secrets/") || low.starts_with("security/")
+        || std.text.contains(low, "secret") || std.text.contains(low, "entropy")
+        || std.text.contains(low, "gitleaks")
+}
+
+priv fn lsp_collect_findings(st: LspState, rel: str, text: str) -> Vec<LspFinding> needs { std.sys.Fs, std.sys.Env } {
+    if lsp_in_skipped_dir(rel, st.cfg.skip_dirs) { return [] }
+    let lits = match st.lits { .Some(l) => l, .None => default_lits() }
     let found: Vec<Finding> = []
-    scan_file_bytes(rel, text, st.cfg, mut found)
-    let items: Vec<str> = []
+    scan_file_bytes_with(lits, rel, text, st.cfg, mut found)
+    let out: Vec<LspFinding> = []
     let sec_lines: Set<u64> = Set.new()
     for f in found {
-        items.push(lsp_diag(f.line, f.severity, f.rule, lsp_check_msg(f)))
+        let is_sec = lsp_is_secret_rule(f.rule)
+        out.push(LspFinding { line: f.line, severity: f.severity.clone(), rule: f.rule.clone(), message: lsp_check_msg(f), is_secret: is_sec })
         if f.rule.starts_with("security/") { sec_lines.insert(f.line) }
     }
-    let pack = secrets_pack_for(st.root, st.ext.secrets, SecretsCli {})
-    for h in sec_scan_hits(pack, rel, text, "") {
+    let pack = match st.pack { .Some(p) => p, .None => secrets_pack_for(st.root, st.ext.secrets, SecretsCli {}) }
+    let sec_hits: Vec<SecHit> = []
+    sec_scan_hits_bytes(pack, rel, text, "", mut sec_hits)
+    for h in sec_hits {
         let quiet = sec_lines.contains(h.f.line) || st.ignore.contains(h.f.fingerprint) || st.ignore.contains(sec_stable_fp(h.f))
-        if !quiet { items.push(lsp_diag(h.f.line, h.f.severity, h.f.rule, h.f.message)) }
+        if !quiet {
+            out.push(LspFinding { line: h.f.line, severity: h.f.severity.clone(), rule: h.f.rule.clone(), message: h.f.message.clone(), is_secret: true })
+        }
     }
-    "[${std.text.join(items, ",")}]"
+    out
+}
+
+priv fn lsp_diags_json(findings: [LspFinding]) -> str {
+    if findings.len() == 0u64 { return "[]" }
+    let out = std.text.Builder.new()
+    out.push_str("[")
+    for i in 0u64..findings.len() {
+        if i > 0u64 { out.push_str(",") }
+        let f = findings[i]
+        out.push_str(lsp_diag(f.line, f.severity, f.rule, f.message))
+    }
+    out.push_str("]")
+    out.finish()
 }
 
 priv fn lsp_publish(uri: str, diags: str) -> str {
@@ -200,7 +241,11 @@ pub fn lsp_state_for(root: str) -> LspState needs { std.sys.Fs, std.sys.Env } {
     if cfg.skip_dirs.len() == 0u64 { cfg.skip_dirs = default_skip_dirs() }
     let ext = match load_ext_config(root) { .Ok(e) => e, .Err(_) => ExtConfig {} }
     let ignore = sec_ignore_set(read_text_or_empty(std.path.join(root, ext.secrets_ignore_file)), read_text_or_empty(sec_baseline_path(root, "")))
-    LspState { root: root.clone(), cfg, ext, ignore }
+    LspState {
+        root: root.clone(), cfg, ext, ignore,
+        lits: .Some(default_lits()),
+        pack: .Some(secrets_pack_for(root, ext.secrets, SecretsCli {}))
+    }
 }
 
 priv fn lsp_root_from(params: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -215,7 +260,143 @@ priv fn lsp_root_from(params: Option<std.json.Cursor>) -> str needs { std.sys.Fs
 }
 
 pub fn lsp_init_result() -> str {
-    "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}}},\"serverInfo\":{\"name\":\"clot\",\"version\":${std.json.encode(VERSION)}}}"
+    "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}},\"serverInfo\":{\"name\":\"clot\",\"version\":${std.json.encode(VERSION)}}}"
+}
+
+priv fn lsp_pos_line(range: std.json.Cursor, key: str) -> Option<u64> {
+    try {
+        let .Some(pos) = range.opt_field(key)? else { return .None }
+        if !(pos.kind()? is .Object) { return .None }
+        let .Some(ln) = pos.opt_field("line")? else { return .None }
+        if !(ln.kind()? is .Number) { return .None }
+        .Some(std.text.parse_u64(std.text.from_utf8_lossy(ln.raw()?))?)
+    } catch { std.json.Bad { .. } | std.Overflow { .. } | std.Malformed { .. } => .None }
+}
+
+priv fn lsp_range_lines(params: Option<std.json.Cursor>) -> Option<(u64, u64)> {
+    let .Some(p) = params else { return .None }
+    try {
+        let .Some(r) = p.opt_field("range")? else { return .None }
+        if !(r.kind()? is .Object) { return .None }
+        let .Some(s) = lsp_pos_line(r, "start") else { return .None }
+        let .Some(e) = lsp_pos_line(r, "end") else { return .None }
+        if s > e { return .None }
+        .Some((s, e))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn lsp_utf16_len(b: [u8]) -> u64 {
+    let cols = 0u64
+    for c in b {
+        if (c & 0xC0u8) == 0x80u8 { continue }
+        cols = cols + if c >= 0xF0u8 { 2u64 } else { 1u64 }
+    }
+    cols
+}
+
+priv fn lsp_is_hash_ext(low: str) -> bool {
+    low.ends_with(".py") || low.ends_with(".sh") || low.ends_with(".yml")
+        || low.ends_with(".yaml") || low.ends_with(".toml") || low.ends_with(".rb")
+}
+
+priv fn lsp_suppress_text(path: str, rule: str, line_empty: bool) -> str {
+    let low = std.text.lower(path)
+    let lead = if line_empty { "" } else { " " }
+    let body = "clot-ok: $rule (justified)"
+    if lsp_is_hash_ext(low) { return "${lead}# $body" }
+    if low.ends_with(".css") { return "${lead}/* $body */" }
+    "${lead}// $body"
+}
+
+priv fn lsp_push_action(mut out: std.text.Builder, mut count: u64, title: str, preferred: bool, uri_json: str, line: u64, c0: u64, c1: u64, new_text: str) {
+    if count > 0u64 { out.push_str(",") }
+    count = count + 1u64
+    let pref = if preferred { ",\"isPreferred\":true" } else { "" }
+    out.push_str("{\"title\":${std.json.encode(title)},\"kind\":\"quickfix\"$pref,\"edit\":{\"changes\":{$uri_json:[{\"range\":{\"start\":{\"line\":$line,\"character\":$c0},\"end\":{\"line\":$line,\"character\":$c1}},\"newText\":${std.json.encode(new_text)}}]}}}")
+}
+
+priv fn lsp_tamper_actions(line_b: [u8], uri_json: str, diag_line: u64, mut out: std.text.Builder, mut count: u64) {
+    let n = line_b.len()
+    let only_pos = std.bytes.find(line_b, 0u64, n, b".only(") // clot-ok: LSP quickfix pattern literal
+    let has_only = only_pos < n
+    if has_only {
+        let c0 = lsp_utf16_len(line_b[0u64..only_pos])
+        lsp_push_action(mut out, mut count, "Remove .only()", true, uri_json, diag_line, c0, c0 + 6u64, "(") // clot-ok: LSP quickfix action title
+    }
+    let skip_pos = std.bytes.find(line_b, 0u64, n, b".skip(") // clot-ok: LSP quickfix pattern literal
+    if skip_pos < n {
+        let c0 = lsp_utf16_len(line_b[0u64..skip_pos])
+        lsp_push_action(mut out, mut count, "Remove .skip()", !has_only, uri_json, diag_line, c0, c0 + 6u64, "(") // clot-ok: LSP quickfix action title
+    }
+}
+
+priv fn lsp_finding_actions(f: LspFinding, rel: str, uri_json: str, diag_line: u64, mut out: std.text.Builder, mut count: u64) {
+    let line_b: [u8] = f.line_text
+    if f.rule == "guard/test-tamper" {
+        lsp_tamper_actions(line_b, uri_json, diag_line, mut out, mut count)
+    }
+    if f.is_secret || lsp_is_secret_rule(f.rule) { return }
+    let end_col = lsp_utf16_len(line_b)
+    let comment = lsp_suppress_text(rel, f.rule, line_b.len() == 0u64)
+    lsp_push_action(mut out, mut count, "Suppress ${f.rule} with clot-ok", false, uri_json, diag_line, end_col, end_col, comment)
+}
+
+priv fn lsp_trim_cr(s: [u8]) -> [u8] {
+    if s.len() > 0u64 && s[s.len() - 1u64] == 13u8 { s[0u64..(s.len() - 1u64)] } else { s }
+}
+
+// Pre-slices the exact source line for every finding once per scan using a single newline pass.
+priv fn lsp_attach_lines(text: str, mut findings: Vec<LspFinding>) {
+    if findings.len() == 0u64 { return }
+    let max_line = 0u64
+    for f in findings {
+        let dl = if f.line > 0u64 { f.line - 1u64 } else { 0u64 }
+        if dl > max_line { max_line = dl }
+    }
+    let b: [u8] = text
+    let n = b.len()
+    let starts: Vec<u64> = [0u64]
+    let pos = 0u64
+    while pos < n && starts.len() <= max_line + 1u64 {
+        let nl = std.bytes.find_byte(b, pos, n, 10u8)
+        if nl >= n { break }
+        pos = nl + 1u64
+        if pos < n { starts.push(pos) }
+    }
+    for i in 0u64..findings.len() {
+        let dl = if findings[i].line > 0u64 { findings[i].line - 1u64 } else { 0u64 }
+        if dl >= starts.len() { continue }
+        let s = starts[dl]
+        let raw_e = if dl + 1u64 < starts.len() {
+            starts[dl + 1u64] - 1u64
+        } else if n > s && b[n - 1u64] == 10u8 {
+            n - 1u64
+        } else {
+            n
+        }
+        findings[i].line_text = std.text.from_utf8_lossy(lsp_trim_cr(b[s..raw_e]))
+        findings[i].has_line = true
+    }
+}
+
+priv fn lsp_code_actions(st: LspState, params: Option<std.json.Cursor>) -> str {
+    let uri = lsp_doc_field(params, "uri")
+    if uri.is_empty() { return "[]" }
+    let .Some(findings) = st.doc_findings.get_cloned(uri) else { return "[]" }
+    if findings.len() == 0u64 { return "[]" }
+    let .Some((start_line, end_line)) = lsp_range_lines(params) else { return "[]" }
+    let rel = lsp_rel_path(st.root, uri)
+    let uri_json = std.json.encode(uri)
+    let out = std.text.Builder.new()
+    out.push_str("[")
+    let count = 0u64
+    for f in findings {
+        let diag_line = if f.line > 0u64 { f.line - 1u64 } else { 0u64 }
+        if !f.has_line || diag_line < start_line || diag_line > end_line { continue }
+        lsp_finding_actions(f, rel, uri_json, diag_line, mut out, mut count)
+    }
+    out.push_str("]")
+    out.finish()
 }
 
 priv fn lsp_doc_field(params: Option<std.json.Cursor>, key: str) -> str {
@@ -248,10 +429,14 @@ priv fn lsp_saved_text(params: Option<std.json.Cursor>) -> Option<str> {
     try { p.opt_str("text")? } catch { std.json.Bad { .. } => .None }
 }
 
-// Stores the buffer and returns the publish for it.
+// Stores the buffer and cached findings, and returns the publish for it.
 priv fn lsp_scan_doc(mut st: LspState, uri: str, text: str) -> str needs { std.sys.Fs, std.sys.Env } {
     st.docs.insert(uri.clone(), text.clone())
-    lsp_publish(uri, lsp_diagnostics(st, lsp_rel_path(st.root, uri), text))
+    let findings = lsp_collect_findings(st, lsp_rel_path(st.root, uri), text)
+    let diags = lsp_diags_json(findings)
+    lsp_attach_lines(text, mut findings)
+    st.doc_findings.insert(uri.clone(), move findings)
+    lsp_publish(uri, diags)
 }
 
 // A document notification: the publish it causes, or "".
@@ -270,6 +455,7 @@ priv fn lsp_notify(mut st: LspState, method: str, params: Option<std.json.Cursor
     }
     if method == "textDocument/didClose" {
         let _ = st.docs.remove(uri)
+        let _ = st.doc_findings.remove(uri)
         return lsp_publish(uri, "[]")
     }
     ""
@@ -281,6 +467,7 @@ priv fn lsp_request(mut st: LspState, id_json: str, method: str, params: Option<
         st = lsp_state_for(root)
         return mcp_rpc_ok(id_json, lsp_init_result())
     }
+    if method == "textDocument/codeAction" { return mcp_rpc_ok(id_json, lsp_code_actions(st, params)) }
     if method == "shutdown" { st.shutdown = true; return mcp_rpc_ok(id_json, "null") }
     mcp_rpc_err(id_json, -32601i64, "method not found: $method")
 }

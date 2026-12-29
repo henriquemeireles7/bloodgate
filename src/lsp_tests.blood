@@ -17,6 +17,10 @@ priv fn lsp_open(uri: str, text: str) -> str {
     lsp_note("textDocument/didOpen", "{\"textDocument\":{\"uri\":${std.json.encode(uri)},\"languageId\":\"typescript\",\"version\":1,\"text\":${std.json.encode(text)}}}")
 }
 
+priv fn lsp_code_action_req(id: u64, uri: str, s_line: u64, e_line: u64) -> str {
+    lsp_req(id, "textDocument/codeAction", "{\"textDocument\":{\"uri\":${std.json.encode(uri)}},\"range\":{\"start\":{\"line\":$s_line,\"character\":0},\"end\":{\"line\":$e_line,\"character\":0}},\"context\":{\"diagnostics\":[]}}")
+}
+
 priv fn lsp_one(mut st: LspState, body: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let out = lsp_handle(mut st, body)
     assert out.len() == 1u64
@@ -63,6 +67,7 @@ test "lsp session: a planted key is flagged on its line, a clean buffer clears, 
         let st = LspState {}
         let init = lsp_one(mut st, lsp_req(1u64, "initialize", "{\"rootUri\":${std.json.encode("file://$root")},\"capabilities\":{}}"))
         assert init.contains("\"textDocumentSync\":{\"openClose\":true,\"change\":1") && st.root == root
+        assert init.contains("\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}")
         assert lsp_handle(mut st, lsp_note("initialized", "{}")).len() == 0u64
         let uri = "file://$root/src/bad.ts"
         let bad = lsp_one(mut st, lsp_open(uri, "const a = 1\nconst b = 2\nconst k = \"${lsp_fake_key()}\"\n"))
@@ -86,5 +91,130 @@ test "lsp session: a planted key is flagged on its line, a clean buffer clears, 
         assert lsp_one(mut st, lsp_req(3u64, "shutdown", "null")) == "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}"
         assert st.shutdown && !st.exit
         assert lsp_handle(mut st, lsp_note("exit", "null")).len() == 0u64 && st.exit
+    }
+}
+
+test "lsp codeAction: test tamper only and skip return preferred removal and scoped suppression" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-lsp-ca-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let st = LspState {}
+        let init = lsp_one(mut st, lsp_req(1u64, "initialize", "{\"rootUri\":${std.json.encode("file://$root")},\"capabilities\":{}}"))
+        assert init.contains("\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}")
+        let uri = "file://$root/src/sample.test.ts"
+        let only_line = "${lsp_glue("test.", "only(")}\"x\", () => {})"
+        let skip_line = "${lsp_glue("it.", "skip(")}\"y\", () => {})"
+        let src = "const ok = 1\n$only_line\n$skip_line\n"
+        let pub_diag = lsp_one(mut st, lsp_open(uri, src))
+        assert pub_diag.contains("guard/test-tamper")
+
+        let ca1 = lsp_one(mut st, lsp_code_action_req(2u64, uri, 1u64, 1u64))
+        assert ca1.contains("\"title\":${std.json.encode(lsp_glue("Remove .only", "()"))}")
+        assert ca1.contains("\"kind\":\"quickfix\",\"isPreferred\":true")
+        assert ca1.contains("\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":10}},\"newText\":\"(\"")
+        let end_col1 = only_line.len()
+        assert ca1.contains("\"start\":{\"line\":1,\"character\":$end_col1},\"end\":{\"line\":1,\"character\":$end_col1}},\"newText\":\" // clot-ok: guard/test-tamper (justified)\"")
+        assert has_escape("$only_line // clot-ok: guard/test-tamper (justified)")
+
+        let ca2 = lsp_one(mut st, lsp_code_action_req(3u64, uri, 2u64, 2u64))
+        assert ca2.contains("\"title\":${std.json.encode(lsp_glue("Remove .skip", "()"))}")
+        assert ca2.contains("\"start\":{\"line\":2,\"character\":2},\"end\":{\"line\":2,\"character\":8}},\"newText\":\"(\"")
+        assert ca2.contains(" // clot-ok: guard/test-tamper (justified)")
+
+        // Applying the suppression comment clears the diagnostic on didChange.
+        let fixed_src = "const ok = 1\n$only_line // clot-ok: guard/test-tamper (justified)\n$skip_line // clot-ok: guard/test-tamper (justified)\n"
+        let cleared = lsp_one(mut st, lsp_note("textDocument/didChange", "{\"textDocument\":{\"uri\":${std.json.encode(uri)},\"version\":2},\"contentChanges\":[{\"text\":${std.json.encode(fixed_src)}}]}"))
+        assert cleared.contains("\"diagnostics\":[]")
+        assert lsp_one(mut st, lsp_code_action_req(4u64, uri, 0u64, 3u64)).contains("\"result\":[]")
+    }
+}
+
+test "lsp codeAction: language-aware suppression comment for python, shell, yaml, toml, ruby, css" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-lsp-lang-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let st = LspState {}
+        let _ = lsp_one(mut st, lsp_req(1u64, "initialize", "{\"rootUri\":${std.json.encode("file://$root")},\"capabilities\":{}}"))
+        let todo_hash = lsp_glue("# TO", "DO fix python")
+        let py_uri = "file://$root/scripts/check.py"
+        assert lsp_one(mut st, lsp_open(py_uri, "$todo_hash\n")).contains("deslop/untracked-todo")
+        let py_ca = lsp_one(mut st, lsp_code_action_req(2u64, py_uri, 0u64, 0u64))
+        assert py_ca.contains("\"newText\":\" # clot-ok: deslop/untracked-todo (justified)\"")
+        assert !py_ca.contains("// clot-ok:")
+
+        let css_uri = "file://$root/web/app.css"
+        let css_todo = "${lsp_glue("/* TO", "DO fix css")} */"
+        assert lsp_one(mut st, lsp_open(css_uri, "$css_todo\n")).contains("deslop/untracked-todo")
+        let css_ca = lsp_one(mut st, lsp_code_action_req(3u64, css_uri, 0u64, 0u64))
+        assert css_ca.contains("\"newText\":\" /* clot-ok: deslop/untracked-todo (justified) */\"")
+
+        // Hash comments for .sh/.yml/.yaml/.toml/.rb + CRLF line endings + UTF-16 column check.
+        for ext in [".sh", ".yml", ".yaml", ".toml", ".rb"] {
+            let u = "file://$root/scripts/cfg$ext"
+            assert lsp_one(mut st, lsp_open(u, "$todo_hash\r\n")).contains("deslop/untracked-todo")
+            let ca = lsp_one(mut st, lsp_code_action_req(4u64, u, 0u64, 0u64))
+            assert ca.contains("\"newText\":\" # clot-ok: deslop/untracked-todo (justified)\"")
+            assert ca.contains("\"character\":${todo_hash.len()}")
+        }
+    }
+}
+
+test "lsp codeAction: security invariant - secrets never receive suppression quickfixes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-lsp-sec-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let st = LspState {}
+        let _ = lsp_one(mut st, lsp_req(1u64, "initialize", "{\"rootUri\":${std.json.encode("file://$root")},\"capabilities\":{}}"))
+        let uri = "file://$root/src/secrets_sample.ts"
+        let ghp = lsp_glue("ghp_", "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5")
+        let stripe = lsp_glue("sk_live_", "9aB3dE5fG7hI9jK1lM3nO5pQ7rS")
+        let ent = lsp_glue("Xy9Kp2Qm7Rt4Wv8N", "z3Bc6Df1Hj5Lm0Pq")
+        let npm_tok = lsp_glue("npm_", "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5")
+        let src = "const a = \"${lsp_fake_key()}\"\nconst b = \"$ghp\"\nconst c = \"$stripe\"\nconst api_token = \"$ent\"\nconst n = \"$npm_tok\"\n"
+        let diag = lsp_one(mut st, lsp_open(uri, src))
+        assert diag.contains("\"line\":0") && diag.contains("\"line\":1") && diag.contains("\"line\":2")
+        assert diag.contains("\"line\":3") && diag.contains("\"line\":4")
+        assert diag.contains("security/hardcoded-secret") && diag.contains("security/high-entropy") && diag.contains("npm-token")
+
+        for ln in 0u64..5u64 {
+            let ca = lsp_one(mut st, lsp_code_action_req(10u64 + ln, uri, ln, ln))
+            assert ca.contains("\"result\":[]") && !ca.contains("clot-ok")
+        }
+        let all_ca = lsp_one(mut st, lsp_code_action_req(20u64, uri, 0u64, 4u64))
+        assert all_ca.contains("\"result\":[]") && !all_ca.contains("clot-ok")
+    }
+}
+
+test "lsp codeAction: clean line, unopened or closed URI, out-of-range and malformed ranges" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-lsp-edge-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let st = LspState {}
+        let _ = lsp_one(mut st, lsp_req(1u64, "initialize", "{\"rootUri\":${std.json.encode("file://$root")},\"capabilities\":{}}"))
+        let uri = "file://$root/src/edge.ts"
+        let only_line = "${lsp_glue("test.", "only(")}\"z\", () => {})"
+        let _ = lsp_one(mut st, lsp_open(uri, "const clean = 1\n$only_line\n"))
+
+        // Clean line -> []
+        assert lsp_one(mut st, lsp_code_action_req(2u64, uri, 0u64, 0u64)).contains("\"result\":[]")
+        // Unopened URI -> []
+        assert lsp_one(mut st, lsp_code_action_req(3u64, "file://$root/src/missing.ts", 0u64, 10u64)).contains("\"result\":[]")
+        // Out-of-range line -> []
+        assert lsp_one(mut st, lsp_code_action_req(4u64, uri, 999u64, 1005u64)).contains("\"result\":[]")
+        // Inverted range -> []
+        assert lsp_one(mut st, lsp_code_action_req(5u64, uri, 5u64, 1u64)).contains("\"result\":[]")
+        // Malformed ranges -> [] safely without crashing
+        let u = std.json.encode(uri)
+        assert lsp_one(mut st, lsp_req(6u64, "textDocument/codeAction", "{\"textDocument\":{\"uri\":$u},\"range\":{\"start\":{\"line\":-1,\"character\":0},\"end\":{\"line\":1,\"character\":0}}}")).contains("\"result\":[]")
+        assert lsp_one(mut st, lsp_req(7u64, "textDocument/codeAction", "{\"textDocument\":{\"uri\":$u},\"range\":{\"start\":{\"line\":\"bad\",\"character\":0},\"end\":{\"line\":1,\"character\":0}}}")).contains("\"result\":[]")
+        assert lsp_one(mut st, lsp_req(8u64, "textDocument/codeAction", "{\"textDocument\":{\"uri\":$u},\"range\":null}")).contains("\"result\":[]")
+        assert lsp_one(mut st, lsp_req(9u64, "textDocument/codeAction", "{\"textDocument\":{\"uri\":$u}}")).contains("\"result\":[]")
+        // Closed URI -> []
+        let _ = lsp_one(mut st, lsp_note("textDocument/didClose", "{\"textDocument\":{\"uri\":$u}}"))
+        assert lsp_one(mut st, lsp_code_action_req(10u64, uri, 1u64, 1u64)).contains("\"result\":[]")
     }
 }
