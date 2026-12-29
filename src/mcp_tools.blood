@@ -20,8 +20,31 @@ pub struct McpArgs {
     pub needs: Vec<str> = []
     pub paths: Vec<str> = []
     pub changed: str = ""
+    pub staged: bool = false
+    pub submit_priority: str = ""
+    pub depth: u64 = 0
+    pub repo: str = ""
+    pub status: str = ""
+    pub label: str = ""
+    pub mine: bool = false
+    pub all: bool = false
     pub name: str = ""
     pub path: str = ""
+}
+
+// Wire shape for `submit`, whose `priority` is a string lane ("normal" | "high") rather than u64.
+@derive(std.Json)
+priv struct McpSubmitArgs {
+    root: str = ""
+    priority: str = ""
+}
+
+pub fn mcp_decode_args(name: str, args: std.json.Cursor) -> Result<McpArgs, str> {
+    if name == "submit" {
+        let sa = try { args.decode<McpSubmitArgs>()? } catch { std.json.Bad { .. } => { return .Err("$name: an argument has the wrong type") } }
+        return .Ok(McpArgs { root: sa.root, submit_priority: sa.priority })
+    }
+    try { .Ok(args.decode<McpArgs>()?) } catch { std.json.Bad { .. } => .Err("$name: an argument has the wrong type") }
 }
 
 // What a tool call gave back: `bad` is an argument the server refuses (JSON-RPC -32602); otherwise
@@ -32,12 +55,29 @@ pub struct McpOut {
     pub bad: str = ""
 }
 
-// What the server serves: the default root (the git toplevel it started in) and that repository's
-// git common dir, which every `root` a call names must share.
+// Compact schema entry for zero-clone tools/call validation.
+pub struct McpToolRule {
+    pub names: Vec<str> = []
+    pub required: Vec<str> = []
+}
+
+// Lazily cached secrets config + compiled rule pack, invalidated by config file stat signature.
+pub struct McpSecretsCache {
+    pub root: str = ""
+    pub sig: str = ""
+    pub ext: ExtConfig = ExtConfig {}
+    pub pack: Option<SecretPack> = .None
+}
+
+// What the server serves: the default root (the git toplevel it started in), that repository's
+// git common dir, pre-built tools/list JSON, compact tool validation index, and lazy secrets cache.
 pub struct McpSession {
     pub root: str = ""
     pub common: str = ""
     pub tools_json: str = ""
+    pub tool_idx: Map<str, u64> = Map.new()
+    pub tool_rules: Vec<McpToolRule> = []
+    pub sec_cache: McpSecretsCache = McpSecretsCache {}
 }
 
 @derive(std.Json)
@@ -66,10 +106,15 @@ pub fn mcp_tool_spec() -> ContractSpec {
     mcp_tool(mut spec, "issue_claim", "Claim an issue (renews the lease when you already hold it)", [id.clone(), mcp_field("lease", "str", false, "Lease length such as 30m, 2h or 1d")])
     mcp_tool(mut spec, "issue_done", "Close an issue you finished; prints what became ready", [id.clone(), mcp_field("reason", "str", true, "One line: what shipped"), mcp_field("proof", "str", false, "Commit SHA or URL that proves it")])
     mcp_tool(mut spec, "issue_create", "File a new issue", [mcp_field("title", "str", true, "Issue title"), mcp_field("priority", "u64", false, "0 (urgent) to 4; default 2"), mcp_field("kind", "str", false, "task, bug, feature, chore or epic"), mcp_field("needs", "Vec<str>", false, "Ids of issues this one waits on")])
+    mcp_tool(mut spec, "issue_list", "List board issues with optional status, label, mine, or all filters", [mcp_field("status", "str", false, "Filter by status: open, in_progress, waiting, stopped, or closed"), mcp_field("label", "str", false, "Filter by issue label"), mcp_field("mine", "bool", false, "Only issues assigned to the current actor"), mcp_field("all", "bool", false, "Include closed issues")])
     mcp_tool(mut spec, "check", "clot check findings as JSON: the whole tree, given files, or what changed since a ref", [mcp_field("paths", "Vec<str>", false, "Repo-relative files to scan"), mcp_field("changed", "str", false, "Scan only files changed since this git ref")])
+    mcp_tool(mut spec, "secrets", "Scan repo, staged index, changed files, or given paths for secrets as JSON", [mcp_field("paths", "Vec<str>", false, "Repo-relative files or folders to scan"), mcp_field("changed", "str", false, "Scan only files changed since this git ref"), mcp_field("staged", "bool", false, "Scan only files staged in the git index")])
     mcp_tool(mut spec, "wt_open", "Open an isolated worktree from the warm pool; returns its path", [mcp_field("name", "str", true, "Short slug for the worktree")])
     mcp_tool(mut spec, "wt_finish", "Finish a worktree: recycle it into the warm pool or remove it", [mcp_field("path", "str", true, "Worktree path wt_open returned")])
+    mcp_tool(mut spec, "submit", "Queue the current branch or detached HEAD onto the merge queue", [mcp_field("priority", "str", false, "Queue lane: normal (default) or high")])
     mcp_tool(mut spec, "submit_status", "The submit queue with ETAs", [])
+    mcp_tool(mut spec, "lineage", "Query commit, task, brief, experiment, or decision lineage graph as JSON", [mcp_field("id", "str", true, "Issue id, commit SHA, decision id, or search term"), mcp_field("depth", "u64", false, "Graph traversal depth (1 to 20; default 2)")])
+    mcp_tool(mut spec, "fleet_status", "Read-only status across registered fleet repositories", [mcp_field("repo", "str", false, "Filter to one repository name from fleet.json")])
     mcp_tool(mut spec, "pulse", "One health view: CI, work board, flaky steps, caches, worktrees", [])
     spec
 }
@@ -77,12 +122,37 @@ pub fn mcp_tool_spec() -> ContractSpec {
 // The tools/list result, built once per session.
 pub fn mcp_tools_json(spec: ContractSpec) -> str { mcp_tools_list_json(spec, gen_type_index(spec)) }
 
+// Compact tool validation tables, built once per session (integer index lookup: zero clones per call).
+pub fn mcp_build_tool_rules(spec: ContractSpec) -> (Map<str, u64>, Vec<McpToolRule>) {
+    let idx: Map<str, u64> = Map.with_capacity(spec.ops.len())
+    let rules: Vec<McpToolRule> = []
+    let tidx = gen_type_index(spec)
+    for op in spec.ops {
+        if tidx.lookup(op.input) is .Some(ti) {
+            let names: Vec<str> = []
+            let required: Vec<str> = []
+            for f in spec.types[ti].fields {
+                names.push(f.name.clone())
+                if f.required { required.push(f.name.clone()) }
+            }
+            idx.insert(op.name.clone(), rules.len())
+            rules.push(McpToolRule { names, required })
+        }
+    }
+    (idx, rules)
+}
+
 // The fields `name` accepts, or .None for a tool the server does not have.
 pub fn mcp_tool_fields(spec: ContractSpec, name: str) -> Option<Vec<ContractField>> {
     for ty in spec.types {
         if ty.name == "${name}_args" { return .Some(ty.fields.clone()) }
     }
     .None
+}
+
+// Fast session-cached lookup for a tool's schema index.
+pub fn mcp_session_rule_idx(s: McpSession, name: str) -> Option<u64> {
+    s.tool_idx.lookup(name)
 }
 
 pub fn mcp_bad(msg: str) -> McpOut { McpOut { ok: false, bad: msg.clone() } }
@@ -139,7 +209,15 @@ pub fn mcp_common_dir(top: str) -> str needs { std.sys.Fs, std.sys.Process, std.
 
 pub fn mcp_session(start: str) -> McpSession needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let top = mcp_toplevel(start)
-    McpSession { root: top.clone(), common: if top.is_empty() { "" } else { mcp_common_dir(top) }, tools_json: mcp_tools_json(mcp_tool_spec()) }
+    let spec = mcp_tool_spec()
+    let (tool_idx, tool_rules) = mcp_build_tool_rules(spec)
+    McpSession {
+        root: top.clone(),
+        common: if top.is_empty() { "" } else { mcp_common_dir(top) },
+        tools_json: mcp_tools_json(spec),
+        tool_idx,
+        tool_rules
+    }
 }
 
 // The toplevel a call works in: the session's own, or `given` when it is a worktree of the same
@@ -186,6 +264,7 @@ priv fn mcp_issue(root: str, move args: Vec<str>) -> McpOut needs { std.sys.Fs, 
 // The argv for one issue tool, or "" in .1 when an argument is refused.
 pub fn mcp_issue_argv(name: str, a: McpArgs, keys: Vec<str>) -> (Vec<str>, str) {
     if name == "issue_create" { return mcp_create_argv(a, keys) }
+    if name == "issue_list" { return mcp_issue_list_argv(a, keys) }
     if !mcp_word_ok(a.id, 64u64, "._-") { return ([], "id must be an issue id such as cl-1a2b") }
     let sub = if name == "issue_show" { "show" } else if name == "issue_claim" { "claim" } else { "done" }
     let argv: Vec<str> = ["issue", sub, "--json"]
@@ -202,6 +281,54 @@ pub fn mcp_issue_argv(name: str, a: McpArgs, keys: Vec<str>) -> (Vec<str>, str) 
         argv.push("--proof"); argv.push(a.proof.clone())
     }
     argv.push("--"); argv.push(a.id.clone())
+    (argv, "")
+}
+
+priv fn mcp_issue_status_ok(s: str) -> bool {
+    s == "open" || s == "in_progress" || s == "waiting" || s == "stopped" || s == "closed"
+}
+
+pub fn mcp_issue_list_argv(a: McpArgs, keys: Vec<str>) -> (Vec<str>, str) {
+    let argv: Vec<str> = ["issue", "list", "--json"]
+    if keys.contains("status") {
+        if !mcp_issue_status_ok(a.status) { return ([], "status must be open, in_progress, waiting, stopped, or closed") }
+        argv.push("--status=${a.status}")
+    }
+    if keys.contains("label") {
+        if !mcp_word_ok(a.label, 64u64, "._-:") { return ([], "label must be a word of letters, digits, '.', '_', '-' or ':'") }
+        argv.push("--label"); argv.push(a.label.clone())
+    }
+    if a.mine { argv.push("--mine") }
+    if a.all { argv.push("--all") }
+    (argv, "")
+}
+
+pub fn mcp_submit_argv(a: McpArgs, keys: Vec<str>) -> (Vec<str>, str) {
+    let argv: Vec<str> = ["submit", "--json"]
+    if keys.contains("priority") {
+        if a.submit_priority != "normal" && a.submit_priority != "high" { return ([], "priority must be 'normal' or 'high'") }
+        argv.push("--priority"); argv.push(a.submit_priority.clone())
+    }
+    (argv, "")
+}
+
+pub fn mcp_lineage_argv(a: McpArgs, keys: Vec<str>) -> (Vec<str>, str) {
+    if !mcp_word_ok(a.id, 64u64, "._-:") { return ([], "id must be 1..64 chars of letters, digits, '.', '_', '-' or ':'") }
+    let argv: Vec<str> = ["lineage", "query", "--json"]
+    if keys.contains("depth") {
+        if a.depth < 1u64 || a.depth > 20u64 { return ([], "depth must be 1 to 20") }
+        argv.push("--depth"); argv.push("${a.depth}")
+    }
+    argv.push("--"); argv.push(a.id.clone())
+    (argv, "")
+}
+
+pub fn mcp_fleet_argv(a: McpArgs, keys: Vec<str>) -> (Vec<str>, str) {
+    let argv: Vec<str> = ["fleet", "status", "--json"]
+    if keys.contains("repo") {
+        if !mcp_word_ok(a.repo, 64u64, "._-") { return ([], "repo must be a fleet repository name") }
+        argv.push("--repo"); argv.push(a.repo.clone())
+    }
     (argv, "")
 }
 
@@ -252,6 +379,128 @@ pub fn mcp_check(root: str, a: McpArgs) -> McpOut needs { std.sys.Fs, std.sys.Pr
     }
 }
 
+priv fn mcp_secrets_validate(a: McpArgs, keys: Vec<str>) -> str {
+    let has_changed = keys.contains("changed")
+    if a.staged && (has_changed || a.paths.len() > 0u64) { return "pass only one of staged, changed, or paths" }
+    if a.paths.len() > 0u64 && has_changed { return "pass paths or changed, not both" }
+    if a.paths.len() > 10000u64 { return "paths takes at most 10000 files" }
+    for p in a.paths {
+        if !is_safe_rel_path(p) || p.starts_with("-") { return "paths must be repo-relative without '..': '$p'" }
+    }
+    if has_changed && !mcp_ref_ok(a.changed) { return "changed must be a git ref" }
+    ""
+}
+
+priv fn mcp_stat_sig(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        "${st.len}:${st.modified.ns}:${st.inode}"
+    } catch {
+        std.sys.IoError { .. } => "-"
+    }
+}
+
+priv fn mcp_secrets_sig(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let gl_env = std.sys.Env.var("GITLEAKS_CONFIG") ?? ""
+    let c1 = mcp_stat_sig(config_path_in(root))
+    let c2 = mcp_stat_sig(std.path.join(root, ".gitleaks.toml"))
+    let c3 = if gl_env.is_empty() { "-" } else { mcp_stat_sig(gl_env) }
+    "$c1|$c2|$c3|$gl_env"
+}
+
+priv fn mcp_sec_path_kind(path: str) -> u8 needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind == .File { 1u8 } else if st.kind == .Dir { 2u8 } else { 3u8 }
+    } catch {
+        std.sys.IoError { .. } => 0u8
+    }
+}
+
+priv fn mcp_sec_git_files(root: str, given: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let argv: Vec<str> = ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"]
+    for p in given { argv.push(p.clone()) }
+    let res = run_git_ok(root, argv)
+    if !res.0 { return sec_walk_files(root, given) }
+    px_nul_paths(res.1)
+}
+
+priv fn mcp_secrets_ensure_cache(mut cache: McpSecretsCache, root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let sig = mcp_secrets_sig(root)
+    if cache.pack.is_some() && cache.root == root && cache.sig == sig { return .Ok(()) }
+    let ext = load_ext_config(root)?
+    let pack = secrets_pack_for(root, ext.secrets, SecretsCli {})
+    cache.root = root.clone()
+    cache.sig = sig
+    cache.ext = ext
+    cache.pack = .Some(pack)
+    .Ok(())
+}
+
+priv fn mcp_sec_collect_worktree(root: str, paths: [str], mut errs: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if paths.is_empty() { return mcp_sec_git_files(root, paths) }
+    let all_files = true
+    for w in paths {
+        let k = mcp_sec_path_kind(std.path.join(root, w))
+        if k == 0u8 { errs.push("no such file or folder: ${w}") }
+        else if k != 1u8 { all_files = false }
+    }
+    if errs.len() > 0u64 { return [] }
+    if all_files { return [w.clone() for w in paths] }
+    mcp_sec_git_files(root, paths)
+}
+
+priv fn mcp_secrets_run_cached(pack: SecretPack, ext: ExtConfig, root: str, a: McpArgs) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let mode = if a.staged { "staged" } else if !a.changed.is_empty() { "changed" } else { "worktree" }
+    let rep = SecretsReport { mode: mode.clone(), rules: pack.rules.len(), errors: pack.errors.clone() }
+    if mcp_sec_path_kind(root) == 0u8 { rep.errors.push("no such folder: ${root}") }
+    let wt_files = if rep.errors.len() == 0u64 && mode == "worktree" { mcp_sec_collect_worktree(root, a.paths, mut rep.errors) } else { [] }
+    if rep.errors.len() > 0u64 { rep.ok = false; return McpOut { ok: false, text: std.json.encode(rep) } }
+    let dflt = std.tasks.Tasks.width()
+    let max_w = if dflt > 6u64 { 6u64 } else { dflt }
+    let found = if a.staged {
+        let files = px_nul_paths(px_git_out(root, ["diff", "--cached", "--name-only", "-z"]))
+        rep.scanned = files.len()
+        sec_scan_staged_hits(pack, root, files, if files.len() <= 4u64 { 1u64 } else { max_w })
+    } else if !a.changed.is_empty() {
+        let files = git_changed_from_base(root, ext_checked_ref(root, a.changed))
+        rep.scanned = files.len()
+        sec_scan_file_hits(pack, root, files, if files.len() <= 4u64 { 1u64 } else { max_w })
+    } else {
+        rep.scanned = wt_files.len()
+        sec_scan_file_hits(pack, root, wt_files, if wt_files.len() <= 4u64 { 1u64 } else { max_w })
+    }
+    rep.baseline = sec_baseline_path(root, "")
+    let ignore = sec_ignore_set(read_text_or_empty(std.path.join(root, ext.secrets_ignore_file)), read_text_or_empty(rep.baseline))
+    for h in found {
+        if ignore.contains(h.f.fingerprint) || ignore.contains(sec_stable_fp(h.f)) { rep.suppressed = rep.suppressed + 1u64 }
+        else { rep.findings.push(h.f.clone()) }
+    }
+    rep.ok = true
+    for f in rep.findings {
+        if f.severity != "info" { rep.ok = false }
+    }
+    rep.ms = ms_since(t0)
+    McpOut { ok: true, text: std.json.encode(rep) }
+}
+
+pub fn mcp_secrets(mut cache: McpSecretsCache, root: str, a: McpArgs, keys: Vec<str>) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let bad = mcp_secrets_validate(a, keys)
+    if !bad.is_empty() { return mcp_bad(bad) }
+    if mcp_secrets_ensure_cache(mut cache, root) is .Err(msg) { return mcp_fail(msg) }
+    let .Some(pack) = cache.pack else { return mcp_fail("secrets pack unavailable") }
+    mcp_secrets_run_cached(pack, cache.ext, root, a)
+}
+
+priv fn mcp_submit(root: str, a: McpArgs, keys: Vec<str>) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (argv, bad) = mcp_submit_argv(a, keys)
+    if !bad.is_empty() { return mcp_bad(bad) }
+    let me = self_exe()
+    if me.is_empty() { return mcp_fail("cannot find the clot binary to run") }
+    mcp_exec(me, root, move argv)
+}
+
 // wt_open / wt_finish run `clot wt …` so pool warming and dependency installs stay off the protocol stream.
 priv fn mcp_wt(s: McpSession, root: str, name: str, a: McpArgs) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let me = self_exe()
@@ -266,19 +515,26 @@ priv fn mcp_wt(s: McpSession, root: str, name: str, a: McpArgs) -> McpOut needs 
     mcp_exec(me, "/", ["wt", "finish", wt, "--json"])
 }
 
-// Runs tool `name` with arguments already checked against its schema (`keys`: the ones given).
-pub fn mcp_run_tool(s: McpSession, name: str, a: McpArgs, keys: Vec<str>) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
-    let root = match mcp_root(s, a.root) {
-        .Ok(r) => r
-        .Err(msg) => { return mcp_bad(msg) }
-    }
+priv fn mcp_issue_or_bad(root: str, move pair: (Vec<str>, str)) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if pair.1.is_empty() { mcp_issue(root, move pair.0) } else { mcp_bad(pair.1) }
+}
+
+priv fn mcp_run_non_secrets(s: McpSession, root: str, name: str, a: McpArgs, keys: Vec<str>) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
     if name == "ready" { return mcp_issue(root, ["ready", "--json"]) }
-    if name.starts_with("issue_") {
-        let (argv, bad) = mcp_issue_argv(name, a, keys)
-        return if bad.is_empty() { mcp_issue(root, move argv) } else { mcp_bad(bad) }
-    }
+    if name.starts_with("issue_") { return mcp_issue_or_bad(root, move mcp_issue_argv(name, a, keys)) }
+    if name == "lineage" { return mcp_issue_or_bad(root, move mcp_lineage_argv(a, keys)) }
+    if name == "fleet_status" { return mcp_issue_or_bad(root, move mcp_fleet_argv(a, keys)) }
     if name == "check" { return mcp_check(root, a) }
+    if name == "submit" { return mcp_submit(root, a, keys) }
     if name.starts_with("wt_") { return mcp_wt(s, root, name, a) }
     if name == "submit_status" { return McpOut { text: std.json.encode(submit_status_queue(resolve_state_dir(root))) } }
     McpOut { text: std.json.encode(pulse_read(root)) }
+}
+
+// Runs tool `name` with arguments already checked against its schema (`keys`: the ones given),
+// reusing the session's compiled secrets rule pack across calls.
+pub fn mcp_run_tool(mut s: McpSession, name: str, a: McpArgs, keys: Vec<str>) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let root = match mcp_root(s, a.root) { .Ok(r) => r, .Err(msg) => { return mcp_bad(msg) } }
+    if name == "secrets" { return mcp_secrets(mut s.sec_cache, root, a, keys) }
+    mcp_run_non_secrets(s, root, name, a, keys)
 }

@@ -61,6 +61,12 @@ pub fn mcp_is_json(s: str) -> bool {
 
 priv fn mcp_take_line(mut f: McpFrame, part: [u8], mut out: Vec<McpLine>) {
     if f.skipping { f.skipping = false; f.tail.clear(); return }
+    if f.tail.len() == 0u64 {
+        if part.len() > f.max { out.push(McpLine { problem: "message too large" }); return }
+        let line = try { std.text.from_utf8_slice(part)? } catch { std.Malformed { .. } => { out.push(McpLine { problem: "message is not UTF-8" }); return } }
+        out.push(McpLine { text: line })
+        return
+    }
     if f.tail.len() + part.len() > f.max { f.tail.clear(); out.push(McpLine { problem: "message too large" }); return }
     f.tail.push_bytes(part)
     let line = try { std.text.from_utf8_slice(f.tail.view_of())? } catch { std.Malformed { .. } => { f.tail.clear(); out.push(McpLine { problem: "message is not UTF-8" }); return } }
@@ -121,12 +127,18 @@ pub fn mcp_object_keys(c: std.json.Cursor) -> Option<Vec<str>> {
     }
 }
 
+priv fn mcp_has_field(fields: [ContractField], key: str) -> bool {
+    for f in fields {
+        if f.name == key { return true }
+    }
+    false
+}
+
 // Checks tool arguments against the tool's schema: an object, only its keys, every required one.
 pub fn mcp_check_args(fields: [ContractField], args: std.json.Cursor) -> Result<Vec<str>, str> {
     let .Some(keys) = mcp_object_keys(args) else { return .Err("arguments must be an object") }
-    let names: Vec<str> = [f.name.clone() for f in fields]
     for k in keys {
-        if !names.contains(k) { return .Err("unknown argument '$k'") }
+        if !mcp_has_field(fields, k) { return .Err("unknown argument '$k'") }
     }
     for f in fields {
         if f.required && !keys.contains(f.name) { return .Err("missing required argument '${f.name}'") }
@@ -134,62 +146,184 @@ pub fn mcp_check_args(fields: [ContractField], args: std.json.Cursor) -> Result<
     .Ok(keys)
 }
 
-priv fn mcp_call(s: McpSession, id_json: str, params: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
-    let .Some(p) = params else { return mcp_rpc_err(id_json, -32602i64, "tools/call needs params") }
-    let name = try { p.opt_str("name")? ?? "" } catch { std.json.Bad { .. } => "" }
-    let .Some(fields) = mcp_tool_fields(mcp_tool_spec(), name) else { return mcp_rpc_err(id_json, -32602i64, "unknown tool '$name'") }
-    let args = try { p.opt_field("arguments")? ?? std.json.Cursor.new("{}") } catch { std.json.Bad { .. } => std.json.Cursor.new("[]") }
-    let keys = match mcp_check_args(fields, args) {
-        .Ok(k) => k
-        .Err(msg) => { return mcp_rpc_err(id_json, -32602i64, "$name: $msg") }
+priv fn mcp_call_parts(p: std.json.Cursor) -> (str, str, bool) {
+    let name = ""
+    let args_raw = "{}"
+    let ok = try {
+        if !(p.kind()? is .Object) { return ("", "[]", false) }
+        let it = p
+        loop {
+            let .Some(f) = it.next_field()? else { break }
+            let k = f.key_str()?
+            if k == "name" {
+                if f.value.kind()? is .Str { name = f.value.as_str()? }
+            } else if k == "arguments" {
+                args_raw = std.text.from_utf8_lossy(f.value.raw()?)
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
     }
-    let a = try { args.decode<McpArgs>()? } catch { std.json.Bad { .. } => { return mcp_rpc_err(id_json, -32602i64, "$name: an argument has the wrong type") } }
-    let r = mcp_run_tool(s, name, a, keys)
+    if !ok { return ("", "[]", false) }
+    (name, args_raw, true)
+}
+
+priv fn mcp_check_rule_args(rule: McpToolRule, args: std.json.Cursor) -> Result<Vec<str>, str> {
+    let .Some(keys) = mcp_object_keys(args) else { return .Err("arguments must be an object") }
+    for k in keys {
+        if !rule.names.contains(k) { return .Err("unknown argument '$k'") }
+    }
+    for req in rule.required {
+        if !keys.contains(req) { return .Err("missing required argument '$req'") }
+    }
+    .Ok(keys)
+}
+
+priv fn mcp_validate_call(s: McpSession, name: str, args: std.json.Cursor) -> Result<(McpArgs, Vec<str>), str> {
+    let keys = if mcp_session_rule_idx(s, name) is .Some(i) {
+        match mcp_check_rule_args(s.tool_rules[i], args) {
+            .Ok(k) => k
+            .Err(msg) => { return .Err("$name: $msg") }
+        }
+    } else if !s.tool_idx.is_empty() {
+        return .Err("unknown tool '$name'")
+    } else {
+        let .Some(fields) = mcp_tool_fields(mcp_tool_spec(), name) else { return .Err("unknown tool '$name'") }
+        match mcp_check_args(fields, args) {
+            .Ok(k) => k
+            .Err(msg) => { return .Err("$name: $msg") }
+        }
+    }
+    let a = mcp_decode_args(name, args)?
+    .Ok((a, keys))
+}
+
+priv fn mcp_prepare_call(s: McpSession, id_json: str, params_raw: str, has_params: bool) -> Result<(str, McpArgs, Vec<str>), str> {
+    if !has_params { return .Err(mcp_rpc_err(id_json, -32602i64, "tools/call needs params")) }
+    let pb: [u8] = params_raw
+    let (name, args_raw, _) = mcp_call_parts(std.json.Cursor.new(pb))
+    let ab: [u8] = args_raw
+    match mcp_validate_call(s, name, std.json.Cursor.new(ab)) {
+        .Ok((a, keys)) => .Ok((name, a, keys))
+        .Err(msg) => .Err(mcp_rpc_err(id_json, -32602i64, msg))
+    }
+}
+
+priv fn mcp_finish_call(id_json: str, name: str, r: McpOut) -> str {
     if !r.bad.is_empty() { return mcp_rpc_err(id_json, -32602i64, "$name: ${r.bad}") }
     mcp_rpc_ok(id_json, mcp_tool_result(r.text, !r.ok))
 }
 
-priv fn mcp_dispatch(s: McpSession, id_json: str, method: str, params: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
-    if method == "initialize" { return mcp_rpc_ok(id_json, mcp_init_result(params)) }
-    if method == "ping" { return mcp_rpc_ok(id_json, "{}") }
-    if method == "tools/list" { return mcp_rpc_ok(id_json, s.tools_json) }
-    if method == "tools/call" { return mcp_call(s, id_json, params) }
-    mcp_rpc_err(id_json, -32601i64, "method not found: $method")
-}
-
-// The request id as raw JSON: "" for a notification (no id), "null" for an id that is not a string or number.
-priv fn mcp_id_json(cur: std.json.Cursor) -> str {
-    try {
-        let .Some(c) = cur.opt_field("id")? else { return "" }
-        let k = c.kind()?
-        if k is .Str || k is .Number { std.text.from_utf8_lossy(c.raw()?) } else { "null" }
-    } catch {
-        std.json.Bad { .. } => "null"
+priv fn mcp_call(mut s: McpSession, id_json: str, params_raw: str, has_params: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    match mcp_prepare_call(s, id_json, params_raw, has_params) {
+        .Ok((name, a, keys)) => mcp_finish_call(id_json, name, mcp_run_tool(mut s, name, a, keys))
+        .Err(e) => e
     }
 }
 
-// The reply to one line: "" for a blank line or a notification.
-pub fn mcp_handle_line(s: McpSession, line: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
-    let text = std.text.trim(line)
-    if text.is_empty() { return "" }
-    if !mcp_is_json(text) { return mcp_rpc_err("null", -32700i64, "parse error") }
-    let b: [u8] = text
-    let cur = std.json.Cursor.new(b)
-    let is_obj = try { cur.kind()? is .Object } catch { std.json.Bad { .. } => false }
-    if !is_obj { return mcp_rpc_err("null", -32600i64, "invalid request: expected one JSON object") }
-    let id_json = mcp_id_json(cur)
-    let version = try { cur.opt_str("jsonrpc")? ?? "" } catch { std.json.Bad { .. } => "" }
-    let method = try { cur.opt_str("method")? ?? "" } catch { std.json.Bad { .. } => "" }
-    let reply_id = if id_json.is_empty() { "null" } else { id_json.clone() }
-    if version != "2.0" || method.is_empty() || id_json == "null" { return mcp_rpc_err(reply_id, -32600i64, "invalid request: needs jsonrpc \"2.0\", a method and a string or number id") }
-    if id_json.is_empty() { return "" }
-    let params = try { cur.opt_field("params")? } catch { std.json.Bad { .. } => .None }
-    mcp_dispatch(s, id_json, method, params)
+priv fn mcp_dispatch_non_call(s: McpSession, id_json: str, method: str, params_raw: str, has_params: bool) -> str {
+    if method == "initialize" {
+        let pb: [u8] = params_raw
+        let p: Option<std.json.Cursor> = if has_params { .Some(std.json.Cursor.new(pb)) } else { .None }
+        return mcp_rpc_ok(id_json, mcp_init_result(p))
+    }
+    if method == "ping" { return mcp_rpc_ok(id_json, "{}") }
+    if method == "tools/list" { return mcp_rpc_ok(id_json, s.tools_json) }
+    mcp_rpc_err(id_json, -32601i64, "method not found: $method")
 }
 
-priv fn mcp_answer(s: McpSession, lines: [McpLine]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
+priv struct McpReqParsed {
+    ok: bool = false
+    not_obj: bool = false
+    id_json: str = ""
+    version: str = ""
+    method: str = ""
+    has_params: bool = false
+    params_raw: str = ""
+}
+
+priv fn mcp_parse_id_val(v: std.json.Cursor) -> str fails { std.json.Bad } {
+    let k = v.kind()?
+    if k is .Str || k is .Number {
+        std.text.from_utf8_lossy(v.raw()?)
+    } else {
+        "null"
+    }
+}
+
+priv fn mcp_parse_obj_fields(cur: std.json.Cursor) -> McpReqParsed {
+    let out = McpReqParsed {}
+    let it = cur
+    let valid = try {
+        loop {
+            let .Some(f) = it.next_field()? else { break }
+            let k = f.key_str()?
+            let v = f.value
+            if k == "id" {
+                out.id_json = mcp_parse_id_val(v)?
+            } else if k == "jsonrpc" {
+                if v.kind()? is .Str { out.version = v.as_str()? }
+            } else if k == "method" {
+                if v.kind()? is .Str { out.method = v.as_str()? }
+            } else if k == "params" {
+                out.has_params = true
+                out.params_raw = std.text.from_utf8_lossy(v.raw()?)
+            }
+        }
+        it.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    out.ok = valid
+    out
+}
+
+priv fn mcp_parse_req(b: [u8]) -> McpReqParsed {
+    if b.len() == 0u64 || mcp_depth_over(b, MCP_MAX_DEPTH) { return McpReqParsed {} }
+    let cur = std.json.Cursor.new(b)
+    let is_obj = try { cur.kind()? is .Object } catch { std.json.Bad { .. } => { return McpReqParsed {} } }
+    if !is_obj {
+        let valid = try { cur.skip_value()?; cur.at_end() } catch { std.json.Bad { .. } => false }
+        return McpReqParsed { ok: valid, not_obj: valid }
+    }
+    mcp_parse_obj_fields(cur)
+}
+
+priv fn mcp_parse_trimmed(line: str) -> (bool, McpReqParsed) {
+    let raw: [u8] = line
+    let n = raw.len()
+    let start: u64 = 0
+    while start < n && (raw[start] == 32u8 || raw[start] == 9u8 || raw[start] == 10u8 || raw[start] == 13u8) { start = start + 1u64 }
+    let end = n
+    while end > start && (raw[end - 1u64] == 32u8 || raw[end - 1u64] == 9u8 || raw[end - 1u64] == 10u8 || raw[end - 1u64] == 13u8) { end = end - 1u64 }
+    if start >= end { return (true, McpReqParsed {}) }
+    (false, mcp_parse_req(raw[start..end]))
+}
+
+priv fn mcp_req_error(req: McpReqParsed) -> Option<str> {
+    if !req.ok { return .Some(mcp_rpc_err("null", -32700i64, "parse error")) }
+    if req.not_obj { return .Some(mcp_rpc_err("null", -32600i64, "invalid request: expected one JSON object")) }
+    let reply_id = if req.id_json.is_empty() { "null" } else { req.id_json.clone() }
+    if req.version != "2.0" || req.method.is_empty() || req.id_json == "null" {
+        return .Some(mcp_rpc_err(reply_id, -32600i64, "invalid request: needs jsonrpc \"2.0\", a method and a string or number id"))
+    }
+    .None
+}
+
+// The reply to one line: "" for a blank line or a notification.
+pub fn mcp_handle_line(mut s: McpSession, line: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    let (blank, req) = mcp_parse_trimmed(line)
+    if blank { return "" }
+    if mcp_req_error(req) is .Some(err) { return err }
+    if req.id_json.is_empty() { return "" }
+    if req.method == "tools/call" { return mcp_call(mut s, req.id_json, req.params_raw, req.has_params) }
+    mcp_dispatch_non_call(s, req.id_json, req.method, req.params_raw, req.has_params)
+}
+
+priv fn mcp_answer(mut s: McpSession, lines: [McpLine]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } {
     for l in lines {
-        let resp = if l.problem.is_empty() { mcp_handle_line(s, l.text) } else { mcp_rpc_err("null", -32700i64, "parse error: ${l.problem}") }
+        let resp = if l.problem.is_empty() { mcp_handle_line(mut s, l.text) } else { mcp_rpc_err("null", -32700i64, "parse error: ${l.problem}") }
         if !resp.is_empty() { write_stdout("$resp\n") }
     }
 }
@@ -202,8 +336,8 @@ pub fn cmd_mcp() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.s
         buf.clear()
         let n = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
         if n == 0u64 { break }
-        mcp_answer(s, mcp_feed(mut f, buf.view_of()))
+        mcp_answer(mut s, mcp_feed(mut f, buf.view_of()))
     }
-    mcp_answer(s, mcp_finish(mut f))
+    mcp_answer(mut s, mcp_finish(mut f))
     0u8
 }
