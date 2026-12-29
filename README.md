@@ -26,50 +26,71 @@ Written in <a href="https://blood-lang.org">Blood</a>. Zero <code>.Net</code> ca
 
 ## Quickstart (60 seconds)
 
-### 1. Install (prebuilt binaries, no Blood or Clang needed)
+### 1. Install (choose 1-line or inspectable strict-signature route)
+
+**One-line install** (prebuilt binaries, no Blood or Clang needed):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/clot/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+clot version
 ```
 
-### 2. See it catch a skipped test and verify the fix (10 seconds, zero changes to your repo)
+**Inspectable & signature-enforced install** (review the script, then enforce SLH-DSA-SHAKE-128s + Ed25519 via OpenSSL 3.5+):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/clot/main/install.sh -o install-clot.sh
+less install-clot.sh
+CLOT_REQUIRE_SIG=1 sh install-clot.sh
+export PATH="$HOME/.local/bin:$PATH"
+clot version
+```
+
+| Platform | Prebuilt status | Requirements |
+|---|---|---|
+| Linux x86-64 | Shipped (`v0.9.0`+) | AVX2, glibc 2.28+ |
+| macOS Apple Silicon (`arm64`) | Shipped (`v0.9.0`+) | macOS 15+ |
+| Linux ARM64 (`aarch64`) | Source (`0.11.1`, next release) | Build from source until `v0.11.1` ships |
+| Windows | Use WSL2 (Linux binary) | WSL2 x86-64 with AVX2 |
+
+- **Uninstall:** `rm -f ~/.local/bin/clot ~/.local/bin/clot-scan ~/.local/bin/clot-issue` (per-repo state lives only in `.git/clot` and optional `clot.json`).
+- **Release vs. source honesty:** Latest prebuilt release **`v0.9.0`** runs `check`, `secrets`, `paths`, `loc`, `hash`, `gate`, `land`, `submit`, `wt`, `issue`, and `pulse`. Source `main` (**`0.11.1`**) adds `clot mcp`, `clot lsp`, `clot explain --json`, and enhanced multi-stack `init --dry-run` suite detection (labeled `(source / 0.11.1)` below).
+
+### 2. First Value in 10 seconds (reversible, zero changes to your repo)
+
+Creates a disposable directory, writes a skipped test, proves `clot check .` catches `guard/test-tamper` with exit `1`, fixes it, reruns clean with exit `0`, and removes the temp directory automatically on exit:
 
 ```sh
 (
-  demo=$(mktemp -d) && trap 'rm -rf -- "$demo"' EXIT && cd "$demo" && git init -q
+  demo=$(mktemp -d) || exit 2
+  trap 'rm -rf -- "$demo"' EXIT
+  cd "$demo" || exit 2
+  git init -q || exit 2
   printf '%s\n' "test.skip('demo', () => {})" > demo.test.ts
-  clot check . || true          # catches demo.test.ts:1 [guard/test-tamper] (exit 1)
+  status=0
+  clot check . || status=$?
+  [ "$status" -eq 1 ] || exit 2      # catches demo.test.ts:1 [guard/test-tamper]
   printf '%s\n' "test('demo', () => {})" > demo.test.ts
-  clot check .                  # PASS (exit 0)
+  clot check .                       # PASS (exit 0)
 )
 ```
 
 ### 3. Run on your own repo (read-only first)
 
 ```sh
-clot check .                  # anti-cheat, secrets, hygiene in <100 ms
-clot doctor .                 # inspect environment & next setup step
-clot init . --dry-run         # preview auto-detected Node, Bun, Python, Go, or Rust suites
+clot check .                  # anti-cheat, secrets, hygiene in <100 ms (exit 0 clean, 1 finding, 2 bad usage)
+clot doctor . --json          # inspect environment & next setup step without writing files
+clot init . --dry-run --json  # preview auto-detected Node, Bun, Python, Go, or Rust suites (0.11.1 expands stack detection)
 ```
 
 ### AI Agent prompt (paste into Claude Code, Codex, Gemini, or Cursor — read-only first)
 
 ```text
-Use the installed clot binary. Report `clot version`, run `clot doctor .` and `clot check . --format json`, and preview `clot init . --dry-run`. Summarize any findings with file, line, rule, and fix. Do not modify files or install git hooks until I confirm.
+Use the installed clot binary. Run `clot version`, `clot doctor . --json`, `clot check . --format json`, and `clot init . --dry-run --json`. Summarize any findings with file, line, rule, and fix, plus the detected version. Stop before modifying files, writing clot.json, running test suites, or installing git hooks until I confirm.
 ```
-
-<details>
-<summary>Strict signature-enforced install (OpenSSL 3.5+ with SLH-DSA)</summary>
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/clot/main/install.sh -o install-clot.sh
-CLOT_REQUIRE_SIG=1 sh install-clot.sh
-```
-
-</details>
 
 - Try a [5-minute Node, Bun, Python, Go, or Rust quickstart](docs/QUICKSTART-STACKS.md).
-- Want to contribute? Read [CONTRIBUTING.md](CONTRIBUTING.md) (PRs from forks are welcome).
+- Want to contribute? Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) (PRs from forks are welcome).
 
 <br>
 
@@ -161,17 +182,17 @@ clot pulse: healthy
 
 Full reference: [docs/ISSUES-AND-PULSE.md](docs/ISSUES-AND-PULSE.md) (5-state queue, retries/waits, `--events`, beads JSONL import/export).
 
-### MCP server for agents
+### MCP server for agents _(source / `0.11.1`)_
 
-`clot mcp` is a Model Context Protocol server on stdin/stdout (JSON-RPC 2.0, one message per line, protocol `2025-06-18`). It has no network code: no HTTP, no sockets. Its tools are `ready`, `issue_show`, `issue_claim`, `issue_done`, `issue_create`, `check`, `wt_open`, `wt_finish`, `submit_status` and `pulse`. Each tool returns the same JSON as the matching `--json` command. Every tool takes an optional `root`, which must be a worktree of the repository the server started in (outside a repository, `root` is required). Add it to Claude Code (`.mcp.json` or `claude mcp add clot -- clot mcp`):
+`clot mcp` is a Model Context Protocol server on stdin/stdout (JSON-RPC 2.0, one message per line, protocol `2025-06-18`; available on `main` / `0.11.1`, not yet in the `v0.9.0` archive). It has no network code: no HTTP, no sockets. Call `tools/list` to discover all 16 tools (`ready`, `issue_list`, `issue_show`, `issue_claim`, `issue_done`, `issue_create`, `check`, `secrets`, `explain`, `wt_open`, `wt_finish`, `submit`, `submit_status`, `lineage`, `pulse`, `fleet_status`). Each tool returns the same JSON as the matching `--json` command. Every tool takes an optional `root`, which must be a worktree of the repository the server started in (outside a repository, `root` is required). Add it to Claude Code (`.mcp.json` or `claude mcp add clot -- clot mcp`):
 
 ```json
 {"mcpServers":{"clot":{"command":"clot","args":["mcp"]}}}
 ```
 
-### Editor diagnostics
+### Editor diagnostics _(source / `0.11.1`)_
 
-`clot lsp` is a Language Server Protocol server on stdin/stdout. It scans the open buffer (not the saved file) with the same `check` rules and `secrets` pack as the gate, so a finding shows as a red or yellow underline while you type, offline. It reads `clot.json`, `.clot-secrets-ignore` and the secrets baseline from the workspace root once at start. Point any LSP client at the command `clot lsp`; in Neovim:
+`clot lsp` is a Language Server Protocol server on stdin/stdout (available on `main` / `0.11.1`, not yet in the `v0.9.0` archive). It scans the open buffer (not the saved file) with the same `check` rules and `secrets` pack as the gate, so a finding shows as a red or yellow underline while you type, offline. It reads `clot.json`, `.clot-secrets-ignore` and the secrets baseline from the workspace root once at start. Point any LSP client at the command `clot lsp`; in Neovim:
 
 ```lua
 vim.lsp.start({ name = "clot", cmd = { "clot", "lsp" }, root_dir = vim.fs.root(0, ".git") })
@@ -228,4 +249,4 @@ Run `clot version` to identify your installed build. See the [toolchain file](bl
 
 ## License
 
-[Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for the original MIT attribution.
+Current source (`0.11.1`+) is licensed under [Apache License 2.0](LICENSE). Earlier `v0.9.0` archives shipped under the MIT License; see [NOTICE](NOTICE) for retained MIT attribution.

@@ -115,4 +115,10 @@ if bad_tag=$(sh "$script_dir/release.sh" "0.11.1" --publish 2>&1); then
 fi
 printf '%s' "$bad_tag" | grep -q "invalid tag" || fail "invalid tag gave wrong error: $bad_tag"
 
-echo "test-release-guards: ok (zig-cc-linux-arm64, zig-cc-macos, zero-asset/incomplete/unsigned publish blocks, version-sync)"
+# 5. Verify --build-cloud fails closed when CLOT_RELEASE_BUILD_HOST is unset.
+if cloud_err=$(CLOT_RELEASE_BUILD_HOST="" sh "$script_dir/release.sh" v0.11.1 --build-cloud 2>&1); then
+  fail "--build-cloud without CLOT_RELEASE_BUILD_HOST unexpectedly succeeded"
+fi
+printf '%s' "$cloud_err" | grep -q "CLOT_RELEASE_BUILD_HOST" || fail "--build-cloud gave wrong error: $cloud_err"
+
+echo "test-release-guards: ok (zig-cc-linux-arm64, zig-cc-macos, zero-asset/incomplete/unsigned publish blocks, version-sync, cloud-fallback)"

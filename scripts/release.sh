@@ -10,17 +10,24 @@
 #                                            2nd run: verify signatures + asset completeness, upload draft,
 #                                            re-download and install with CLOT_REQUIRE_SIG=1
 #   scripts/release.sh v0.11.1 --build-only  build current checkout (monorepo or standalone) into build/release/v0.11.1/assets
+#   scripts/release.sh v0.11.1 --build-cloud build all 3 platforms on remote Linux host (CLOT_RELEASE_BUILD_HOST, zero Mac required)
 #   scripts/release.sh v0.11.1 --publish     fail-closed check of draft assets + signatures on GitHub, then mark Latest
+#
+# Non-Mac fallback env vars (all optional, fail-closed):
+#   CLOT_RELEASE_BUILD_HOST      SSH target (e.g. user@cloud-vps) used by --build-cloud or fallback when local zig is absent
+#   CLOT_RELEASE_BUILD_SSH_KEY   Optional SSH private key path for CLOT_RELEASE_BUILD_HOST
+#   CLOT_RELEASE_SIGN_HOST       Optional remote SSH signing host fallback when local signing keys are absent
+#   CLOT_RELEASE_SIGN_SSH_KEY    Optional SSH private key path for CLOT_RELEASE_SIGN_HOST
 #
 # Needs: blood 0.0.23, zig (or ZIG=/path/to/zig or ~/.local/share/zig/zig), gh signed in, clot on PATH (or CLOT=...).
 # The Linux x86-64 build uses BLOOD_CC_LINUX or BLOOD_CC or clang.
 set -eu
 
-tag=${1:?usage: scripts/release.sh TAG [--build-only | --publish]}
+tag=${1:?usage: scripts/release.sh TAG [--build-only | --build-cloud | --publish]}
 mode=${2:-draft}
 case "$mode" in
-  draft|--build-only|--publish) ;;
-  *) echo "release: unknown mode '$mode' (expected --build-only or --publish)" >&2; exit 2 ;;
+  draft|--build-only|--build-cloud|--publish) ;;
+  *) echo "release: unknown mode '$mode' (expected --build-only, --build-cloud, or --publish)" >&2; exit 2 ;;
 esac
 case "$tag" in
   v[0-9]*.[0-9]*.[0-9]*) ;;
@@ -32,6 +39,51 @@ pkg_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
 git_root=$(git -C "$pkg_dir" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$pkg_dir")
 clot=${CLOT:-${BLOODGATE:-clot}}
 gh_bin=${GH:-gh}
+ssh_bin=${SSH_BIN:-ssh}
+scp_bin=${SCP_BIN:-scp}
+
+ssh_run_host() { # ssh_run_host HOST KEY_PATH REMOTE_CMD
+  h=$1; k=$2; cmd=$3
+  if [ -n "$k" ]; then
+    "$ssh_bin" -i "$k" -o BatchMode=yes -o ConnectTimeout=10 "$h" "$cmd"
+  else
+    "$ssh_bin" -o BatchMode=yes -o ConnectTimeout=10 "$h" "$cmd"
+  fi
+}
+
+try_auto_sign() { # try_auto_sign ASSETS_DIR -> returns 0 if both sigs now present, 1 otherwise
+  dir=$1
+  if [ -f "$dir/SHA256SUMS.slh.sig" ] && [ -f "$dir/SHA256SUMS.ed25519.sig" ]; then
+    return 0
+  fi
+  keys_dir=${CLOT_RELEASE_KEYS:-${BLOODGATE_RELEASE_KEYS:-$HOME/.bloodgate-release}}
+  if [ -f "$keys_dir/slh.pem" ] && [ -f "$keys_dir/ed25519.pem" ]; then
+    sh "$pkg_dir/scripts/sign-release.sh" "$dir/SHA256SUMS" && return 0
+  fi
+  if [ -n "${CLOT_RELEASE_SIGN_HOST:-}" ]; then
+    skey=${CLOT_RELEASE_SIGN_SSH_KEY:-${CLOT_RELEASE_BUILD_SSH_KEY:-}}
+    rdir="/tmp/clot-sign-${tag}-$$"
+    echo "release: local signing keys absent; falling back to remote signing host $CLOT_RELEASE_SIGN_HOST" >&2
+    ssh_run_host "$CLOT_RELEASE_SIGN_HOST" "$skey" "mkdir -p '$rdir'" || return 1
+    if [ -n "$skey" ]; then
+      "$scp_bin" -q -i "$skey" -o BatchMode=yes "$dir/SHA256SUMS" "$pkg_dir/scripts/sign-release.sh" "$CLOT_RELEASE_SIGN_HOST:$rdir/" || return 1
+    else
+      "$scp_bin" -q -o BatchMode=yes "$dir/SHA256SUMS" "$pkg_dir/scripts/sign-release.sh" "$CLOT_RELEASE_SIGN_HOST:$rdir/" || return 1
+    fi
+    ssh_run_host "$CLOT_RELEASE_SIGN_HOST" "$skey" "sh '$rdir/sign-release.sh' '$rdir/SHA256SUMS'" || {
+      ssh_run_host "$CLOT_RELEASE_SIGN_HOST" "$skey" "rm -rf '$rdir'" >/dev/null 2>&1 || true
+      return 1
+    }
+    if [ -n "$skey" ]; then
+      "$scp_bin" -q -i "$skey" -o BatchMode=yes "$CLOT_RELEASE_SIGN_HOST:$rdir/SHA256SUMS.slh.sig" "$CLOT_RELEASE_SIGN_HOST:$rdir/SHA256SUMS.ed25519.sig" "$dir/" || return 1
+    else
+      "$scp_bin" -q -o BatchMode=yes "$CLOT_RELEASE_SIGN_HOST:$rdir/SHA256SUMS.slh.sig" "$CLOT_RELEASE_SIGN_HOST:$rdir/SHA256SUMS.ed25519.sig" "$dir/" || return 1
+    fi
+    ssh_run_host "$CLOT_RELEASE_SIGN_HOST" "$skey" "rm -rf '$rdir'" >/dev/null 2>&1 || true
+    [ -s "$dir/SHA256SUMS.slh.sig" ] && [ -s "$dir/SHA256SUMS.ed25519.sig" ] && return 0
+  fi
+  return 1
+}
 
 if [ -n "${CLOT_RELEASE_REPO:-}" ]; then
   repo="$CLOT_RELEASE_REPO"
@@ -149,6 +201,36 @@ if [ "$mode" = "--publish" ]; then
   exit 0
 fi
 
+if [ "$mode" = "--build-cloud" ]; then
+  [ -n "${CLOT_RELEASE_BUILD_HOST:-}" ] || {
+    echo "release: --build-cloud requires CLOT_RELEASE_BUILD_HOST (e.g. ubi@cloud-vps)" >&2
+    exit 2
+  }
+  want=${tag#v}
+  check_version_sync "$pkg_dir" "$want"
+  bkey=${CLOT_RELEASE_BUILD_SSH_KEY:-}
+  out="$pkg_dir/build/release/$tag"
+  assets="$out/assets"
+  rm -rf "$assets"
+  mkdir -p "$assets"
+  rwork="/tmp/clot-cloud-release-${tag}-$$"
+  echo "release: offloading 3-platform build ($tag) to cloud server $CLOT_RELEASE_BUILD_HOST (zero Mac dependency)"
+  ssh_run_host "$CLOT_RELEASE_BUILD_HOST" "$bkey" "rm -rf '$rwork' && mkdir -p '$rwork'"
+  tar -C "$pkg_dir" --exclude='.git' --exclude='build' --exclude='.blood' --exclude='target' -cf - . \
+    | ssh_run_host "$CLOT_RELEASE_BUILD_HOST" "$bkey" "tar -C '$rwork' -xf -"
+  ssh_run_host "$CLOT_RELEASE_BUILD_HOST" "$bkey" \
+    "export PATH=\"\$HOME/.local/bin:\$HOME/.blood/bin:\$HOME/.local/share/zig:/usr/local/bin:\$PATH\"; cd '$rwork' && sh scripts/release.sh '$tag' --build-only"
+  ssh_run_host "$CLOT_RELEASE_BUILD_HOST" "$bkey" "tar -C '$rwork/build/release/$tag/assets' -cf - ." \
+    | tar -C "$assets" -xf -
+  ssh_run_host "$CLOT_RELEASE_BUILD_HOST" "$bkey" "rm -rf '$rwork'" >/dev/null 2>&1 || true
+  check_required_assets "$assets" 0
+  sha=$(git -C "$git_root" rev-parse --verify HEAD 2>/dev/null || echo "cloud-build")
+  echo "$sha" > "$out/sha"
+  cat "$assets/SHA256SUMS"
+  echo "release: cloud build complete for all 3 platforms (linux-x86_64, linux-arm64, macos-arm64) -> $assets"
+  exit 0
+fi
+
 want=${tag#v}
 out="$pkg_dir/build/release/$tag"
 assets="$out/assets"
@@ -242,10 +324,10 @@ if [ "$mode" = "--build-only" ]; then
   exit 0
 fi
 
-if [ ! -f "$assets/SHA256SUMS.slh.sig" ] || [ ! -f "$assets/SHA256SUMS.ed25519.sig" ]; then
+if ! try_auto_sign "$assets"; then
   cat "$assets/SHA256SUMS"
-  echo "release: built. Sign on the maintainer machine (scripts/sign-release.sh SHA256SUMS), put"
-  echo "         SHA256SUMS.slh.sig and SHA256SUMS.ed25519.sig in $assets, then run this again."
+  echo "release: built. Sign with local keys, set CLOT_RELEASE_SIGN_HOST=<cloud-vps>, or run scripts/sign-release.sh SHA256SUMS,"
+  echo "         put SHA256SUMS.slh.sig and SHA256SUMS.ed25519.sig in $assets, then run this again."
   exit 3
 fi
 
