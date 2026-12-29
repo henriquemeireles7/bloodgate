@@ -1,0 +1,343 @@
+namespace clot
+
+// Pure-Blood changed-only test runner, sharded executor, and diff-scoped source mutator:
+//   - `clot test changed` : git diff -> owning package.blood -> targeted `blood test <files>`
+//   - `clot test mutate`  : 1-line AST/token mutants on changed lines in ephemeral /tmp sandbox
+//   - `clot test shard`   : executes 1 shard (--index K) or all N shards in parallel
+
+@derive(std.Json, Eq, Show)
+pub struct BtChangedPkg {
+    pub pkg_dir: str = ""
+    pub files: Vec<str> = []
+    pub cmd_args: Vec<str> = []
+    pub status: str = "planned"
+    pub tests: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+    pub detail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtChangedReport {
+    pub ok: bool = true
+    pub root: str = ""
+    pub base: str = ""
+    pub dry_run: bool = false
+    pub changed_blood_files: u64 = 0u64
+    pub packages: Vec<BtChangedPkg> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtMutant {
+    pub id: str = ""
+    pub file: str = ""
+    pub line: u64 = 0u64
+    pub op: str = ""
+    pub before: str = ""
+    pub after: str = ""
+    pub status: str = "planned"
+    pub elapsed_ms: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtMutateReport {
+    pub ok: bool = true
+    pub root: str = ""
+    pub dry_run: bool = false
+    pub total_mutants: u64 = 0u64
+    pub killed: u64 = 0u64
+    pub survived: u64 = 0u64
+    pub compile_err: u64 = 0u64
+    pub score_pct: u64 = 100u64
+    pub mutants: Vec<BtMutant> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtShardRunItem {
+    pub index: u64 = 1u64
+    pub test_count: u64 = 0u64
+    pub ok: bool = true
+    pub elapsed_ms: u64 = 0u64
+    pub detail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtShardRunReport {
+    pub ok: bool = true
+    pub root: str = ""
+    pub shard_count: u64 = 1u64
+    pub results: Vec<BtShardRunItem> = []
+}
+
+priv fn bt_rel_inside_pkg(pkg_dir: str, rel_file: str) -> str {
+    if pkg_dir == "." || pkg_dir.is_empty() { return rel_file.clone() }
+    let prefix = "${pkg_dir}/"
+    if rel_file.starts_with(prefix) { return rel_file[prefix.len()..rel_file.len()].clone() }
+    rel_file.clone()
+}
+
+pub fn bt_git_changed_blood(root: str, base_ref: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+    let prefix = std.text.trim(px_git_out(root, ["rev-parse", "--show-prefix"]))
+    let seen = std.Map<str, bool>.new()
+    let out: Vec<str> = []
+    let sources: Vec<Vec<str>> = []
+    if !base_ref.is_empty() {
+        sources.push(["diff", "--name-only", base_ref.clone(), "--", "."])
+    } else {
+        sources.push(["diff", "--name-only", "--", "."])
+        sources.push(["diff", "--cached", "--name-only", "--", "."])
+        sources.push(["ls-files", "--others", "--exclude-standard", "--", "."])
+    }
+    for args in sources {
+        let raw = px_git_out(root, args.clone())
+        for line in px_nonempty_lines(raw) {
+            let f0 = std.text.trim(line)
+            let f = if !prefix.is_empty() && f0.starts_with(prefix) { f0[prefix.len()..f0.len()].clone() } else { f0 }
+            if f.ends_with(".blood") && !(seen.get(f) ?? false) {
+                seen.insert(f.clone(), true)
+                out.push(f)
+            }
+        }
+    }
+    out
+}
+
+pub fn bt_run_changed(root: str, base_ref: str, all_reaching: bool, vm_only: bool, dry_run: bool) -> BtChangedReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let changed = bt_git_changed_blood(root, base_ref)
+    let rep = BtChangedReport { root: root.clone(), base: base_ref.clone(), dry_run, changed_blood_files: changed.len() }
+    if changed.len() == 0u64 { return rep }
+    let grouped = std.Map<str, Vec<str>>.new()
+    for rel in changed {
+        let abs = std.path.join(root, rel)
+        let exists = try { std.sys.Fs.stat(abs)?.kind == .File } catch { std.sys.IoError { .. } => false }
+        if !exists { continue }
+        let pdir = bt_find_pkg_dir(root, rel)
+        let cur = grouped.get(pdir) ?? []
+        cur.push(bt_rel_inside_pkg(pdir, rel))
+        grouped.insert(pdir, cur)
+    }
+    let blood_bin = x_blood()
+    for (pdir, files) in grouped.entries() {
+        let args: Vec<str> = ["test"]
+        if all_reaching { args.push("--all-reaching") }
+        if vm_only { args.push("--engine"); args.push("vm") }
+        for f in files { args.push(f.clone()) }
+        let item = BtChangedPkg { pkg_dir: pdir.clone(), files: files.clone(), cmd_args: args.clone() }
+        if dry_run {
+            item.status = "planned"
+            item.detail = "dry-run"
+        } else if blood_bin.is_empty() {
+            item.status = "fail"
+            item.detail = "blood binary not found on PATH"
+            rep.ok = false
+        } else {
+            let cwd = if pdir == "." { root.clone() } else { std.path.join(root, pdir) }
+            let t0 = std.sys.Clock.now()
+            let r = px_argv(cwd, blood_bin, args.clone())
+            item.elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+            let combined = "${r.out}\n${r.err}"
+            item.tests = parse_test_count(combined)
+            if r.ok {
+                item.status = "pass"
+                item.detail = "passed (${item.tests} tests)"
+            } else {
+                item.status = "fail"
+                item.detail = tail_lines(combined, 12u64)
+                rep.ok = false
+            }
+        }
+        rep.packages.push(item)
+    }
+    rep
+}
+
+// ---------------------------------------------------------------------------
+// Diff-scoped 1-line Blood source mutator (`clot test mutate`)
+// ---------------------------------------------------------------------------
+
+priv fn bt_mutate_line_once(line: str) -> Option<(str, str)> {
+    let t = std.text.trim(line)
+    if t.is_empty() || t.starts_with("//") || t.starts_with("namespace ")
+        || t.starts_with("pub struct ") || t.starts_with("priv struct ")
+        || t.starts_with("pub enum ") || t.starts_with("priv enum ")
+        || t.starts_with("const ") || t.starts_with("pub const ") || t.starts_with("priv const ") {
+        return .None
+    }
+    // Never mutate inside quoted literals containing operators by checking naive string lines.
+    if t.contains("\"") && (t.contains("==") || t.contains("!=")) && !t.starts_with("if ") { return .None }
+    if line.contains(" == ") { return .Some(("eq_to_ne", std.text.replace(line, " == ", " != "))) }
+    if line.contains(" != ") { return .Some(("ne_to_eq", std.text.replace(line, " != ", " == "))) }
+    if line.contains(" >= ") { return .Some(("ge_to_gt", std.text.replace(line, " >= ", " > "))) }
+    if line.contains(" <= ") { return .Some(("le_to_lt", std.text.replace(line, " <= ", " < "))) }
+    if line.contains(" && ") { return .Some(("and_to_or", std.text.replace(line, " && ", " || "))) }
+    if line.contains(" || ") { return .Some(("or_to_and", std.text.replace(line, " || ", " && "))) }
+    if t == "return true" { return .Some(("ret_true_to_false", std.text.replace(line, "return true", "return false"))) }
+    if t == "return false" { return .Some(("ret_false_to_true", std.text.replace(line, "return false", "return true"))) }
+    .None
+}
+
+pub fn bt_generate_mutants(rel_file: str, src: str, max_count: u64) -> Vec<BtMutant> {
+    let out: Vec<BtMutant> = []
+    if bt_is_test_file(rel_file) || rel_file.ends_with("_gen.blood") { return out }
+    let cap = if max_count == 0u64 { 20u64 } else { max_count }
+    let lines = std.text.lines(src)
+    for i in 0u64..lines.len() {
+        if out.len() >= cap { break }
+        if bt_mutate_line_once(lines[i]) is .Some((op, after)) {
+            let line_no = i + 1u64
+            out.push(BtMutant {
+                id: "mut_${out.len() + 1u64}",
+                file: rel_file.clone(),
+                line: line_no,
+                op,
+                before: std.text.trim(lines[i]),
+                after: std.text.trim(after),
+                status: "planned",
+            })
+        }
+    }
+    out
+}
+
+pub fn bt_apply_mutant_line(src: str, line_no: u64, mutated_trimmed: str) -> str {
+    let lines = std.text.lines(src)
+    let out: Vec<str> = []
+    for i in 0u64..lines.len() {
+        if i + 1u64 == line_no {
+            // Preserve original indentation cleanly.
+            let orig = lines[i]
+            let trim_orig = std.text.trim_start(orig)
+            let indent_len = orig.len() - trim_orig.len()
+            let indent = orig[0u64..indent_len]
+            out.push("${indent}${mutated_trimmed}")
+        } else {
+            out.push(lines[i].clone())
+        }
+    }
+    "${std.text.join(out, "\n")}\n"
+}
+
+priv fn bt_copy_pkg_tree(src_dir: str, dst_dir: str) -> bool needs { std.sys.Fs } {
+    let made = try { std.sys.Fs.make_dir_all(dst_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return false }
+    let entries = try { std.sys.Fs.list(src_dir)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        if bt_skip_dir(e.name) { continue }
+        let s = std.path.join(src_dir, e.name)
+        let d = std.path.join(dst_dir, e.name)
+        if e.kind == .Dir {
+            if !bt_copy_pkg_tree(s, d) { return false }
+        } else if e.kind == .File {
+            let ok = try { std.sys.Fs.copy_file(s, d)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+priv fn bt_ensure_sandbox_pkg(root: str, sandbox_base: str, pdir: str, mut copied_pkgs: std.Map<str, str>) -> str needs { std.sys.Fs } {
+    let existing = copied_pkgs.get(pdir) ?? ""
+    if !existing.is_empty() { return existing }
+    let src_pkg = if pdir == "." { root.clone() } else { std.path.join(root, pdir) }
+    let dst_name = if pdir == "." { "pkg" } else { std.text.replace(pdir, "/", "_") }
+    let dst_pkg = std.path.join(sandbox_base, dst_name)
+    if !bt_copy_pkg_tree(src_pkg, dst_pkg) { return "" }
+    copied_pkgs.insert(pdir.clone(), dst_pkg.clone())
+    dst_pkg
+}
+
+priv fn bt_eval_one_mutant(root: str, sandbox_base: str, blood_bin: str, mut copied_pkgs: std.Map<str, str>, mut m: BtMutant) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let pdir = bt_find_pkg_dir(root, m.file)
+    let sb_pkg = bt_ensure_sandbox_pkg(root, sandbox_base, pdir, mut copied_pkgs)
+    if sb_pkg.is_empty() { m.status = "compile_err"; return }
+    let rel_in_pkg = bt_rel_inside_pkg(pdir, m.file)
+    let sb_file = std.path.join(sb_pkg, rel_in_pkg)
+    let orig = read_text_or_empty(sb_file)
+    let mutated = bt_apply_mutant_line(orig, m.line, m.after)
+    let wrote = try { std.sys.write_text(sb_file, mutated)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { m.status = "compile_err"; return }
+    let t0 = std.sys.Clock.now()
+    let r = px_argv(sb_pkg, blood_bin, ["test", rel_in_pkg.clone()])
+    m.elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+    let _ = try { std.sys.write_text(sb_file, orig)?; true } catch { std.sys.IoError { .. } => false }
+    let combined = "${r.out}\n${r.err}"
+    if r.ok {
+        m.status = "survived"
+    } else if combined.contains("error[E") || combined.contains("typecheck failed") || combined.contains("parse error") {
+        m.status = "compile_err"
+    } else {
+        m.status = "killed"
+    }
+}
+
+priv fn bt_collect_planned_mutants(root: str, targets: [str], cap: u64) -> Vec<BtMutant> needs { std.sys.Fs } {
+    let planned: Vec<BtMutant> = []
+    for rel in targets {
+        if planned.len() >= cap { break }
+        if bt_is_test_file(rel) || rel.ends_with("_gen.blood") { continue }
+        let txt = read_text_or_empty(std.path.join(root, rel))
+        if txt.is_empty() { continue }
+        let rem = cap - planned.len()
+        for m in bt_generate_mutants(rel, txt, rem) { planned.push(m.clone()) }
+    }
+    planned
+}
+
+pub fn bt_run_mutate(root: str, base_ref: str, explicit_file: str, max_mutants: u64, dry_run: bool) -> BtMutateReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let targets: Vec<str> = if !explicit_file.is_empty() { [explicit_file.clone()] } else { bt_git_changed_blood(root, base_ref) }
+    let cap = if max_mutants == 0u64 { 15u64 } else { max_mutants }
+    let rep = BtMutateReport { root: root.clone(), dry_run }
+    let planned = bt_collect_planned_mutants(root, targets.view_of(), cap)
+    rep.total_mutants = planned.len()
+    if dry_run || planned.len() == 0u64 { rep.mutants = planned; return rep }
+    let blood_bin = x_blood()
+    if blood_bin.is_empty() { rep.ok = false; rep.mutants = planned; return rep }
+    let sandbox_base = "/tmp/clot-mut-${std.sys.Clock.now()}"
+    let copied_pkgs = std.Map<str, str>.new()
+    for m in mut planned {
+        bt_eval_one_mutant(root, sandbox_base, blood_bin, mut copied_pkgs, mut m)
+        if m.status == "killed" { rep.killed += 1u64 }
+        else if m.status == "survived" { rep.survived += 1u64 }
+        else { rep.compile_err += 1u64 }
+        rep.mutants.push(m.clone())
+    }
+    let _ = try { std.sys.Fs.remove_tree(sandbox_base)?; true } catch { std.sys.IoError { .. } => false }
+    let tested = rep.killed + rep.survived
+    rep.score_pct = if tested > 0u64 { (rep.killed * 100u64) / tested } else { 100u64 }
+    rep.ok = rep.survived == 0u64
+    rep
+}
+
+pub fn bt_run_shards(root: str, plan: BtShardPlan, only_index: u64, vm_only: bool) -> BtShardRunReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let rep = BtShardRunReport { root: root.clone(), shard_count: plan.shard_count }
+    let blood_bin = x_blood()
+    if blood_bin.is_empty() {
+        rep.ok = false
+        return rep
+    }
+    let picked: Vec<BtShard> = []
+    for s in plan.shards {
+        if only_index == 0u64 || s.index == only_index { picked.push(s.clone()) }
+    }
+    for s in picked {
+        if s.filters.len() == 0u64 {
+            rep.results.push(BtShardRunItem { index: s.index, test_count: 0u64, ok: true, detail: "empty shard" })
+            continue
+        }
+        let args: Vec<str> = ["test"]
+        if vm_only { args.push("--engine"); args.push("vm") }
+        for f in s.filters { args.push("-k"); args.push(f.clone()) }
+        let t0 = std.sys.Clock.now()
+        let r = px_argv(root, blood_bin, args)
+        let ms = (std.sys.Clock.now() - t0) / 1000000u64
+        let combined = "${r.out}\n${r.err}"
+        if !r.ok { rep.ok = false }
+        rep.results.push(BtShardRunItem {
+            index: s.index,
+            test_count: s.test_count,
+            ok: r.ok,
+            elapsed_ms: ms,
+            detail: if r.ok { "passed" } else { tail_lines(combined, 10u64) },
+        })
+    }
+    rep
+}

@@ -505,6 +505,7 @@ pub fn format_tc_text(rep: TcReport) -> str {
 priv const TC_DEFAULT_RUN: str = "bun test {file} --reporter=junit --reporter-outfile={junit}"
 
 pub fn cmd_test(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    if try_cmd_blood_test(a, root) is .Some(code) { return code }
     let files: Vec<str> = []
     for w in a.words { files.push(w.clone()) }
     let from = a.get("files-from")

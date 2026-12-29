@@ -103,6 +103,13 @@
       "timeout_s": 900
     },
     {
+      "id": "machine-contract",
+      "cmd": "set -eu; proof=$(mktemp); trap 'rm -f \"$proof\"' EXIT; BLOOD_FORCE_LOCAL=1 BLOOD_NO_VERDICT_CACHE=1 CLOT_CONTRACT_BIN=\"$PWD/build/clot-next\" CLOT_CONTRACT_PROOF=\"$proof\" blood test --slot machine -k machine_contract src; grep -qx passed \"$proof\"",
+      "after": ["build"],
+      "inputs": ["src/", "core/", "lib/", "package.blood", "package.lock", "workspace.blood", "blood-toolchain.toml", "clot.json"],
+      "timeout_s": 300
+    },
+    {
       "id": "self-check",
       "cmd": "./build/clot-next check . --strict && ./build/clot-scan-next . --strict && ./build/clot-next secrets . && ./build/clot-next doctor . && ./build/clot-next setup-agent --json >/dev/null",
       "after": ["build", "build-scan"],

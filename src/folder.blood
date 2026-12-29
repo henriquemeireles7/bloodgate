@@ -1,0 +1,208 @@
+namespace clot
+
+@derive(std.Json, Show)
+pub struct FolderReport {
+    pub ok: bool = false
+    pub folder: str = ""
+    pub sha: str = ""
+    pub detail: str = ""
+    pub no_changes: bool = false
+}
+
+priv fn folder_path_ok(path: str) -> bool {
+    if !is_safe_rel_path(path) || path.contains("\\") || path.contains(":") { return false }
+    for part in std.text.split(path, "/") {
+        if part.is_empty() || part == "." || part == ".git" { return false }
+    }
+    true
+}
+
+priv fn folder_on_disk(root: str, folder: str) -> bool needs { std.sys.Fs } {
+    let dir = root.clone()
+    for part in std.text.split(folder, "/") {
+        dir = std.path.join(dir, part)
+        let st = try { std.sys.Fs.stat(dir)? } catch { std.sys.IoError { .. } => return false }
+        if st.kind != .Dir { return false }
+    }
+    true
+}
+
+// Never inherit a hook's index or interpret directory names as pathspec magic.
+priv fn folder_git(root: str, idx: str, move args: Vec<str>) -> PxResult needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let env: Vec<str> = ["GIT_LITERAL_PATHSPECS=1", "GIT_NO_REPLACE_OBJECTS=1"]
+    if !idx.is_empty() { env.push("GIT_INDEX_FILE=$idx") }
+    let cmd = px_command_env("git", root, .Some(px_env_with(env)))
+    cmd.args = move args
+    px_exec(cmd, "git", 0u64)
+}
+
+priv fn folder_oid(root: str, rev: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let r = folder_git(root, "", ["rev-parse", "--verify", "--end-of-options", rev.clone()])
+    if r.ok && git_is_oid(r.out.trim()) { r.out.trim() } else { "" }
+}
+
+priv fn folder_cleanup(tmp: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(tmp)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn folder_error(dir: str, detail: str) -> FolderReport {
+    FolderReport { folder: dir.clone(), detail: detail.clone() }
+}
+
+priv fn folder_unstaged(root: str, dir: str, base: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    folder_git(root, "", ["diff", "--cached", "--quiet", base.clone(), "--", dir.clone()]).ok
+}
+
+priv fn folder_publish(root: str, dir: str, base: str, tree: str, msg: str) -> FolderReport needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let c = folder_git(root, "", ["commit-tree", tree.clone(), "-p", base.clone(), "-m", msg.clone()])
+    let sha = c.out.trim()
+    if !c.ok || !git_is_oid(sha) { return folder_error(dir, "commit-tree failed, check Git identity") }
+    if !folder_git(root, "", ["update-ref", "HEAD", sha.clone(), base.clone()]).ok {
+        return folder_error(dir, "could not advance HEAD, recheck the branch")
+    }
+    // A two-tree merge locks the index and keeps unrelated staged entries.
+    // Concurrent, conflicting staging fails closed instead of being reset.
+    if !folder_git(root, "", ["read-tree", "-i", "-m", base.clone(), sha.clone()]).ok {
+        return FolderReport { folder: dir.clone(), sha, detail: "committed but could not refresh index, review staged changes" }
+    }
+    FolderReport { ok: true, folder: dir.clone(), sha, detail: "committed" }
+}
+
+priv fn folder_locked(root: str, dir: str, idx: str, msg: str) -> FolderReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if is_file_at("${git_dir_native(root)}/index.lock") { return folder_error(dir, "Git index is busy") }
+    let base = folder_oid(root, "HEAD^{commit}")
+    if base.is_empty() { return folder_error(dir, "an existing HEAD is required") }
+    if !folder_unstaged(root, dir, base) { return folder_error(dir, "unstage changes in the target folder first") }
+    if !folder_git(root, idx, ["read-tree", base.clone()]).ok ||
+        !folder_git(root, idx, ["add", "-A", "--", dir.clone()]).ok {
+        return folder_error(dir, "cannot stage directory in private index")
+    }
+    let diff = folder_git(root, idx, ["diff", "--cached", "--no-renames", "--name-only", "-z", base.clone(), "--"])
+    if !diff.ok { return folder_error(dir, "could not inspect candidate") }
+    if diff.out.is_empty() {
+        return FolderReport { ok: true, folder: dir.clone(), sha: base, no_changes: true, detail: "no changes" }
+    }
+    for p in px_nul_paths(diff.out) {
+        if !p.starts_with("$dir/") { return folder_error(dir, "change outside folder") }
+    }
+    let tree = folder_git(root, idx, ["write-tree"])
+    if !tree.ok || !git_is_oid(tree.out.trim()) { return folder_error(dir, "could not write tree") }
+    folder_publish(root, dir, base, tree.out.trim(), msg)
+}
+
+priv fn folder_commit(root: str, dir: str, msg: str) -> FolderReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !folder_on_disk(root, dir) { return folder_error(dir, "expected a real directory without symlink ancestors") }
+    let local = git_dir_native(root)
+    for state in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
+        let exists = try { let _ = std.sys.Fs.stat("$local/$state")?; true } catch { std.sys.IoError { .. } => false }
+        if exists { return folder_error(dir, "finish the current Git operation first") }
+    }
+    let git = git_common_dir_native(local)
+    if git.is_empty() { return folder_error(dir, "cannot locate Git directory") }
+    let d = px_argv(root, "mktemp", ["-d", "$git/clot-index.XXXXXXXX"])
+    if !d.ok { return folder_error(dir, "cannot allocate private index") }
+    let tmp = d.out.trim()
+    defer folder_cleanup(tmp)
+    let idx = "$tmp/index"
+    try {
+        std.sys.Fs.with_lock("$git/clot-folder.lock", .Exclusive, { => folder_locked(root, dir, idx, msg) })?
+    } catch { std.sys.IoError { .. } => folder_error(dir, "cannot lock repository") }
+}
+
+priv fn folder_materialize(root: str, spec: str, tmp: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let files = folder_git(root, "", ["ls-tree", "-r", "-z", spec.clone(), "--"])
+    if !files.ok || files.out.is_empty() { return false }
+    for p in px_nul_paths(files.out) {
+        if !p.starts_with("100644 blob ") && !p.starts_with("100755 blob ") { return false }
+    }
+    let idx = "$tmp/index"
+    folder_git(root, idx, ["read-tree", spec.clone()]).ok &&
+        folder_git(root, idx, ["checkout-index", "--all", "--prefix=$tmp/tree/"]).ok
+}
+
+priv fn folder_verify(root: str, dir: str, sha: str, gate: bool) -> FolderReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if sha.is_empty() { return folder_error(dir, "cannot resolve commit") }
+    let r = FolderReport { folder: dir.clone(), sha: sha.clone() }
+    let d = px_argv(root, "mktemp", ["-d", "/dev/shm/clot-folder.XXXXXXXX"])
+    if !d.ok { r.detail = "cannot create RAM snapshot in /dev/shm"; return r }
+    let tmp = d.out.trim()
+    defer folder_cleanup(tmp)
+    if !folder_materialize(root, "$sha:$dir", tmp) {
+        r.detail = "snapshot requires a nonempty directory of regular files"
+        return r
+    }
+    let exe = self_exe()
+    let checks: Vec<str> = ["check", "secrets"]
+    if gate { checks.push("gate") }
+    for check in checks {
+        let args: Vec<str> = [check.clone(), ".", "--json"]
+        if check == "check" { args.push("--strict") }
+        let job = px_argv_within("$tmp/tree", exe, move args, 900000u64)
+        if !job.ok || !mcp_is_json(job.out.trim()) {
+            r.detail = "$check failed on snapshot"
+            return r
+        }
+    }
+    r.ok = true
+    r.detail = "verified"
+    r
+}
+
+priv fn folder_print(a: ExtArgs, r: FolderReport) -> u8 needs { std.sys.Stdio } {
+    ext_emit(a, std.json.encode(r), "clot folder ${r.folder}: ${r.detail} ${r.sha}\n")
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn folder_watch(root: str, dir: str, a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let git = git_dir_native(root)
+    let common = git_common_dir_native(git)
+    let prev = ""
+    loop {
+        let sha = folder_oid(root, "HEAD^{commit}")
+        if sha.is_empty() { return folder_print(a, folder_error(dir, "cannot resolve HEAD")) }
+        if sha != prev {
+            let _ = folder_print(a, folder_verify(root, dir, sha, a.has("gate")))
+            prev = sha.clone()
+            continue
+        }
+        // Re-read after the timeout too, in case the tip moved while attaching the watch.
+        let paths: Vec<str> = ["-q", "-t", "30", "-e", "moved_to,create,close_write,delete", git.clone(), "$common/refs/heads"]
+        if is_file_at("$git/logs/HEAD") { paths.push("$git/logs/HEAD") }
+        let ev = px_argv(root, "inotifywait", move paths)
+        if !ev.ok && ev.code != 2u64 { return folder_print(a, folder_error(dir, "watch requires inotifywait and readable refs")) }
+    }
+}
+
+priv fn folder_usage_valid(action: str, a: ExtArgs) -> bool {
+    if !list_has(["commit", "verify", "watch"], action) || !a.error.is_empty() || !a.words.is_empty() { return false }
+    if !folder_path_ok(a.get("folder")) || a.get("folder").starts_with("--") { return false }
+    for f in a.flags {
+        if a.all(f.key).len() != 1u64 { return false }
+        if f.key == "folder" || (f.key == "json" && f.val == "true") { continue }
+        if f.key == "gate" && f.val == "true" && action != "commit" { continue }
+        if f.key == "sha" && action == "verify" && git_is_oid(f.val) { continue }
+        if f.key == "message" && action == "commit" && !f.val.trim().is_empty() && !f.val.starts_with("--") { continue }
+        return false
+    }
+    action != "commit" || a.has("message")
+}
+
+pub fn cmd_folder(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let words: Vec<str> = [if w == "-m" { "--message" } else { w.clone() } for w in args]
+    let action = if words.len() > 1u64 { words[1].clone() } else { "" }
+    let a = parse_ext_args(words, 2u64, ["json", "gate"])
+    if !folder_usage_valid(action, a) {
+        let err = folder_error("", "invalid arguments, see clot folder --help")
+        write_stdout(if list_has(args, "--json") { "${std.json.encode(err)}\n" } else { subcommand_help_text("folder") })
+        return 2u8
+    }
+    let dir = a.get("folder")
+    let root = match git_toplevel(".") {
+        .Ok(v) => v
+        .Err(_) => return folder_print(a, folder_error(dir, "not a Git checkout"))
+    }
+    if action == "watch" { return folder_watch(root, dir, a) }
+    if action == "commit" { return folder_print(a, folder_commit(root, dir, a.get("message"))) }
+    let rev = if a.has("sha") { a.get("sha") } else { "HEAD" }
+    folder_print(a, folder_verify(root, dir, folder_oid(root, "$rev^{commit}"), a.has("gate")))
+}

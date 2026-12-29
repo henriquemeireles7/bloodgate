@@ -31,7 +31,12 @@ pub fn mcp_rpc_err(id_json: str, code: i64, message: str) -> str {
 }
 
 pub fn mcp_tool_result(payload: str, is_err: bool) -> str {
-    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(payload)}}],\"isError\":${if is_err { "true" } else { "false" }}}"
+    let raw = payload.trim()
+    let data = if !mcp_is_json(raw) { "{\"output\":${std.json.encode(payload)}}" }
+        else if raw.starts_with("{") { raw }
+        else if raw.starts_with("[") { "{\"items\":$raw}" }
+        else { "{\"value\":$raw}" }
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(payload)}}],\"structuredContent\":$data,\"isError\":${if is_err { "true" } else { "false" }}}"
 }
 
 // Nesting depth of `b` outside strings, stopping once it passes `limit`.

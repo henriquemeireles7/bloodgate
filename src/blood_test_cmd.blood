@@ -1,0 +1,130 @@
+namespace clot
+
+// CLI router & text formatters for Blood-native testing subcommands under `clot test`:
+//   clot test changed [DIR] [--base REF] [--all-reaching] [--vm] [--dry-run] [--json]
+//   clot test shard   [DIR] --shards N [--index K] [--vm] [--dry-run] [--json]
+//   clot test prune   [DIR] [--strict] [--json]
+//   clot test mutate  [DIR] [--base REF] [--file PATH] [--max N] [--dry-run] [--json]
+//   clot test formal  [DIR] [--critical PATH]... [--strict] [--json]
+
+priv fn bt_target_dir(a: ExtArgs, root: str) -> str needs { std.sys.Fs } {
+    if a.words.len() > 1u64 {
+        let cand = a.words[1u64]
+        let is_dir = try { std.sys.Fs.stat(cand)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+        if is_dir { return cand.clone() }
+        let joined = std.path.join(root, cand)
+        let j_dir = try { std.sys.Fs.stat(joined)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+        if j_dir { return joined }
+    }
+    root.clone()
+}
+
+priv fn bt_format_prune(rep: BtPruneReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("clot test prune (${rep.root}): ${rep.total_tests} tests (${rep.strong_tests} strong/verify, ${rep.ok_tests} ok, ${rep.weak_tests} weak)")
+    b.push_line("  idiot-index: test_loc=${rep.test_loc} / src_loc=${rep.src_loc} (${rep.test_ratio_pct}% test code), pkg/verify=${rep.formal_pct}%")
+    for m in rep.monoliths {
+        b.push_line("  MONOLITH ${m.pkg_dir}: ${m.test_files} test files / ${m.test_blocks} tests -> ${m.advice}")
+    }
+    let shown = 0u64
+    for c in rep.prune_candidates {
+        if shown >= 25u64 { break }
+        b.push_line("  PRUNE [${c.reason}] ${c.file}:${c.line} \"${c.name}\" (${c.lines_count} lines)")
+        shown += 1u64
+    }
+    if rep.prune_candidates.len() > shown {
+        b.push_line("  ... and ${rep.prune_candidates.len() - shown} more (pass --json for full list)")
+    }
+    b.finish()
+}
+
+priv fn bt_format_formal(rep: BtFormalReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("clot test formal (${rep.root}): ${rep.critical_files.len()} critical files, ${rep.tla_specs.len()} .tla specs, ${rep.formal_proof_count} pkg/verify proof files, ${rep.uncovered_critical.len()} uncovered")
+    let shown = 0u64
+    for u in rep.uncovered_critical {
+        if shown >= 20u64 { break }
+        b.push_line("  UNCOVERED ${u} (add pkg/verify Model/property/conform proof in owning package)")
+        shown += 1u64
+    }
+    if rep.uncovered_critical.len() > shown {
+        b.push_line("  ... and ${rep.uncovered_critical.len() - shown} more")
+    }
+    b.finish()
+}
+
+priv fn bt_format_shard_plan(plan: BtShardPlan) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("clot test shard (${plan.root}): ${plan.total_tests} tests -> ${plan.shard_count} LPT shards (weight min=${plan.min_weight} max=${plan.max_weight})")
+    for s in plan.shards {
+        b.push_line("  shard ${s.index}/${plan.shard_count}: ${s.test_count} tests, weight=${s.total_weight}")
+    }
+    b.finish()
+}
+
+priv fn bt_format_changed(rep: BtChangedReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("clot test changed (${rep.root}): ${rep.changed_blood_files} changed .blood files across ${rep.packages.len()} packages")
+    for p in rep.packages {
+        b.push_line("  [${p.status}] ${p.pkg_dir}: ${p.files.len()} files (${p.tests} tests, ${p.elapsed_ms} ms) -> blood ${std.text.join(p.cmd_args, " ")}")
+        if p.status == "fail" && !p.detail.is_empty() { b.push_line("    ${p.detail}") }
+    }
+    b.finish()
+}
+
+priv fn bt_format_mutate(rep: BtMutateReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("clot test mutate (${rep.root}): ${rep.total_mutants} mutants (killed=${rep.killed}, survived=${rep.survived}, compile_err=${rep.compile_err}, score=${rep.score_pct}%)")
+    for m in rep.mutants {
+        b.push_line("  [${m.status}] ${m.id} ${m.file}:${m.line} (${m.op}): '${m.before}' -> '${m.after}'")
+    }
+    b.finish()
+}
+
+pub fn try_cmd_blood_test(a: ExtArgs, root: str) -> Option<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    if a.words.len() == 0u64 { return .None }
+    let sub = a.words[0u64]
+    if sub == "prune" {
+        let dir = bt_target_dir(a, root)
+        let rep = bt_audit_prune(dir)
+        ext_emit(a, std.json.encode(rep), bt_format_prune(rep))
+        return .Some(if a.has("strict") && !rep.ok { 1u8 } else { 0u8 })
+    }
+    if sub == "formal" {
+        let dir = bt_target_dir(a, root)
+        let rep = bt_audit_formal(dir, a.all("critical"))
+        ext_emit(a, std.json.encode(rep), bt_format_formal(rep))
+        return .Some(if a.has("strict") && !rep.ok { 1u8 } else { 0u8 })
+    }
+    if sub == "changed" {
+        let dir = bt_target_dir(a, root)
+        let rep = bt_run_changed(dir, a.get("base"), a.has("all-reaching"), a.has("vm"), a.has("dry-run"))
+        ext_emit(a, std.json.encode(rep), bt_format_changed(rep))
+        return .Some(if rep.ok { 0u8 } else { 1u8 })
+    }
+    if sub == "mutate" {
+        let dir = bt_target_dir(a, root)
+        let rep = bt_run_mutate(dir, a.get("base"), a.get("file"), a.num("max", 15u64), a.has("dry-run"))
+        ext_emit(a, std.json.encode(rep), bt_format_mutate(rep))
+        return .Some(if rep.ok { 0u8 } else { 1u8 })
+    }
+    if sub == "shard" {
+        let dir = bt_target_dir(a, root)
+        let shards = a.num("shards", 4u64)
+        let plan = bt_plan_shards(dir, shards)
+        if a.has("dry-run") || a.has("list") {
+            ext_emit(a, std.json.encode(plan), bt_format_shard_plan(plan))
+            return .Some(0u8)
+        }
+        let idx = a.num("index", 0u64)
+        let run_rep = bt_run_shards(dir, plan, idx, a.has("vm"))
+        let b = std.text.Builder.new()
+        b.push_line("clot test shard run (${dir}): ${run_rep.results.len()}/${run_rep.shard_count} shards, ok=${run_rep.ok}")
+        for r in run_rep.results {
+            b.push_line("  shard ${r.index}: ok=${r.ok} tests=${r.test_count} ms=${r.elapsed_ms} ${r.detail}")
+        }
+        ext_emit(a, std.json.encode(run_rep), b.finish())
+        return .Some(if run_rep.ok { 0u8 } else { 1u8 })
+    }
+    .None
+}

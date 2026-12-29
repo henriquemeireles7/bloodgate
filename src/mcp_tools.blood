@@ -118,12 +118,42 @@ pub fn mcp_tool_spec() -> ContractSpec {
     mcp_tool(mut spec, "lineage", "Query commit, task, brief, experiment, or decision lineage graph as JSON", [mcp_field("id", "str", true, "Issue id, commit SHA, decision id, or search term"), mcp_field("depth", "u64", false, "Graph traversal depth (1 to 20; default 2)")])
     mcp_tool(mut spec, "fleet_status", "Read-only status across registered fleet repositories", [mcp_field("repo", "str", false, "Filter to one repository name from fleet.json")])
     mcp_tool(mut spec, "explain", "Offline built-in rule documentation with bad/good examples and fixes", [mcp_field("rule", "str", false, "Rule id such as guard/test-only or security/hardcoded-secret"), mcp_field("list", "bool", false, "Return all built-in rules when true")])
-    mcp_tool(mut spec, "pulse", "One health view: CI, work board, flaky steps, caches, worktrees", [])
+    mcp_tool(mut spec, "pulse", "Report CI history, board, flaky steps, caches and worktrees. Missing CI history is untested.", [])
     spec
 }
 
+// Objects keep their CLI fields. Array results use an items envelope.
+priv fn mcp_output_schema(name: str) -> str {
+    let fields = if name == "check" || name == "secrets" {
+        "\"ok\":{\"type\":\"boolean\"},\"findings\":{\"type\":\"array\"}"
+    } else if name == "pulse" {
+        "\"status\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"ci\":{\"type\":\"object\"},\"alerts\":{\"type\":\"array\"}"
+    } else if name == "issue_show" {
+        "\"issue\":{\"type\":\"object\"},\"ready\":{\"type\":\"boolean\"},\"events\":{\"type\":\"array\"}"
+    } else if name == "issue_create" {
+        "\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}"
+    } else if name == "issue_claim" {
+        "\"ok\":{\"type\":\"boolean\"},\"id\":{\"type\":\"string\"},\"lease_ms\":{\"type\":\"integer\"}"
+    } else if name == "issue_done" {
+        "\"ok\":{\"type\":\"boolean\"},\"id\":{\"type\":\"string\"},\"ready_now\":{\"type\":\"array\"}"
+    } else if name == "wt_open" {
+        "\"ok\":{\"type\":\"boolean\"},\"path\":{\"type\":\"string\"},\"commit_sha\":{\"type\":\"string\"}"
+    } else if name == "wt_finish" {
+        "\"ok\":{\"type\":\"boolean\"},\"path\":{\"type\":\"string\"},\"recycled\":{\"type\":\"boolean\"},\"removed\":{\"type\":\"boolean\"}"
+    } else if name == "submit" {
+        "\"branch\":{\"type\":\"string\"},\"head\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}"
+    } else if name == "lineage" {
+        "\"query\":{\"type\":\"string\"},\"nodes\":{\"type\":\"array\"},\"edges\":{\"type\":\"array\"}"
+    } else if name == "fleet_status" {
+        "\"repos\":{\"type\":\"array\"},\"totals\":{\"type\":\"object\"},\"alerts\":{\"type\":\"array\"}"
+    } else if name == "explain" {
+        "\"id\":{\"type\":\"string\"},\"category\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"items\":{\"type\":\"array\"}"
+    } else { "\"items\":{\"type\":\"array\"}" }
+    "{\"type\":\"object\",\"properties\":{$fields},\"additionalProperties\":true}"
+}
+
 // The tools/list result, built once per session.
-pub fn mcp_tools_json(spec: ContractSpec) -> str { mcp_tools_list_json(spec, gen_type_index(spec)) }
+pub fn mcp_tools_json(spec: ContractSpec) -> str { mcp_tools_list_json(spec, gen_type_index(spec), true) }
 
 // Compact tool validation tables, built once per session (integer index lookup: zero clones per call).
 pub fn mcp_build_tool_rules(spec: ContractSpec) -> (Map<str, u64>, Vec<McpToolRule>) {
@@ -566,4 +596,13 @@ pub fn mcp_run_tool(mut s: McpSession, name: str, a: McpArgs, keys: Vec<str>) ->
     let root = match mcp_root(s, a.root) { .Ok(r) => r, .Err(msg) => { return mcp_bad(msg) } }
     if name == "secrets" { return mcp_secrets(mut s.sec_cache, root, a, keys) }
     mcp_run_non_secrets(s, root, name, a, keys)
+}
+
+// Both help routes use the live protocol catalog.
+pub fn mcp_help() -> str {
+    let b = std.text.Builder.new()
+    b.push_str(subcommand_help_text("mcp"))
+    b.push_line("\nTool results include JSON text and structuredContent. Arrays appear under items.")
+    for op in mcp_tool_spec().ops { b.push_line("  ${op.name}  ${gen_sanitize_doc(op.doc)}") }
+    b.finish()
 }

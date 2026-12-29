@@ -40,7 +40,7 @@ priv fn mcp_input_schema_json(spec: ContractSpec, tidx: Map<str, u64>, input_nam
     b.finish()
 }
 
-priv fn mcp_tools_list_json(spec: ContractSpec, tidx: Map<str, u64>) -> str {
+priv fn mcp_tools_list_json(spec: ContractSpec, tidx: Map<str, u64>, structured: bool) -> str {
     let b = std.text.Builder.new()
     b.push_str("{\"tools\":[")
     for i in 0u64..spec.ops.len() {
@@ -48,7 +48,9 @@ priv fn mcp_tools_list_json(spec: ContractSpec, tidx: Map<str, u64>) -> str {
         if i > 0u64 { b.push_str(",") }
         let desc = gen_sanitize_doc(op.doc)
         let schema = mcp_input_schema_json(spec, tidx, op.input)
-        b.push_str("{\"name\":${std.json.encode(op.name)},\"description\":${std.json.encode(desc)},\"inputSchema\":$schema}")
+        b.push_str("{\"name\":${std.json.encode(op.name)},\"description\":${std.json.encode(desc)},\"inputSchema\":$schema")
+        if structured { b.push_str(",\"outputSchema\":${mcp_output_schema(op.name)}") }
+        b.push_str("}")
     }
     b.push_str("]}")
     b.finish()
@@ -82,7 +84,7 @@ priv fn emit_mcp_helpers(spec: ContractSpec, tidx: Map<str, u64>, mut out: std.t
     let init_json = gen_escape_blood_str("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"${spec.service}\",\"version\":\"${spec.version}\"}}")
     out.push_line("priv fn rpc_init_result() -> str { \"$init_json\" }")
     out.push_line("")
-    let tools_json = gen_escape_blood_str(mcp_tools_list_json(spec, tidx))
+    let tools_json = gen_escape_blood_str(mcp_tools_list_json(spec, tidx, false))
     out.push_line("pub fn tools_list_json() -> str { \"$tools_json\" }")
     out.push_line("")
 }

@@ -1,0 +1,86 @@
+namespace clot
+
+// The gate points at the freshly built executable. No test uses an installed fallback.
+priv fn wire_json(root: str, bin: str, args: Vec<str>, code: u64) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let r = px_argv_within(root, bin, args.clone(), 15000u64)
+    assert r.code == code
+    assert !r.out.contains(lsp_fake_key()) && !r.err.contains(lsp_fake_key())
+    assert mcp_is_json(r.out.trim())
+    r.out.trim()
+}
+
+priv fn wire_stdio(root: str, bin: str, mode: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let r = px_argv_within(root, "sh", ["-c", "exec \"$$1\" \"$$2\" < request", "_", bin.clone(), mode.clone()], 15000u64)
+    assert r.ok
+    assert !r.out.contains(lsp_fake_key()) && !r.err.contains(lsp_fake_key())
+    r.out.clone()
+}
+
+priv fn wire_lsp(root: str, bin: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let uri = "file://$root/example.ts"
+    let edit = "{\"textDocument\":{\"uri\":${std.json.encode(uri)},\"version\":2},\"contentChanges\":[{\"text\":\"const n = 1\"}]}"
+    let frames = std.text.Builder.new()
+    for msg in [lsp_req(1u64, "initialize", "{}"), lsp_note("initialized", "{}"),
+        lsp_open(uri, "const k = \"${lsp_fake_key()}\""), lsp_note("textDocument/didChange", edit),
+        lsp_req(2u64, "shutdown", "null"), lsp_note("exit", "null")] {
+        frames.push_str(lsp_frame(msg))
+    }
+    std.sys.write_text("$root/request", frames.finish())?
+    let raw = wire_stdio(root, bin, "lsp")
+    let state = LspFrame {}
+    let msgs = lsp_bodies(lsp_feed(mut state, std.bytes.of_str(raw)))
+    assert msgs.len() == 4u64
+    for m in msgs { assert mcp_is_json(m) }
+    assert msgs[1].contains("textDocument/publishDiagnostics") && msgs[1].contains("\"severity\":1") && msgs[2].contains("\"diagnostics\":[]")
+}
+
+priv fn wire_mcp(root: str, bin: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let reqs = std.text.Builder.new()
+    for msg in [mcp_req("initialize", "{}"), mcp_req("tools/list", "{}"), mcp_call_req("check", "{}"), mcp_call_req("secrets", "{}")] {
+        reqs.push_line(msg)
+    }
+    std.sys.write_text("$root/request", reqs.finish())?
+    let lines = px_nonempty_lines(wire_stdio(root, bin, "mcp"))
+    assert lines.len() == 4u64
+    for line in lines { assert mcp_is_json(line) }
+    assert lines[1] == mcp_rpc_ok("7", mcp_tools_json(mcp_tool_spec()))
+    for i in [2u64, 3u64] {
+        assert lines[i].contains("\"structuredContent\":{\"ok\":false") && lines[i].contains("\"isError\":false")
+    }
+}
+
+test "machine_contract checks clean JSON exit codes redaction MCP and LSP" {
+    provide { std.sys.Host } {
+        let catalog = mcp_tools_json(mcp_tool_spec())
+        assert mcp_is_json(catalog) && mcp_tool_spec().ops.len() == 16u64
+        for op in mcp_tool_spec().ops {
+            assert catalog.contains("\"outputSchema\":${mcp_output_schema(op.name)}")
+            assert mcp_help().contains("${op.name}  ${gen_sanitize_doc(op.doc)}")
+        }
+        assert mcp_tool_result("[]", false).contains("\"structuredContent\":{\"items\":[]}")
+        assert parse_args(["version", "--json"]).format == .Json
+        if std.sys.Env.var_non_empty("CLOT_CONTRACT_BIN") is .Some(bin) {
+            let tmp = std.test.TempDir.with_prefix("clot-contract-")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let root = std.sys.Fs.resolve(tmp.path())?
+            assert git_init_repo(root)
+            let v = wire_json(root, bin, ["version", "--json"], 0u64)
+            assert v == "{\"ok\":true,\"version\":\"${VERSION}\"}"
+            assert wire_json(root, bin, ["doctor", ".", "--json"], 0u64).contains("\"next_step\":\"clot init .\"")
+            assert wire_json(root, bin, ["pulse", ".", "--json"], 0u64).contains("\"status\":\"untested\"")
+            let setup = wire_json(root, bin, ["setup-agent", "--json"], 0u64)
+            assert setup.contains("Read-only first run") && !setup.contains("hooks install")
+            assert wire_json(root, bin, ["check", ".", "--json"], 0u64).contains("\"ok\":true")
+            assert wire_json(root, bin, ["check", "missing", "--json"], 2u64).contains("\"ok\":false")
+            std.sys.write_text("$root/example.ts", "const k = \"${lsp_fake_key()}\"\ntest.${lsp_glue("sk", "ip")}('x', () => {})\n")?
+            assert wire_json(root, bin, ["check", ".", "--json"], 1u64).contains("guard/test-tamper")
+            assert wire_json(root, bin, ["secrets", ".", "--json"], 1u64).contains("aws-access-key-id")
+            wire_mcp(root, bin)?
+            wire_lsp(root, bin)?
+            let repo = std.test.TempDir.with_prefix("clot-folder-wire-")?
+            defer std.test.TempDir.close_quiet(move repo)
+            wire_folder(std.sys.Fs.resolve(repo.path())?, bin)?
+            if std.sys.Env.var_non_empty("CLOT_CONTRACT_PROOF") is .Some(path) { std.sys.write_text(path, "passed\n")? }
+        }
+    }
+}

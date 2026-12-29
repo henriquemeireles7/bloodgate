@@ -7,6 +7,7 @@ pub fn is_ext_command(args: [str]) -> bool {
     if args.len() == 0u64 { return false }
     let a = args[0]
     let b = if args.len() > 1u64 { args[1].clone() } else { "" }
+    if a == "folder" { return true }
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" || b == "doctor" }
     if a == "queue" { return b == "approve" || b == "train" || b == "pause" || b == "resume" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" || b == "checkpoint" || b == "restore" || b == "lease" || b == "sync" || wt_admin_sub(b) }
@@ -14,7 +15,7 @@ pub fn is_ext_command(args: [str]) -> bool {
 }
 
 pub fn ext_bool_flags() -> Vec<str> {
-    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "check-walls", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch", "skip-tests", "by-dir", "line-blocks", "stdin", "gate-only", "text", "fallback", "only", "fail-fast", "summarize", "watch", "graph", "mermaid", "docker", "heal", "ignore-pause", "allow-high", "apply", "verify", "only-verified", "check"]
+    ["json", "all-files", "no-fix", "no-stash", "dry-run", "list", "isolate", "history", "update-baseline", "fix", "staged", "no-cache", "dot", "check-walls", "sarif", "force", "all", "copy", "strict", "failed", "no-services", "affected", "explain", "logs", "renamed", "isolate-db", "no-reorder", "predict", "status", "wait", "no-start", "shadow", "claim", "mine", "cancel", "new-only", "release", "no-fetch", "skip-tests", "by-dir", "line-blocks", "stdin", "gate-only", "text", "fallback", "only", "fail-fast", "summarize", "watch", "graph", "mermaid", "docker", "heal", "ignore-pause", "allow-high", "apply", "verify", "only-verified", "check", "all-reaching", "vm"]
 }
 
 // `--help` or `-h` before any `--` prints the help, as it does for the core commands.
@@ -549,8 +550,10 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     // The issue tracker and the release check (its post-quantum verifier) run in clot-issue.
     if first == "verify-release" && ext_wants_help(args) { write_stdout(subcommand_help_text(first)); return 0u8 }
     if list_has(["issue", "ready", "verify-release", "lineage", "fleet"], first) { return cmd_issue_exec(args) }
+    if first == "mcp" && ext_wants_help(args) { write_stdout(mcp_help()); return 0u8 }
     if ext_wants_help(args) { write_stdout(subcommand_help_text(first)); return 0u8 }
     if list_has(["verify", "release", "docs"], first) { return cmd_vrd(first, args) }
+    if first == "folder" { return cmd_folder(args) }
     if first == "mcp" { return cmd_mcp() }
     if first == "lsp" { return cmd_lsp() }
     let sub = if args.len() > 1u64 { args[1].clone() } else { "" }

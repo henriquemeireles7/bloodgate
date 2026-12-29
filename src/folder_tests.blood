@@ -1,0 +1,50 @@
+namespace clot
+
+test "folder confines relative paths and rejects ambiguous options" {
+    for p in ["", "/", ".", "..", ".git/info", "a/.git", "a//b", "a/", "a/../b", "/tmp", "a\\b", ":(glob)*"] {
+        assert !folder_path_ok(p)
+    }
+    assert folder_path_ok("apps/a [b]")
+    assert !folder_usage_valid("commit", parse_ext_args(["--folder", "a"], 0u64, []))
+    assert !folder_usage_valid("verify", parse_ext_args(["--folder", "a", "--sha", "--tags"], 0u64, []))
+    assert !folder_usage_valid("verify", parse_ext_args(["--folder", "a", "--folder", "b"], 0u64, []))
+}
+
+priv fn folder_fixture(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    assert git_init_repo(root)
+    assert commit_file(root, "other", "base")
+    assert sh_ok(root, "mkdir -p 'app [1]' 'app 1' && echo staged >other && git add other && echo dirty >other")
+    std.sys.write_text("$root/app [1]/-odd\nname.ts", "const n = 1\n")?
+    std.sys.write_text("$root/app 1/new.ts", "unrelated\n")?
+}
+
+test "folder commit keeps outside staged and unstaged edits and literal filenames" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-folder-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        folder_fixture(root)?
+        let dir = "app [1]"
+        let r = folder_commit(root, dir, "fix: isolate folder")
+        assert r.ok && git_is_oid(r.sha)
+        assert sh_ok(root, "git show HEAD:other | grep -qx base && git show :other | grep -qx staged && grep -qx dirty other && ! git cat-file -e 'HEAD:app 1/new.ts' 2>/dev/null")
+        assert folder_commit(root, dir, "fix: no changes").no_changes
+        assert sh_ok(root, "echo staged >'app [1]/a.ts' && git --literal-pathspecs add -- 'app [1]'")
+        assert !folder_commit(root, dir, "fix: refuse staged").ok
+        assert folder_oid(root, "HEAD") == r.sha
+    }
+}
+
+priv fn wire_folder(root: str, bin: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    folder_fixture(root)?
+    let dir = "app [1]"
+    let add = ["folder", "commit", "--json", "--folder", dir.clone(), "-m", "fix: snapshot"]
+    assert wire_json(root, bin, [s.clone() for s in add], 0u64).contains("\"ok\":true")
+    let sha = folder_oid(root, "HEAD")
+    std.sys.write_text("$root/$dir/bad.ts", "const k = \"${lsp_fake_key()}\"\n")?
+    assert wire_json(root, bin, ["folder", "verify", "--json", "--folder", dir.clone()], 0u64).contains(sha)
+    assert wire_json(root, bin, [s.clone() for s in add], 0u64).contains("\"ok\":true")
+    assert wire_json(root, bin, ["folder", "verify", "--json", "--folder", dir.clone()], 1u64).contains("failed")
+    assert wire_json(root, bin, ["folder", "verify", "--json", "--folder", dir.clone(), "--sha", sha.clone()], 0u64).contains(sha)
+    assert wire_json(root, bin, ["folder", "verify", "--json", "--folder", ".."], 2u64).contains("\"ok\":false")
+}

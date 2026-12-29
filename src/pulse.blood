@@ -40,6 +40,8 @@ pub struct PulseBoard {
 
 @derive(std.Json, Eq, Show)
 pub struct PulseReport {
+    pub status: str = "untested"
+    pub reason: str = "no_ci_history"
     pub at_s: u64 = 0
     pub ci: PulseCi = PulseCi {}
     pub board: PulseBoard = PulseBoard {}
@@ -165,6 +167,15 @@ pub fn pulse_read(root: str) -> PulseReport needs { std.sys.Fs, std.sys.Process,
     rep.blood_project = blood_project(root)
     if rep.blood_project { pulse_blood_caches(mut rep) }
     rep.alerts = pulse_alerts(rep)
+    if !rep.alerts.is_empty() {
+        rep.status = "attention"
+        if !rep.ci.last.is_empty() { rep.reason = "alerts" }
+    } else if rep.ci.last == "pass" {
+        rep.status = "healthy"
+        rep.reason = ""
+    } else if !rep.ci.last.is_empty() {
+        rep.reason = "unknown_ci_result"
+    }
     rep
 }
 
@@ -262,7 +273,10 @@ pub fn format_pulse_text(rep: PulseReport) -> str {
     }
     for h in rep.healed { out.push_line("healed: $h") }
     for a in rep.alerts { out.push_line("ALERT ${a}") }
-    out.push_line("clot pulse: ${if rep.alerts.is_empty() { "healthy" } else { "${rep.alerts.len()} alert(s)" }}")
+    let verdict = if !rep.alerts.is_empty() { "${rep.alerts.len()} alert(s)" }
+        else if rep.ci.last == "pass" { "healthy" }
+        else { "untested (${rep.reason})" }
+    out.push_line("clot pulse: $verdict")
     out.finish()
 }
 

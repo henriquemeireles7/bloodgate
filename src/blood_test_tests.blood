@@ -1,0 +1,114 @@
+namespace clot
+
+// Behavioral & invariant tests for `clot test <prune|formal|shard|changed|mutate>`.
+
+test "blood_test_audit classifies strong, ok, zero-assert, trivial-assert, and loose-only tests" {
+    let src: Vec<str> = [
+        "namespace demo",
+        "test \"strong property\" (seed: u64) {",
+        "    verify.property(seed: seed, trials: 100) { mut t =>",
+        "        let x = t.draw<u64>()",
+        "        x + 0u64 == x",
+        "    }",
+        "}",
+        "test \"good exact test\" {",
+        "    let got = 2u64 + 2u64",
+        "    assert got == 4u64",
+        "}",
+        "test \"empty no assert\" {",
+        "    let _x = 1u64 + 1u64",
+        "}",
+        "test \"tautology\" {",
+        "    assert true",
+        "}",
+        "test \"loose contains only\" {",
+        "    let msg = \"hello world\"",
+        "    assert msg.contains(\"hello\")",
+        "}",
+    ]
+    let found = bt_scan_file_tests("src/demo_tests.blood", std.text.join(src, "\n"))
+    assert found.len() == 5u64
+    assert found[0u64].grade == "strong" && found[0u64].has_verify && found[0u64].has_seed
+    assert found[1u64].grade == "ok" && found[1u64].assert_count == 1u64
+    assert found[2u64].grade == "weak" && found[2u64].reason == "zero-assert"
+    assert found[3u64].grade == "weak" && found[3u64].reason == "trivial-assert"
+    assert found[4u64].grade == "weak" && found[4u64].reason == "loose-only"
+}
+
+test "blood_test_shard LPT bin-packing assigns every test once and balances heavy weights" {
+    let items: Vec<BtTestInfo> = [
+        BtTestInfo { name: "heavy_1", weight: 100u64 },
+        BtTestInfo { name: "heavy_2", weight: 90u64 },
+        BtTestInfo { name: "med_1", weight: 60u64 },
+        BtTestInfo { name: "med_2", weight: 50u64 },
+        BtTestInfo { name: "light_1", weight: 20u64 },
+        BtTestInfo { name: "light_2", weight: 10u64 },
+    ]
+    let plan = bt_plan_shards_from_tests(".", items.view_of(), 3u64)
+    assert plan.shard_count == 3u64
+    assert plan.total_tests == 6u64
+    let seen = 0u64
+    let sum_w = 0u64
+    for s in plan.shards {
+        seen += s.test_count
+        sum_w += s.total_weight
+    }
+    assert seen == 6u64
+    assert sum_w == 330u64
+    // Perfect LPT balance on [100,90,60,50,20,10] over 3 shards gives [110, 110, 110].
+    assert plan.min_weight == 110u64
+    assert plan.max_weight == 110u64
+}
+
+test "blood_test_mutate generates reversible 1-line mutants and skips test files and comments" {
+    let src: Vec<str> = [
+        "namespace demo",
+        "// if a == b { return true }",
+        "pub fn check_limit(x: u64, lim: u64) -> bool {",
+        "    if x >= lim {",
+        "        return false",
+        "    }",
+        "    if x == 0u64 && lim != 0u64 {",
+        "        return true",
+        "    }",
+        "    true",
+        "}",
+    ]
+    let joined = std.text.join(src, "\n")
+    // Must skip *_tests.blood completely.
+    assert bt_generate_mutants("src/demo_tests.blood", joined, 20u64).len() == 0u64
+    let muts = bt_generate_mutants("src/demo.blood", joined, 20u64)
+    assert muts.len() == 4u64
+    assert muts[0u64].line == 4u64 && muts[0u64].op == "ge_to_gt" && muts[0u64].after == "if x > lim {"
+    assert muts[1u64].line == 5u64 && muts[1u64].op == "ret_false_to_true" && muts[1u64].after == "return true"
+    assert muts[2u64].line == 7u64 && muts[2u64].op == "eq_to_ne"
+    assert muts[3u64].line == 8u64 && muts[3u64].op == "ret_true_to_false"
+    // Applying mutant 0 modifies ONLY line 4 while preserving indentation.
+    let patched = bt_apply_mutant_line(joined, muts[0u64].line, muts[0u64].after)
+    let plines = std.text.lines(patched)
+    assert plines[3u64] == "    if x > lim {"
+    assert plines[4u64] == "        return false"
+}
+
+test "blood_test_formal detects uncovered critical paths and clears once pkg/verify proof exists" {
+    provide { std.sys.MemFs } {
+        let dir = "/mem-formal-test"
+        let src_dir = std.path.join(dir, "src")
+        let _ = try { std.sys.Fs.make_dir_all(src_dir)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.write_text(std.path.join(dir, "package.blood"), "Package { name: \"demo\" }\n")?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.write_text(std.path.join(src_dir, "auth_session.blood"), "namespace demo\npub fn ok() -> bool { true }\n")?; true } catch { std.sys.IoError { .. } => false }
+
+        let r1 = bt_audit_formal(dir, [])
+        assert !r1.ok
+        assert r1.critical_files.len() == 1u64
+        assert r1.uncovered_critical.len() == 1u64
+        assert r1.uncovered_critical[0u64] == "src/auth_session.blood"
+
+        // Add a real pkg/verify proof file in the package -> critical path becomes covered.
+        let _ = try { std.sys.write_text(std.path.join(src_dir, "auth_formal_tests.blood"), "namespace demo\ntest \"auth spec\" { verify.property(seed: 1, trials: 50) { mut t => true } }\n")?; true } catch { std.sys.IoError { .. } => false }
+        let r2 = bt_audit_formal(dir, [])
+        assert r2.ok
+        assert r2.formal_proof_count == 1u64
+        assert r2.uncovered_critical.len() == 0u64
+    }
+}

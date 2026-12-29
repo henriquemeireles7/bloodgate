@@ -1,0 +1,428 @@
+namespace clot
+
+// Pure-Blood testing quality auditor, formal-verification checker, and LPT test sharder:
+//   - `clot test prune`  : computes Testing Idiot Index & flags weak/zero-assert/trivial/loose tests
+//   - `clot test formal` : enforces pkg/verify proofs on critical-path modules & .tla models
+//   - `clot test shard`  : LPT duration/weight-balanced sharding without 275s compiler --list wait
+
+@derive(std.Json, Eq, Show)
+pub struct BtTestInfo {
+    pub file: str = ""
+    pub line: u64 = 0u64
+    pub name: str = ""
+    pub lines_count: u64 = 0u64
+    pub assert_count: u64 = 0u64
+    pub loose_asserts: u64 = 0u64
+    pub trivial_asserts: u64 = 0u64
+    pub has_verify: bool = false
+    pub has_seed: bool = false
+    pub has_memfs: bool = false
+    pub has_tag: bool = false
+    pub heavy_io: bool = false
+    pub weight: u64 = 1u64
+    pub grade: str = "ok"
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtMonolithWarn {
+    pub pkg_dir: str = ""
+    pub test_files: u64 = 0u64
+    pub test_blocks: u64 = 0u64
+    pub advice: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtPruneReport {
+    pub ok: bool = true
+    pub root: str = ""
+    pub total_tests: u64 = 0u64
+    pub strong_tests: u64 = 0u64
+    pub ok_tests: u64 = 0u64
+    pub weak_tests: u64 = 0u64
+    pub test_files: u64 = 0u64
+    pub src_files: u64 = 0u64
+    pub test_loc: u64 = 0u64
+    pub src_loc: u64 = 0u64
+    pub test_ratio_pct: u64 = 0u64
+    pub formal_pct: u64 = 0u64
+    pub monoliths: Vec<BtMonolithWarn> = []
+    pub prune_candidates: Vec<BtTestInfo> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtFormalReport {
+    pub ok: bool = true
+    pub root: str = ""
+    pub critical_files: Vec<str> = []
+    pub tla_specs: Vec<str> = []
+    pub formal_proof_files: Vec<str> = []
+    pub formal_proof_count: u64 = 0u64
+    pub uncovered_critical: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtShard {
+    pub index: u64 = 1u64
+    pub total_weight: u64 = 0u64
+    pub test_count: u64 = 0u64
+    pub filters: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtShardPlan {
+    pub ok: bool = true
+    pub root: str = ""
+    pub shard_count: u64 = 1u64
+    pub total_tests: u64 = 0u64
+    pub max_weight: u64 = 0u64
+    pub min_weight: u64 = 0u64
+    pub shards: Vec<BtShard> = []
+}
+
+priv fn bt_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == ".cache" || name == "build"
+        || name == "node_modules" || name == "target" || name == "dist" || name == "vendor"
+}
+
+pub fn bt_collect_files_by_ext(root: str, ext: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    bt_walk_ext(root, "", ext, mut out)
+    out
+}
+
+priv fn bt_walk_ext(root: str, rel: str, ext: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let name = e.name
+        if bt_skip_dir(name) { continue }
+        let child_rel = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+        if e.kind == .Dir {
+            bt_walk_ext(root, child_rel, ext, mut out)
+        } else if e.kind == .File && name.ends_with(ext) {
+            out.push(child_rel)
+        }
+    }
+}
+
+pub fn bt_is_test_file(rel: str) -> bool {
+    rel.ends_with("_tests.blood") || rel.ends_with("_test.blood") || rel.contains("/tests/") || rel.starts_with("tests/")
+}
+
+priv fn bt_extract_test_name(line: str) -> Option<str> {
+    let t = std.text.trim(line)
+    if !t.starts_with("test \"") { return .None }
+    let rest = t[6u64..t.len()]
+    let end_q = try { rest.find("\"")? } catch { NotFound { .. } => return .None }
+    if end_q == 0u64 { return .None }
+    .Some(rest[0u64..end_q].clone())
+}
+
+priv fn bt_count_braces(line: str) -> (i64, bool) {
+    let delta: i64 = 0i64
+    let saw_open = false
+    let in_str = false
+    let esc = false
+    let bs = std.bytes.of_str(line)
+    let n = bs.len()
+    let i = 0u64
+    while i < n {
+        let c = bs[i]
+        if !in_str && c == '/' && i + 1u64 < n && bs[i + 1u64] == '/' { break }
+        if esc { esc = false; i += 1u64; continue }
+        if c == '\\' && in_str { esc = true; i += 1u64; continue }
+        if c == '"' { in_str = !in_str; i += 1u64; continue }
+        if !in_str {
+            if c == '{' { delta += 1i64; saw_open = true }
+            else if c == '}' { delta -= 1i64 }
+        }
+        i += 1u64
+    }
+    (delta, saw_open)
+}
+
+priv fn bt_is_trivial_assert(t: str) -> bool {
+    t == "assert true" || t == "assert(true)" || t.contains("assert true ")
+        || t.contains("assert(true)") || t.contains("assert 1 == 1") || t.contains("assert 0 == 0")
+        || t.contains("assert_eq(\"\", \"\")")
+}
+
+priv fn bt_is_loose_assert(t: str) -> bool {
+    let has_assert = t.starts_with("assert ") || t.starts_with("assert(")
+    if !has_assert { return false }
+    let has_exact = t.contains("==") || t.contains("!=") || t.contains(" is .")
+    if has_exact { return false }
+    t.contains(".contains(") || t.contains(".is_empty()") || t.contains(".len() > 0") || t.contains(".len() >= 1")
+}
+
+priv fn bt_line_has_assert(t: str) -> bool {
+    t.starts_with("assert ") || t.starts_with("assert(")
+        || t.contains("assert_eq(") || t.contains("assert_ne(") || t.contains("assert_ok(")
+        || t.contains("assert_err(") || t.contains("assert_proved(") || t.contains("assert_caught(")
+        || t.contains("fail_msg(") || t.contains("verify.property(") || t.contains("verify.check(")
+        || t.contains("verify.compare(") || t.contains("verify.breaks(") || t.contains("verify.assert_all_break(")
+}
+
+priv fn bt_line_has_verify(t: str) -> bool {
+    t.contains("verify.property") || t.contains("verify.spec") || t.contains("verify.compare")
+        || t.contains("verify.simulate") || t.contains("verify.breaks") || t.contains("verify.check")
+        || t.contains("verify.assert_all_break")
+}
+
+priv fn bt_finalize_test(mut info: BtTestInfo) {
+    info.weight = if info.heavy_io {
+        info.lines_count + 50u64
+    } else if info.has_memfs || info.has_verify {
+        info.lines_count + 5u64
+    } else {
+        info.lines_count + 15u64
+    }
+    if info.has_verify || info.has_seed {
+        info.grade = "strong"
+        info.reason = ""
+        return
+    }
+    if info.assert_count == 0u64 {
+        info.grade = "weak"
+        info.reason = "zero-assert"
+        return
+    }
+    if info.trivial_asserts > 0u64 && info.trivial_asserts >= info.assert_count {
+        info.grade = "weak"
+        info.reason = "trivial-assert"
+        return
+    }
+    if info.loose_asserts > 0u64 && info.loose_asserts >= info.assert_count {
+        info.grade = "weak"
+        info.reason = "loose-only"
+        return
+    }
+    info.grade = "ok"
+    info.reason = ""
+}
+
+priv fn bt_record_body_line(ln: str, mut info: BtTestInfo) {
+    if ln.starts_with("//") { return }
+    if bt_line_has_assert(ln) { info.assert_count += 1u64 }
+    if bt_is_trivial_assert(ln) { info.trivial_asserts += 1u64 }
+    if bt_is_loose_assert(ln) { info.loose_asserts += 1u64 }
+    if bt_line_has_verify(ln) { info.has_verify = true }
+    if ln.contains("MemFs") || ln.contains("Clock.Test") || ln.contains("Random.Fixed") { info.has_memfs = true }
+    if ln.contains("TempDir") || ln.contains("std.sys.Process") || ln.contains("http://") || ln.contains("127.0.0.1") { info.heavy_io = true }
+}
+
+priv fn bt_scan_test_body(lines: [str], start: u64, mut info: BtTestInfo) -> u64 {
+    let n = lines.len()
+    let depth: i64 = 0i64
+    let started = false
+    let j = start
+    while j < n {
+        bt_record_body_line(std.text.trim(lines[j]), mut info)
+        let (d, saw_open) = bt_count_braces(lines[j])
+        if saw_open { started = true }
+        depth += d
+        j += 1u64
+        if started && depth <= 0i64 { break }
+    }
+    j
+}
+
+pub fn bt_scan_file_tests(rel: str, src: str) -> Vec<BtTestInfo> {
+    let out: Vec<BtTestInfo> = []
+    let lines = std.text.lines(src)
+    let n = lines.len()
+    let i = 0u64
+    let pending_tag = false
+    while i < n {
+        let t = std.text.trim(lines[i])
+        if t.starts_with("@tag(") { pending_tag = true; i += 1u64; continue }
+        if bt_extract_test_name(t) is .Some(name) {
+            let info = BtTestInfo {
+                file: rel.clone(),
+                line: i + 1u64,
+                name,
+                has_seed: t.contains("(seed: u64"),
+                has_tag: pending_tag,
+            }
+            pending_tag = false
+            let end_idx = bt_scan_test_body(lines.view_of(), i, mut info)
+            info.lines_count = end_idx - i
+            bt_finalize_test(mut info)
+            out.push(move info)
+            i = end_idx
+            continue
+        }
+        if !t.is_empty() && !t.starts_with("@") && !t.starts_with("//") { pending_tag = false }
+        i += 1u64
+    }
+    out
+}
+
+pub fn bt_find_pkg_dir(root: str, rel_file: str) -> str needs { std.sys.Fs } {
+    let cur = match try std.path.parent(rel_file) {
+        .Ok(p) => p
+        .Err(_) => ""
+    }
+    let guard = 0u64
+    while guard < 16u64 {
+        let probe = if cur.is_empty() || cur == "." {
+            std.path.join(root, "package.blood")
+        } else {
+            std.path.join(std.path.join(root, cur), "package.blood")
+        }
+        let exists = try { std.sys.Fs.stat(probe)?.kind == .File } catch { std.sys.IoError { .. } => false }
+        if exists { return if cur.is_empty() { "." } else { cur } }
+        if cur.is_empty() || cur == "." { break }
+        cur = match try std.path.parent(cur) {
+            .Ok(p) => p
+            .Err(_) => ""
+        }
+        guard += 1u64
+    }
+    "."
+}
+
+pub fn bt_audit_prune(root: str) -> BtPruneReport needs { std.sys.Fs } {
+    let files = bt_collect_files_by_ext(root, ".blood")
+    let rep = BtPruneReport { root: root.clone() }
+    let pkg_tfiles = std.Map<str, u64>.new()
+    let pkg_tblocks = std.Map<str, u64>.new()
+    for rel in files {
+        let abs = std.path.join(root, rel)
+        let txt = read_text_or_empty(abs)
+        let loc = std.text.lines(txt).len()
+        let is_t = bt_is_test_file(rel)
+        if is_t {
+            rep.test_files += 1u64
+            rep.test_loc += loc
+        } else if !rel.ends_with("_gen.blood") {
+            rep.src_files += 1u64
+            rep.src_loc += loc
+        }
+        let tests = bt_scan_file_tests(rel, txt)
+        if tests.len() > 0u64 {
+            let pdir = bt_find_pkg_dir(root, rel)
+            let prev_f = pkg_tfiles.get(pdir) ?? 0u64
+            let prev_b = pkg_tblocks.get(pdir) ?? 0u64
+            pkg_tfiles.insert(pdir.clone(), prev_f + 1u64)
+            pkg_tblocks.insert(pdir, prev_b + tests.len())
+        }
+        for t in tests {
+            rep.total_tests += 1u64
+            if t.grade == "strong" { rep.strong_tests += 1u64 }
+            else if t.grade == "weak" {
+                rep.weak_tests += 1u64
+                rep.prune_candidates.push(t.clone())
+            } else {
+                rep.ok_tests += 1u64
+            }
+        }
+    }
+    for (pdir, tf) in pkg_tfiles.entries() {
+        let tb = pkg_tblocks.get(pdir) ?? 0u64
+        if tf >= 40u64 || tb >= 250u64 {
+            rep.monoliths.push(BtMonolithWarn {
+                pkg_dir: pdir.clone(),
+                test_files: tf,
+                test_blocks: tb,
+                advice: "Split '$pdir' into workspace.blood sub-packages so targeted blood test compiles in seconds."
+            })
+        }
+    }
+    let total_loc = rep.test_loc + rep.src_loc
+    if total_loc > 0u64 { rep.test_ratio_pct = (rep.test_loc * 100u64) / total_loc }
+    if rep.total_tests > 0u64 { rep.formal_pct = (rep.strong_tests * 100u64) / rep.total_tests }
+    rep.ok = rep.weak_tests == 0u64
+    rep
+}
+
+priv fn bt_is_critical_path(rel: str) -> bool {
+    if bt_is_test_file(rel) || rel.ends_with("_gen.blood") { return false }
+    let low = std.text.ascii_lower_str(rel)
+    low.contains("auth") || low.contains("pay") || low.contains("billing") || low.contains("lease")
+        || low.contains("lock") || low.contains("queue") || low.contains("approval") || low.contains("redact")
+        || low.contains("secret") || low.contains("vault") || low.contains("sqlite") || low.contains("session")
+        || low.contains("token") || low.contains("guard") || low.contains("revert") || low.contains("land")
+}
+
+pub fn bt_audit_formal(root: str, extra_critical: [str]) -> BtFormalReport needs { std.sys.Fs } {
+    let blood_files = bt_collect_files_by_ext(root, ".blood")
+    let tla_files = bt_collect_files_by_ext(root, ".tla")
+    let rep = BtFormalReport { root: root.clone(), tla_specs: tla_files }
+    let proof_pkgs = std.Map<str, u64>.new()
+    for rel in blood_files {
+        let txt = read_text_or_empty(std.path.join(root, rel))
+        let has_proof = txt.contains("verify.spec") || txt.contains("verify.property")
+            || txt.contains("verify.compare") || txt.contains("verify.simulate")
+            || txt.contains("verify.breaks") || txt.contains("linearizable")
+        if has_proof {
+            rep.formal_proof_files.push(rel.clone())
+            rep.formal_proof_count += 1u64
+            let pdir = bt_find_pkg_dir(root, rel)
+            let prev = proof_pkgs.get(pdir) ?? 0u64
+            proof_pkgs.insert(pdir, prev + 1u64)
+        }
+        let is_crit = bt_is_critical_path(rel) || list_has(extra_critical, rel)
+        if is_crit { rep.critical_files.push(rel.clone()) }
+    }
+    for cf in rep.critical_files {
+        let pdir = bt_find_pkg_dir(root, cf)
+        let covered = (proof_pkgs.get(pdir) ?? 0u64) > 0u64
+        if !covered { rep.uncovered_critical.push(cf.clone()) }
+    }
+    rep.ok = rep.uncovered_critical.len() == 0u64
+    rep
+}
+
+// LPT bin-packing: assign heaviest tests first to the lightest shard for balanced wall time.
+pub fn bt_plan_shards_from_tests(root: str, tests: [BtTestInfo], raw_shards: u64) -> BtShardPlan {
+    let n = if raw_shards == 0u64 { 1u64 } else { raw_shards }
+    let sorted: Vec<BtTestInfo> = []
+    for t in tests { sorted.push(t.clone()) }
+    // Selection sort descending by weight (fast for <= 5k tests, zero comparator closures needed).
+    let len = sorted.len()
+    let i = 0u64
+    while i < len {
+        let best = i
+        let j = i + 1u64
+        while j < len {
+            if sorted[j].weight > sorted[best].weight { best = j }
+            j += 1u64
+        }
+        if best != i {
+            let tmp = sorted[i].clone()
+            sorted[i] = sorted[best].clone()
+            sorted[best] = tmp
+        }
+        i += 1u64
+    }
+    let shards: Vec<BtShard> = []
+    for s in 0u64..n { shards.push(BtShard { index: s + 1u64 }) }
+    for t in sorted {
+        let min_idx = 0u64
+        for s in 1u64..n {
+            if shards[s].total_weight < shards[min_idx].total_weight { min_idx = s }
+        }
+        shards[min_idx].total_weight += t.weight
+        shards[min_idx].test_count += 1u64
+        shards[min_idx].filters.push(t.name.clone())
+    }
+    let max_w = 0u64
+    let min_w = if n > 0u64 { shards[0u64].total_weight } else { 0u64 }
+    for s in shards {
+        if s.total_weight > max_w { max_w = s.total_weight }
+        if s.total_weight < min_w { min_w = s.total_weight }
+    }
+    BtShardPlan { ok: true, root: root.clone(), shard_count: n, total_tests: len, max_weight: max_w, min_weight: min_w, shards }
+}
+
+pub fn bt_plan_shards(root: str, shards: u64) -> BtShardPlan needs { std.sys.Fs } {
+    let files = bt_collect_files_by_ext(root, ".blood")
+    let all: Vec<BtTestInfo> = []
+    for rel in files {
+        let txt = read_text_or_empty(std.path.join(root, rel))
+        for t in bt_scan_file_tests(rel, txt) { all.push(t.clone()) }
+    }
+    bt_plan_shards_from_tests(root, all.view_of(), shards)
+}
