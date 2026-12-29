@@ -74,6 +74,9 @@ pub struct ParsedArgs {
     pub wt_sync: bool = false
     pub wt_no_checkout: bool = false
     pub affected: bool = false
+    pub explicit_cmd: bool = false
+    pub root_set: bool = false
+    pub help_cmd: str = ""
     pub error_msg: str = ""
 }
 
@@ -127,44 +130,77 @@ priv fn parse_two_word_cmd(first: str, args: [str], mut out: ParsedArgs) -> u64 
     let has_sub = args.len() > 1u64
     if first == "queue" {
         out.cmd = .Queue
+        out.explicit_cmd = true
         if has_sub && parse_queue_sub(args[1]) is .Some(a) { out.queue_action = a; return 2u64 }
         return 1u64
     }
     if first == "hooks" {
         out.cmd = .Hooks
+        out.explicit_cmd = true
         if has_sub && parse_hooks_sub(args[1]) is .Some(a) { out.hooks_action = a; return 2u64 }
         return 1u64
     }
     if first == "wt" {
         out.cmd = .Wt
+        out.explicit_cmd = true
         if has_sub && parse_wt_sub(args[1]) is .Some(a) { out.wt_action = a; return 2u64 }
         return 1u64
     }
     if first == "ci" {
         out.cmd = .Ci
+        out.explicit_cmd = true
         if has_sub && parse_ci_sub(args[1]) is .Some(a) { out.ci_action = a; return 2u64 }
         return 1u64
     }
     0u64
 }
 
+priv fn cmd_kind_name(cmd: CommandKind) -> str {
+    match cmd {
+        .Check => "check"
+        .Paths => "paths"
+        .Loc => "loc"
+        .Hash => "hash"
+        .Ratchet => "ratchet"
+        .Queue => "queue"
+        .Hooks => "hooks"
+        .CommitMsg => "commit-msg"
+        .Run => "run"
+        .Wt => "wt"
+        .Gate => "gate"
+        .Land => "land"
+        .Ci => "ci"
+        .SetupAgent => "setup-agent"
+        .Init => "init"
+        .Doctor => "doctor"
+        .Version => "version"
+        .Help => ""
+    }
+}
+
 priv fn parse_subcommand(args: [str], mut out: ParsedArgs) -> u64 {
     if args.len() == 0u64 { return 0u64 }
     let first = args[0]
-    if first == "check" { out.cmd = .Check; return 1u64 }
-    if first == "paths" { out.cmd = .Paths; return 1u64 }
-    if first == "loc" { out.cmd = .Loc; return 1u64 }
-    if first == "hash" { out.cmd = .Hash; return 1u64 }
-    if first == "ratchet" { out.cmd = .Ratchet; return 1u64 }
-    if first == "commit-msg" { out.cmd = .CommitMsg; return 1u64 }
-    if first == "run" { out.cmd = .Run; return 1u64 }
-    if first == "gate" { out.cmd = .Gate; return 1u64 }
-    if first == "land" { out.cmd = .Land; return 1u64 }
-    if first == "setup-agent" { out.cmd = .SetupAgent; return 1u64 }
-    if first == "init" { out.cmd = .Init; return 1u64 }
-    if first == "doctor" { out.cmd = .Doctor; return 1u64 }
-    if first == "version" || first == "--version" || first == "-V" { out.cmd = .Version; return args.len() }
-    if first == "help" || first == "--help" || first == "-h" { out.cmd = .Help; return args.len() }
+    if first == "check" { out.cmd = .Check; out.explicit_cmd = true; return 1u64 }
+    if first == "paths" { out.cmd = .Paths; out.explicit_cmd = true; return 1u64 }
+    if first == "loc" { out.cmd = .Loc; out.explicit_cmd = true; return 1u64 }
+    if first == "hash" { out.cmd = .Hash; out.explicit_cmd = true; return 1u64 }
+    if first == "ratchet" { out.cmd = .Ratchet; out.explicit_cmd = true; return 1u64 }
+    if first == "commit-msg" { out.cmd = .CommitMsg; out.explicit_cmd = true; return 1u64 }
+    if first == "run" { out.cmd = .Run; out.explicit_cmd = true; return 1u64 }
+    if first == "gate" { out.cmd = .Gate; out.explicit_cmd = true; return 1u64 }
+    if first == "land" { out.cmd = .Land; out.explicit_cmd = true; return 1u64 }
+    if first == "setup-agent" { out.cmd = .SetupAgent; out.explicit_cmd = true; return 1u64 }
+    if first == "init" { out.cmd = .Init; out.explicit_cmd = true; return 1u64 }
+    if first == "doctor" { out.cmd = .Doctor; out.explicit_cmd = true; return 1u64 }
+    if first == "version" || first == "--version" || first == "-V" { out.cmd = .Version; out.explicit_cmd = true; return args.len() }
+    if first == "help" {
+        out.cmd = .Help
+        out.explicit_cmd = true
+        if args.len() > 1u64 && !args[1].starts_with("-") { out.help_cmd = args[1].clone() }
+        return args.len()
+    }
+    if first == "--help" || first == "-h" { out.cmd = .Help; out.explicit_cmd = true; return args.len() }
     parse_two_word_cmd(first, args, mut out)
 }
 
@@ -292,40 +328,43 @@ priv fn take_exec_args(args: [str], from: u64, mut out: ParsedArgs) {
     for j in from..args.len() { out.wt_exec_args.push(args[j].clone()) }
 }
 
+priv fn parse_one_arg(args: [str], i: u64, mut out: ParsedArgs) -> u64 {
+    let a = args[i]
+    if is_value_flag(a) {
+        if i + 1u64 >= args.len() || (a != "--cmd" && args[i + 1u64].starts_with("-")) {
+            out.error_msg = "missing value for '$a'"
+            return args.len()
+        }
+        apply_value_flag(a, args[i + 1u64], mut out)
+        return i + 2u64
+    }
+    if apply_bool_flag(a, mut out) { return i + 1u64 }
+    if a.starts_with("-") {
+        out.error_msg = "unknown flag '$a'"
+        return args.len()
+    }
+    if !out.root_set {
+        out.root = a.clone()
+        out.root_set = true
+        return i + 1u64
+    }
+    out.error_msg = "unexpected extra argument '$a'"
+    args.len()
+}
+
 pub fn parse_args(args: [str]) -> ParsedArgs {
     let out = ParsedArgs {}
     let i = parse_subcommand(args, mut out)
-    let root_set = false
     while i < args.len() {
         let a = args[i]
-        if a == "--help" || a == "-h" { out.cmd = .Help; return out }
+        if a == "--help" || a == "-h" {
+            if out.explicit_cmd && out.help_cmd.is_empty() { out.help_cmd = cmd_kind_name(out.cmd) }
+            out.cmd = .Help
+            return out
+        }
         if a == "--" { take_exec_args(args, i + 1u64, mut out); return out }
-        if is_value_flag(a) {
-            if i + 1u64 >= args.len() || (a != "--cmd" && args[i + 1u64].starts_with("-")) {
-                out.error_msg = "missing value for '$a'"
-                return out
-            }
-            apply_value_flag(a, args[i + 1u64], mut out)
-            if !out.error_msg.is_empty() { return out }
-            i = i + 2u64
-            continue
-        }
-        if apply_bool_flag(a, mut out) {
-            i = i + 1u64
-            continue
-        }
-        if a.starts_with("-") {
-            out.error_msg = "unknown flag '$a'"
-            return out
-        }
-        if !root_set {
-            out.root = a.clone()
-            root_set = true
-            i = i + 1u64
-        } else {
-            out.error_msg = "unexpected extra argument '$a'"
-            return out
-        }
+        i = parse_one_arg(args, i, mut out)
+        if !out.error_msg.is_empty() { return out }
     }
     if !out.wt_exec.is_empty() && !is_wt_open(out) { out.error_msg = "--exec only works with `clot wt open`" }
     out

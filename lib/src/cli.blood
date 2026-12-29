@@ -1,0 +1,509 @@
+namespace clot.lib.cli
+
+// Pure zero-capability CLI argv parser, typo suggester, and help/JSON renderer (caps: []).
+// Reusable across Blood CLIs (`clot`, `freewill`, `bloodui`, `bloodflows`, `openvein`, etc.).
+
+@derive(std.Json, Eq, Show)
+pub struct FlagSpec {
+    pub name: str
+    pub short: str = ""
+    pub takes_value: bool = false
+    pub summary: str = ""
+    pub value_hint: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CmdSpec {
+    pub name: str
+    pub summary: str
+    pub usage: str = ""
+    pub flags: Vec<FlagSpec> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CliSpec {
+    pub name: str
+    pub version: str = ""
+    pub summary: str = ""
+    pub commands: Vec<CmdSpec> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CliError {
+    pub code: str
+    pub message: str
+    pub hint: str = ""
+}
+
+pub struct ParsedCli {
+    pub command: str = ""
+    pub help: bool = false
+    pub version: bool = false
+    pub flags: Map<str, str> = Map.new()
+    pub positionals: Vec<str> = []
+    pub passthrough: Vec<str> = []
+}
+
+// Stack-allocated bounded Damerau-Levenshtein distance (case-insensitive ASCII, zero heap allocs).
+// Returns max_d + 1 whenever distance exceeds max_d or either string exceeds 64 bytes.
+priv fn dp_step_cell(ca: u8, cb: u8, pa: u8, pb: u8, del: u64, ins: u64, sub_prev: u64, trans_prev: u64, can_trans: bool) -> u64 {
+    let cost = if ca == cb { 0u64 } else { 1u64 }
+    let best = if del < ins { del } else { ins }
+    let sub = sub_prev + cost
+    if sub < best { best = sub }
+    if can_trans && ca == pb && pa == cb && trans_prev + 1u64 < best {
+        best = trans_prev + 1u64
+    }
+    best
+}
+
+priv fn dp_fill_row(i: u64, ab: [u8], bb: [u8], prev2: [u8; 65], prev1: [u8; 65], mut curr: [u8; 65]) -> u64 {
+    let n = bb.len()
+    curr[0u64] = i.to_u8()
+    let row_min = i
+    let ca = clot.lib.ascii_lower_byte(ab[i - 1u64])
+    let pa = if i > 1u64 { clot.lib.ascii_lower_byte(ab[i - 2u64]) } else { 0u8 }
+    for j in 1u64..(n + 1u64) {
+        let cb = clot.lib.ascii_lower_byte(bb[j - 1u64])
+        let pb = if j > 1u64 { clot.lib.ascii_lower_byte(bb[j - 2u64]) } else { 0u8 }
+        let can_trans = i > 1u64 && j > 1u64
+        let trans_prev = if can_trans { prev2[j - 2u64].to_u64() } else { 99u64 }
+        let best = dp_step_cell(ca, cb, pa, pb, prev1[j].to_u64() + 1u64, curr[j - 1u64].to_u64() + 1u64, prev1[j - 1u64].to_u64(), trans_prev, can_trans)
+        curr[j] = if best > 250u64 { 250u8 } else { best.to_u8() }
+        if best < row_min { row_min = best }
+    }
+    row_min
+}
+
+priv fn edit_distance_bounded(ab: [u8], bb: [u8], max_d: u64) -> u64 {
+    let m = ab.len()
+    let n = bb.len()
+    let diff = if m >= n { m - n } else { n - m }
+    if diff > max_d { return max_d + 1u64 }
+    if m == 0u64 { return n }
+    if n == 0u64 { return m }
+    if m > 64u64 || n > 64u64 { return max_d + 1u64 }
+    let prev2: [u8; 65] = [0u8; 65]
+    let prev1: [u8; 65] = [0u8; 65]
+    let curr: [u8; 65] = [0u8; 65]
+    for j in 0u64..(n + 1u64) { prev1[j] = j.to_u8() }
+    for i in 1u64..(m + 1u64) {
+        let row_min = dp_fill_row(i, ab, bb, prev2, prev1, mut curr)
+        if row_min > max_d { return max_d + 1u64 }
+        for j in 0u64..(n + 1u64) {
+            prev2[j] = prev1[j]
+            prev1[j] = curr[j]
+        }
+    }
+    prev1[n].to_u64()
+}
+
+priv fn is_prefix_ci_bytes(ib: [u8], cb: [u8]) -> bool {
+    if ib.len() < 2u64 || cb.len() <= ib.len() { return false }
+    for i in 0u64..ib.len() {
+        if clot.lib.ascii_lower_byte(ib[i]) != clot.lib.ascii_lower_byte(cb[i]) { return false }
+    }
+    true
+}
+
+priv fn score_candidate(ib: [u8], cb: [u8], best_score: u64) -> u64 {
+    let ilen = ib.len()
+    let clen = cb.len()
+    if clen == 0u64 { return 99u64 }
+    let max_d = if ilen <= 2u64 || clen <= 2u64 { 1u64 } else { 2u64 }
+    let diff = if ilen >= clen { ilen - clen } else { clen - ilen }
+    if diff <= max_d {
+        let cap = if best_score <= 1u64 { 1u64 } else { max_d }
+        let d = edit_distance_bounded(ib, cb, cap)
+        if d == 0u64 { return 0u64 }
+        if d == 1u64 { return 1u64 }
+        if best_score >= 2u64 && is_prefix_ci_bytes(ib, cb) { return 2u64 }
+        if d <= max_d { return 3u64 }
+        return 99u64
+    }
+    if best_score >= 2u64 && is_prefix_ci_bytes(ib, cb) { return 2u64 }
+    99u64
+}
+
+// Suggest the closest command name using stack-allocated bounded edit distance <= 2 + prefix match.
+pub fn suggest_command(input: str, candidates: [str]) -> Option<str> {
+    let ib: [u8] = input
+    if ib.len() == 0u64 || candidates.len() == 0u64 { return .None }
+    let best_score: u64 = 99u64
+    let best_len: u64 = 999999u64
+    let best_idx: u64 = candidates.len()
+    for i in 0u64..candidates.len() {
+        let cb: [u8] = candidates[i]
+        let score = score_candidate(ib, cb, best_score)
+        if score < best_score || (score == best_score && score < 99u64 && cb.len() < best_len) {
+            best_score = score
+            best_len = cb.len()
+            best_idx = i
+            if score == 0u64 { break }
+        }
+    }
+    if best_idx < candidates.len() { .Some(candidates[best_idx].clone()) } else { .None }
+}
+
+priv fn find_cmd_idx(spec: CliSpec, name: str) -> Option<u64> {
+    for i in 0u64..spec.commands.len() {
+        if spec.commands[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cmd_names_of(spec: CliSpec) -> Vec<str> {
+    [c.name.clone() for c in spec.commands]
+}
+
+priv fn unknown_cmd_error(spec: CliSpec, bad: str) -> CliError {
+    let hint = match suggest_command(bad, cmd_names_of(spec)) {
+        .Some(best) => "did you mean '$best'?"
+        .None => "run '${spec.name} --help' for available commands"
+    }
+    CliError { code: "unknown_command", message: "unknown command '$bad'", hint }
+}
+
+priv fn flag_names_of(flags: [FlagSpec]) -> Vec<str> {
+    [f.name.clone() for f in flags]
+}
+
+priv fn eq_bytes_slice(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn find_long_flag_idx(flags: [FlagSpec], name: [u8]) -> Option<u64> {
+    for i in 0u64..flags.len() {
+        let fb: [u8] = flags[i].name
+        if eq_bytes_slice(fb, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn strip_leading_dash(s: str) -> str {
+    if s.starts_with("-") && s.len() > 1u64 { s[1u64..s.len()].clone() } else { s.clone() }
+}
+
+priv fn short_flag_matches(spec_short: str, wanted: [u8]) -> bool {
+    let sb: [u8] = spec_short
+    if sb.len() == 0u64 { return false }
+    let off = if sb[0u64] == 45u8 && sb.len() > 1u64 { 1u64 } else { 0u64 }
+    eq_bytes_slice(sb[off..sb.len()], wanted)
+}
+
+priv fn find_short_flag_idx(flags: [FlagSpec], short: [u8]) -> Option<u64> {
+    for i in 0u64..flags.len() {
+        if short_flag_matches(flags[i].short, short) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn apply_flag_slice(flag: FlagSpec, raw: str, eq: u64, argv: [str], i: u64, mut out: ParsedCli) -> Result<u64, CliError> {
+    let has_eq = eq < raw.len()
+    if !flag.takes_value {
+        if has_eq {
+            return .Err(CliError {
+                code: "unexpected_value"
+                message: "flag '--${flag.name}' does not take a value"
+                hint: "use '--${flag.name}' without '=...'"
+            })
+        }
+        out.flags.insert(flag.name.clone(), "true")
+        return .Ok(i + 1u64)
+    }
+    if has_eq {
+        out.flags.insert(flag.name.clone(), raw[(eq + 1u64)..raw.len()].clone())
+        return .Ok(i + 1u64)
+    }
+    if i + 1u64 >= argv.len() {
+        let vh = if flag.value_hint.is_empty() { "VALUE" } else { flag.value_hint.clone() }
+        return .Err(CliError {
+            code: "missing_value"
+            message: "missing value for '--${flag.name}'"
+            hint: "pass '--${flag.name} <$vh>'"
+        })
+    }
+    out.flags.insert(flag.name.clone(), argv[i + 1u64].clone())
+    .Ok(i + 2u64)
+}
+
+priv fn unknown_flag_error(shown: str, lookup: str, flags: [FlagSpec]) -> CliError {
+    let hint = match suggest_command(lookup, flag_names_of(flags)) {
+        .Some(best) => "did you mean '--$best'?"
+        .None => "run with '--help' to see supported flags"
+    }
+    CliError { code: "unknown_flag", message: "unknown flag '$shown'", hint }
+}
+
+priv fn parse_flag_token(flags: [FlagSpec], a: str, is_long: bool, argv: [str], i: u64, mut out: ParsedCli) -> Result<u64, CliError> {
+    let ab: [u8] = a
+    let prefix_len = if is_long { 2u64 } else { 1u64 }
+    let eq = std.bytes.find_byte(ab, prefix_len, ab.len(), 61u8)
+    let key = ab[prefix_len..eq]
+    let idx_opt = if is_long { find_long_flag_idx(flags, key) } else { find_short_flag_idx(flags, key) }
+    let .Some(idx) = idx_opt else {
+        let name_str = a[prefix_len..eq].clone()
+        let shown = if is_long { "--$name_str" } else { "-$name_str" }
+        return .Err(unknown_flag_error(shown, name_str, flags))
+    }
+    apply_flag_slice(flags[idx], a, eq, argv, i, mut out)
+}
+
+priv fn parse_dash_token(flags: [FlagSpec], a: str, ab: [u8], argv: [str], i: u64, mut out: ParsedCli) -> Result<u64, CliError> {
+    let n = ab.len()
+    if n == 2u64 && ab[1u64] == 45u8 {
+        for j in (i + 1u64)..argv.len() { out.passthrough.push(argv[j].clone()) }
+        return .Ok(argv.len())
+    }
+    if a == "--help" || a == "-h" {
+        out.help = true
+        return .Ok(argv.len())
+    }
+    if n == 1u64 {
+        out.positionals.push(a.clone())
+        return .Ok(i + 1u64)
+    }
+    parse_flag_token(flags, a, n > 2u64 && ab[1u64] == 45u8, argv, i, mut out)
+}
+
+priv fn parse_cmd_args(flags: [FlagSpec], argv: [str], start: u64, mut out: ParsedCli) -> Option<CliError> {
+    let i = start
+    while i < argv.len() {
+        let a = argv[i]
+        let ab: [u8] = a
+        if ab.len() > 0u64 && ab[0u64] == 45u8 {
+            match parse_dash_token(flags, a, ab, argv, i, mut out) {
+                .Ok(next_i) => { i = next_i }
+                .Err(e) => { return .Some(e) }
+            }
+            continue
+        }
+        out.positionals.push(a.clone())
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn parse_argv(spec: CliSpec, argv: [str]) -> Result<ParsedCli, CliError> {
+    let out = ParsedCli {}
+    if argv.len() == 0u64 { return .Ok(out) }
+    let first = argv[0]
+    if first == "--help" || first == "-h" {
+        out.help = true
+        return .Ok(out)
+    }
+    if first == "--version" || first == "-V" {
+        out.version = true
+        return .Ok(out)
+    }
+    if spec.commands.len() == 0u64 {
+        if parse_cmd_args([], argv, 0u64, mut out) is .Some(err) { return .Err(err) }
+        return .Ok(out)
+    }
+    if first == "help" {
+        if argv.len() == 1u64 {
+            out.help = true
+            return .Ok(out)
+        }
+        let target = argv[1]
+        let .Some(idx) = find_cmd_idx(spec, target) else {
+            return .Err(unknown_cmd_error(spec, target))
+        }
+        out.command = spec.commands[idx].name.clone()
+        out.help = true
+        return .Ok(out)
+    }
+    let .Some(idx) = find_cmd_idx(spec, first) else {
+        return .Err(unknown_cmd_error(spec, first))
+    }
+    out.command = spec.commands[idx].name.clone()
+    if parse_cmd_args(spec.commands[idx].flags, argv, 1u64, mut out) is .Some(err) { return .Err(err) }
+    .Ok(out)
+}
+
+priv fn pad_spaces(n: u64) -> str {
+    let b = std.text.Builder.with_capacity(n)
+    for _ in 0u64..n { b.push_byte(32u8) }
+    b.finish()
+}
+
+priv fn flag_label(f: FlagSpec) -> str {
+    let b = std.text.Builder.new()
+    if !f.short.is_empty() {
+        b.push_str("-${strip_leading_dash(f.short)}, ")
+    }
+    b.push_str("--${f.name}")
+    if f.takes_value {
+        let vh = if f.value_hint.is_empty() { "VALUE" } else { f.value_hint.clone() }
+        b.push_str(" <$vh>")
+    }
+    b.finish()
+}
+
+priv fn render_top_help(spec: CliSpec) -> str {
+    let b = std.text.Builder.new()
+    b.push_str(spec.name)
+    if !spec.version.is_empty() { b.push_str(" ${spec.version}") }
+    if !spec.summary.is_empty() { b.push_str(" - ${spec.summary}") }
+    b.push_str("\n\nUsage:\n  ${spec.name} <command> [options]\n")
+    if spec.commands.len() > 0u64 {
+        b.push_str("\nCommands:\n")
+        let width: u64 = 12u64
+        for c in spec.commands {
+            if c.name.len() + 2u64 > width { width = c.name.len() + 2u64 }
+        }
+        for c in spec.commands {
+            let pad = if width > c.name.len() { width - c.name.len() } else { 2u64 }
+            b.push_str("  ${c.name}${pad_spaces(pad)}${c.summary}\n")
+        }
+    }
+    b.push_str("\nOptions:\n  -h, --help      Show help\n  -V, --version   Show version\n")
+    b.push_str("\nRun '${spec.name} <command> --help' for command options.\n")
+    b.finish()
+}
+
+priv fn render_cmd_help(spec: CliSpec, cmd: CmdSpec) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("${spec.name} ${cmd.name}")
+    if !cmd.summary.is_empty() { b.push_str(" - ${cmd.summary}") }
+    let usage = if cmd.usage.is_empty() { "${spec.name} ${cmd.name} [options]" } else { cmd.usage.clone() }
+    b.push_str("\n\nUsage:\n  $usage\n\nOptions:\n")
+    let labels: Vec<str> = [flag_label(f) for f in cmd.flags]
+    let width: u64 = 16u64
+    for lbl in labels {
+        if lbl.len() + 2u64 > width { width = lbl.len() + 2u64 }
+    }
+    for i in 0u64..cmd.flags.len() {
+        let lbl = labels[i]
+        let pad = if width > lbl.len() { width - lbl.len() } else { 2u64 }
+        b.push_str("  $lbl${pad_spaces(pad)}${cmd.flags[i].summary}\n")
+    }
+    let hpad = if width > 10u64 { width - 10u64 } else { 2u64 }
+    b.push_str("  -h, --help${pad_spaces(hpad)}Show help for ${cmd.name}\n")
+    b.finish()
+}
+
+pub fn render_help(spec: CliSpec, cmd_name: str) -> str {
+    if cmd_name.is_empty() { return render_top_help(spec) }
+    match find_cmd_idx(spec, cmd_name) {
+        .Some(idx) => render_cmd_help(spec, spec.commands[idx])
+        .None => {
+            let err = unknown_cmd_error(spec, cmd_name)
+            "error: ${err.message}\nhint: ${err.hint}\n"
+        }
+    }
+}
+
+// Pre-sized Builder JSON serializer (zero struct/Vec cloning on render_help_json).
+priv fn json_needs_escape(b: [u8]) -> bool {
+    for c in b {
+        if c < 32u8 || c == 34u8 || c == 92u8 { return true }
+    }
+    false
+}
+
+priv fn push_json_hex4(mut out: std.text.Builder, c: u8) {
+    let hi = (c >> 4u8) & 15u8
+    let lo = c & 15u8
+    out.push_str("\\u00")
+    out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+    out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+}
+
+priv fn push_json_str(mut out: std.text.Builder, s: str) {
+    out.push_byte(34u8)
+    let b: [u8] = s
+    if !json_needs_escape(b) {
+        out.push_str(s)
+        out.push_byte(34u8)
+        return
+    }
+    for c in b {
+        match c {
+            34u8 => out.push_str("\\\"")
+            92u8 => out.push_str("\\\\")
+            10u8 => out.push_str("\\n")
+            13u8 => out.push_str("\\r")
+            9u8 => out.push_str("\\t")
+            _ => if c < 32u8 { push_json_hex4(mut out, c) } else { out.push_byte(c) }
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_flag_json(mut out: std.text.Builder, f: FlagSpec) {
+    out.push_str("{\"name\":")
+    push_json_str(mut out, f.name)
+    out.push_str(",\"short\":")
+    push_json_str(mut out, f.short)
+    out.push_str(if f.takes_value { ",\"takes_value\":true,\"summary\":" } else { ",\"takes_value\":false,\"summary\":" })
+    push_json_str(mut out, f.summary)
+    out.push_str(",\"value_hint\":")
+    push_json_str(mut out, f.value_hint)
+    out.push_byte(125u8)
+}
+
+priv fn push_cmd_json(mut out: std.text.Builder, c: CmdSpec) {
+    out.push_str("{\"name\":")
+    push_json_str(mut out, c.name)
+    out.push_str(",\"summary\":")
+    push_json_str(mut out, c.summary)
+    out.push_str(",\"usage\":")
+    push_json_str(mut out, c.usage)
+    out.push_str(",\"flags\":[")
+    for i in 0u64..c.flags.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_flag_json(mut out, c.flags[i])
+    }
+    out.push_str("]}")
+}
+
+pub fn render_help_json(spec: CliSpec, cmd_name: str) -> str {
+    if cmd_name.is_empty() {
+        let est = 96u64 + spec.commands.len() * 256u64
+        let out = std.text.Builder.with_capacity(est)
+        out.push_str("{\"name\":")
+        push_json_str(mut out, spec.name)
+        out.push_str(",\"version\":")
+        push_json_str(mut out, spec.version)
+        out.push_str(",\"summary\":")
+        push_json_str(mut out, spec.summary)
+        out.push_str(",\"commands\":[")
+        for i in 0u64..spec.commands.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            push_cmd_json(mut out, spec.commands[i])
+        }
+        out.push_str("]}")
+        return out.finish()
+    }
+    match find_cmd_idx(spec, cmd_name) {
+        .Some(idx) => {
+            let est = 128u64 + spec.commands[idx].flags.len() * 128u64
+            let out = std.text.Builder.with_capacity(est)
+            out.push_str("{\"cli\":")
+            push_json_str(mut out, spec.name)
+            out.push_str(",\"version\":")
+            push_json_str(mut out, spec.version)
+            out.push_str(",\"command\":")
+            push_cmd_json(mut out, spec.commands[idx])
+            out.push_byte(125u8)
+            out.finish()
+        }
+        .None => {
+            let err = unknown_cmd_error(spec, cmd_name)
+            let out = std.text.Builder.with_capacity(128u64)
+            out.push_str("{\"error\":")
+            push_json_str(mut out, err.code)
+            out.push_str(",\"command\":")
+            push_json_str(mut out, cmd_name)
+            out.push_str(",\"hint\":")
+            push_json_str(mut out, err.hint)
+            out.push_byte(125u8)
+            out.finish()
+        }
+    }
+}

@@ -1,0 +1,184 @@
+namespace clot.lib.cli_tests
+
+priv fn sample_spec() -> clot.lib.cli.CliSpec {
+    clot.lib.cli.CliSpec {
+        name: "freewill"
+        version: "0.2.0"
+        summary: "Local decisions, CRM & telemetry CLI"
+        commands: [
+            clot.lib.cli.CmdSpec {
+                name: "propose"
+                summary: "Record a structured decision proposal"
+                usage: "freewill propose <title> [--db PATH] [--json]"
+                flags: [
+                    clot.lib.cli.FlagSpec { name: "db", short: "d", takes_value: true, summary: "SQLite database path", value_hint: "PATH" }
+                    clot.lib.cli.FlagSpec { name: "priority", short: "p", takes_value: true, summary: "Priority level 0..4", value_hint: "N" }
+                    clot.lib.cli.FlagSpec { name: "json", short: "j", takes_value: false, summary: "Emit machine-readable JSON" }
+                    clot.lib.cli.FlagSpec { name: "dry-run", takes_value: false, summary: "Preview without writing" }
+                ]
+            }
+            clot.lib.cli.CmdSpec {
+                name: "submit"
+                summary: "Queue a branch for the merge watcher"
+                usage: "freewill submit [branch] [--wait] [--priority LEVEL]"
+                flags: [
+                    clot.lib.cli.FlagSpec { name: "wait", short: "w", takes_value: false, summary: "Wait for merge completion" }
+                    clot.lib.cli.FlagSpec { name: "priority", takes_value: true, summary: "Queue priority", value_hint: "LEVEL" }
+                ]
+            }
+            clot.lib.cli.CmdSpec {
+                name: "check"
+                summary: "Run validation checks"
+                flags: [
+                    clot.lib.cli.FlagSpec { name: "strict", takes_value: false, summary: "Fail on warnings" }
+                ]
+            }
+            clot.lib.cli.CmdSpec {
+                name: "wt"
+                summary: "Manage isolated worktrees"
+                flags: []
+            }
+        ]
+    }
+}
+
+test "parse_argv handles subcommands, long/short/inline/bool flags, positionals, and passthrough" {
+    let spec = sample_spec()
+    let res = clot.lib.cli.parse_argv(spec, [
+        "propose", "Adopt Blood CLI", "--db", "/tmp/fw.db", "--priority=1", "-j", "--dry-run", "--", "--extra", "raw-arg"
+    ])
+    let .Ok(p) = res else { assert false; return }
+    assert p.command == "propose"
+    assert !p.help && !p.version
+    assert (p.flags.get_cloned("db") ?? "") == "/tmp/fw.db"
+    assert (p.flags.get_cloned("priority") ?? "") == "1"
+    assert (p.flags.get_cloned("json") ?? "") == "true"
+    assert (p.flags.get_cloned("dry-run") ?? "") == "true"
+    assert p.positionals.len() == 1u64 && p.positionals[0] == "Adopt Blood CLI"
+    assert p.passthrough.len() == 2u64 && p.passthrough[0] == "--extra" && p.passthrough[1] == "raw-arg"
+
+    // Short value flag forms (`-d PATH` and `-p=2`).
+    let res2 = clot.lib.cli.parse_argv(spec, ["propose", "-d", "/var/fw.db", "-p=2", "item"])
+    let .Ok(p2) = res2 else { assert false; return }
+    assert (p2.flags.get_cloned("db") ?? "") == "/var/fw.db"
+    assert (p2.flags.get_cloned("priority") ?? "") == "2"
+    assert p2.positionals.len() == 1u64 && p2.positionals[0] == "item"
+}
+
+test "parse_argv handles top-level and per-subcommand --help, -h, help <cmd>, and --version" {
+    let spec = sample_spec()
+    let .Ok(h1) = clot.lib.cli.parse_argv(spec, ["--help"]) else { assert false; return }
+    assert h1.help && h1.command.is_empty()
+
+    let .Ok(h2) = clot.lib.cli.parse_argv(spec, ["-h"]) else { assert false; return }
+    assert h2.help && h2.command.is_empty()
+
+    let .Ok(h3) = clot.lib.cli.parse_argv(spec, ["help"]) else { assert false; return }
+    assert h3.help && h3.command.is_empty()
+
+    let .Ok(h4) = clot.lib.cli.parse_argv(spec, ["help", "submit"]) else { assert false; return }
+    assert h4.help && h4.command == "submit"
+
+    let .Ok(h5) = clot.lib.cli.parse_argv(spec, ["submit", "--help"]) else { assert false; return }
+    assert h5.help && h5.command == "submit"
+
+    let .Ok(h6) = clot.lib.cli.parse_argv(spec, ["propose", "-h"]) else { assert false; return }
+    assert h6.help && h6.command == "propose"
+
+    let .Ok(v1) = clot.lib.cli.parse_argv(spec, ["--version"]) else { assert false; return }
+    assert v1.version && !v1.help
+
+    let .Ok(v2) = clot.lib.cli.parse_argv(spec, ["-V"]) else { assert false; return }
+    assert v2.version
+
+    // `--help` after `--` belongs to passthrough, not CLI help.
+    let .Ok(pt) = clot.lib.cli.parse_argv(spec, ["submit", "--", "--help"]) else { assert false; return }
+    assert !pt.help && pt.passthrough.len() == 1u64 && pt.passthrough[0] == "--help"
+}
+
+test "parse_argv returns structured errors for unknown commands, unknown flags, missing and unexpected values" {
+    let spec = sample_spec()
+
+    // Unknown command with typo suggestion.
+    let .Err(e1) = clot.lib.cli.parse_argv(spec, ["submt"]) else { assert false; return }
+    assert e1.code == "unknown_command"
+    assert e1.hint == "did you mean 'submit'?"
+
+    // Transposition typo (`chekc` -> `check`).
+    let .Err(e1b) = clot.lib.cli.parse_argv(spec, ["chekc"]) else { assert false; return }
+    assert e1b.code == "unknown_command"
+    assert e1b.hint == "did you mean 'check'?"
+
+    // Unknown command with no close candidate.
+    let .Err(e2) = clot.lib.cli.parse_argv(spec, ["zzzzzz"]) else { assert false; return }
+    assert e2.code == "unknown_command"
+    assert e2.hint.contains("freewill --help")
+
+    // Unknown flag with suggestion.
+    let .Err(e3) = clot.lib.cli.parse_argv(spec, ["propose", "--jsno"]) else { assert false; return }
+    assert e3.code == "unknown_flag"
+    assert e3.hint == "did you mean '--json'?"
+
+    // Missing value for value flag.
+    let .Err(e4) = clot.lib.cli.parse_argv(spec, ["propose", "--db"]) else { assert false; return }
+    assert e4.code == "missing_value"
+    assert e4.message.contains("--db")
+
+    // Unexpected value on boolean flag.
+    let .Err(e5) = clot.lib.cli.parse_argv(spec, ["propose", "--json=true"]) else { assert false; return }
+    assert e5.code == "unexpected_value"
+    assert e5.message.contains("--json")
+}
+
+test "suggest_command handles edits, transpositions, prefixes, case, and avoids false positives on short names" {
+    let cands = ["check", "submit", "secrets", "explain", "wt", "ci", "doctor"]
+    assert (clot.lib.cli.suggest_command("submt", cands) ?? "") == "submit"
+    assert (clot.lib.cli.suggest_command("chekc", cands) ?? "") == "check"
+    assert (clot.lib.cli.suggest_command("SCRETS", cands) ?? "") == "secrets"
+    assert (clot.lib.cli.suggest_command("explian", cands) ?? "") == "explain"
+    assert (clot.lib.cli.suggest_command("sub", cands) ?? "") == "submit"
+    assert (clot.lib.cli.suggest_command("doc", cands) ?? "") == "doctor"
+    assert clot.lib.cli.suggest_command("bogus", cands) is .None
+    assert clot.lib.cli.suggest_command("zz", cands) is .None
+    assert clot.lib.cli.suggest_command("", cands) is .None
+}
+
+test "render_help and render_help_json emit clean human and machine-readable output" {
+    let spec = sample_spec()
+    let top = clot.lib.cli.render_help(spec, "")
+    assert top.contains("freewill 0.2.0")
+    assert top.contains("propose")
+    assert top.contains("submit")
+    assert top.contains("freewill <command> --help")
+
+    let sub = clot.lib.cli.render_help(spec, "propose")
+    assert sub.contains("freewill propose - Record a structured decision proposal")
+    assert sub.contains("-d, --db <PATH>")
+    assert sub.contains("-j, --json")
+    assert !sub.contains("Queue a branch for the merge watcher")
+
+    let unk = clot.lib.cli.render_help(spec, "submt")
+    assert unk.contains("did you mean 'submit'?")
+
+    let top_json = clot.lib.cli.render_help_json(spec, "")
+    let tv = std.json.Value.parse(top_json)?
+    let .Some(tn) = tv.get_view("name") else { assert false; return }
+    assert (tn.as_str() ?? "") == "freewill"
+    let .Some(tc) = tv.get_view("commands") else { assert false; return }
+    assert tc.is_array()
+
+    let sub_json = clot.lib.cli.render_help_json(spec, "submit")
+    let sv = std.json.Value.parse(sub_json)?
+    let .Some(sc) = sv.get_view("cli") else { assert false; return }
+    assert (sc.as_str() ?? "") == "freewill"
+    let .Some(scmd) = sv.get_view("command") else { assert false; return }
+    let .Some(sname) = scmd.get_view("name") else { assert false; return }
+    assert (sname.as_str() ?? "") == "submit"
+
+    let err_json = clot.lib.cli.render_help_json(spec, "submt")
+    let ev = std.json.Value.parse(err_json)?
+    let .Some(ee) = ev.get_view("error") else { assert false; return }
+    assert (ee.as_str() ?? "") == "unknown_command"
+    let .Some(eh) = ev.get_view("hint") else { assert false; return }
+    assert (eh.as_str() ?? "") == "did you mean 'submit'?"
+}

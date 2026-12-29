@@ -1,0 +1,103 @@
+namespace clot
+
+test "explain covers all required anti-cheat, hygiene, secrets, and Blood rules" {
+    let required = [
+        "guard/test-skip",
+        "guard/test-only",
+        "guard/lint-disable",
+        "guard/type-ignore",
+        "guard/empty-catch",
+        "hygiene/max-lines",
+        "hygiene/max-bytes",
+        "hygiene/binary-file",
+        "hygiene/conflict-marker",
+        "secrets/hardcoded",
+        "secrets/high-entropy",
+        "blood/no-net",
+        "blood/layer-wall",
+    ]
+    for id in required {
+        let .Some(doc) = explain_lookup(id) else { assert false; return }
+        assert doc.id == id
+        assert !doc.category.is_empty()
+        assert !doc.severity.is_empty()
+        assert !doc.summary.is_empty()
+        assert !doc.why.is_empty()
+        assert !doc.bad_example.is_empty()
+        assert !doc.good_example.is_empty()
+        assert !doc.fix.is_empty()
+    }
+    // Secrets and conflict markers must never be suppressible.
+    assert !(explain_lookup("secrets/hardcoded") ?? RuleDoc { id: "", category: "", severity: "", summary: "", why: "", bad_example: "", good_example: "", fix: "", suppressible: true }).suppressible
+    assert !(explain_lookup("secrets/high-entropy") ?? RuleDoc { id: "", category: "", severity: "", summary: "", why: "", bad_example: "", good_example: "", fix: "", suppressible: true }).suppressible
+    assert !(explain_lookup("hygiene/conflict-marker") ?? RuleDoc { id: "", category: "", severity: "", summary: "", why: "", bad_example: "", good_example: "", fix: "", suppressible: true }).suppressible
+    assert !(explain_lookup("blood/no-net") ?? RuleDoc { id: "", category: "", severity: "", summary: "", why: "", bad_example: "", good_example: "", fix: "", suppressible: true }).suppressible
+}
+
+test "explain resolves aliases, formats text/JSON, and suggests nearest rule on typos" {
+    let .Some(aliased) = explain_lookup("security/hardcoded-secret") else { assert false; return }
+    assert aliased.id == "secrets/hardcoded" && !aliased.suppressible
+
+    let .Some(doc) = explain_lookup("guard/test-only") else { assert false; return }
+    let txt = format_rule_doc_text(doc)
+    assert txt.contains("guard/test-only") && txt.contains("Bad example:") && txt.contains("Good example:") && txt.contains("Fix:")
+
+    let js = std.json.encode(doc)
+    let v = std.json.Value.parse(js)?
+    let .Some(vid) = v.get_view("id") else { assert false; return }
+    assert (vid.as_str() ?? "") == "guard/test-only"
+    let .Some(vsup) = v.get_view("suppressible") else { assert false; return }
+    assert (vsup.as_bool() ?? false)
+
+    let list_txt = format_rule_list_text(explain_all_rules())
+    assert list_txt.contains("guard/test-skip") && list_txt.contains("blood/no-net")
+
+    assert (explain_suggest("guard/test-onl") ?? "") == "guard/test-only"
+    assert (explain_suggest("secrets/hardcodd") ?? "") == "secrets/hardcoded"
+    assert (explain_suggest("blood/no-nt") ?? "") == "blood/no-net"
+    assert explain_lookup("nonexistent/rule") is .None
+}
+
+test "subcommand help returns focused usage for wt, submit, ci, secrets, check, and explain" {
+    let p_wt = parse_args(["wt", "--help"])
+    assert p_wt.cmd == .Help && p_wt.help_cmd == "wt"
+    let wt_h = subcommand_help_text("wt")
+    assert wt_h.contains("clot wt") && wt_h.contains("open") && wt_h.contains("finish")
+    assert !wt_h.contains("clot verify-release")
+
+    let p_ci = parse_args(["ci", "-h"])
+    assert p_ci.cmd == .Help && p_ci.help_cmd == "ci"
+    let ci_h = subcommand_help_text("ci")
+    assert ci_h.contains("clot ci") && ci_h.contains("watch") && !ci_h.contains("clot verify-release")
+
+    let sub_h = subcommand_help_text("submit")
+    assert sub_h.contains("clot submit") && sub_h.contains("--wait") && !sub_h.contains("clot verify-release")
+
+    let sec_h = subcommand_help_text("secrets")
+    assert sec_h.contains("clot secrets") && sec_h.contains("--staged") && !sec_h.contains("clot verify-release")
+
+    let exp_h = subcommand_help_text("explain")
+    assert exp_h.contains("clot explain") && exp_h.contains("--list") && !exp_h.contains("clot verify-release")
+
+    let p_help_sub = parse_args(["help", "submit"])
+    assert p_help_sub.cmd == .Help && p_help_sub.help_cmd == "submit"
+
+    let p_top = parse_args(["--help"])
+    assert p_top.cmd == .Help && p_top.help_cmd.is_empty()
+}
+
+test "implicit root vs explicit subcommand flags distinguish unknown commands from directories" {
+    let p_dir = parse_args(["."])
+    assert p_dir.cmd == .Check && !p_dir.explicit_cmd && p_dir.root_set && p_dir.root == "."
+
+    let p_explicit = parse_args(["check", "."])
+    assert p_explicit.cmd == .Check && p_explicit.explicit_cmd && p_explicit.root_set && p_explicit.root == "."
+
+    let p_typo = parse_args(["submt"])
+    assert p_typo.cmd == .Check && !p_typo.explicit_cmd && p_typo.root_set && p_typo.root == "submt"
+
+    assert (clot.lib.cli.suggest_command("submt", all_clot_commands()) ?? "") == "submit"
+    assert (clot.lib.cli.suggest_command("chekc", all_clot_commands()) ?? "") == "check"
+    assert (clot.lib.cli.suggest_command("explian", all_clot_commands()) ?? "") == "explain"
+    assert clot.lib.cli.suggest_command("bogus", all_clot_commands()) is .None
+}

@@ -607,6 +607,44 @@ priv fn cmd_queue(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.
     }
 }
 
+pub fn all_clot_commands() -> Vec<str> {
+    [
+        "check", "explain", "paths", "loc", "hash", "ratchet", "queue", "hooks", "commit-msg",
+        "run", "wt", "gate", "land", "ci", "setup-agent", "init", "doctor", "version", "help",
+        "submit", "changelog", "prepare-commit-msg", "graph", "layer-wall", "cache", "affected",
+        "secrets", "rules", "lint", "act", "train", "branch-check", "task", "ls", "prune",
+        "boundaries", "dup", "flaky", "stack", "verify-release", "test", "issue", "ready",
+        "lineage", "fleet", "arch", "pulse", "tools", "coverage", "gen", "bench", "otel",
+        "verify", "release", "docs", "mcp", "lsp", "x",
+    ]
+}
+
+priv fn emit_unknown_command(fmt: OutputFormat, bad: str) -> u8 needs { std.sys.Stdio } {
+    let fix = match clot.lib.cli.suggest_command(bad, all_clot_commands()) {
+        .Some(best) => "did you mean '$best'? (run 'clot --help' for all commands)"
+        .None => "run 'clot --help' for all commands"
+    }
+    emit_cli_error(fmt, "unknown_command", "unknown command '$bad'", fix)
+    2u8
+}
+
+priv fn is_unknown_implicit_command(p: ParsedArgs) -> bool needs { std.sys.Fs } {
+    if p.explicit_cmd || !p.root_set || p.cmd == .Help || p.cmd == .Version { return false }
+    let exists = try { std.sys.Fs.exists(p.root)? } catch { std.sys.IoError { .. } => false }
+    !exists
+}
+
+priv fn emit_help_cmd(p: ParsedArgs) -> u8 needs { std.sys.Stdio } {
+    if p.help_cmd.is_empty() {
+        write_stdout(help_text())
+        return 0u8
+    }
+    match subcommand_help_opt(p.help_cmd) {
+        .Some(h) => { write_stdout(h); 0u8 }
+        .None => emit_unknown_command(p.format, p.help_cmd)
+    }
+}
+
 pub fn main() {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         // Scripts first: a cached `clot x` starts its binary before any other command is parsed.
@@ -614,12 +652,17 @@ pub fn main() {
         if raw.len() > 0u64 && raw[0].view_range(0u64, raw[0].len()) == std.bytes.of_str("x") { let ec = cmd_x(raw); if ec != 0u8 { std.sys.Process.exit(ec) }; return }
         if is_ext_command(std.os.args()) { let ec = cmd_ext(std.os.args()); if ec != 0u8 { std.sys.Process.exit(ec) }; return }
         let p = parse_args(std.os.args())
+        if is_unknown_implicit_command(p) {
+            let ec = emit_unknown_command(p.format, p.root)
+            std.sys.Process.exit(ec)
+            return
+        }
         if !p.error_msg.is_empty() {
             emit_cli_error(p.format, p.error_msg, "Invalid command-line usage.", "Run `clot --help` to see valid commands and flags.")
             std.sys.Process.exit(2u8)
         }
         let code = match p.cmd {
-            .Help => { write_stdout(help_text()); 0u8 }
+            .Help => emit_help_cmd(p)
             .Version => { write_stdout("clot ${VERSION}\n"); 0u8 }
             .SetupAgent => { write_stdout(format_setup_agent(p.format)); 0u8 }
             .Doctor => cmd_doctor(p)

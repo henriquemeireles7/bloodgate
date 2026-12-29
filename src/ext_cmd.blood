@@ -10,7 +10,7 @@ pub fn is_ext_command(args: [str]) -> bool {
     if a == "hooks" { return b == "run" || b == "list" || b == "migrate" || b == "stats" || b == "doctor" }
     if a == "queue" { return b == "approve" || b == "train" || b == "pause" || b == "resume" }
     if a == "wt" { return b == "env" || b == "list" || b == "gc" || b == "cow" || b == "conflicts" || b == "checkpoint" || b == "restore" || b == "lease" || b == "sync" || wt_admin_sub(b) }
-    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "layer-wall" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "lineage" || a == "fleet" || a == "arch" || a == "pulse" || a == "tools" || a == "coverage" || a == "gen" || a == "bench" || a == "otel" || a == "verify" || a == "release" || a == "docs" || a == "mcp" || a == "lsp" || is_ws_command(a)
+    a == "submit" || a == "changelog" || a == "prepare-commit-msg" || a == "graph" || a == "layer-wall" || a == "cache" || a == "affected" || a == "secrets" || a == "rules" || a == "lint" || a == "act" || a == "train" || a == "branch-check" || a == "task" || a == "dup" || a == "flaky" || a == "stack" || a == "verify-release" || a == "test" || a == "issue" || a == "ready" || a == "lineage" || a == "fleet" || a == "arch" || a == "pulse" || a == "tools" || a == "coverage" || a == "gen" || a == "bench" || a == "otel" || a == "verify" || a == "release" || a == "docs" || a == "mcp" || a == "lsp" || a == "explain" || is_ws_command(a)
 }
 
 pub fn ext_bool_flags() -> Vec<str> {
@@ -547,8 +547,9 @@ priv fn cmd_ext_dispatch(first: str, sub: str, a: ExtArgs, root: str, ext: ExtCo
 pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let first = args[0]
     // The issue tracker and the release check (its post-quantum verifier) run in clot-issue.
+    if first == "verify-release" && ext_wants_help(args) { write_stdout(subcommand_help_text(first)); return 0u8 }
     if list_has(["issue", "ready", "verify-release", "lineage", "fleet"], first) { return cmd_issue_exec(args) }
-    if ext_wants_help(args) { write_stdout(help_text()); return 0u8 }
+    if ext_wants_help(args) { write_stdout(subcommand_help_text(first)); return 0u8 }
     if list_has(["verify", "release", "docs"], first) { return cmd_vrd(first, args) }
     if first == "mcp" { return cmd_mcp() }
     if first == "lsp" { return cmd_lsp() }
@@ -560,6 +561,7 @@ pub fn cmd_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.C
     }
     if first == "gen" { return cmd_gen(a, "") }
     if first == "bench" { return cmd_bench(a) }
+    if first == "explain" { return cmd_explain(a) }
     let root = if takes_plain_words(first) || (first == "wt" && wt_admin_sub(sub)) { ext_root_plain(a) } else { ext_root(mut a) }
     let .Some(ext) = ext_load_cfg_or_emit(a, first, root) else { return 2u8 }
     cmd_ext_dispatch(first, sub, a, root, ext)

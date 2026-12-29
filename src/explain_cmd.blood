@@ -1,0 +1,361 @@
+namespace clot
+
+// Offline `clot explain <rule> [--json]` and `clot explain --list [--json]`.
+// Zero filesystem/network I/O: all built-in rule docs live in-binary so agents and developers
+// get instant explanations, bad/good examples, and fix steps even outside a git repository.
+
+@derive(std.Json, Eq, Show)
+pub struct RuleDoc {
+    pub id: str
+    pub category: str
+    pub severity: str
+    pub summary: str
+    pub why: str
+    pub bad_example: str
+    pub good_example: str
+    pub fix: str
+    pub suppressible: bool
+}
+
+priv fn rule_guard(id: str) -> Option<RuleDoc> {
+    if id == "guard/test-skip" {
+        return .Some(RuleDoc {
+            id: "guard/test-skip", category: "anti-cheat", severity: "error"
+            summary: "Forbids skipping tests with .skip(), xit(), xdescribe(), t.Skip(), or #[ignore]." // clot-ok: explain rule documentation literal
+            why: "Skipping failing tests turns red builds green without fixing the underlying regression."
+            bad_example: "test.skip(\"validates webhook signature\", () => { ... })" // clot-ok: explain rule bad example literal
+            good_example: "test(\"validates webhook signature\", () => { expect(verify(sig)).toBe(true) })"
+            fix: "Remove the skip modifier and fix the test or implementation; if genuinely platform-gated, justify with `clot-ok: <reason>`."
+            suppressible: true
+        })
+    }
+    if id == "guard/test-only" {
+        return .Some(RuleDoc {
+            id: "guard/test-only", category: "anti-cheat", severity: "error"
+            summary: "Forbids focusing a single test with .only() so the rest of the suite is silently dropped." // clot-ok: explain rule documentation literal
+            why: "A committed .only() causes the test runner to execute one test and report PASS while skipping hundreds of tests." // clot-ok: explain rule documentation literal
+            bad_example: "describe.only(\"checkout\", () => { it(\"charges\", () => {}) })" // clot-ok: explain rule bad example literal
+            good_example: "describe(\"checkout\", () => { it(\"charges\", () => {}) })"
+            fix: "Remove .only() before committing so the full test suite runs." // clot-ok: explain rule documentation literal
+            suppressible: true
+        })
+    }
+    if id == "guard/lint-disable" {
+        return .Some(RuleDoc {
+            id: "guard/lint-disable", category: "anti-cheat", severity: "error"
+            summary: "Forbids blanket linter suppressions (eslint-disable, oxlint-disable, biome-ignore, # noqa)." // clot-ok: explain rule documentation literal
+            why: "Disabling lint checks hides real bugs and silently erodes codebase invariants."
+            bad_example: "// eslint-disable-next-line no-unused-vars" // clot-ok: explain rule bad example literal
+            good_example: "const _unused = computeAuditHash(payload)"
+            fix: "Fix the underlying lint violation instead of silencing the linter, or justify explicitly with `clot-ok: <reason>`."
+            suppressible: true
+        })
+    }
+    if id == "guard/type-ignore" {
+        return .Some(RuleDoc {
+            id: "guard/type-ignore", category: "anti-cheat", severity: "error"
+            summary: "Forbids TypeScript type-checker bypasses (@ts-ignore, @ts-expect-error)." // clot-ok: explain rule documentation literal
+            why: "Suppressing type errors lets null/shape mismatches ship to production unchecked."
+            bad_example: "// @ts-ignore\nconst total = order.price * qty" // clot-ok: explain rule bad example literal
+            good_example: "const price = order.price ?? 0\nconst total = price * qty"
+            fix: "Narrow or fix the type annotation properly instead of bypassing the type checker."
+            suppressible: true
+        })
+    }
+    if id == "guard/empty-catch" {
+        return .Some(RuleDoc {
+            id: "guard/empty-catch", category: "anti-cheat", severity: "error"
+            summary: "Forbids empty catch blocks that swallow runtime exceptions silently."
+            why: "Swallowed errors mask failed writes, auth checks, and corrupt state during incidents."
+            bad_example: "try { saveReceipt(r) } catch (err) {}" // clot-ok: explain rule bad example literal
+            good_example: "try { saveReceipt(r) } catch (err) { logError(\"receipt_save_failed\", err); throw err }"
+            fix: "Handle, log, or rethrow the caught error; if intentionally ignored, document why with `clot-ok: <reason>`."
+            suppressible: true
+        })
+    }
+    if id == "guard/test-tamper" {
+        return .Some(RuleDoc {
+            id: "guard/test-tamper", category: "anti-cheat", severity: "error"
+            summary: "Combined anti-cheat rule catching test skipping (.skip/.only) and linter/type suppressions."
+            why: "AI agents and rushed edits can pass CI by disabling tests or linters instead of fixing root causes."
+            bad_example: "it.skip(\"enforces tenant isolation\", () => { ... })" // clot-ok: explain rule bad example literal
+            good_example: "it(\"enforces tenant isolation\", () => { expect(fetchTenant(b)).toThrow() })"
+            fix: "Restore the test or fix the lint/type error; justify unavoidable cases with `clot-ok: <reason>`."
+            suppressible: true
+        })
+    }
+    .None
+}
+
+priv fn rule_hygiene(id: str) -> Option<RuleDoc> {
+    if id == "hygiene/max-lines" {
+        return .Some(RuleDoc {
+            id: "hygiene/max-lines", category: "hygiene", severity: "warn"
+            summary: "Flags source files exceeding the configured max_file_lines budget (default 800)."
+            why: "Monolithic files waste AI context windows, increase merge conflicts, and mix unrelated responsibilities."
+            bad_example: "// src/app.ts: 1,420 lines mixing HTTP routes, SQL queries, and HTML rendering"
+            good_example: "// Split into src/routes.ts (180 lines), src/store.ts (210 lines), src/render.ts (160 lines)"
+            fix: "Split the file by cohesive responsibility so each module stays within max_file_lines."
+            suppressible: true
+        })
+    }
+    if id == "hygiene/max-bytes" {
+        return .Some(RuleDoc {
+            id: "hygiene/max-bytes", category: "hygiene", severity: "warn"
+            summary: "Skips or flags oversized source files exceeding max_file_bytes (default 4 MiB)."
+            why: "Multi-megabyte generated bundles or dumps bloat git history and slow down scans and editors."
+            bad_example: "// dist/vendor-bundle.js (6.2 MiB) committed directly to git"
+            good_example: "// Build artifacts excluded via .gitignore and skip_dirs in clot.json"
+            fix: "Remove generated or oversized files from git, add them to .gitignore, or split large fixtures."
+            suppressible: true
+        })
+    }
+    if id == "hygiene/binary-file" {
+        return .Some(RuleDoc {
+            id: "hygiene/binary-file", category: "hygiene", severity: "warn"
+            summary: "Flags oversized binary blobs exceeding max_binary_bytes (default 1 MiB)."
+            why: "Large committed binaries permanently inflate every git clone and slow down worktree creation."
+            bad_example: "// assets/demo-raw.mov (18 MiB) tracked in git"
+            good_example: "// Store media in object storage or compress assets under max_binary_bytes"
+            fix: "Move large binary assets out of git into release artifacts or object storage."
+            suppressible: true
+        })
+    }
+    if id == "hygiene/conflict-marker" {
+        return .Some(RuleDoc {
+            id: "hygiene/conflict-marker", category: "hygiene", severity: "error"
+            summary: "Forbids unresolved git merge conflict markers at column 0."
+            why: "Unresolved conflict markers corrupt source files, break builds, and silently drop changes."
+            bad_example: "  <<<<<<< HEAD\n  const mode = \"fast\"\n  =======\n  const mode = \"safe\"\n  >>>>>>> main"
+            good_example: "const mode = \"safe\""
+            fix: "Resolve the git merge conflict completely and delete all conflict marker lines."
+            suppressible: false
+        })
+    }
+    if id == "hygiene/sensitive-file" {
+        return .Some(RuleDoc {
+            id: "hygiene/sensitive-file", category: "hygiene", severity: "error"
+            summary: "Forbids committing .env files, private key files (.pem/.key), or credential stores."
+            why: "Committed credential files leak secrets to every clone, fork, and CI log permanently."
+            bad_example: "// .env.production or certs/server.pem added to git"
+            good_example: "// .env.example with placeholder values; real .env ignored in .gitignore"
+            fix: "Remove the file with `git rm --cached`, add it to .gitignore, and rotate any exposed keys."
+            suppressible: false
+        })
+    }
+    .None
+}
+
+priv fn rule_secrets(id: str) -> Option<RuleDoc> {
+    if id == "secrets/hardcoded" {
+        return .Some(RuleDoc {
+            id: "secrets/hardcoded", category: "secrets", severity: "error"
+            summary: "Detects hardcoded cloud keys, payment tokens, GitHub/Slack tokens, and PEM private keys."
+            why: "Hardcoded credentials committed to git are exposed to every clone and cannot be safely suppressed."
+            bad_example: "const stripeKey = \"sk_live_EXAMPLE_KEY\""
+            good_example: "const stripeKey = process.env.STRIPE_SECRET_KEY ?? \"\""
+            fix: "Move the secret to an environment variable or vault and immediately rotate the exposed credential."
+            suppressible: false
+        })
+    }
+    if id == "secrets/high-entropy" {
+        return .Some(RuleDoc {
+            id: "secrets/high-entropy", category: "secrets", severity: "error"
+            summary: "Detects high-entropy quoted strings (>= 4.5 bits/char) assigned near secret/token/password identifiers."
+            why: "Random API keys and bearer tokens without standard prefixes still leak live access when hardcoded."
+            bad_example: "const api_key = \"<32-char random base64 token>\""
+            good_example: "const api_key = requireEnv(\"API_KEY\")"
+            fix: "Load the credential from environment or secret manager and rotate if it was ever live."
+            suppressible: false
+        })
+    }
+    .None
+}
+
+priv fn rule_blood(id: str) -> Option<RuleDoc> {
+    if id == "blood/no-net" {
+        return .Some(RuleDoc {
+            id: "blood/no-net", category: "blood", severity: "error"
+            summary: "Enforces zero .Net capability in zero-network Blood packages and libraries."
+            why: "Omitting .Net from package.blood lets the Blood compiler prove at compile time that code cannot phone home."
+            bad_example: "Package { name: \"clot.lib\", caps: [.Net] }"
+            good_example: "Package { name: \"clot.lib\", caps: [] }"
+            fix: "Remove .Net from package.blood caps and keep network I/O strictly inside authorized transport layers."
+            suppressible: false
+        })
+    }
+    if id == "blood/layer-wall" {
+        return .Some(RuleDoc {
+            id: "blood/layer-wall", category: "blood", severity: "error"
+            summary: "Enforces architectural layer boundaries so lower layers and apps never import forbidden targets."
+            why: "Upward or cross-app imports create circular coupling and break standalone package reuse."
+            bad_example: "// apps/billing/src/main.blood importing apps/analytics/src/internal.blood"
+            good_example: "// apps/billing/src/main.blood importing shared packages/core or clot.lib"
+            fix: "Extract shared logic into a lower-layer package and remove the forbidden cross-layer dependency."
+            suppressible: false
+        })
+    }
+    if id == "blood/sql-interpolation" {
+        return .Some(RuleDoc {
+            id: "blood/sql-interpolation", category: "blood", severity: "error"
+            summary: "Forbids Blood string interpolation inside SQL passed to .query(), .execute(), or .exec()."
+            why: "Interpolating untrusted variables into SQL statements enables SQL injection."
+            bad_example: "db.query(\"SELECT * FROM users WHERE id = '$${id}'\")"
+            good_example: "db.query(\"SELECT * FROM users WHERE id = ?\", [id])"
+            fix: "Use parameterized SQL queries with ? placeholders instead of string interpolation."
+            suppressible: true
+        })
+    }
+    if id == "blood/unsafe-walk-dir" {
+        return .Some(RuleDoc {
+            id: "blood/unsafe-walk-dir", category: "blood", severity: "warn"
+            summary: "Flags std.fs_ops.walk_dir because it follows symlink directories recursively."
+            why: "Following symlinks can escape the repository root or loop infinitely on hostile workspaces."
+            bad_example: "let files = std.fs_ops.walk_dir(root)?"
+            good_example: "// Walk directories explicitly with std.sys.Fs.read_dir + lstat, skipping symlinks"
+            fix: "Replace walk_dir with an explicit read_dir + lstat traversal that skips symlinks."
+            suppressible: true
+        })
+    }
+    if id == "blood/zero-sipkey" {
+        return .Some(RuleDoc {
+            id: "blood/zero-sipkey", category: "blood", severity: "error"
+            summary: "Forbids all-zero SipKey structs (SipKey {} or k0: 0, k1: 0) in hash tables or SQLite."
+            why: "A fixed zero SipKey allows attackers to craft O(n^2) hash-collision HashDoS payloads."
+            bad_example: "let key = SipKey { k0: 0u64, k1: 0u64 }"
+            good_example: "let key = random_os_sipkey()"
+            fix: "Initialize SipKey from OS cryptographic randomness rather than zero constants."
+            suppressible: true
+        })
+    }
+    if id == "blood/unsafe-csp-inline" {
+        return .Some(RuleDoc {
+            id: "blood/unsafe-csp-inline", category: "blood", severity: "error"
+            summary: "Forbids 'unsafe-inline' inside Content-Security-Policy script-src directives." // clot-ok: explain rule summary literal
+            why: "Allowing inline scripts in script-src disables the browser's primary XSS mitigation."
+            bad_example: "let csp = \"default-src 'self'; script-src 'self' 'unsafe-inline'\"" // clot-ok: explain rule bad example literal
+            good_example: "let csp = \"default-src 'self'; script-src 'self' 'nonce-$${nonce}'\""
+            fix: "Remove 'unsafe-inline' from script-src and serve scripts externally or with per-request nonces."
+            suppressible: true
+        })
+    }
+    if id == "blood/unscrubbed-child-spawn" {
+        return .Some(RuleDoc {
+            id: "blood/unscrubbed-child-spawn", category: "blood", severity: "warn"
+            summary: "Flags std.sys.command(\"sh\"|\"/bin/sh\") invoked with \"-c\"."
+            why: "Spawning sh -c invites shell metacharacter injection and inherits unscrubbed environment variables."
+            bad_example: "std.sys.command(\"sh\").args([\"-c\", \"git log $$ref\"])" // clot-ok: explain rule bad example literal
+            good_example: "std.sys.command(\"git\").args([\"log\", \"--\", ref])"
+            fix: "Invoke the target executable directly with an explicit argv array and scrubbed environment."
+            suppressible: true
+        })
+    }
+    .None
+}
+
+priv fn explain_rule_ids() -> Vec<str> {
+    [
+        "guard/test-skip", "guard/test-only", "guard/lint-disable", "guard/type-ignore",
+        "guard/empty-catch", "guard/test-tamper",
+        "hygiene/max-lines", "hygiene/max-bytes", "hygiene/binary-file",
+        "hygiene/conflict-marker", "hygiene/sensitive-file",
+        "secrets/hardcoded", "secrets/high-entropy",
+        "blood/no-net", "blood/layer-wall", "blood/sql-interpolation",
+        "blood/unsafe-walk-dir", "blood/zero-sipkey", "blood/unsafe-csp-inline",
+        "blood/unscrubbed-child-spawn",
+    ]
+}
+
+pub fn explain_all_rules() -> Vec<RuleDoc> {
+    let out: Vec<RuleDoc> = []
+    for id in explain_rule_ids() {
+        if explain_lookup(id) is .Some(doc) { out.push(move doc) }
+    }
+    out
+}
+
+// Direct O(1) first-byte dispatch with zero Vec allocation on lookup.
+pub fn explain_lookup(rule_id: str) -> Option<RuleDoc> {
+    let raw: [u8] = rule_id
+    let n = raw.len()
+    if n == 0u64 { return .None }
+    let has_ws = raw[0u64] <= 32u8 || raw[n - 1u64] <= 32u8
+    let key = if has_ws { std.text.trim(rule_id) } else { rule_id.clone() }
+    let kb: [u8] = key
+    if kb.len() < 6u64 { return .None }
+    let c0 = kb[0u64]
+    if c0 == 103u8 { return rule_guard(key) }
+    if c0 == 104u8 { return rule_hygiene(key) }
+    if c0 == 98u8 { return rule_blood(key) }
+    if c0 == 115u8 {
+        if kb[1u64] == 101u8 {
+            if key == "security/hardcoded-secret" { return rule_secrets("secrets/hardcoded") }
+            if key == "security/high-entropy" { return rule_secrets("secrets/high-entropy") }
+            return rule_secrets(key)
+        }
+        if key == "size/file-lines" { return rule_hygiene("hygiene/max-lines") }
+        return .None
+    }
+    if c0 == 100u8 && key == "deslop/swallowed-error" { return rule_guard("guard/empty-catch") }
+    .None
+}
+
+pub fn explain_suggest(query: str) -> Option<str> {
+    clot.lib.cli.suggest_command(query, explain_rule_ids())
+}
+
+pub fn format_rule_doc_text(r: RuleDoc) -> str {
+    let sup = if r.suppressible { "yes (via clot-ok: <reason>)" } else { "no (non-escapable)" }
+    let b = std.text.Builder.with_capacity(512u64)
+    b.push_line("${r.id}  [${r.category} | ${r.severity} | suppressible: $sup]")
+    b.push_line("")
+    b.push_line("Summary:")
+    b.push_line("  ${r.summary}")
+    b.push_line("")
+    b.push_line("Why:")
+    b.push_line("  ${r.why}")
+    b.push_line("")
+    b.push_line("Bad example:")
+    for l in std.text.lines(r.bad_example) { b.push_line("  $l") }
+    b.push_line("")
+    b.push_line("Good example:")
+    for l in std.text.lines(r.good_example) { b.push_line("  $l") }
+    b.push_line("")
+    b.push_line("Fix:")
+    b.push_line("  ${r.fix}")
+    b.finish()
+}
+
+pub fn format_rule_list_text(rules: [RuleDoc]) -> str {
+    let b = std.text.Builder.with_capacity(1024u64)
+    b.push_line("Built-in clot rules (${rules.len()}):")
+    for r in rules {
+        let sup = if r.suppressible { "" } else { " [non-escapable]" }
+        b.push_line("  ${r.id}  (${r.category}/${r.severity})$sup - ${r.summary}")
+    }
+    b.push_line("\nRun `clot explain <rule> [--json]` for full details and examples.")
+    b.finish()
+}
+
+pub fn cmd_explain(a: ExtArgs) -> u8 needs { std.sys.Stdio } {
+    if a.has("list") {
+        let rules = explain_all_rules()
+        ext_emit(a, std.json.encode(rules), format_rule_list_text(rules))
+        return 0u8
+    }
+    let query = a.word(0u64, "")
+    if query.is_empty() {
+        emit_cli_error(ext_format(a), "missing_rule", "explain needs a rule ID or --list.", "Run `clot explain guard/test-only` or `clot explain --list`.")
+        return 2u8
+    }
+    if explain_lookup(query) is .Some(doc) {
+        ext_emit(a, std.json.encode(doc), format_rule_doc_text(doc))
+        return 0u8
+    }
+    let fix = match explain_suggest(query) {
+        .Some(best) => "did you mean '$best'? (run 'clot explain --list' for all rules)"
+        .None => "run 'clot explain --list' to see all built-in rules"
+    }
+    emit_cli_error(ext_format(a), "unknown_rule", "unknown rule '$query'", fix)
+    2u8
+}
