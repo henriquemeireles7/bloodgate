@@ -84,12 +84,12 @@ test "submit fails closed on unreadable or corrupt queue and never wipes it" {
         std.sys.Fs.make_dir_all(state)?
         std.sys.write_text(qpath, "{broken")?
         assert load_submits_strict(state).is_err()
-        assert submit_enqueue(state, "b1", head, "normal", "") is .Failed(_)
+        assert submit_enqueue("", state, "b1", head, "normal", "") is .Failed(_)
         assert cancel_submit(state, "b1") is .Failed(_)
         assert submit_status_queue(state).is_err()
         assert !submit_due(state, MergeQueueCfg {})
         assert drain_submits(alice, state, TrainOptions {}) == 0u64
-        let (wres, _) = wait_submit_loop(state, "b1", 5u64)
+        let (wres, _) = wait_submit_loop(state, "b1", head, 5u64)
         assert wres is .Failed(_)
         let sub_args: Vec<str> = ["submit", "b1", "--no-start", "--json"]
         assert cmd_submit(parse_ext_args(sub_args, 1u64, ext_bool_flags()), alice) == 2u8
@@ -101,19 +101,19 @@ test "submit fails closed on unreadable or corrupt queue and never wipes it" {
         // 2. Truncated empty file also fails closed.
         std.sys.write_text(qpath, "")?
         assert load_submits_strict(state).is_err()
-        assert submit_enqueue(state, "b1", head, "normal", "") is .Failed(_)
+        assert submit_enqueue("", state, "b1", head, "normal", "") is .Failed(_)
         // 3. Unreadable file (chmod 000) fails closed without overwriting.
         std.sys.write_text(qpath, "{\"items\":[]}\n")?
         assert sh_ok(alice, "chmod 000 ${sh_quote(qpath)}")
         assert load_submits_strict(state).is_err()
-        assert submit_enqueue(state, "b1", head, "normal", "") is .Failed(_)
+        assert submit_enqueue("", state, "b1", head, "normal", "") is .Failed(_)
         assert cancel_submit(state, "b1") is .Failed(_)
         assert sh_ok(alice, "chmod 644 ${sh_quote(qpath)}")
         // 4. Directory in place of submit.json fails closed (both read and atomic write).
         std.sys.Fs.remove(qpath)?
         std.sys.Fs.make_dir_all(qpath)?
         assert load_submits_strict(state).is_err()
-        assert submit_enqueue(state, "b1", head, "normal", "") is .Failed(_)
+        assert submit_enqueue("", state, "b1", head, "normal", "") is .Failed(_)
         assert cancel_submit(state, "b1") is .Failed(_)
     }
 }
@@ -138,15 +138,81 @@ test "submit propagates atomic write failures before acknowledging enqueue or ca
         // Enqueue of w2 must fail closed, leave submit.json unchanged, and leave no leaked pin ref.
         let q2: Vec<str> = ["submit", "w2", "--no-start", "--json"]
         assert cmd_submit(parse_ext_args(q2, 1u64, ext_bool_flags()), alice) == 2u8
-        assert submit_enqueue(state, "w2", h2, "normal", "") is .Failed(_)
-        assert git_rev(alice, pin_ref("w2")).is_empty()
+        assert submit_enqueue("", state, "w2", h2, "normal", "") is .Failed(_)
+        assert git_rev(alice, pin_ref("w2", h2)).is_empty()
         // Cancel of w1 must fail closed, keep w1 queued on disk, and keep w1's pin ref intact.
         let c1: Vec<str> = ["submit", "--cancel", "w1", "--json"]
         assert cmd_submit(parse_ext_args(c1, 1u64, ext_bool_flags()), alice) == 2u8
         assert cancel_submit(state, "w1") is .Failed(_)
-        assert git_rev(alice, pin_ref("w1")) == h1
+        assert git_rev(alice, pin_ref("w1", h1)) == h1
         let still = load_submits(state)
         assert still.items.len() == 1u64 && still.items[0].branch == "w1" && still.items[0].status == "queued"
+    }
+}
+
+test "submit binds wait, JSON outcome, and drain pins to the submitted commit across overlapping branch updates" {
+    assert mq_label("refs/bloodgate/submit-pins/0123456789012345678901234567890123456789/feat/nested") == "feat/nested"
+    assert mq_label("refs/bloodgate/submit/feat/legacy") == "feat/legacy"
+    assert mq_label("feat/plain") == "feat/plain"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-overlap-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let alice = wf_fixture(std.test.TempDir.path(tmp), WF_RULES)
+        assert !alice.is_empty()
+        assert sh_ok(alice, "git checkout -q -b feat/x && printf 'v1\\n' > x.txt && git add -A && git commit -qm 'feat: v1' -m 'Task: j_abcdef'")
+        let h1 = git_rev(alice, "refs/heads/feat/x")
+        let state = resolve_state_dir(alice)
+        // 1. Submit H1, then move feat/x to H2 while H1 is still queued: H1 is superseded, its pin dropped, and wait on H1 settles immediately.
+        let sub1: Vec<str> = ["submit", "feat/x", "--no-start", "--json"]
+        assert cmd_submit(parse_ext_args(sub1, 1u64, ext_bool_flags()), alice) == 0u8
+        assert git_rev(alice, pin_ref("feat/x", h1)) == h1
+        assert sh_ok(alice, "printf 'v2\\n' > x.txt && git commit -qam 'feat: v2' -m 'Task: j_abcdef'")
+        let h2 = git_rev(alice, "refs/heads/feat/x")
+        assert h2 != h1
+        assert cmd_submit(parse_ext_args(sub1, 1u64, ext_bool_flags()), alice) == 0u8
+        assert git_rev(alice, pin_ref("feat/x", h1)).is_empty() && git_rev(alice, pin_ref("feat/x", h2)) == h2
+        let (w_sup, r_sup) = wait_submit_loop(state, "feat/x", h1, 5u64)
+        let sup_ok = match w_sup { .Done(it) => it.head == h1 && it.status == "cancelled" && it.detail.contains("superseded"), _ => false }
+        assert sup_ok && r_sup == 1u64
+        // 2. Simulate H2 running while H3 is committed and submitted on the same branch: pins stay isolated,
+        // JSON outcome for H2 stays bound to H2, wait for H2 ignores H3, cancel of H3 keeps H2's pin, and drain lands H2 (not H3).
+        let q = load_submits(state)
+        for i in 0u64..q.items.len() {
+            if q.items[i].head == h2 { q.items[i].status = "running" }
+        }
+        assert save_submits_strict(state, q).is_ok()
+        assert sh_ok(alice, "printf 'v3\\n' > x.txt && git commit -qam 'feat: v3' -m 'Task: j_abcdef'")
+        let h3 = git_rev(alice, "refs/heads/feat/x")
+        assert cmd_submit(parse_ext_args(sub1, 1u64, ext_bool_flags()), alice) == 0u8
+        assert git_rev(alice, pin_ref("feat/x", h2)) == h2 && git_rev(alice, pin_ref("feat/x", h3)) == h3
+        // Re-submitting H2 while H3 is queued returns H2's running SubmitItem, never H3.
+        let dup_h2 = submit_enqueue(alice, state, "feat/x", h2, "normal", "")
+        let dup_ok = match dup_h2 { .AlreadyRunning(it) => it.head == h2 && it.status == "running", _ => false }
+        assert dup_ok
+        // Cancelling queued H3 removes ONLY H3's pin and keeps running H2's pin intact.
+        let can_args: Vec<str> = ["submit", "--cancel", "feat/x", "--json"]
+        assert cmd_submit(parse_ext_args(can_args, 1u64, ext_bool_flags()), alice) == 0u8
+        assert git_rev(alice, pin_ref("feat/x", h3)).is_empty() && git_rev(alice, pin_ref("feat/x", h2)) == h2
+        // Re-queue H3 so both running H2 and queued H3 exist; drain_submits runs on H2 (crashed-running) and H3,
+        // wait bound to H2 settles with H2's exact commit, and H2 lands v2 even though refs/heads/feat/x is at v3.
+        assert sh_ok(alice, "git checkout -q main")
+        assert drain_submits(alice, state, TrainOptions {}) == 1u64
+        let origin = std.path.join(std.test.TempDir.path(tmp), "origin.git")
+        let (ok_x, body_x) = run_git_ok(origin, ["show", "refs/heads/main:x.txt"])
+        assert ok_x && body_x == "v2"
+        assert git_rev(alice, pin_ref("feat/x", h2)).is_empty()
+        // Wait bound to H2 settles on H2's landed record even after H3 is queued again!
+        assert cmd_submit(parse_ext_args(sub1, 1u64, ext_bool_flags()), alice) == 0u8
+        let (w_h2, _) = wait_submit_loop(state, "feat/x", h2, 5u64)
+        let h2_done = match w_h2 { .Done(it) => it.head == h2 && it.status == "landed" && it.landed_sha == git_rev(origin, "refs/heads/main"), _ => false }
+        assert h2_done
+        // Commit-bound pin ref honors branch-level queue approval in tr_hold_reason.
+        let pol = BranchPolicyCfg { require_review_paths: ["x.txt"] }
+        let base_sha = git_rev(alice, "refs/remotes/origin/main")
+        let car = TrainCar { branch: pin_ref("feat/x", h3), head: h3.clone() }
+        assert tr_hold_reason(alice, state, pol, base_sha, car).contains("clot queue approve feat/x")
+        assert record_approval(alice, "feat/x", "reviewer").is_ok()
+        assert tr_hold_reason(alice, state, pol, base_sha, car).is_empty()
     }
 }
 

@@ -363,11 +363,11 @@ test "wait_submit uses adaptive backoff, stat-signature gating, and 5s safety re
         assert submit_queue_sig("/st") == "-"
         assert save_submits_strict("/st", SubmitQueue { items: [SubmitItem { branch: "feat", head: "abc", at_s: 1u64, status: "queued" }] }).is_ok()
         assert submit_queue_sig("/st") != "-"
-        let (none_res, reads60) = wait_submit_loop("/st", "feat", 60u64)
+        let (none_res, reads60) = wait_submit_loop("/st", "feat", "abc", 60u64)
         assert none_res is .TimedOut && reads60 == 12u64
         // Already landed settles on tick 0 with a single read.
         assert save_submits_strict("/st", SubmitQueue { items: [SubmitItem { branch: "feat", head: "abc", at_s: 1u64, status: "landed", landed_sha: "def" }] }).is_ok()
-        let (done_res, reads1) = wait_submit_loop("/st", "feat", 60u64)
+        let (done_res, reads1) = wait_submit_loop("/st", "feat", "abc", 60u64)
         assert reads1 == 1u64
         let landed_ok = match done_res {
             .Done(it) => it.status == "landed" && it.landed_sha == "def"
@@ -390,7 +390,7 @@ test "wait_submit uses adaptive backoff, stat-signature gating, and 5s safety re
                 std.sys.Clock.sleep(std.time.Duration { ns: 150000000i64 })
                 assert save_submits_strict(state, SubmitQueue { items: [SubmitItem { branch: "b1", head: "111", at_s: 1u64, status: "landed", landed_sha: "222" }] }).is_ok()
             }
-            let (r, n) = wait_submit_loop(state, "b1", 5u64)
+            let (r, n) = wait_submit_loop(state, "b1", "111", 5u64)
             res_opt = r
             reads = n
             std.tasks.Task.join_ok(move writer)

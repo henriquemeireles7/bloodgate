@@ -64,7 +64,58 @@ pub fn submit_queue_path(state_dir: str) -> str { std.path.join(state_dir, "subm
 
 priv fn submit_lock_path(state_dir: str) -> str { std.path.join(state_dir, "submit.lock") }
 
-priv fn pin_ref(branch: str) -> str { "refs/bloodgate/submit/$branch" }
+priv fn legacy_pin_ref(branch: str) -> str { "refs/bloodgate/submit/$branch" }
+
+// Commit-bound pin ref: overlapping submits of the same branch keep distinct refs so one cannot overwrite another.
+priv fn pin_ref(branch: str, head: str) -> str {
+    if is_object_id(head) { "refs/bloodgate/submit-pins/$head/$branch" } else { legacy_pin_ref(branch) }
+}
+
+priv fn delete_pin(root: str, branch: str, head: str) needs { std.sys.Process, std.sys.Env } {
+    if is_object_id(head) {
+        let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(branch, head), head.clone()])
+    } else {
+        let _ = run_git_ok(root, ["update-ref", "-d", legacy_pin_ref(branch)])
+    }
+}
+
+priv fn legacy_pin_may_exist(root: str, branch: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let (_gd, common) = git_files_common(root)
+    if common.is_empty() { return true }
+    !git_ref_native(common, legacy_pin_ref(branch)).is_empty()
+}
+
+priv fn delete_pin_and_legacy(root: str, branch: str, head: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    delete_pin(root, branch, head)
+    if is_object_id(head) && legacy_pin_may_exist(root, branch) {
+        let _ = run_git_ok(root, ["update-ref", "-d", legacy_pin_ref(branch), head.clone()])
+    }
+}
+
+priv fn delete_pin_with_legacy(root: str, pins: Map<str, str>, branch: str, head: str) needs { std.sys.Process, std.sys.Env } {
+    delete_pin(root, branch, head)
+    let leg = legacy_pin_ref(branch)
+    if is_object_id(head) && pins.get_cloned_str(leg) is .Some(h) && h == head {
+        let _ = run_git_ok(root, ["update-ref", "-d", leg, head.clone()])
+    }
+}
+
+priv fn submit_pin_map(root: str) -> Map<str, str> needs { std.sys.Process, std.sys.Env } {
+    let pins: Map<str, str> = Map.new()
+    let args: Vec<str> = ["for-each-ref", "--format=%(refname)%09%(objectname)", "refs/bloodgate/submit-pins/", "refs/bloodgate/submit/"]
+    for l in std.text.lines(px_git_out(root, move args)) {
+        let p = try { std.text.split_once(l, "\t")? } catch { std.NotFound { .. } => { continue } }
+        pins.insert(p.before.clone(), p.after.clone())
+    }
+    pins
+}
+
+priv fn has_waiting_head(items: [SubmitItem], branch: str, head: str) -> bool {
+    for it in items {
+        if it.branch == branch && it.head == head && is_waiting(it) { return true }
+    }
+    false
+}
 
 // True when the merge queue landed `head`. It lands a rebased copy, so a detached worktree's own commit
 // stays off every branch even though its change is on main.
@@ -97,7 +148,9 @@ pub fn load_submits(state_dir: str) -> SubmitQueue needs { std.sys.Fs } {
 priv fn save_submits_strict(state_dir: str, q: SubmitQueue) -> Result<(), str> needs { std.sys.Fs } {
     let path = submit_queue_path(state_dir)
     try {
-        write_pretty_json_atomic(path, std.json.encode(q))?
+        std.sys.Fs.make_dir_all(state_dir)?
+        // write_text already fsyncs a temp file and renames atomically; keep submit.json compact to avoid format_pretty re-parse.
+        std.sys.write_text(path, "${std.json.encode(q)}\n")?
         .Ok(())
     } catch {
         std.sys.IoError { .. } => .Err("could not write $path")
@@ -127,7 +180,7 @@ priv enum WaitOutcome {
     Failed(str)
 }
 
-priv fn find_dup_item(items: [SubmitItem], branch: str, head: str) -> Option<SubmitItem> {
+pub fn find_dup_item(items: [SubmitItem], branch: str, head: str) -> Option<SubmitItem> {
     let found: Option<SubmitItem> = .None
     for it in items {
         if it.branch == branch && it.head == head && (it.status == "running" || it.status == "landed") {
@@ -137,16 +190,33 @@ priv fn find_dup_item(items: [SubmitItem], branch: str, head: str) -> Option<Sub
     found
 }
 
-// "running" or "landed" when this exact head of `branch` is already on a train or already on the target, else "".
-// Queuing it again would land a second, empty copy of the same commit.
-pub fn submit_dup_status(items: [SubmitItem], branch: str, head: str) -> str {
-    match find_dup_item(items, branch, head) {
-        .Some(it) => it.status.clone()
-        .None => ""
+priv fn enqueue_apply(mut q: SubmitQueue, branch: str, head: str, priority: str, method: str, now: u64) -> (SubmitItem, Vec<str>) {
+    let item = SubmitItem { branch: branch.clone(), head: head.clone(), at_s: now, priority: priority.clone(), method: method.clone() }
+    let matched = false
+    let replaced: Vec<str> = []
+    for i in 0u64..q.items.len() {
+        if q.items[i].branch != branch || q.items[i].status != "queued" { continue }
+        if q.items[i].head == head {
+            q.items[i].priority = priority.clone()
+            q.items[i].method = method.clone()
+            item = q.items[i].clone()
+            matched = true
+        } else {
+            replaced.push(q.items[i].head.clone())
+            q.items[i].status = "cancelled"
+            q.items[i].detail = "superseded by a newer submit of $branch (${short_sha(head)})"
+            q.items[i].done_at_s = now
+        }
     }
+    if !matched { q.items.push(item.clone()) }
+    let obsolete: Vec<str> = []
+    for h in replaced {
+        if !has_waiting_head(q.items, branch, h) && !obsolete.contains(h) { obsolete.push(h.clone()) }
+    }
+    (item, obsolete)
 }
 
-priv fn enqueue_locked(state_dir: str, branch: str, head: str, priority: str, method: str) -> EnqueueOutcome needs { std.sys.Fs, std.sys.Clock } {
+priv fn enqueue_locked_with_root(root: str, state_dir: str, branch: str, head: str, priority: str, method: str) -> EnqueueOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let q = match load_submits_strict(state_dir) {
         .Ok(v) => v
         .Err(why) => { return .Failed(why) }
@@ -154,30 +224,30 @@ priv fn enqueue_locked(state_dir: str, branch: str, head: str, priority: str, me
     if find_dup_item(q.items, branch, head) is .Some(dup) {
         return if dup.status == "landed" { .AlreadyLanded(dup) } else { .AlreadyRunning(dup) }
     }
-    let item = SubmitItem { branch: branch.clone(), head: head.clone(), at_s: now_epoch_s(), priority: priority.clone(), method: method.clone() }
-    let found = false
-    for i in 0u64..q.items.len() {
-        if q.items[i].branch == branch && q.items[i].status == "queued" {
-            q.items[i].head = head.clone()
-            q.items[i].priority = priority.clone()
-            q.items[i].method = method.clone()
-            item = q.items[i].clone()
-            found = true
-        }
+    let had_pin = has_waiting_head(q.items, branch, head)
+    let created_pin = false
+    if !root.is_empty() && !had_pin {
+        let (ok, _) = run_git_ok(root, ["update-ref", pin_ref(branch, head), head.clone()])
+        if !ok { return .Failed("could not pin $branch at ${short_sha(head)}") }
+        created_pin = true
     }
-    if !found { q.items.push(item.clone()) }
+    let (item, obsolete) = enqueue_apply(mut q, branch, head, priority, method, now_epoch_s())
     match save_submits_strict(state_dir, q) {
-        .Ok(_) => .Queued(item, [])
-        .Err(why) => .Failed(why)
+        .Ok(_) => .Queued(item, obsolete)
+        .Err(why) => {
+            if created_pin { delete_pin(root, branch, head) }
+            .Failed(why)
+        }
     }
 }
 
 // Queue `branch` at `head` in lane `priority` (normal | high) with merge `method` ("" = the target's setting).
+// When `root` is non-empty, creates the commit-bound pin ref under `submit.lock` and rolls it back on write error.
 // Fails closed when the queue file is unreadable/corrupt or cannot be written atomically.
-pub fn submit_enqueue(state_dir: str, branch: str, head: str, priority: str, method: str) -> EnqueueOutcome needs { std.sys.Fs, std.sys.Clock } {
+pub fn submit_enqueue(root: str, state_dir: str, branch: str, head: str, priority: str, method: str) -> EnqueueOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     try {
         std.sys.Fs.make_dir_all(state_dir)?
-        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => enqueue_locked(state_dir, branch, head, priority, method) })?
+        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => enqueue_locked_with_root(root, state_dir, branch, head, priority, method) })?
     } catch {
         std.sys.IoError { .. } => .Failed("could not lock submit queue in $state_dir")
     }
@@ -245,41 +315,61 @@ priv fn take_queued_locked(state_dir: str, cfg: MergeQueueCfg) -> Vec<SubmitItem
 
 priv fn submit_has_newer(items: [SubmitItem], it: SubmitItem) -> bool {
     for o in items {
-        if o.branch == it.branch && o.status == "queued" && o.at_s >= it.at_s { return true }
+        if o.branch == it.branch && o.head != it.head && o.status == "queued" && o.at_s >= it.at_s { return true }
     }
     false
 }
 
-priv fn finish_locked(state_dir: str, ran: [SubmitItem]) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn settle_running_item(it: SubmitItem, ran: [SubmitItem], all: [SubmitItem], now: u64) -> SubmitItem {
+    let item = it.clone()
+    for r in ran {
+        if r.branch == item.branch && r.head == item.head && r.at_s == item.at_s { item = r.clone() }
+    }
+    // Sent back in line while the branch was submitted again: the newer entry lands it.
+    if item.status == "queued" && submit_has_newer(all, item) {
+        item.status = "cancelled"
+        item.detail = "superseded by a newer submit of ${item.branch}"
+        item.done_at_s = now
+    }
+    item
+}
+
+priv fn finish_locked(state_dir: str, ran: [SubmitItem]) -> Result<Vec<(str, str)>, str> needs { std.sys.Fs, std.sys.Clock } {
     let q = match load_submits_strict(state_dir) {
         .Ok(v) => v
         .Err(why) => { return .Err(why) }
     }
     let now = now_epoch_s()
     let keep: Vec<SubmitItem> = []
+    let done: Vec<(str, str)> = []
     for it in q.items {
-        let item = it.clone()
-        if item.status == "running" {
-            for r in ran {
-                if r.branch == item.branch && r.head == item.head && r.at_s == item.at_s { item = r.clone() }
-            }
-            // Sent back in line while the branch was submitted again: the newer entry lands it.
-            if item.status == "queued" && submit_has_newer(q.items, item) {
-                item.status = "cancelled"
-                item.detail = "superseded by a newer submit of ${item.branch}"
-                item.done_at_s = now
-            }
-        }
+        let item = if it.status == "running" { settle_running_item(it, ran, q.items, now) } else { it.clone() }
+        if it.status == "running" && !is_waiting(item) { done.push((item.branch.clone(), item.head.clone())) }
         // Finished entries stay a week for `--status` and `--wait`.
         if item.done_at_s == 0u64 || item.done_at_s + 604800u64 > now { keep.push(item) }
     }
-    save_submits_strict(state_dir, SubmitQueue { items: keep })
+    let obsolete: Vec<(str, str)> = []
+    for d in done {
+        if !has_waiting_head(keep, d.0, d.1) { obsolete.push((d.0.clone(), d.1.clone())) }
+    }
+    match save_submits_strict(state_dir, SubmitQueue { items: keep }) {
+        .Ok(_) => .Ok(obsolete)
+        .Err(why) => .Err(why)
+    }
 }
 
-// The car to put on the train: the branch itself while it still points at the submitted head, else the pinned
-// head, so a branch deleted by `wt finish` or moved on after the submit still lands what was submitted.
-priv fn car_name(root: str, it: SubmitItem) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    if git_rev(root, "refs/heads/${it.branch}") == it.head { it.branch.clone() } else { pin_ref(it.branch) }
+// Always bind each car to its commit-scoped pin ref so overlapping branch updates never swap what a drain lands.
+priv fn ensure_drain_pins(root: str, items: [SubmitItem], pins: Map<str, str>) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+    let names: Vec<str> = []
+    for it in items {
+        let pref = pin_ref(it.branch, it.head)
+        let ok_pin = pins.get_cloned_str(pref) is .Some(h) && h == it.head
+        if !ok_pin && is_object_id(it.head) {
+            let _ = run_git_ok(root, ["update-ref", pref.clone(), it.head.clone()])
+        }
+        names.push(pref)
+    }
+    names
 }
 
 // One watcher tick of the merge queue: every queued branch rides one train. Returns how many landed.
@@ -291,7 +381,8 @@ pub fn drain_submits(root: str, state_dir: str, opts: TrainOptions) -> u64 needs
         std.sys.IoError { .. } => []
     }
     if items.len() == 0u64 { return 0u64 }
-    let names: Vec<str> = [car_name(root, it) for it in items]
+    let pins = submit_pin_map(root)
+    let names = ensure_drain_pins(root, items, pins)
     // The pause was checked when the items were taken (a paused queue lets only an --allow-high hotfix through).
     let o = opts.clone()
     o.ignore_pause = true
@@ -303,13 +394,14 @@ pub fn drain_submits(root: str, state_dir: str, opts: TrainOptions) -> u64 needs
         let car = if i < rep.cars.len() { rep.cars[i].clone() } else { TrainCar { branch: items[i].branch.clone(), status: "failed", detail: rep.detail.clone() } }
         items[i] = submit_settle(items[i], car, rep.detail, now)
         if car.status == "landed" { landed = landed + 1u64 }
-        if items[i].status != "queued" { let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(items[i].branch), items[i].head.clone()]) }
     }
-    let _ = try {
-        let _ = std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => finish_locked(state_dir, items) })?
-        true
+    let finished: Result<Vec<(str, str)>, str> = try {
+        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => finish_locked(state_dir, items) })?
     } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { .. } => .Err("could not lock submit queue")
+    }
+    if finished is .Ok(obsolete) {
+        for p in obsolete { delete_pin_with_legacy(root, pins, p.0, p.1) }
     }
     landed
 }
@@ -405,8 +497,12 @@ priv fn cancel_locked(state_dir: str, branch: str) -> CancelOutcome needs { std.
         }
     }
     if cancelled.len() > 0u64 {
+        let safe_heads: Vec<str> = []
+        for h in cancelled {
+            if !has_waiting_head(q.items, branch, h) && !safe_heads.contains(h) { safe_heads.push(h.clone()) }
+        }
         return match save_submits_strict(state_dir, q) {
-            .Ok(_) => .Cancelled(cancelled)
+            .Ok(_) => .Cancelled(safe_heads)
             .Err(why) => .Failed(why)
         }
     }
@@ -425,8 +521,8 @@ pub fn cancel_submit(state_dir: str, branch: str) -> CancelOutcome needs { std.s
 priv fn cmd_submit_cancel(a: ExtArgs, root: str, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let branch = a.word(0u64, git_branch_name(root))
     match cancel_submit(state_dir, branch) {
-        .Cancelled(_) => {
-            let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(branch)])
+        .Cancelled(heads) => {
+            for h in heads { delete_pin_and_legacy(root, branch, h) }
             ext_emit(a, "{\"branch\":${std.json.encode(branch)},\"status\":\"cancelled\"}", "clot submit: cancelled $branch\n")
             0u8
         }
@@ -479,11 +575,11 @@ pub fn format_submit_queue(q: SubmitQueue) -> str {
     b.finish()
 }
 
-// The newest entry for `branch`: the one this process just queued.
-priv fn last_for(state_dir: str, branch: str) -> Option<SubmitItem> needs { std.sys.Fs } {
+// The newest entry for `(branch, head)` so overlapping branch updates never hijack `--wait`.
+priv fn last_for_head(items: [SubmitItem], branch: str, head: str) -> Option<SubmitItem> {
     let found: Option<SubmitItem> = .None
-    for it in load_submits(state_dir).items {
-        if it.branch == branch { found = .Some(it.clone()) }
+    for it in items {
+        if it.branch == branch && (head.is_empty() || it.head == head) { found = .Some(it.clone()) }
     }
     found
 }
@@ -510,8 +606,8 @@ priv fn wait_submit_should_read(sig: str, seen: str, elapsed_ms: u64, last_read_
     first || sig != seen || elapsed_ms >= last_read_ms + 5000u64
 }
 
-// Wait for `branch` to leave queued/running; returns the terminal item (or TimedOut/Failed) and decode count.
-priv fn wait_submit_loop(state_dir: str, branch: str, timeout_s: u64) -> (WaitOutcome, u64) needs { std.sys.Fs, std.sys.Clock } {
+// Wait for `(branch, head)` to leave queued/running; returns the terminal item (or TimedOut/Failed) and decode count.
+priv fn wait_submit_loop(state_dir: str, branch: str, head: str, timeout_s: u64) -> (WaitOutcome, u64) needs { std.sys.Fs, std.sys.Clock } {
     let timeout_ms = timeout_s * 1000u64
     let elapsed_ms = 0u64
     let last_read_ms = 0u64
@@ -529,11 +625,7 @@ priv fn wait_submit_loop(state_dir: str, branch: str, timeout_s: u64) -> (WaitOu
                 .Ok(v) => v
                 .Err(why) => { return (.Failed(why), reads) }
             }
-            let found: Option<SubmitItem> = .None
-            for it in q.items {
-                if it.branch == branch { found = .Some(it.clone()) }
-            }
-            if found is .Some(it) {
+            if last_for_head(q.items, branch, head) is .Some(it) {
                 if it.status != "queued" && it.status != "running" { return (.Done(it), reads) }
             }
         }
@@ -544,9 +636,9 @@ priv fn wait_submit_loop(state_dir: str, branch: str, timeout_s: u64) -> (WaitOu
     (.TimedOut, reads)
 }
 
-priv fn wait_submit(a: ExtArgs, state_dir: str, branch: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn wait_submit(a: ExtArgs, state_dir: str, branch: str, head: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let timeout_s = a.num("timeout", 3600u64)
-    let (res, _) = wait_submit_loop(state_dir, branch, timeout_s)
+    let (res, _) = wait_submit_loop(state_dir, branch, head, timeout_s)
     match res {
         .Done(it) => {
             ext_emit(a, std.json.encode(it), "clot submit: ${format_submit_item(it)}\n")
@@ -612,62 +704,39 @@ pub fn cmd_submit(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
         emit_cli_error(ext_format(a), why, "The merge queue would refuse this branch.", "Fix it and submit again.")
         return 1u8
     }
-    let .Some(dup) = submit_queue_head(a, root, state_dir, branch, head, prio, method) else { return 2u8 }
-    if dup == "landed" { return submit_already_landed(a, state_dir, branch, head) }
-    if dup.is_empty() && !a.has("no-start") && !ci_watcher_running(state_dir) {
-        if ci_start_watcher(root, state_dir) is .Err(m) { write_stdout("clot submit: watcher not started: $m\n") }
-    }
-    if a.has("wait") { return wait_submit(a, state_dir, branch) }
-    let it = last_for(state_dir, branch) ?? SubmitItem { branch: branch.clone(), head: head.clone(), at_s: 0u64 }
-    let text = if dup == "running" {
-        "clot submit: $branch at ${short_sha(head)} is already on a train; not queued again (clot submit --wait follows it)\n"
-    } else {
-        "clot submit: queued $branch${if prio == "high" { " [high]" } else { "" }} at ${short_sha(head)}; the CI watcher lands it (clot submit --status, --wait)\n"
-    }
-    ext_emit(a, std.json.encode(it), text)
-    0u8
-}
-
-// Pins and queues `head` unless that exact head is already on a train or landed (checked before the pin, so a
-// stale resubmit cannot move the pin off a newer queued head, and again under the queue lock).
-// .Some("" | "running" | "landed"); .None, already reported, when the queue is not writable.
-priv fn submit_queue_head(a: ExtArgs, root: str, state_dir: str, branch: str, head: str, prio: str, method: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
-    let q = match load_submits_strict(state_dir) {
-        .Ok(v) => v
-        .Err(why) => {
-            emit_cli_error(ext_format(a), "could not queue $branch: $why", "The submit queue in $state_dir is unreadable or corrupt.", "Inspect or repair ${submit_queue_path(state_dir)}.")
-            return .None
+    match submit_queue_head(a, root, state_dir, branch, head, prio, method) {
+        .Failed(_) => 2u8
+        .AlreadyLanded(found) => {
+            ext_emit(a, std.json.encode(found), "clot submit: $branch at ${short_sha(head)} already landed as ${short_sha(found.landed_sha)}; nothing queued\n")
+            0u8
+        }
+        .AlreadyRunning(it) => {
+            if a.has("wait") { return wait_submit(a, state_dir, branch, head) }
+            ext_emit(a, std.json.encode(it), "clot submit: $branch at ${short_sha(head)} is already on a train; not queued again (clot submit --wait follows it)\n")
+            0u8
+        }
+        .Queued(it, _) => {
+            if !a.has("no-start") && !ci_watcher_running(state_dir) {
+                if ci_start_watcher(root, state_dir) is .Err(m) { write_stdout("clot submit: watcher not started: $m\n") }
+            }
+            if a.has("wait") { return wait_submit(a, state_dir, branch, head) }
+            ext_emit(a, std.json.encode(it), "clot submit: queued $branch${if prio == "high" { " [high]" } else { "" }} at ${short_sha(head)}; the CI watcher lands it (clot submit --status, --wait)\n")
+            0u8
         }
     }
-    let seen = submit_dup_status(q.items, branch, head)
-    if !seen.is_empty() { return .Some(seen) }
-    let had_pin = git_rev(root, pin_ref(branch)) == head
-    let (pinned, _) = if had_pin { (true, "") } else { run_git_ok(root, ["update-ref", pin_ref(branch), head.clone()]) }
-    if !pinned {
-        emit_cli_error(ext_format(a), "could not queue $branch", "Could not pin $branch at ${short_sha(head)}.", "Check the git common dir.")
-        return .None
-    }
-    match submit_enqueue(state_dir, branch, head, prio, method) {
-        .Queued(_, _) => .Some("")
-        .AlreadyRunning(_) => .Some("running")
-        .AlreadyLanded(_) => {
-            if !had_pin { let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(branch), head.clone()]) }
-            .Some("landed")
+}
+
+// Atomically reads, pins, and queues `(branch, head)` under `submit.lock` in a single pass.
+priv fn submit_queue_head(a: ExtArgs, root: str, state_dir: str, branch: str, head: str, prio: str, method: str) -> EnqueueOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let outcome = submit_enqueue(root, state_dir, branch, head, prio, method)
+    match outcome {
+        .Queued(_, obsolete) => {
+            for old_head in obsolete { delete_pin(root, branch, old_head) }
         }
         .Failed(why) => {
-            if !had_pin { let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(branch), head.clone()]) }
             emit_cli_error(ext_format(a), "could not queue $branch: $why", "The submit queue in $state_dir is unreadable or not writable.", "Check ${submit_queue_path(state_dir)} and the git common dir.")
-            .None
         }
+        _ => ()
     }
-}
-
-// A resubmit of a head the queue already landed: report that landing and queue nothing (exit 0).
-priv fn submit_already_landed(a: ExtArgs, state_dir: str, branch: str, head: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let found = SubmitItem { branch: branch.clone(), head: head.clone(), at_s: 0u64, status: "landed" }
-    for it in load_submits(state_dir).items {
-        if it.branch == branch && it.head == head && it.status == "landed" { found = it.clone() }
-    }
-    ext_emit(a, std.json.encode(found), "clot submit: $branch at ${short_sha(head)} already landed as ${short_sha(found.landed_sha)}; nothing queued\n")
-    0u8
+    outcome
 }

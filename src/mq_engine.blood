@@ -296,8 +296,13 @@ priv fn mq_apply_squash(ctx: TrainCtx, wt: str, shas: [str], pre: str) -> str ne
     mq_commit(wt, meta[0].0, meta[0].1, text, pre)
 }
 
-priv fn mq_label(branch: str) -> str {
-    if branch.starts_with("refs/bloodgate/submit/") { glob.drop_bytes(branch, 22u64) } else { branch.clone() }
+pub fn mq_label(branch: str) -> str {
+    if branch.starts_with("refs/bloodgate/submit-pins/") {
+        let rest = glob.drop_bytes(branch, 27u64)
+        return try { std.text.split_once(rest, "/")?.after.clone() } catch { std.NotFound { .. } => rest }
+    }
+    if branch.starts_with("refs/bloodgate/submit/") { return glob.drop_bytes(branch, 22u64) }
+    branch.clone()
 }
 
 // A merge commit of the car's head onto the tip (first parent: the tip).
