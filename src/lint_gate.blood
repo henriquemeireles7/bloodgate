@@ -62,7 +62,7 @@ pub fn keep_new_only(findings: [UFinding], spans: [LineSpan], untracked: [str]) 
 
 pub fn lint_changed_spans(root: str, base: str) -> (Vec<LineSpan>, Vec<str>) needs { std.sys.Process, std.sys.Env } {
     let diff = px_git_out(root, ["-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--end-of-options", base.clone()])
-    let untracked = px_nonempty_lines(px_git_out(root, ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard"]))
+    let untracked = px_nul_paths(px_git_out(root, ["ls-files", "-z", "--others", "--exclude-standard"]))
     (diff_added_spans(diff), untracked)
 }
 

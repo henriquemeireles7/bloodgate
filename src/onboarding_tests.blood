@@ -1,0 +1,43 @@
+namespace clot
+
+test "onboarding detects mixed root manifests and keeps script contents out of config" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-init")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        assert starter_suites_for_repo(root).is_empty()
+        std.sys.write_text(tmp.join("package.json")?, "{}")?
+        assert starter_suites_for_repo(root)[0].cmd == "node --test"
+        std.sys.write_text(tmp.join("package.json")?, "{\"scripts\":{\"test\":\"custom-runner\"}}")?
+        assert starter_suites_for_repo(root)[0].cmd == "npm run test"
+        std.sys.write_text(tmp.join("bun.lock")?, "")?
+        assert starter_suites_for_repo(root)[0].cmd == "bun run test"
+        for file in ["go.mod", "Cargo.toml", "pyproject.toml"] {
+            std.sys.write_text(tmp.join(file)?, "")?
+        }
+        let fallback = default_suites_for_repo(root)
+        assert fallback.len() == 1u64 && fallback[0].cmd == "bun test"
+        let raw = starter_config_for(starter_suites_for_repo(root))
+        let cfg = std.json.decode<Config>(raw)?
+        assert cfg.suites.len() == 4u64
+        assert cfg.suites[1].cmd == "pytest"
+        assert cfg.suites[2].cmd == "go test ./..."
+        assert cfg.suites[3].cmd == "cargo test"
+        assert !raw.contains("custom-runner") && !raw.contains("payments/")
+        assert !blood_project(root)
+        std.sys.write_text(tmp.join("workspace.blood")?, "")?
+        assert blood_project(root)
+    }
+}
+
+test "onboarding uses native Bun tests without a package script" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-bun")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        std.sys.write_text(tmp.join("bun.lock")?, "")?
+        assert starter_suites_for_repo(tmp.path())[0].cmd == "bun test"
+        let setup = format_setup_agent(.Json)
+        assert setup.contains("clot check .") && setup.contains("--dry-run")
+        assert !setup.contains("bloodgate") && !setup.contains("clot land")
+    }
+}

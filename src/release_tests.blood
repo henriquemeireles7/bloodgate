@@ -25,7 +25,7 @@ test "release tag validation accepts strict semver and rejects shell injection" 
     assert !release_valid_tag("v1.0.0/../etc")
     assert !release_valid_tag("--help")
     assert release_tag_version("v0.9.0") == "0.9.0"
-    assert release_valid_targets(["linux-x86_64", "macos-arm64"]).is_empty()
+    assert release_valid_targets(["linux-x86_64", "linux-arm64", "macos-arm64"]).is_empty()
     assert !release_valid_targets(["windows-arm64"]).is_empty()
     assert release_verify_forward_args(["release", "verify", "/tmp/rel", "--json"]) == ["verify-release", "/tmp/rel", "--json"]
 }
@@ -86,10 +86,11 @@ test "release status, notes, and dry-run package plan work end-to-end on a git r
         assert notes.markdown.contains("## Fixes") && notes.markdown.contains("tighten tag check")
 
         // Dry-run package plan: version match passes, mismatch fails unless --force.
-        let plan = run_release_package(root, "v0.9.0", ["linux-x86_64", "macos-arm64"], "", true, false)
-        assert plan.ok && plan.dry_run && plan.version_match && plan.targets.len() == 2u64
+        let plan = run_release_package(root, "v0.9.0", ["linux-x86_64", "linux-arm64", "macos-arm64"], "", true, false)
+        assert plan.ok && plan.dry_run && plan.version_match && plan.targets.len() == 3u64
         assert plan.targets[0].triple == "x86_64-unknown-linux-gnu" && plan.targets[0].tarball == "clot-linux-x86_64.tar.gz"
-        assert plan.targets[1].triple == "aarch64-apple-darwin" && plan.targets[1].cc.ends_with("scripts/zig-cc-macos.sh")
+        assert plan.targets[1].triple == "aarch64-unknown-linux-gnu" && plan.targets[1].cc.ends_with("scripts/zig-cc-linux-arm64.sh") && plan.targets[1].tarball == "clot-linux-arm64.tar.gz"
+        assert plan.targets[2].triple == "aarch64-apple-darwin" && plan.targets[2].cc.ends_with("scripts/zig-cc-macos.sh")
         let ptxt = format_release_package(plan)
         assert ptxt.contains("SHA256SUMS.slh.sig") && ptxt.contains("SHA256SUMS.ed25519.sig")
 

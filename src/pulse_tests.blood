@@ -44,8 +44,9 @@ test "the timeline merges CI verdicts and board events newest first" {
 }
 
 test "the text view names every part and ends with the verdict" {
-    let t = format_pulse_text(PulseReport { ci: PulseCi { last: "pass", last_sha: "abc", watcher: true }, alerts: ["x broke"], healed: ["fixed y"] })
+    let t = format_pulse_text(PulseReport { blood_project: true, ci: PulseCi { last: "pass", last_sha: "abc", watcher: true }, alerts: ["x broke"], healed: ["fixed y"] })
     assert t.contains("  ci      pass abc") && t.contains("  board   no board here") && t.contains("  blood   ")
     assert t.contains("healed: fixed y") && t.contains("ALERT x broke") && t.ends_with("clot pulse: 1 alert(s)\n")
+    assert !format_pulse_text(PulseReport {}).contains("compiler caches")
     assert format_pulse_text(PulseReport {}).contains("clot pulse: healthy")
 }

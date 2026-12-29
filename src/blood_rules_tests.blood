@@ -80,6 +80,84 @@ test "blood/unscrubbed-child-spawn catches sh -c and ignores direct argv or clot
 
     let clean = "fn run_ok() {\n    let c = std.sys.command(\"git\")\n    c.args = [\"status\"]\n    let s = std.sys.command(\"sh\") // clot-ok: vetted hook runner\n    s.args = [\"-c\", \"echo ok\"]\n}\n"
     let out_c: Vec<Finding> = []
-    scan_file_bytes("src/runner.blood", clean, cfg, mut out_c)
+    scan_file_bytes("src/runner.blood", clean, cfg.clone(), mut out_c)
+    assert out_c.len() == 0u64
+
+    let bad_bash = "fn run_bash(x: str) {\n    let c = std.sys.command(\"bash\")\n    c.args = [\"-c\", x]\n}\n"
+    let out_b: Vec<Finding> = []
+    scan_file_bytes("src/runner.blood", bad_bash, cfg, mut out_b)
+    assert out_b.len() == 1u64 && out_b[0].rule == "blood/unscrubbed-child-spawn"
+}
+
+test "blood/unbounded-net-connect catches .None connect and skips timeouts and inline tests" {
+    let cfg = default_config()
+    let bad = "fn fetch(addr: str) {\n    let _ = std.sys.Net.connect(addr, .None)?\n}\ntest \"ok in inline test\" {\n    let _ = std.sys.Net.connect(addr, .None)?\n}\n"
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/client.blood", bad, cfg.clone(), mut out)
+    assert out.len() == 1u64 && out[0].rule == "blood/unbounded-net-connect" && out[0].line == 2u64
+
+    let clean = "fn fetch(addr: str) {\n    let _ = std.sys.Net.connect(addr, .Some(timeout))?\n}\n"
+    let out_c: Vec<Finding> = []
+    scan_file_bytes("src/client.blood", clean, cfg, mut out_c)
+    assert out_c.len() == 0u64
+}
+
+test "blood/unbounded-iochild-wait and raw-argv-command catch unsafe child handling" {
+    let cfg = default_config()
+    let bad = "fn run(argv: Vec<str>) {\n    let _ = std.sys.Process.run(std.sys.argv_command(argv))?\n    let _ = try std.sys.IoChild.wait(move child)\n}\n"
+    let out: Vec<Finding> = []
+    scan_file_bytes("apps/eddy/src/bins.blood", bad, cfg.clone(), mut out)
+    assert out.len() == 2u64
+    assert out[0].rule == "blood/raw-argv-command" && out[1].rule == "blood/unbounded-iochild-wait"
+
+    let clean = "fn run_ok() {\n    let exited = child.wait_within(100u64)\n    if exited is .Some(_) { let _ = try std.sys.IoChild.wait(move child) }\n}\n"
+    let out_c: Vec<Finding> = []
+    scan_file_bytes("apps/eddy/src/bins.blood", clean, cfg, mut out_c)
+    assert out_c.len() == 0u64
+}
+
+test "blood/cli-flag-swallow catches raw args[i+1] return without -- guard" {
+    let cfg = default_config()
+    let bad = "fn opt(args: [str], key: str) -> Option<str> {\n    for i in 0u64..args.len() {\n        let arg = args[i]\n        if arg == key && i + 1u64 < args.len() {\n            return .Some(args[i + 1u64].clone())\n        }\n    }\n    .None\n}\n"
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/cli.blood", bad, cfg.clone(), mut out)
+    assert out.len() == 1u64 && out[0].rule == "blood/cli-flag-swallow"
+
+    let clean = "fn opt(args: [str], key: str) -> Option<str> {\n    for i in 0u64..args.len() {\n        let arg = args[i]\n        if arg == key && i + 1u64 < args.len() && !args[i + 1u64].starts_with(\"--\") {\n            return .Some(args[i + 1u64].clone())\n        }\n    }\n    .None\n}\n"
+    let out_c: Vec<Finding> = []
+    scan_file_bytes("src/cli.blood", clean, cfg, mut out_c)
+    assert out_c.len() == 0u64
+}
+
+test "blood/git-list-no-z and git-ref-no-eoo catch unsafe git invocations" {
+    let cfg = default_config()
+    let bad = "fn g(root: str, rev: str) {\n    let xs = px_nonempty_lines(px_git_out(root, [\"ls-files\", \"src\"]))\n    let (ok, out) = run_git_ok(root, [\"rev-list\", \"--reverse\", rev.clone()])\n}\n"
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/git.blood", bad, cfg.clone(), mut out)
+    assert out.len() == 2u64
+    assert out[0].rule == "blood/git-list-no-z" && out[1].rule == "blood/git-ref-no-eoo"
+
+    let clean = "fn g(root: str, rev: str) {\n    let xs = px_nul_paths(px_git_out(root, [\"ls-files\", \"-z\", \"src\"]))\n    let (ok, out) = run_git_ok(root, [\"rev-list\", \"--reverse\", \"--end-of-options\", rev.clone(), \"--\"])\n}\n"
+    let out_c: Vec<Finding> = []
+    scan_file_bytes("src/git.blood", clean, cfg, mut out_c)
+    assert out_c.len() == 0u64
+}
+
+test "blood correctness pack catches swallowed errors, utf8 slice eq, raw json, approval, semver" {
+    let cfg = default_config()
+    let bad = "fn bad(line: str, err: str) {\n    let _ = try { std.json.decode<SubmitQueue>(raw)? } catch { std.json.Bad { .. } => SubmitQueue {} }\n    if line[i..(i + wlen)] == word {}\n    let j = \"{\\\"ok\\\":false,\\\"error\\\":\\\"$${err}\\\"}\"\n    if req.approval_token.trim().is_empty() {}\n}\npriv fn version_parts(v: str) -> Vec<u64> { [] }\n"
+    let out: Vec<Finding> = []
+    scan_file_bytes("src/check.blood", bad, cfg.clone(), mut out)
+    assert out.len() == 5u64
+    assert out[0].rule == "blood/swallowed-queue-json"
+    assert out[1].rule == "blood/unsafe-utf8-slice-eq"
+    assert out[2].rule == "blood/raw-json-error-interp"
+    assert out[3].rule == "blood/unsigned-approval-token"
+    assert out[4].rule == "blood/hand-rolled-semver"
+
+    // Clean equivalents and inline tests produce zero findings.
+    let clean = "fn ok(line: str) {\n    let _ = try { .Ok(std.json.decode<SubmitQueue>(raw)?) } catch { std.json.Bad { .. } => .Err(\"corrupt\") }\n    let j = std.json.encode(err_obj)\n}\ntest \"inline test ignored\" {\n    if req.approval_token.trim().is_empty() {}\n}\n"
+    let out_c: Vec<Finding> = []
+    scan_file_bytes("src/check.blood", clean, cfg, mut out_c)
     assert out_c.len() == 0u64
 }

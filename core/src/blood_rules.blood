@@ -9,7 +9,7 @@ namespace clot
 // Zero heap allocations on clean files via SIMD byte prefiltering before any line scan.
 
 // End of executable code on a line (before `//` outside double-quoted strings).
-priv fn blood_code_end(line: [u8]) -> u64 {
+pub fn blood_code_end(line: [u8]) -> u64 {
     let n = line.len()
     let in_str = false
     let i: u64 = 0u64
@@ -29,7 +29,7 @@ priv fn blood_code_end(line: [u8]) -> u64 {
 }
 
 // Find `needle` in `line[from..code_end]` strictly outside double-quoted string literals.
-priv fn blood_find_in_code(line: [u8], from: u64, code_end: u64, needle: [u8]) -> u64 {
+pub fn blood_find_in_code(line: [u8], from: u64, code_end: u64, needle: [u8]) -> u64 {
     let m = needle.len()
     if m == 0u64 || code_end < m { return code_end }
     let in_str = false
@@ -210,7 +210,7 @@ priv fn blood_is_sh_command_line(line: [u8]) -> bool {
     let (s0, s1, _) = blood_next_str_lit(line, q, code_end)
     if s0 >= s1 { return false }
     let prog = line[s0..s1]
-    eq_bytes(prog, b"sh") || eq_bytes(prog, b"/bin/sh")
+    eq_bytes(prog, b"sh") || eq_bytes(prog, b"/bin/sh") || eq_bytes(prog, b"bash") || eq_bytes(prog, b"/bin/bash")
 }
 
 priv fn blood_line_has_dash_c(line: [u8]) -> bool {
@@ -218,7 +218,7 @@ priv fn blood_line_has_dash_c(line: [u8]) -> bool {
     std.bytes.find(line, 0u64, code_end, b"\"-c\"") < code_end
 }
 
-priv fn push_blood_finding(rule: str, path: str, line_no: u64, sev: Severity, viol: str, why: str, fix: str, mut out: Vec<Finding>) {
+pub fn push_blood_finding(rule: str, path: str, line_no: u64, sev: Severity, viol: str, why: str, fix: str, mut out: Vec<Finding>) {
     out.push(Finding {
         rule: rule.clone(), file: path.clone(), line: line_no,
         severity: severity_str(sev), violation: viol.clone(), why: why.clone(), fix: fix.clone()

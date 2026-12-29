@@ -363,7 +363,7 @@ priv fn fd_commits_behind(upstream_path: str, pinned: str, tip: str, genv: Optio
     if pinned == tip { return 0 }
     let key = "${upstream_path}\n${pinned}\n${tip}"
     if cache.lookup(key) is .Some(n) { return n }
-    let (ok, out) = run_git_env(upstream_path, ["rev-list", "--count", "${pinned}..${tip}"], genv)
+    let (ok, out) = run_git_env(upstream_path, ["rev-list", "--count", "--end-of-options", "${pinned}..${tip}", "--"], genv)
     let count = if ok {
         try { std.num.parse_u64(std.text.trim(out))?.to_i64() } catch { std.Malformed { .. } | std.Overflow { .. } => -1i64 }
     } else {

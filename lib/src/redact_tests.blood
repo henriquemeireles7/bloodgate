@@ -495,3 +495,67 @@ test "cl-f4de: deterministic composite fuzz verifies parity, idempotency, and UT
         r_idx = r_idx + 1u64
     }
 }
+
+test "r15: jwt skip, cookie line skip, and linear merge parity" {
+    // 1. Long non-JWT eyJ/ run (must not backtrack) + valid JWT after it + trailing dots.
+    let eyj_run = std.text.repeat("eyJ/", 4096u64)
+    assert !clot.lib.redact.has_secret(eyj_run)
+    assert clot.lib.redact.redact(eyj_run) == eyj_run
+    let jwt = glue("eyJhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxMjM0NTYifQ.sig12345")
+    let with_dots = "${eyj_run} ${jwt}.."
+    let jhits = clot.lib.redact.find(with_dots)
+    assert jhits.len() == 1u64
+    assert jhits[0].kind == "jwt"
+    assert with_dots[jhits[0].from..jhits[0].to] == jwt
+    assert clot.lib.redact.redact(with_dots) == "${eyj_run} [REDACTED:jwt].."
+    assert clot.lib.redact.has_secret(with_dots)
+
+    // 2. Repeated cookie: on a single line + multi-line + higher-priority / overlapping edge cases.
+    let cookies = std.text.repeat("cookie: ", 2048u64)
+    let chits = clot.lib.redact.find(cookies)
+    assert chits.len() == 1u64
+    assert chits[0].from == 8u64 && chits[0].to == cookies.len() && chits[0].kind == "secret-value"
+    assert clot.lib.redact.redact(cookies) == "cookie: [REDACTED:secret-value]"
+
+    let cookie_multi = "cookie: a=1; cookie: b=2\ncookie: c=3; cookie: d=4\n"
+    assert clot.lib.redact.redact(cookie_multi) == "cookie: [REDACTED:secret-value]\ncookie: [REDACTED:secret-value]\n"
+
+    // Higher-priority Bearer inside first whole-line cookie drops first cookie; second cookie survives.
+    let c_bearer = "cookie: Bearer tok123456 cookie: abcdef"
+    assert clot.lib.redact.redact(c_bearer) == "cookie: Bearer [REDACTED:auth-credential] cookie: [REDACTED:secret-value]"
+
+    // Later prefixed secret drops first whole-line cookie; quoted cookie before it survives.
+    let sk = glue("sk-proj-", "1234567890abcdefghij1234")
+    let c_quoted = "cookie: cookie=\"quoted\" ${sk}"
+    assert clot.lib.redact.redact(c_quoted) == "cookie: cookie=\"[REDACTED:secret-value]\" [REDACTED:openai-key]"
+
+    // Prior overlapping prio-5 quoted password drops first cookie; second cookie survives.
+    let c_pw = "password=\"a cookie: b\" cookie: c"
+    assert clot.lib.redact.redact(c_pw) == "password=\"[REDACTED:secret-value]\" cookie: [REDACTED:secret-value]"
+
+    // 3. Linear two-pointer merge (>16 staged hits) preserves exact priority order and non-overlap.
+    let lines = std.text.repeat("Bearer tok123456 password=secret123\n", 400u64)
+    let mhits = clot.lib.redact.find(lines)
+    assert mhits.len() == 800u64
+    let prev_to: u64 = 0u64
+    let idx: u64 = 0u64
+    for h in mhits {
+        assert h.from >= prev_to && h.to > h.from
+        let want = if (idx % 2u64) == 0u64 { "auth-credential" } else { "secret-value" }
+        assert h.kind == want
+        prev_to = h.to
+        idx = idx + 1u64
+    }
+    let expected = std.text.repeat("Bearer [REDACTED:auth-credential] password=[REDACTED:secret-value]\n", 400u64)
+    assert clot.lib.redact.redact(lines) == expected
+
+    // Mixed priorities >16 staged hits: prefixed (p2), Bearer (p3), URL (p4), password (p5), email (p8).
+    let opts = clot.lib.redact.RedactOptions { pii: true, cards: true }
+    let mixed = std.text.repeat("${sk} Bearer tok123456 https://u:pass99@h.test/x password=pw123 alice@example.com\n", 10u64)
+    let xhits = clot.lib.redact.find_with(mixed, opts)
+    assert xhits.len() == 50u64
+    assert clot.lib.redact.redact_with(mixed, opts) == std.text.repeat(
+        "[REDACTED:openai-key] Bearer [REDACTED:auth-credential] https://u:[REDACTED:url-password]@h.test/x password=[REDACTED:secret-value] [REDACTED:email]\n",
+        10u64
+    )
+}

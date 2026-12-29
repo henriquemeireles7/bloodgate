@@ -107,10 +107,10 @@ priv fn issue_index_in(mut db: bsqlite.Database, ctx: IssueCtx, root: str, sha: 
 priv fn issue_git_log(root: str, last: str, sha: str) -> str needs { std.sys.Process, std.sys.Env } {
     if last == sha { return "" }
     if !last.is_empty() {
-        let (ok, out) = run_git_ok(root, ["log", "--reverse", LOG_FMT, "$last..$sha"])
+        let (ok, out) = run_git_ok(root, ["log", "--reverse", LOG_FMT, "--end-of-options", "$last..$sha", "--"])
         if ok { return out }
     }
-    let (ok, out) = run_git_ok(root, ["log", "--reverse", "-n", "300", LOG_FMT, sha.clone()])
+    let (ok, out) = run_git_ok(root, ["log", "--reverse", "-n", "300", LOG_FMT, "--end-of-options", sha.clone(), "--"])
     if ok { out } else { "" }
 }
 

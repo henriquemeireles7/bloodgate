@@ -114,20 +114,28 @@ pub fn encode_words(s: str) -> str {
 // between two adjacent encoded words is dropped, and their bytes are joined before decoding, so
 // a character split across two words survives, as RFC 2047 allows.
 pub fn decode_words(s: str) -> str {
+    if !std.text.contains(s, "=?") { return s.clone() }
     let b: [u8] = s
-    let d = Decoder { out: std.text.Builder.with_capacity(b.len()), pend: [], charset: "", gap: 0, last_was_word: false }
+    let n = b.len()
+    let d = Decoder { out: std.text.Builder.with_capacity(n), pend: [], charset: "", gap: 0, last_was_word: false }
+    let next_close: u64 = 0u64
     let i = 0u64
-    while i < b.len() {
-        if starts_word(b, i) {
-            if raw_word_at(s, i) is .Some(w) {
+    while i < n {
+        if next_close < n && starts_word(b, i) {
+            if raw_word_at(s, b, i, mut next_close) is .Some(w) {
                 i = on_word(mut d, s, i, w)
                 continue
             }
         }
+        if !d.last_was_word {
+            if next_close >= n { break }
+            i = std.text.find_byte_in(s, i + 1u64, n, 61u8)
+            continue
+        }
         if is_fws(b[i]) { i = i + 1u64 } else { i = on_char(mut d, s, i) }
     }
     flush(mut d)
-    if d.gap < b.len() && !d.last_was_word { d.out.push_str(sub(s, d.gap, b.len())) }
+    if d.gap < n && !d.last_was_word { d.out.push_str(s[d.gap..n]) }
     d.out.finish()
 }
 
@@ -142,7 +150,7 @@ priv fn is_fws(c: u8) -> bool {
 // An encoded word at i: text since the last word goes out unless only whitespace separates
 // two words; same-charset bytes are kept pending so a split character joins up.
 priv fn on_word(mut d: Decoder, s: str, i: u64, w: RawWord) -> u64 {
-    if !d.last_was_word && d.gap < i { d.out.push_str(sub(s, d.gap, i)) }
+    if !d.last_was_word && d.gap < i { d.out.push_str(s[d.gap..i]) }
     if !std.text.eq_ignore_ascii_case(w.charset, d.charset) { flush(mut d) }
     for x in w.bytes.view_of() { d.pend.push_byte(x) }
     d.charset = w.charset.clone()
@@ -154,10 +162,9 @@ priv fn on_word(mut d: Decoder, s: str, i: u64, w: RawWord) -> u64 {
 // A plain character at i ends any run of encoded words.
 priv fn on_char(mut d: Decoder, s: str, i: u64) -> u64 {
     flush(mut d)
-    if d.gap < i { d.out.push_str(sub(s, d.gap, i)) }
-    d.last_was_word = false
     let n = std.text.decode_char(s, i).len
-    d.out.push_str(sub(s, i, i + n))
+    d.out.push_str(s[d.gap..(i + n)])
+    d.last_was_word = false
     d.gap = i + n
     d.gap
 }
@@ -191,19 +198,24 @@ priv struct RawWord {
     end: u64
 }
 
-priv fn raw_word_at(s: str, at: u64) -> Option<RawWord> {
-    let q1 = std.text.find_from(s, "?", at + 2u64) ?? return .None
-    let q2 = std.text.find_from(s, "?", q1 + 1u64) ?? return .None
-    let close = std.text.find_from(s, "?=", q2 + 1u64) ?? return .None
-    if q2 != q1 + 2u64 { return .None }
-    let label = sub(s, at + 2u64, q1)
-    let star = std.text.find(label, "*") ?? label.len()
-    let enc = std.text.ascii_lower_str(sub(s, q1 + 1u64, q2))
-    let raw: [u8] = sub(s, q2 + 1u64, close)
-    let bytes = if enc == "b" {
+priv fn raw_word_at(s: str, b: [u8], at: u64, mut next_close: u64) -> Option<RawWord> {
+    let n = b.len()
+    let q1 = std.text.find_byte_in(s, at + 2u64, n, 63u8)
+    if q1 + 2u64 >= n || b[q1 + 2u64] != 63u8 { return .None }
+    let enc = b[q1 + 1u64] | 32u8
+    if enc != 98u8 && enc != 113u8 { return .None }
+    let body_start = q1 + 3u64
+    if next_close < body_start { next_close = std.text.find_from(s, "?=", body_start) ?? n }
+    if next_close >= n { return .None }
+    let close = next_close
+    let raw = b[body_start..close]
+    let bytes = if enc == 98u8 {
         std.enc.base64_decode_vec_with(raw, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient) ?? return .None
-    } else if enc == "q" { qp_bytes(raw, true) } else { return .None }
-    .Some(RawWord { charset: sub(label, 0u64, star), bytes, end: close + 2u64 })
+    } else {
+        qp_bytes(raw, true)
+    }
+    let star = std.text.find_byte_in(s, at + 2u64, q1, 42u8)
+    .Some(RawWord { charset: s[(at + 2u64)..star].clone(), bytes, end: close + 2u64 })
 }
 
 // ---------- header lines ----------

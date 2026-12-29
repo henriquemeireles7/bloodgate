@@ -87,12 +87,16 @@ priv fn cmd_doctor(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
         "clot doctor (${VERSION})\n  root: ${doc.root} (exists=${doc.root_exists})\n  config: ${doc.config_path} (exists=${doc.config_exists})\n  baseline: ${doc.baseline_path} (exists=${doc.baseline_exists})\n  workers: ${doc.workers_available}\n  platform: ${doc.platform}\n  network: ${doc.network_access}\n"
     }
     write_stdout(out)
+    if root_ok && !cfg_ok && p.format == .Text && p.config_path.is_empty() {
+        let hint = if p.root == "." { "run clot init ." } else { "run clot init . from the target directory" }
+        write_stdout("  Next step: $hint to create clot.json. Preview with --dry-run.\n")
+    }
     if root_ok { 0u8 } else { 1u8 }
 }
 
 priv fn cmd_init(p: ParsedArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let cfg_path = if p.config_path.is_empty() { config_path_in(p.root) } else { p.config_path.clone() }
-    let content = starter_config_json()
+    let content = starter_config_for(starter_suites_for_repo(p.root))
     if p.dry_run { write_stdout(content); return 0u8 }
     let exists = try { std.sys.Fs.exists(cfg_path)? } catch { std.sys.IoError { .. } => false }
     if exists {

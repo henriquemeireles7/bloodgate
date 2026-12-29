@@ -54,3 +54,19 @@ test "text only policy" {
     assert clot.lib.sanitize.escape("żółw \"x\"") == "żółw &quot;x&quot;"
     assert clot.lib.sanitize.escape("") == ""
 }
+
+test "r15: deep mismatched close tags and LIFO parity across index threshold" {
+    let deep_open = std.text.repeat("<div>", 2000u64)
+    let deep_stray = std.text.repeat("</span>", 2000u64)
+    let deep_close = std.text.repeat("</div>", 2000u64)
+    assert c("${deep_open}${deep_stray}") == "${deep_open}${deep_close}"
+
+    // Cross the open-tag index threshold (>16) and verify exact LIFO cascade & count decrements.
+    let d20 = std.text.repeat("<div>", 20u64)
+    let c20 = std.text.repeat("</div>", 20u64)
+    assert c("${d20}<span><b><i>x</span></span></b>y") == "${d20}<span><b><i>x</i></b></span>y${c20}"
+    assert c("${d20}<span>a</span></div>b") == "${d20}<span>a</span></div>b${std.text.repeat("</div>", 19u64)}"
+
+    // Open >16, close all, then stray close and fresh balanced block.
+    assert c("${d20}${c20}</div><p>ok</p>") == "${d20}${c20}<p>ok</p>"
+}

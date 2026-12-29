@@ -123,7 +123,8 @@ verify_signatures() {
       1) sig_fail "release signatures do not verify (checked by $OLD); refusing to install" ;;
     esac
     [ "$REQUIRE_SIG" = 1 ] && sig_fail "no OpenSSL 3.5+ or earlier clot here to check signatures, and CLOT_REQUIRE_SIG=1"
-    echo "warning: signatures not checked (needs OpenSSL 3.5+, e.g. brew install openssl). After install, run: clot verify-release <dir with SHA256SUMS and .sig files>" >&2
+    echo "clot install: release signatures were not verified. The archive checksum will still be checked." >&2
+    echo "For signature verification, install OpenSSL 3.5+ with SLH-DSA or use a trusted installation of clot. Rerun with CLOT_REQUIRE_SIG=1 to require verification." >&2
   fi
 }
 
@@ -169,7 +170,7 @@ fi
 # The old command name keeps working for scripts, hooks and CI written before the rename.
 ln -sf clot "$PREFIX/bin/bloodgate"
 
-echo "Installed $("$PREFIX/bin/clot" version) -> $PREFIX/bin/clot (bloodgate -> clot)"
+echo "Installed $("$PREFIX/bin/clot" version) -> $PREFIX/bin/clot"
 case ":$PATH:" in
   *":$PREFIX/bin:"*) ;;
   *) echo "Add to PATH: export PATH=\"$PREFIX/bin:\$PATH\"" ;;

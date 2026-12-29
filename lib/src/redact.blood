@@ -122,11 +122,62 @@ priv fn stage(mut extra: Vec<StagedHit>, prio: u8, from: u64, to: u64, kind: str
     if to > from { extra.push(StagedHit { prio, from, to, kind: kind.clone() }) }
 }
 
+priv fn append_bucket_empty(mut hits: Vec<Hit>, extra: [StagedHit], prio: u8) {
+    let last_to: u64 = 0u64
+    for h in extra {
+        if h.prio != prio || h.from < last_to { continue }
+        hits.push(Hit { from: h.from, to: h.to, kind: h.kind.clone() })
+        last_to = h.to
+    }
+}
+
+priv fn merge_bucket(hits: [Hit], extra: [StagedHit], prio: u8, count: u64) -> Vec<Hit> {
+    let hn = hits.len()
+    let out: Vec<Hit> = Vec.with_capacity(hn + count)
+    let hi: u64 = 0u64
+    let last_to: u64 = 0u64
+    for h in extra {
+        if h.prio != prio { continue }
+        while hi < hn && hits[hi].to <= h.from {
+            let eh = hits[hi]
+            out.push(Hit { from: eh.from, to: eh.to, kind: eh.kind.clone() })
+            last_to = eh.to
+            hi = hi + 1u64
+        }
+        if h.from < last_to || (hi < hn && hits[hi].from < h.to) { continue }
+        out.push(Hit { from: h.from, to: h.to, kind: h.kind.clone() })
+        last_to = h.to
+    }
+    while hi < hn {
+        let eh = hits[hi]
+        out.push(Hit { from: eh.from, to: eh.to, kind: eh.kind.clone() })
+        hi = hi + 1u64
+    }
+    out
+}
+
 priv fn flush_staged(mut hits: Vec<Hit>, extra: [StagedHit]) {
+    if extra.len() <= 16u64 {
+        let p: u8 = 3u8
+        while p <= 8u8 {
+            for h in extra {
+                if h.prio == p { add(mut hits, h.from, h.to, h.kind) }
+            }
+            p = p + 1u8
+        }
+        return
+    }
+    let counts: [u64; 9] = [0u64; 9]
+    for h in extra { counts[h.prio.to_u64()] = counts[h.prio.to_u64()] + 1u64 }
     let p: u8 = 3u8
     while p <= 8u8 {
-        for h in extra {
-            if h.prio == p { add(mut hits, h.from, h.to, h.kind) }
+        let c = counts[p.to_u64()]
+        if c > 0u64 {
+            if hits.is_empty() {
+                append_bucket_empty(mut hits, extra, p)
+            } else {
+                hits = merge_bucket(hits.view_of(), extra, p, c)
+            }
         }
         p = p + 1u8
     }
@@ -174,9 +225,45 @@ priv fn finish_b64_run(b: [u8], b64_start: u64, end: u64, opts: RedactOptions, m
     }
 }
 
+@cold
+priv fn check_cookie_keyed(
+    text: str, b: [u8], i: u64, w_end: u64, hits: [Hit], mut extra: Vec<StagedHit>,
+    mut cookie_line_skip: u64, mut cookie_guard: u64, mut checked_extra: u64, mut max_extra_p15: u64
+) {
+    let key = text[i..w_end]
+    if !ends_with_ci(key, "cookie") { return }
+    let (j, quote) = keyed_value_start(b, w_end)
+    if j == 0u64 { return }
+    let whole_line = quote == 0u8
+    if whole_line && i < cookie_line_skip && hits.len() + extra.len() == cookie_guard { return }
+    let end = j
+    while end < b.len() && !value_stops(b[end], quote, whole_line) { end = end + 1u64 }
+    if end <= j || is_not_secret(text[j..end]) { return }
+    if whole_line {
+        while checked_extra < extra.len() {
+            let h = extra[checked_extra]
+            if h.prio <= 5u8 && h.to > max_extra_p15 { max_extra_p15 = h.to }
+            checked_extra = checked_extra + 1u64
+        }
+        let hits_ok = hits.is_empty() || hits[hits.len() - 1u64].to <= j
+        let clean_before = hits_ok && max_extra_p15 <= j
+        stage(mut extra, 5u8, j, end, "secret-value")
+        if end > max_extra_p15 { max_extra_p15 = end }
+        checked_extra = extra.len()
+        if clean_before {
+            cookie_line_skip = end
+            cookie_guard = hits.len() + extra.len()
+        }
+        return
+    }
+    stage(mut extra, 5u8, j, end, "secret-value")
+}
+
 @inline
 priv fn step_word_scan(
     text: str, b: [u8], i: u64, opts: RedactOptions, card_skip: u64,
+    mut jwt_skip: u64, mut cookie_line_skip: u64, mut cookie_guard: u64,
+    mut checked_extra: u64, mut max_extra_p15: u64,
     mut hits: Vec<Hit>, mut extra: Vec<StagedHit>
 ) -> (u64, u64) {
     if b[i] == 45u8 && i + 26u64 < b.len() && b[i + 1u64] == 45u8 {
@@ -187,7 +274,10 @@ priv fn step_word_scan(
         }
     }
     let we = find_word_end(b, i)
-    check_word_at(text, b, i, we, opts, mut hits, mut extra)
+    check_word_at(
+        text, b, i, we, opts, mut jwt_skip, mut cookie_line_skip, mut cookie_guard,
+        mut checked_extra, mut max_extra_p15, mut hits, mut extra
+    )
     if opts.cards && i >= card_skip && word_may_have_card(b, i, we) {
         let (cs, ce) = find_card_in_word(b, i, we)
         if ce > cs {
@@ -199,13 +289,13 @@ priv fn step_word_scan(
 }
 
 @inline
-priv fn step_word_has_secret(text: str, b: [u8], i: u64, opts: RedactOptions) -> (u64, bool) {
+priv fn step_word_has_secret(text: str, b: [u8], i: u64, opts: RedactOptions, mut jwt_skip: u64) -> (u64, bool) {
     if b[i] == 45u8 && i + 26u64 < b.len() && b[i + 1u64] == 45u8 {
         let pem_end = match_pem_end(b, i)
         if pem_end > i { return (pem_end, true) }
     }
     let we = find_word_end(b, i)
-    if word_has_secret(text, b, i, we, opts) { return (we, true) }
+    if word_has_secret(text, b, i, we, opts, mut jwt_skip) { return (we, true) }
     if opts.cards && word_may_have_card(b, i, we) {
         let (cs, ce) = find_card_in_word(b, i, we)
         if ce > cs { return (we, true) }
@@ -221,13 +311,21 @@ priv fn scan_single_pass(text: str, b: [u8], opts: RedactOptions, mut hits: Vec<
     let no_run = len + 1u64
     let b64_start = no_run
     let card_skip: u64 = 0u64
+    let jwt_skip: u64 = 0u64
+    let cookie_line_skip: u64 = 0u64
+    let cookie_guard: u64 = 0u64
+    let checked_extra: u64 = 0u64
+    let max_extra_p15: u64 = 0u64
     let i: u64 = 0u64
     while i < len {
         let c = b[i]
         let fl = CHAR_FLAGS[c.to_u64()]
         if (fl & F_WORD) != 0u8 {
             if b64_start > len { b64_start = i }
-            let (we, next_skip) = step_word_scan(text, b, i, opts, card_skip, mut hits, mut extra)
+            let (we, next_skip) = step_word_scan(
+                text, b, i, opts, card_skip, mut jwt_skip, mut cookie_line_skip, mut cookie_guard,
+                mut checked_extra, mut max_extra_p15, mut hits, mut extra
+            )
             card_skip = next_skip
             i = we
             continue
@@ -250,13 +348,14 @@ priv fn scan_has_secret(text: str, b: [u8], opts: RedactOptions) -> bool {
     let len = b.len()
     let no_run = len + 1u64
     let b64_start = no_run
+    let jwt_skip: u64 = 0u64
     let i: u64 = 0u64
     while i < len {
         let c = b[i]
         let fl = CHAR_FLAGS[c.to_u64()]
         if (fl & F_WORD) != 0u8 {
             if b64_start > len { b64_start = i }
-            let (we, found) = step_word_has_secret(text, b, i, opts)
+            let (we, found) = step_word_has_secret(text, b, i, opts, mut jwt_skip)
             if found { return true }
             i = we
             continue
@@ -284,12 +383,12 @@ priv fn url_has_colon_password(b: [u8], i: u64, mode: UrlUserinfoMode) -> bool {
     i + 2u64 < b.len() && b[i + 1u64] == 47u8 && b[i + 2u64] == 47u8 && url_has_userinfo(b, i, mode)
 }
 
-priv fn word_has_secret(text: str, b: [u8], i: u64, w_end: u64, opts: RedactOptions) -> bool {
+priv fn word_has_secret(text: str, b: [u8], i: u64, w_end: u64, opts: RedactOptions, mut jwt_skip: u64) -> bool {
     let len = b.len()
     let c0 = b[i]
     if c0 < 128u8 && (c0 == 101u8 || PREFIX_SPAN[c0.to_u64()] != 0u16) {
         let min_rem = if opts.short_prefixes { 9u64 } else { 15u64 }
-        if i + min_rem <= len && has_prefixed_at(text, b, i, opts.short_prefixes) { return true }
+        if i + min_rem <= len && has_prefixed_at(text, b, i, opts.short_prefixes, mut jwt_skip) { return true }
     }
     if w_end >= len { return false }
     let wlen = w_end - i
@@ -305,57 +404,107 @@ priv fn word_has_secret(text: str, b: [u8], i: u64, w_end: u64, opts: RedactOpti
         && has_word_keyed_or_hdr(text, b, i, w_end, opts.keyed)
 }
 
-priv fn check_word_at(
-    text: str, b: [u8], i: u64, w_end: u64, opts: RedactOptions,
-    mut hits: Vec<Hit>, mut extra: Vec<StagedHit>
+@inline
+priv fn check_word_prefix(
+    text: str, b: [u8], i: u64, short_prefixes: bool, mut jwt_skip: u64, mut hits: Vec<Hit>
 ) {
     let len = b.len()
     let c0 = b[i]
-    if c0 < 128u8 && (c0 == 101u8 || PREFIX_SPAN[c0.to_u64()] != 0u16) {
-        let min_rem = if opts.short_prefixes { 9u64 } else { 15u64 }
-        if i + min_rem <= len { check_prefixed_at(text, b, i, opts.short_prefixes, mut hits) }
+    if c0 == 101u8 {
+        if i >= jwt_skip && i + 30u64 <= len && b[i + 1u64] == 121u8 && b[i + 2u64] == 74u8 {
+            let (matched, end_pos) = is_jwt_at(b, i)
+            if end_pos > jwt_skip { jwt_skip = end_pos }
+            if matched { add(mut hits, i, trim_trailing_dots(b, i, end_pos), "jwt") }
+        }
+        return
     }
+    if c0 < 128u8 && PREFIX_SPAN[c0.to_u64()] != 0u16 {
+        let min_rem = if short_prefixes { 9u64 } else { 15u64 }
+        if i + min_rem <= len {
+            let (end, kind) = match_prefixed_fast(text, b, i, 0u64, short_prefixes)
+            if end > i { add(mut hits, i, end, kind) }
+        }
+    }
+}
+
+@inline
+priv fn dispatch_word_keyed(
+    text: str, b: [u8], i: u64, w_end: u64, keyed: bool,
+    mut cookie_line_skip: u64, mut cookie_guard: u64,
+    mut checked_extra: u64, mut max_extra_p15: u64,
+    hits: [Hit], mut extra: Vec<StagedHit>
+) {
+    if keyed && (b[w_end - 1u64] | 32u8) == 101u8 {
+        check_cookie_keyed(
+            text, b, i, w_end, hits, mut extra,
+            mut cookie_line_skip, mut cookie_guard, mut checked_extra, mut max_extra_p15
+        )
+        return
+    }
+    check_word_keyed_or_hdr(text, b, i, w_end, keyed, mut extra)
+}
+
+@inline
+priv fn check_word_at(
+    text: str, b: [u8], i: u64, w_end: u64, opts: RedactOptions,
+    mut jwt_skip: u64, mut cookie_line_skip: u64, mut cookie_guard: u64,
+    mut checked_extra: u64, mut max_extra_p15: u64,
+    mut hits: Vec<Hit>, mut extra: Vec<StagedHit>
+) {
+    let len = b.len()
+    check_word_prefix(text, b, i, opts.short_prefixes, mut jwt_skip, mut hits)
     if w_end >= len { return }
     let wlen = w_end - i
     let next = b[w_end]
     if next == 32u8 || next == 9u8 {
         if wlen == 5u64 || wlen == 6u64 { check_scheme_at(text, b, i, w_end, opts.short_prefixes, mut extra) }
         if wlen >= 3u64 && w_end + 1u64 < len && is_space_or_delim(b[w_end + 1u64]) {
-            check_word_keyed_or_hdr(text, b, i, w_end, opts.keyed, mut extra)
+            dispatch_word_keyed(
+                text, b, i, w_end, opts.keyed,
+                mut cookie_line_skip, mut cookie_guard, mut checked_extra, mut max_extra_p15,
+                hits.view_of(), mut extra
+            )
         }
         return
     }
     if wlen >= 3u64 && (next == 61u8 || next == 58u8 || next == 34u8 || next == 39u8) {
-        check_word_keyed_or_hdr(text, b, i, w_end, opts.keyed, mut extra)
+        dispatch_word_keyed(
+            text, b, i, w_end, opts.keyed,
+            mut cookie_line_skip, mut cookie_guard, mut checked_extra, mut max_extra_p15,
+            hits.view_of(), mut extra
+        )
     }
 }
 
 priv fn is_space_or_delim(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 61u8 || c == 58u8 }
 
-priv fn check_prefixed_at(text: str, b: [u8], i: u64, short_prefixes: bool, mut hits: Vec<Hit>) {
-    if b[i] == 101u8 {
-        if is_jwt_at(b, i) { add(mut hits, i, token_end(b, i), "jwt") }
-        return
-    }
-    let (end, kind) = match_prefixed_fast(text, b, i, 0u64, short_prefixes)
-    if end > i { add(mut hits, i, end, kind) }
+@inline
+priv fn trim_trailing_dots(b: [u8], from: u64, end_pos: u64) -> u64 {
+    let e = end_pos
+    while e > from && b[e - 1u64] == 46u8 { e = e - 1u64 }
+    e
 }
 
-priv fn has_prefixed_at(text: str, b: [u8], i: u64, short_prefixes: bool) -> bool {
-    if b[i] == 101u8 { return is_jwt_at(b, i) }
+priv fn has_prefixed_at(text: str, b: [u8], i: u64, short_prefixes: bool, mut jwt_skip: u64) -> bool {
+    if b[i] == 101u8 {
+        if i < jwt_skip { return false }
+        let (matched, end_pos) = is_jwt_at(b, i)
+        if end_pos > jwt_skip { jwt_skip = end_pos }
+        return matched
+    }
     let (end, _) = match_prefixed_fast(text, b, i, 0u64, short_prefixes)
     end > i
 }
 
-priv fn is_jwt_at(b: [u8], i: u64) -> bool {
-    if i + 30u64 > b.len() || b[i + 1u64] != 121u8 || b[i + 2u64] != 74u8 { return false }
+priv fn is_jwt_at(b: [u8], i: u64) -> (bool, u64) {
+    if i + 30u64 > b.len() || b[i + 1u64] != 121u8 || b[i + 2u64] != 74u8 { return (false, 0u64) }
     let dots: u64 = 0u64
     let j = i
     while j < b.len() && is_token_byte(b[j]) {
         if b[j] == 46u8 { dots = dots + 1u64 }
         j = j + 1u64
     }
-    dots >= 2u64 && j - i >= 30u64
+    (dots >= 2u64 && j - i >= 30u64, j)
 }
 
 // "Bearer <token>", "Basic <base64>" and (in default mode) "Token <token>", in any case.

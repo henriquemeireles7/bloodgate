@@ -118,7 +118,7 @@ pub fn stack_load(root: str, remote: str) -> StackReport needs { std.sys.Process
         let prev = st_parent_rev(root, b.parent, remote)
         rep.branches[i].base = st_cfg(root, b.name, "bgBase")
         let from = if prev.is_empty() { b.parent.clone() } else { prev.clone() }
-        rep.branches[i].ahead = wt_num(px_git_out(root, ["rev-list", "--count", "$from..refs/heads/${b.name}"]))
+        rep.branches[i].ahead = wt_num(px_git_out(root, ["rev-list", "--count", "--end-of-options", "$from..refs/heads/${b.name}", "--"]))
         rep.branches[i].needs_restack = !prev.is_empty() && rep.branches[i].base != prev
     }
     rep

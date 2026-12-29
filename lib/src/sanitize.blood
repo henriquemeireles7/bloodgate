@@ -29,12 +29,20 @@ pub fn Policy.text_only() -> Policy { Policy { tags: [], attrs: [], schemes: [] 
 const DROP_WITH_CONTENT: [str; 12] = ["script", "style", "iframe", "object", "embed", "noscript", "template", "textarea", "svg", "math", "title", "xmp"]
 const VOID: [str; 4] = ["br", "hr", "img", "wbr"]
 
+const OPEN_INDEX_THRESHOLD: u64 = 16u64
+
+priv struct OpenTags {
+    stack: Vec<str>
+    counts: Map<str, u64>
+    indexed: bool
+}
+
 pub fn clean(html: str) -> str { clean_with(html, Policy.default()) }
 
 pub fn clean_with(html: str, p: Policy) -> str {
     let b: [u8] = html
     let out = std.text.Builder.with_capacity(html.len())
-    let open: Vec<str> = []
+    let open = OpenTags { stack: [], counts: Map.new(), indexed: false }
     let at: u64 = 0
     let text_from: u64 = 0
     while at < b.len() {
@@ -45,12 +53,12 @@ pub fn clean_with(html: str, p: Policy) -> str {
         text_from = at
     }
     push_text(mut out, html[text_from..b.len()])
-    while open.len() > 0u64 { close_tag(mut out, open.pop() ?? "") }
+    while open.stack.len() > 0u64 { close_tag(mut out, open.stack.pop() ?? "") }
     out.finish()
 }
 
 // Handles the markup that starts at `at` ('<') and returns where the text resumes.
-priv fn markup(mut out: std.text.Builder, mut open: Vec<str>, html: str, at: u64, p: Policy) -> u64 {
+priv fn markup(mut out: std.text.Builder, mut open: OpenTags, html: str, at: u64, p: Policy) -> u64 {
     let b: [u8] = html
     if std.text.matches_at(html, at, "<!--") { return skip_past(html, at + 4u64, "-->") }
     let next = if at + 1u64 < b.len() { b[at + 1u64] } else { 0u8 }
@@ -161,7 +169,37 @@ priv fn attr_allowed(p: Policy, tag: str, name: str) -> bool {
     false
 }
 
-priv fn start_tag(mut out: std.text.Builder, mut open: Vec<str>, t: Tag, p: Policy) {
+@inline
+priv fn push_open_tag(mut open: OpenTags, name: str) {
+    open.stack.push(name.clone())
+    if open.indexed || open.stack.len() > OPEN_INDEX_THRESHOLD { push_open_indexed(mut open, name) }
+}
+
+@cold
+priv fn push_open_indexed(mut open: OpenTags, name: str) {
+    if !open.indexed {
+        open.indexed = true
+        for tag in open.stack {
+            open.counts.insert(tag.clone(), (open.counts.lookup_str(tag) ?? 0u64) + 1u64)
+        }
+        return
+    }
+    open.counts.insert(name.clone(), (open.counts.lookup_str(name) ?? 0u64) + 1u64)
+}
+
+@cold
+priv fn end_tag_indexed(mut out: std.text.Builder, mut open: OpenTags, name: str) {
+    if (open.counts.lookup_str(name) ?? 0u64) == 0u64 { return }
+    while open.stack.len() > 0u64 {
+        let top = open.stack.pop() ?? ""
+        let c = open.counts.lookup_str(top) ?? 0u64
+        if c > 0u64 { open.counts.insert(top.clone(), c - 1u64) }
+        close_tag(mut out, top)
+        if top == name { return }
+    }
+}
+
+priv fn start_tag(mut out: std.text.Builder, mut open: OpenTags, t: Tag, p: Policy) {
     out.push_byte(60u8)
     out.push_str(t.name)
     let link = false
@@ -175,19 +213,21 @@ priv fn start_tag(mut out: std.text.Builder, mut open: Vec<str>, t: Tag, p: Poli
     }
     if link { out.push_str(" rel=\"noopener noreferrer\"") }
     out.push_byte(62u8)
-    if !list_has(VOID, t.name) { open.push(t.name.clone()) }
+    if !list_has(VOID, t.name) { push_open_tag(mut open, t.name) }
 }
 
 // Closes `name` and anything opened inside it; a close tag that matches nothing open is dropped.
-priv fn end_tag(mut out: std.text.Builder, mut open: Vec<str>, name: str) {
-    let n = open.len()
+priv fn end_tag(mut out: std.text.Builder, mut open: OpenTags, name: str) {
+    let n = open.stack.len()
+    if n == 0u64 { return }
+    if open.indexed { end_tag_indexed(mut out, mut open, name); return }
     let i = n
     while i > 0u64 {
-        if open[i - 1u64] == name { break }
+        if open.stack[i - 1u64] == name { break }
         i = i - 1u64
     }
     if i == 0u64 { return }
-    while open.len() >= i { close_tag(mut out, open.pop() ?? "") }
+    while open.stack.len() >= i { close_tag(mut out, open.stack.pop() ?? "") }
 }
 
 priv fn close_tag(mut out: std.text.Builder, name: str) { out.push_str("</$name>") }

@@ -3,24 +3,23 @@
 <img src="assets/clot-logo.svg" alt="clot" width="190">
 
 <p><strong>GitHub CI breaks when AI agents ship 100 commits an hour.</strong><br>
-The sub-100 ms local gate, anti-cheat linter, warm worktree pool, and serialized merge queue.<br>
-Written in <a href="https://blood-lang.org">Blood</a>. No package grants <code>.Net</code>, and the 0.8 MB <code>clot-scan</code> cannot even start a process: the compiler proves both.</p>
-<p><em>clot was called bloodgate up to 0.6. The <code>bloodgate</code> command, <code>bloodgate.json</code>, <code>BLOODGATE_*</code> variables and <code>bloodgate-ok:</code> tags all keep working, and existing state (<code>.git/bloodgate</code>, <code>~/.cache/bloodgate-wt</code>, trust key, <code>.bloodgate-wt.env</code>) is reused automatically.</em></p>
+Sub-100 ms local gate, AI anti-cheat linter, secret scanner, issue board, and serialized merge queue.<br>
+Written in <a href="https://blood-lang.org">Blood</a>. Zero <code>.Net</code> capability anywhere; the 0.8 MB <code>clot-scan</code> binary has no network or process permissions, proven by the compiler.</p>
 
 <p>
   <a href="https://github.com/henriquemeireles7/clot/commits/main"><img alt="CI: self-hosted clot" src="https://img.shields.io/badge/CI-self--hosted%20clot-dc1f3a"></a>
-  <a href="https://github.com/henriquemeireles7/clot/releases/latest"><img alt="Release v0.10.0" src="https://img.shields.io/badge/release-v0.10.0-dc1f3a"></a>
+  <a href="https://github.com/henriquemeireles7/clot/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/henriquemeireles7/clot?color=dc1f3a"></a>
   <img alt="Blood 0.0.23" src="https://img.shields.io/badge/Blood-0.0.23-dc1f3a">
   <img alt="No .Net capability" src="https://img.shields.io/badge/.Net%20cap-none-18191b">
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-18191b"></a>
+  <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache--2.0-18191b"></a>
 </p>
 
 <p>
-  <a href="#quickstart">Quickstart</a> ·
+  <a href="#quickstart-60-seconds">Quickstart</a> ·
+  <a href="#zero-worktree-ci">Zero-worktree CI</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#local-issue-board--health-pulse">Issues &amp; pulse</a> ·
   <a href="#command-index--docs">Commands &amp; docs</a> ·
-  <a href="#the-blood-stack">The Blood Stack</a> ·
   <a href="#good-to-know">Good to know</a>
 </p>
 
@@ -30,39 +29,64 @@ Written in <a href="https://blood-lang.org">Blood</a>. No package grants <code>.
 
 </div>
 
-GitHub CI was built for humans opening 3 PRs a day. When 5 to 20 AI coding agents (Claude Code, Codex, Gemini, Cursor) ship commits in parallel on one machine, JS/TS linters and duplicate `node_modules` worktrees eat gigabytes of RAM and push the host into swap. `clot` replaces the hot local gate, worktree, and merge-queue layer with one compiled Blood binary:
+GitHub Actions was designed for humans opening 3 PRs a day. When 5 to 24 coding agents (Claude Code, Codex, Gemini, Cursor) ship nonstop on one machine, slow cloud runners, JS/TS linters, and duplicate `node_modules` worktrees burn minutes and gigabytes of RAM. `clot` replaces the hot local gate with one native compiled binary:
 
-- **Sub-100 ms full-repo gate.** Scans 6,607 TypeScript files (57.3 MB) in **66.8 ms** using **7.2 MB RAM** with a signed per-file and per-directory `stat` cache on repeat runs (~80% less CPU), plus broken-path (`clot paths`), line-budget (`clot loc`), and AVX2 SHA-256 (`clot hash`) checks.
+- **Sub-100 ms full-repo gate.** Scans 6,607 TypeScript files (57.3 MB) in **66.8 ms** using **7.2 MB RAM** with a signed `stat` cache on repeat runs (~80% less CPU), plus broken-path (`clot paths`), line-budget (`clot loc`), and AVX2 SHA-256 (`clot hash`) checks.
 - **AI anti-cheat, secrets & hygiene.** Catches `.skip(`, `.only(`, `@ts-ignore`, `eslint-disable`, `# noqa`, 226 gitleaks-compatible secret rules + Shannon entropy, swallowed `catch {}` blocks, blast-radius and protected-path edits, and non-conventional commits.
-- **Instant warm worktree pool (`clot wt`).** Recycles clean worktrees under OS `flock` in **2.6 ms** on Linux `ext4` with content-addressed `bun.lock` -> `node_modules` symlinks (0 extra dependency bytes) and macOS APFS support.
-- **Serialized merge train & self-hosted CI (`gate` / `land` / `submit` / `ci`).** Runs declared steps in parallel waves with signed HMAC-SHA-256 receipts, enforces `min_tests` floors so agents cannot delete tests, batches queued branches on one train, and bisects/reverts red `main`.
+- **Single-checkout OR instant warm worktrees.** Run agents on disjoint folders in one checkout (`GIT_INDEX_FILE` + `flock` + `/dev/shm` RAM verify), or recycle isolated worktrees (`clot wt`) in **2.6 ms** on Linux `ext4` with shared dependency symlinks.
+- **Serialized merge train & self-hosted CI (`gate` / `land` / `submit` / `ci`).** Runs declared steps in parallel waves with signed HMAC-SHA-256 receipts, enforces `min_tests` floors so agents cannot delete tests, batches queued branches, and bisects/reverts red `main`.
 - **Compiler-proven zero `.Net` & zero-`.Process` `clot-scan`.** No package in [`workspace.blood`](workspace.blood) grants `.Net`. The 0.8 MB `clot-scan` binary ([`core`](core/package.blood) + [`scan`](scan/package.blood)) omits both `.Net` and `.Process`, verified by `blood check`.
-- **Post-quantum signed releases.** Every release's `SHA256SUMS` is dual-signed with **SLH-DSA-SHAKE-128s** (FIPS 205) and **Ed25519**, verified offline by `install.sh` and `clot verify-release`.
+- **Post-quantum signed releases.** Every release's `SHA256SUMS` is dual-signed with **SLH-DSA-SHAKE-128s** (FIPS 205) and **Ed25519**, verified by `install.sh` and offline via `clot verify-release`.
 
-## Quickstart
+## Quickstart (60 seconds)
 
-### AGENT | TERMINAL
-
-**AGENT** (paste straight into Claude Code, Codex, Gemini, or Cursor):
-
-```text
-Install clot from https://github.com/henriquemeireles7/clot, run `clot hooks install .`, and run `clot check . --format json` before every commit.
-```
-
-**TERMINAL** (prebuilt Linux x86-64 and macOS Apple Silicon binaries, SHA-256 + signature verified, no Blood/Clang needed):
+### Terminal (prebuilt binaries, no Blood or Clang needed)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/clot/main/install.sh | sh
 ```
 
-Zero-config check on any repo:
+### AI Agent (paste straight into Claude Code, Codex, Gemini, or Cursor)
+
+```text
+Install clot from https://github.com/henriquemeireles7/clot, run `clot check . --format json` and `clot init . --dry-run`, wire `clot hooks install .`, and never bypass guard/test-tamper or hardcoded-secret findings.
+```
+
+### Try it on any repo right now (zero config)
 
 ```sh
-clot doctor .
-clot check .
-clot check . --deep --format json
-clot setup-agent
+clot check .                  # anti-cheat, secrets, hygiene in <100 ms
+clot doctor .                 # inspect environment & next setup step
+clot init . --dry-run         # auto-detect Node, Bun, Python, Go, or Rust test suites
+clot setup-agent              # print ready-to-paste rules for AGENTS.md / CLAUDE.md
 ```
+
+<details>
+<summary>Strict signature-enforced install (OpenSSL 3.5+ with SLH-DSA)</summary>
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/clot/main/install.sh -o install-clot.sh
+CLOT_REQUIRE_SIG=1 sh install-clot.sh
+```
+
+</details>
+
+- Try a [5-minute Node, Bun, Python, Go, or Rust quickstart](docs/QUICKSTART-STACKS.md).
+- Want to contribute? Read [CONTRIBUTING.md](CONTRIBUTING.md) (PRs from forks are welcome).
+
+## Zero-worktree CI
+
+When multiple coding agents edit disjoint folders in the same repo, you do not need dozens of git worktrees or branches:
+
+1. Give each agent a private `GIT_INDEX_FILE` scoped to its folder against `HEAD`.
+2. Protect the atomic commit/queue handoff with a short `flock`.
+3. Wake one single Linux `inotify` worker (zero polling loops) to export only the changed folder into `/dev/shm` RAM and verify it once with `clot check . --strict && clot secrets .`.
+
+Use separate worktrees (`clot wt`) only when two tasks edit overlapping files.
+
+-> [Full runnable recipe: Zero-worktree per-folder CI in Bash + Linux `inotify`](docs/ZERO-WORKTREE-CI.md).
+
+## Build from source
 
 <details>
 <summary>Build from source (Blood 0.0.23 + Clang 16+)</summary>
@@ -72,8 +96,9 @@ git clone https://github.com/henriquemeireles7/clot.git
 cd clot
 blood check
 blood test
-sh scripts/build-all.sh          # builds build/clot, build/clot-scan, build/clot-issue
-./build/clot gate .              # full local CI: check, test, bandage, builds, self-check, perf, install
+sh scripts/build-all.sh
+CLOT_INSTALL_DIR="$PWD/build" sh scripts/install-local.sh
+export PATH="$PWD/build:$PATH"
 ```
 
 </details>
@@ -110,7 +135,7 @@ clot wt open . --name fix-login                  # isolated checkout from the wa
 clot wt open --name fix-login --exec claude      # ...and start an agent inside it (no shell; exit code passes through)
 git commit -m 'fix(auth): limit logins'
 clot submit --wait                               # gate & land on the serialized merge train
-clot issue close --proof <sha> && clot pulse --heal
+clot issue done --proof "$(git rev-parse HEAD)" && clot pulse .
 ```
 
 ```text
@@ -119,9 +144,7 @@ clot issue close --proof <sha> && clot pulse --heal
   flaky   no flaky steps
   cache   576 entries, 525.6 MiB
   wt      8 worktrees, 0 older than 3 days
-  blood   13 compiler caches, 2 for folders that are gone
-ALERT 2 Blood compiler cache(s) for folders that are gone (heal drops them)
-clot pulse: 1 alert(s)
+clot pulse: healthy
 ```
 
 Full reference: [docs/ISSUES-AND-PULSE.md](docs/ISSUES-AND-PULSE.md) (5-state queue, retries/waits, `--events`, beads JSONL import/export).
@@ -163,38 +186,34 @@ Every command supports `--json`; finding commands also support `--sarif`. Genera
 
 ## In GitHub Actions or any other CI
 
-```yaml
-- name: Run clot
-  run: |
-    curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/clot/main/install.sh | sh
-    ~/.local/bin/clot check . --format sarif > clot.sarif
-    ~/.local/bin/clot gate . --no-receipts   # your declared steps, same as local
-```
+On a runner with a verified installation, scan first. Run configured steps only for trusted changes.
 
-`clot` itself runs zero GitHub Actions and gates every commit locally via `clot ci watch` (see [docs/GATE-LAND-CI.md](docs/GATE-LAND-CI.md#how-clot-tests-and-releases-itself)).
+```yaml
+- name: Run Clot
+  run: |
+    clot check . --format sarif > clot.sarif
+    clot gate . --no-receipts
+```
 
 ## The Blood Stack
 
-Compiled native [Blood](https://blood-lang.org) (`0.0.23`) tools for autonomous engineering—zero Electron, zero Node/Python runtime bloat, embedded `bsqlite`.
-
-| Project | Role | Access / License |
-|---|---|---|
-| [**`clot`**](https://github.com/henriquemeireles7/clot) | Sub-100 ms local CI gate, anti-cheat linter, warm worktree pool, merge queue & `clot issue` board | Public OSS · MIT |
-| [`bloodkit`](https://github.com/henriquemeireles7/bloodkit) | Shared native runtime & I/O libraries (`http`, `sqlite`, `mcp`, `proc`, `vault`, `otel_sink`, `browser`, `visual`, `resilience`) | Public OSS · MIT |
-| [`bloodbot`](https://github.com/henriquemeireles7/bloodbot) | Subscription-native AI Agent OS (Claude, Codex, Gemini, OpenCode) with Mission Control & MCP bridge | Public OSS · MIT |
-| [`freewill`](https://github.com/henriquemeireles7/freewill) | Headless autonomous MCP orchestrator, OTel collector, sequential A/B engine & Four-Stops governor | Public · BSL 1.1 → AGPLv3 |
-| [`bloodspine`](https://github.com/henriquemeireles7/bloodspine) | Production Blood app spine (`packages/*`), live deploy pack (`ops/`), and `starter-app` scaffolder | Public OSS · *(confirm license)* |
-| [`decisions`](https://github.com/henriquemeireles7/decisions) | Standalone Blood + macOS Decision & Taste cockpit powered by headless `freewill` | Private · Commercial |
+| Component | What it does |
+|---|---|
+| [Blood](https://blood-lang.org) | Compiles the source. Prebuilt binaries run without the compiler. |
+| [`clot`](package.blood) | Checks projects, runs suites and manages the merge queue. |
+| [`clot-scan`](scan/package.blood) | Scans files without launching subprocesses. |
+| [`clot-issue`](issue/package.blood) | Stores the local board in SQLite. |
+| [`clot.lib`](docs/CLOT-LIB.md) | Provides reusable helpers without I/O permissions. |
 
 ## Good to know
 
-`clot` is `v0.10.0` built on Blood `0.0.23` (early pre-alpha). Honest boundaries:
+Run `clot version` to identify your installed build. See the [toolchain file](blood-toolchain.toml) for the source compiler version.
 
 - **Not a replacement for `oxlint`, `biome`, or `tsc`.** Those already do deep AST and type checks. `clot lint` runs them on the right files and caches their results; it does not reimplement them.
 - **Token patterns, not a full parser.** `check` custom rules use SIMD literal matching; `rules` balances tokens and runs linear-time regexes without type information or `pattern-inside`, reporting any skipped rules.
 - **Offline `act` and `.Process` scope.** Remote `uses:` actions and remote reusable workflows need the network and are skipped, never fetched. The full `clot` binary holds `.Process` to invoke `git` and the commands you declare in `clot.json`; use `clot-scan` when you want zero `.Net` and zero `.Process`.
-- **Platform floor.** Prebuilt binaries target Linux x86-64 (AVX2, glibc 2.28+) and macOS 15+ Apple Silicon.
+- **Platform support.** Prebuilt binaries target **Linux x86-64** (AVX2, glibc 2.28+) and **macOS 15+ Apple Silicon**, with **Linux ARM64** added for the next release (`v0.11.1`). Windows users can run the Linux binary under **WSL2**; other targets can build from source with Blood + Clang 16+.
 
 ## License
 
-[MIT](LICENSE)
+[Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for the original MIT attribution.

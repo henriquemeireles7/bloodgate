@@ -293,8 +293,8 @@ pub fn run_release_notes(root: str, range_arg: str, group_by: str) -> ReleaseNot
 
 pub fn release_valid_targets(targets: [str]) -> str {
     for t in targets {
-        if t != "linux-x86_64" && t != "macos-arm64" {
-            return "unknown release target '$t' (expected linux-x86_64 or macos-arm64)"
+        if t != "linux-x86_64" && t != "linux-arm64" && t != "macos-arm64" {
+            return "unknown release target '$t' (expected linux-x86_64, linux-arm64, or macos-arm64)"
         }
     }
     ""
@@ -307,6 +307,15 @@ priv fn rel_target_plan(root: str, name: str) -> ReleaseTargetPlan needs { std.s
             triple: "aarch64-apple-darwin",
             cc: std.path.join(root, "scripts/zig-cc-macos.sh"),
             tarball: "clot-macos-arm64.tar.gz",
+            binaries: ["clot", "clot-scan", "clot-issue"]
+        }
+    }
+    if name == "linux-arm64" {
+        return ReleaseTargetPlan {
+            name: "linux-arm64",
+            triple: "aarch64-unknown-linux-gnu",
+            cc: std.path.join(root, "scripts/zig-cc-linux-arm64.sh"),
+            tarball: "clot-linux-arm64.tar.gz",
             binaries: ["clot", "clot-scan", "clot-issue"]
         }
     }
@@ -353,10 +362,10 @@ priv fn rel_build_target(root: str, out_dir: str, assets_dir: str, blood_bin: st
     let dist_dir = std.path.join(std.path.join(out_dir, "dist"), plan.name)
     let made = try { std.sys.Fs.make_dir_all(dist_dir)?; std.sys.Fs.make_dir_all(assets_dir)?; true } catch { std.sys.IoError { .. } => false }
     if !made { return .Err("could not create build directories under $out_dir") }
-    let is_mac = plan.name == "macos-arm64"
-    let base_args: Vec<str> = if is_mac { ["--target", "aarch64-apple-darwin"] } else { [] }
-    let issue_args: Vec<str> = if is_mac { ["--opt", "z", "--target", "aarch64-apple-darwin"] } else { ["--opt", "z"] }
-    let cc = if is_mac { plan.cc.clone() } else { "" }
+    let is_cross = plan.name == "macos-arm64" || plan.name == "linux-arm64"
+    let base_args: Vec<str> = if is_cross { ["--target", plan.triple.clone()] } else { [] }
+    let issue_args: Vec<str> = if is_cross { ["--opt", "z", "--target", plan.triple.clone()] } else { ["--opt", "z"] }
+    let cc = if is_cross { plan.cc.clone() } else { "" }
     match rel_build_one_bin(root, blood_bin, "clot.main", std.path.join(dist_dir, "clot"), base_args, cc) { .Err(e) => { return .Err(e) }, .Ok(_) => {} }
     match rel_build_one_bin(root, blood_bin, "clot.scan.main", std.path.join(dist_dir, "clot-scan"), base_args, cc) { .Err(e) => { return .Err(e) }, .Ok(_) => {} }
     match rel_build_one_bin(root, blood_bin, "clot.issue.main", std.path.join(dist_dir, "clot-issue"), issue_args, cc) { .Err(e) => { return .Err(e) }, .Ok(_) => {} }
@@ -364,6 +373,19 @@ priv fn rel_build_target(root: str, out_dir: str, assets_dir: str, blood_bin: st
     let r = px_argv(root, tar_bin, ["-czf", tarball, "-C", dist_dir, "clot", "clot-scan", "clot-issue"])
     if !r.ok { return .Err("tar failed for ${plan.name}: ${tail_lines("${r.out}\n${r.err}", 8u64)}") }
     .Ok(())
+}
+
+priv fn rel_find_zig() -> str needs { std.sys.Fs, std.sys.Env } {
+    let from_env = std.sys.Env.var_non_empty("ZIG") ?? ""
+    if !from_env.is_empty() { return from_env }
+    let on_path = x_which("zig")
+    if !on_path.is_empty() { return on_path }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if !home.is_empty() {
+        let local_zig = std.path.join(home, ".local/share/zig/zig")
+        if rel_file_exists(local_zig) { return local_zig }
+    }
+    ""
 }
 
 priv fn rel_check_package_prereqs(targets: [str], dry_run: bool, force: bool, ver_match: bool, ci_status: str, pkg_ver: str, tag: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
@@ -377,8 +399,8 @@ priv fn rel_check_package_prereqs(targets: [str], dry_run: bool, force: bool, ve
     if !dry_run {
         if x_blood().is_empty() { problems.push("blood compiler not found on PATH") }
         if x_which("tar").is_empty() { problems.push("tar not found on PATH") }
-        if list_has(targets, "macos-arm64") && (std.sys.Env.var_non_empty("ZIG") ?? x_which("zig")).is_empty() {
-            problems.push("zig not found on PATH (needed for macos-arm64 cross-build)")
+        if (list_has(targets, "macos-arm64") || list_has(targets, "linux-arm64")) && rel_find_zig().is_empty() {
+            problems.push("zig not found on PATH or ~/.local/share/zig/zig (needed for arm64 cross-build)")
         }
     }
     problems
@@ -571,10 +593,10 @@ priv fn cmd_release_package(a: ExtArgs) -> u8 needs { std.sys.Fs, std.sys.Proces
         return 2u8
     }
     let raw_targets = a.get("targets")
-    let targets: Vec<str> = if raw_targets.is_empty() { ["linux-x86_64", "macos-arm64"] } else { parse_csv_list(raw_targets) }
+    let targets: Vec<str> = if raw_targets.is_empty() { ["linux-x86_64", "linux-arm64", "macos-arm64"] } else { parse_csv_list(raw_targets) }
     let bad_t = release_valid_targets(targets)
     if targets.len() == 0u64 || !bad_t.is_empty() {
-        emit_cli_error(ext_format(a), if bad_t.is_empty() { "empty --targets" } else { bad_t }, "Unsupported target list.", "Use `--targets linux-x86_64,macos-arm64`.")
+        emit_cli_error(ext_format(a), if bad_t.is_empty() { "empty --targets" } else { bad_t }, "Unsupported target list.", "Use `--targets linux-x86_64,linux-arm64,macos-arm64`.")
         return 2u8
     }
     let root = ext_root_plain(a)

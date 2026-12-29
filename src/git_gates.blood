@@ -497,6 +497,37 @@ priv fn lookup_suite_floor(base: Baseline, id: str, cfg_min: u64) -> u64 {
     best
 }
 
+priv fn blood_project(root: str) -> bool needs { std.sys.Fs } {
+    is_file_at(std.path.join(root, "package.blood")) || is_file_at(std.path.join(root, "workspace.blood"))
+}
+
+// Select fixed commands only. Reading a manifest never runs or copies a script.
+priv fn js_test_suite(root: str) -> Option<SuiteConfig> needs { std.sys.Fs } {
+    let pkg = is_file_at(std.path.join(root, "package.json"))
+    let bun_lock = is_file_at(std.path.join(root, "bun.lock")) || is_file_at(std.path.join(root, "bun.lockb"))
+    if !pkg && !bun_lock { return .None }
+    if pkg {
+        let script = ws_read_doc(root, "package.json").get("scripts").get("test").str_val().trim()
+        if !script.is_empty() {
+            let runner = task_runner(root)
+            return .Some(SuiteConfig { id: "js-test", cmd: "$runner test" })
+        }
+    }
+    if bun_lock { return .Some(SuiteConfig { id: "bun-test", cmd: "bun test" }) }
+    .Some(SuiteConfig { id: "node-test", cmd: "node --test" })
+}
+
+priv fn starter_suites_for_repo(root: str) -> Vec<SuiteConfig> needs { std.sys.Fs } {
+    let out: Vec<SuiteConfig> = []
+    if blood_project(root) { out.push(SuiteConfig { id: "blood-test", cmd: "blood test" }) }
+    if js_test_suite(root) is .Some(js) { out.push(js) }
+    if is_file_at(std.path.join(root, "pyproject.toml")) { out.push(SuiteConfig { id: "pytest", cmd: "pytest" }) }
+    if is_file_at(std.path.join(root, "go.mod")) { out.push(SuiteConfig { id: "go-test", cmd: "go test ./..." }) }
+    if is_file_at(std.path.join(root, "Cargo.toml")) { out.push(SuiteConfig { id: "cargo-test", cmd: "cargo test" }) }
+    out
+}
+
+// Keep the pre-existing fallback for repositories that have not opted in via init.
 priv fn default_suites_for_repo(root: str) -> Vec<SuiteConfig> needs { std.sys.Fs } {
     let out: Vec<SuiteConfig> = []
     let has_blood = try { std.sys.Fs.exists(std.path.join(root, "package.blood"))? } catch { std.sys.IoError { .. } => false }

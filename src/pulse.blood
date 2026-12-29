@@ -48,6 +48,7 @@ pub struct PulseReport {
     pub cache_bytes: u64 = 0
     pub worktrees: u64 = 0
     pub old_worktrees: u64 = 0
+    pub blood_project: bool = false
     pub blood_caches: u64 = 0
     pub blood_orphans: u64 = 0
     pub alerts: Vec<str> = []
@@ -161,7 +162,8 @@ pub fn pulse_read(root: str) -> PulseReport needs { std.sys.Fs, std.sys.Process,
     rep.cache_entries = st.entries
     rep.cache_bytes = st.bytes
     pulse_worktrees(root, mut rep)
-    pulse_blood_caches(mut rep)
+    rep.blood_project = blood_project(root)
+    if rep.blood_project { pulse_blood_caches(mut rep) }
     rep.alerts = pulse_alerts(rep)
     rep
 }
@@ -255,7 +257,9 @@ pub fn format_pulse_text(rep: PulseReport) -> str {
     out.push_line("  flaky   $fl")
     out.push_line("  cache   ${rep.cache_entries} entries, ${fmt_bytes(rep.cache_bytes)}")
     out.push_line("  wt      ${rep.worktrees} worktrees, ${rep.old_worktrees} older than 3 days")
-    out.push_line("  blood   ${rep.blood_caches} compiler caches, ${rep.blood_orphans} for folders that are gone")
+    if rep.blood_project {
+        out.push_line("  blood   ${rep.blood_caches} compiler caches, ${rep.blood_orphans} for folders that are gone")
+    }
     for h in rep.healed { out.push_line("healed: $h") }
     for a in rep.alerts { out.push_line("ALERT ${a}") }
     out.push_line("clot pulse: ${if rep.alerts.is_empty() { "healthy" } else { "${rep.alerts.len()} alert(s)" }}")

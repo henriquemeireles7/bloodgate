@@ -117,28 +117,15 @@ pub fn format_sarif_report(rep: Report) -> str {
 pub const DEFAULT_COMMIT_TICKET_RE: str = "Task: (cl-[0-9a-f]{4,}|[jt]_[0-9a-f]{6,}|founder-request|maintenance)\\b"
 
 pub fn starter_config_json() -> str {
+    starter_config_for([])
+}
+
+pub fn starter_config_for(suites: Vec<SuiteConfig>) -> str {
     let cfg = default_config()
-    cfg.protected_paths = [".github/workflows/", "payments/", "auth/"]
+    cfg.protected_paths = [".github/workflows/"]
     cfg.max_changed_files = 40
     cfg.max_changed_lines = 1500
-    cfg.rules = [
-        CustomRule {
-            id: "arch/no-internal-import-in-public"
-            kind: "arch"
-            severity: "error"
-            any_of: ["../internal/", "packages/private/"]
-            unless: []
-            case_insensitive: false
-            escape: true
-            tests: "skip"
-            include_prefixes: ["src/", "apps/"]
-            exclude_prefixes: []
-            extensions: [".ts", ".tsx", ".js", ".jsx"]
-            violation: "public module imports private internal layer"
-            why: "Cross-layer imports couple public code to private internals."
-            fix: "Import from the public shared package entrypoint instead."
-        }
-    ]
+    cfg.suites = suites.clone()
     let encoded = std.json.encode(cfg)
     let commit_rules_frag = ",\"commit_rules\":{\"ticket\":${std.json.encode(DEFAULT_COMMIT_TICKET_RE)},\"max_chars\":1500}"
     let raw = if encoded.ends_with("}") {

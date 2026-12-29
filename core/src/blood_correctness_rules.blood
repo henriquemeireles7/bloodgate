@@ -1,0 +1,316 @@
+namespace clot
+
+// Blood Correctness & Security Anti-Pattern Pack (hill-climbed from historical regressions):
+//   - blood/unbounded-net-connect:   std.sys.Net.connect(..., .None) without connect timeout
+//   - blood/unbounded-iochild-wait:  std.sys.IoChild.wait without wait_within timeout guard
+//   - blood/raw-argv-command:        std.sys.Process.run(std.sys.argv_command(...)) unscrubbed/unbounded
+//   - blood/cli-flag-swallow:        args[i+1] returned without rejecting following --flag tokens
+//   - blood/git-list-no-z:           git ls-files / diff --name-only parsed by lines without -z
+//   - blood/git-ref-no-eoo:          git rev-list / log --reverse / diff --numstat without --end-of-options
+//   - blood/swallowed-queue-json:    catch { std.json.Bad { .. } => *Queue {} } masking corrupt state
+//   - blood/swallowed-auth-err:      .Err(_) => true in revocation checks or catch { _ => false } on active run writes
+//   - blood/unsafe-utf8-slice-eq:    str[i..(i + ident)] == panics on non-ASCII UTF-8 boundaries
+//   - blood/raw-json-error-interp:   "{\"ok\":false,\"error\":\"${...}" bypassing std.json.encode
+//   - blood/unsigned-approval-token: presence-only or static-prefix money-gate approval token checks
+//   - blood/hand-rolled-semver:      fn version_parts(...) hand-rolling semver instead of semver package
+// Zero heap allocations on clean files via SIMD prefiltering; skips comments and inline `test "..."` blocks.
+
+priv fn bc_starts_inline_test(line: [u8]) -> bool {
+    starts_at(line, 0u64, b"test \"")
+}
+
+priv fn bc_brace_delta(line: [u8], code_end: u64) -> i64 {
+    let delta: i64 = 0i64
+    let in_str = false
+    let i: u64 = 0u64
+    while i < code_end {
+        let c = line[i]
+        if in_str {
+            if c == 92u8 && i + 1u64 < code_end { i = i + 2u64; continue }
+            if c == 34u8 { in_str = false }
+            i = i + 1u64
+            continue
+        }
+        if c == 34u8 { in_str = true }
+        else if c == 123u8 { delta = delta + 1i64 }
+        else if c == 125u8 { delta = delta - 1i64 }
+        i = i + 1u64
+    }
+    delta
+}
+
+priv fn bc_has_code(line: [u8], code_end: u64, needle: [u8]) -> bool {
+    blood_find_in_code(line, 0u64, code_end, needle) < code_end
+}
+
+priv fn bc_has_raw(line: [u8], code_end: u64, needle: [u8]) -> bool {
+    std.bytes.find(line, 0u64, code_end, needle) < code_end
+}
+
+priv fn bc_has_unbounded_net_connect(path: str, line: [u8], code_end: u64) -> bool {
+    if path.contains("crawl-cli") { return false }
+    let p = blood_find_in_code(line, 0u64, code_end, b"std.sys.Net.connect(")
+    p < code_end && bc_has_code(line, code_end, b".None)")
+}
+
+priv fn bc_has_raw_argv_command(path: str, line: [u8], code_end: u64) -> bool {
+    if path.contains("bloodkit/packages/proc") || path.contains("packages/proc/") { return false }
+    bc_has_code(line, code_end, b"std.sys.Process.run(std.sys.argv_command(") // clot-ok: rule pattern literal
+}
+
+priv fn bc_has_iochild_wait(line: [u8], code_end: u64, prev1: [u8], prev2: [u8]) -> bool {
+    if !bc_has_code(line, code_end, b"std.sys.IoChild.wait(") { return false }
+    if bc_has_code(line, code_end, b"wait_within") || bc_has_code(line, code_end, b"exited") { return false }
+    let p1_ok = std.bytes.find(prev1, 0u64, prev1.len(), b"wait_within") < prev1.len()
+        || std.bytes.find(prev1, 0u64, prev1.len(), b"exited") < prev1.len()
+    let p2_ok = std.bytes.find(prev2, 0u64, prev2.len(), b"wait_within") < prev2.len()
+        || std.bytes.find(prev2, 0u64, prev2.len(), b"exited") < prev2.len()
+    !(p1_ok || p2_ok)
+}
+
+priv fn bc_has_cli_flag_swallow(line: [u8], code_end: u64, next1: [u8], next2: [u8]) -> bool {
+    if !bc_has_code(line, code_end, b"arg == key && i + 1u64 < args.len()") { return false }
+    let ret_same = bc_has_code(line, code_end, b"return .Some(args[i + 1")
+        || bc_has_code(line, code_end, b"return args[i + 1")
+    let ret_next = std.bytes.find(next1, 0u64, next1.len(), b"return .Some(args[i + 1") < next1.len()
+        || std.bytes.find(next1, 0u64, next1.len(), b"return args[i + 1") < next1.len()
+    if !ret_same && !ret_next { return false }
+    let guard_here = bc_has_raw(line, code_end, b"starts_with(\"-\")")
+        || bc_has_raw(line, code_end, b"starts_with(\"--\")")
+    let guard_n1 = std.bytes.find(next1, 0u64, next1.len(), b"starts_with(\"-\")") < next1.len()
+        || std.bytes.find(next1, 0u64, next1.len(), b"starts_with(\"--\")") < next1.len()
+    let guard_n2 = std.bytes.find(next2, 0u64, next2.len(), b"starts_with(\"-\")") < next2.len()
+        || std.bytes.find(next2, 0u64, next2.len(), b"starts_with(\"--\")") < next2.len()
+    !(guard_here || guard_n1 || guard_n2)
+}
+
+priv fn bc_has_git_list_no_z(line: [u8], code_end: u64, prev1: [u8], next1: [u8]) -> bool {
+    let is_list = bc_has_raw(line, code_end, b"\"ls-files\"")
+        || (bc_has_raw(line, code_end, b"\"diff\"") && bc_has_raw(line, code_end, b"\"--name-only\""))
+    if !is_list || bc_has_raw(line, code_end, b"\"-z\"") { return false }
+    bc_has_code(line, code_end, b"px_nonempty_lines")
+        || bc_has_code(line, code_end, b".lines()")
+        || std.bytes.find(prev1, 0u64, prev1.len(), b"px_nonempty_lines") < prev1.len()
+        || std.bytes.find(next1, 0u64, next1.len(), b"px_nonempty_lines") < next1.len()
+        || std.bytes.find(next1, 0u64, next1.len(), b".lines()") < next1.len()
+}
+
+priv fn bc_has_git_ref_no_eoo(line: [u8], code_end: u64) -> bool {
+    let is_git_ref = bc_has_raw(line, code_end, b"\"rev-list\"")
+        || (bc_has_raw(line, code_end, b"\"log\"") && bc_has_raw(line, code_end, b"\"--reverse\""))
+        || (bc_has_raw(line, code_end, b"\"diff\"") && bc_has_raw(line, code_end, b"\"--numstat\""))
+        || (bc_has_raw(line, code_end, b"\"rev-parse\"") && bc_has_raw(line, code_end, b"\"${base}^{commit}\""))
+    if !is_git_ref || bc_has_raw(line, code_end, b"\"--end-of-options\"") { return false }
+    let has_dyn = bc_has_raw(line, code_end, b"$") || bc_has_code(line, code_end, b".clone()")
+    let is_git_call = bc_has_code(line, code_end, b"run_git_ok(")
+        || bc_has_code(line, code_end, b"run_git_env(")
+        || bc_has_code(line, code_end, b"px_git_out(")
+        || bc_has_code(line, code_end, b"px_git(")
+        || bc_has_code(line, code_end, b"let ra:")
+    has_dyn && is_git_call
+}
+
+priv fn bc_has_swallowed_queue_json(line: [u8], code_end: u64) -> bool {
+    if !bc_has_code(line, code_end, b"std.json.Bad") { return false }
+    let arrow = blood_find_in_code(line, 0u64, code_end, b"=>")
+    if arrow >= code_end { return false }
+    blood_find_in_code(line, arrow, code_end, b"Queue {}") < code_end
+}
+
+priv fn bc_has_swallowed_auth_err(line: [u8], code_end: u64, prev_ctx: [u8]) -> bool {
+    if bc_has_code(line, code_end, b".Err(_) => true") {
+        return std.bytes.find(prev_ctx, 0u64, prev_ctx.len(), b"revoked") < prev_ctx.len()
+            || std.bytes.find(prev_ctx, 0u64, prev_ctx.len(), b"signouts") < prev_ctx.len()
+    }
+    if bc_has_code(line, code_end, b"_ => false") {
+        return std.bytes.find(prev_ctx, 0u64, prev_ctx.len(), b"create_active_run") < prev_ctx.len()
+    }
+    false
+}
+
+priv fn bc_has_utf8_slice_eq(line: [u8], code_end: u64) -> bool {
+    let p = blood_find_in_code(line, 0u64, code_end, b"line[i..(i + ")
+    if p >= code_end { p = blood_find_in_code(line, 0u64, code_end, b"code[i..(i + ") }
+    if p >= code_end { p = blood_find_in_code(line, 0u64, code_end, b"trimmed[i..(i + ") }
+    if p >= code_end { return false }
+    let plus = blood_find_in_code(line, p, code_end, b"(i + ")
+    if plus + 5u64 >= code_end || !is_lower_alpha(line[plus + 5u64]) { return false }
+    blood_find_in_code(line, plus + 5u64, code_end, b")] ==") < code_end
+}
+
+priv fn bc_has_raw_json_error_interp(line: [u8], code_end: u64) -> bool {
+    let hit = bc_has_raw(line, code_end, b"\"{\\\"ok\\\":false,\\\"error\\\":\\\"${") // clot-ok: rule pattern literal
+        || bc_has_raw(line, code_end, b"\"{\\\"ok\\\":false,\\\"error\\\":\\\"$") // clot-ok: rule pattern literal
+    if !hit { return false }
+    !(bc_has_code(line, code_end, b"json_quote")
+        || bc_has_code(line, code_end, b"json_str")
+        || bc_has_code(line, code_end, b"json_escape"))
+}
+
+priv fn bc_has_unsigned_approval(line: [u8], code_end: u64) -> bool {
+    bc_has_code(line, code_end, b"req.approval_token.trim().is_empty()") // clot-ok: rule pattern literal
+        || bc_has_code(line, code_end, b"is_blank_str(cfg.founder_approval_token)") // clot-ok: rule pattern literal
+        || bc_has_raw(line, code_end, b"\"founder-approve:\"") // clot-ok: rule pattern literal
+}
+
+priv fn bc_has_hand_rolled_semver(line: [u8], code_end: u64) -> bool {
+    bc_has_code(line, code_end, b"fn version_parts(") // clot-ok: rule pattern literal
+}
+
+priv fn bc_prefilter_mask(data: [u8]) -> u64 {
+    let n = data.len()
+    let m: u64 = 0u64
+    if std.bytes.find(data, 0u64, n, b"Net.connect(") < n { m = m | 1u64 }
+    if std.bytes.find(data, 0u64, n, b"IoChild.wait(") < n { m = m | 2u64 }
+    if std.bytes.find(data, 0u64, n, b"argv_command(") < n { m = m | 4u64 }
+    if std.bytes.find(data, 0u64, n, b"args.len()") < n { m = m | 8u64 }
+    if std.bytes.find(data, 0u64, n, b"\"ls-files\"") < n
+        || std.bytes.find(data, 0u64, n, b"\"--name-only\"") < n { m = m | 16u64 }
+    if std.bytes.find(data, 0u64, n, b"\"rev-list\"") < n
+        || std.bytes.find(data, 0u64, n, b"\"--numstat\"") < n
+        || std.bytes.find(data, 0u64, n, b"\"--reverse\"") < n
+        || std.bytes.find(data, 0u64, n, b"\"--verify\"") < n { m = m | 32u64 }
+    if std.bytes.find(data, 0u64, n, b"Queue {}") < n { m = m | 64u64 }
+    if std.bytes.find(data, 0u64, n, b".Err(_) => true") < n
+        || std.bytes.find(data, 0u64, n, b"create_active_run") < n { m = m | 128u64 }
+    if std.bytes.find(data, 0u64, n, b"[i..(i + ") < n { m = m | 256u64 }
+    if std.bytes.find(data, 0u64, n, b"\"{\\\"ok\\\":false") < n { m = m | 512u64 }
+    if std.bytes.find(data, 0u64, n, b"approval_token") < n
+        || std.bytes.find(data, 0u64, n, b"founder-approve:") < n { m = m | 1024u64 } // clot-ok: rule pattern literal
+    if std.bytes.find(data, 0u64, n, b"version_parts(") < n { m = m | 2048u64 }
+    m
+}
+
+priv fn bc_check_net_proc(path: str, line_no: u64, line: [u8], code_end: u64, mask: u64, prev1: [u8], prev2: [u8], mut out: Vec<Finding>) {
+    if (mask & 1u64) != 0u64 && bc_has_unbounded_net_connect(path, line, code_end) {
+        push_blood_finding("blood/unbounded-net-connect", path, line_no, .Error,
+            "std.sys.Net.connect called with .None timeout",
+            "An unbounded TCP connect lets a silent peer stall the server indefinitely.",
+            "Pass an explicit timeout (.Some(std.os.Timespec { ... })), or justify with `clot-ok: <reason>`.", mut out)
+    }
+    if (mask & 2u64) != 0u64 && bc_has_iochild_wait(line, code_end, prev1, prev2) {
+        push_blood_finding("blood/unbounded-iochild-wait", path, line_no, .Error,
+            "std.sys.IoChild.wait called without wait_within timeout guard",
+            "Blocking unconditionally on a child process lets a slow CLI freeze the server.",
+            "Use child.wait_within(budget_ns) and abort on timeout before reaping, or justify with `clot-ok: <reason>`.", mut out)
+    }
+    if (mask & 4u64) != 0u64 && bc_has_raw_argv_command(path, line, code_end) {
+        push_blood_finding("blood/raw-argv-command", path, line_no, .Error,
+            "unscrubbed, unbounded std.sys.Process.run(std.sys.argv_command(...))",
+            "Running argv_command directly inherits secrets/GIT_DIR and has no execution timeout.",
+            "Route child commands through bloodkit.proc or a scrubbed timeout-bounded wrapper, or justify with `clot-ok: <reason>`.", mut out)
+    }
+}
+
+priv fn bc_check_git_cli(path: str, line_no: u64, line: [u8], code_end: u64, mask: u64, prev1: [u8], next1: [u8], next2: [u8], mut out: Vec<Finding>) {
+    if (mask & 8u64) != 0u64 && bc_has_cli_flag_swallow(line, code_end, next1, next2) {
+        push_blood_finding("blood/cli-flag-swallow", path, line_no, .Error,
+            "CLI flag parser returns args[i + 1] without rejecting following --flag tokens",
+            "Missing flag values silently swallow the next --option as their value.",
+            "Reject values starting with \"--\" (or use getzeny.mcp_kit.flag_value), or justify with `clot-ok: <reason>`.", mut out)
+    }
+    if (mask & 16u64) != 0u64 && bc_has_git_list_no_z(line, code_end, prev1, next1) {
+        push_blood_finding("blood/git-list-no-z", path, line_no, .Error,
+            "git path listing parsed by lines without -z",
+            "Line-delimited git listings corrupt paths containing spaces, quotes, or non-ASCII bytes.",
+            "Pass \"-z\" to git and parse NUL-delimited output with px_nul_paths, or justify with `clot-ok: <reason>`.", mut out)
+    }
+    if (mask & 32u64) != 0u64 && bc_has_git_ref_no_eoo(line, code_end) {
+        push_blood_finding("blood/git-ref-no-eoo", path, line_no, .Error,
+            "git ref/range command missing --end-of-options guard",
+            "A dynamic ref starting with '-' is parsed by git as a hostile flag (--output=, --exec=).",
+            "Insert \"--end-of-options\" before dynamic refs and \"--\" after, or justify with `clot-ok: <reason>`.", mut out)
+    }
+}
+
+priv fn bc_check_state_sec(path: str, line_no: u64, line: [u8], code_end: u64, mask: u64, prev_ctx: [u8], mut out: Vec<Finding>) {
+    if (mask & 64u64) != 0u64 && bc_has_swallowed_queue_json(line, code_end) {
+        push_blood_finding("blood/swallowed-queue-json", path, line_no, .Error,
+            "corrupt queue JSON silently swallowed into empty queue struct",
+            "Failing open on unreadable or corrupt queue state drops pending work silently.",
+            "Return Result.Err on corrupt JSON so callers fail closed, or justify with `clot-ok: <reason>`.", mut out)
+    }
+    if (mask & 128u64) != 0u64 && bc_has_swallowed_auth_err(line, code_end, prev_ctx) {
+        push_blood_finding("blood/swallowed-auth-err", path, line_no, .Error,
+            "database or write error silently swallowed into boolean fallback",
+            "Masking store failures as signed-out or false hides 503 storage faults and drops state.",
+            "Propagate the underlying error cleanly so callers return 503 or retry, or justify with `clot-ok: <reason>`.", mut out)
+    }
+    if (mask & 256u64) != 0u64 && bc_has_utf8_slice_eq(line, code_end) {
+        push_blood_finding("blood/unsafe-utf8-slice-eq", path, line_no, .Error,
+            "byte-index string slice equality panics on multi-byte UTF-8",
+            "Slicing str with [i..(i + len)] panics when a multi-byte UTF-8 character crosses the offset.",
+            "Compare over raw [u8] bytes (starts_at / guard_match_exact_at), or justify with `clot-ok: <reason>`.", mut out)
+    }
+    if (mask & 512u64) != 0u64 && bc_has_raw_json_error_interp(line, code_end) {
+        push_blood_finding("blood/raw-json-error-interp", path, line_no, .Error,
+            "unquoted error variable interpolated directly into JSON literal",
+            "Unescaped quotes or control chars in error text corrupt JSON output and enable injection.",
+            "Encode error structs with std.json.encode(...) instead of string interpolation, or justify with `clot-ok: <reason>`.", mut out)
+    }
+    if (mask & 1024u64) != 0u64 && bc_has_unsigned_approval(line, code_end) {
+        push_blood_finding("blood/unsigned-approval-token", path, line_no, .Error,
+            "presence-only or static-prefix founder approval token check",
+            "Checking only for a non-empty string or static prefix lets any caller bypass Four-Stops money gates.",
+            "Verify a signed HMAC approval token via bloodkit.mcp / getzeny.mcp_kit, or justify with `clot-ok: <reason>`.", mut out)
+    }
+    if (mask & 2048u64) != 0u64 && bc_has_hand_rolled_semver(line, code_end) {
+        push_blood_finding("blood/hand-rolled-semver", path, line_no, .Warn,
+            "hand-rolled semver parser (fn version_parts)",
+            "Custom version splitting mishandles prerelease/build tags and drifts from SemVer 2.0.",
+            "Use Blood's semver package for release version comparison, or justify with `clot-ok: <reason>`.", mut out)
+    }
+}
+
+priv fn bc_peek_line(data: [u8], pos: u64, exotic: bool) -> ([u8], u64) {
+    if pos >= data.len() { return (b"", pos) }
+    let (e, nxt) = next_line_fast(data, pos, exotic)
+    (data[pos..e], nxt)
+}
+
+// SIMD-prefiltered correctness & security scanner for non-test `.blood` files.
+// Zero allocations on clean files; skips inline `test "..." { ... }` blocks and comments.
+pub fn scan_blood_correctness_file(path: str, data: [u8], mut out: Vec<Finding>) {
+    let n = data.len()
+    if n < 12u64 { return }
+    let mask = bc_prefilter_mask(data)
+    if mask == 0u64 { return }
+    let exotic = has_exotic_line_breaks(data) && has_real_line_breaks(data)
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+    let in_test = false
+    let test_depth: i64 = 0i64
+    let prev1: [u8] = b""
+    let prev2: [u8] = b""
+    while pos < n {
+        let (end, next) = next_line_fast(data, pos, exotic)
+        line_no = line_no + 1u64
+        let line = data[pos..end]
+        let code_end = blood_code_end(line)
+        if !in_test && bc_starts_inline_test(line) {
+            in_test = true
+            test_depth = bc_brace_delta(line, code_end)
+            if test_depth <= 0i64 && std.bytes.find_byte(line, 0u64, code_end, 125u8) < code_end { in_test = false }
+            prev2 = prev1; prev1 = line; pos = next
+            continue
+        }
+        if in_test {
+            test_depth = test_depth + bc_brace_delta(line, code_end)
+            if test_depth <= 0i64 { in_test = false }
+            prev2 = prev1; prev1 = line; pos = next
+            continue
+        }
+        if code_end > 0u64 && !has_escape(line) {
+            let (next1, next2_pos) = bc_peek_line(data, next, exotic)
+            let (next2, _) = bc_peek_line(data, next2_pos, exotic)
+            let ctx_start = if pos > 480u64 { pos - 480u64 } else { 0u64 }
+            let prev_ctx = data[ctx_start..pos]
+            bc_check_net_proc(path, line_no, line, code_end, mask, prev1, prev2, mut out)
+            bc_check_git_cli(path, line_no, line, code_end, mask, prev1, next1, next2, mut out)
+            bc_check_state_sec(path, line_no, line, code_end, mask, prev_ctx, mut out)
+        }
+        prev2 = prev1
+        prev1 = line
+        pos = next
+    }
+}

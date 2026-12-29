@@ -228,8 +228,9 @@ priv fn mq_listed_commits(ctx: TrainCtx, head: str, prior: [str]) -> Option<Vec<
 // The car's own commits: base..head, no merges, none reachable from `prior` cars.
 priv fn mq_car_commits(ctx: TrainCtx, car: TrainCar, prior: [str]) -> Result<Vec<str>, str> needs { std.sys.Process, std.sys.Env } {
     if mq_listed_commits(ctx, car.head, prior) is .Some(l) { return .Ok(l) }
-    let ra: Vec<str> = ["rev-list", "--reverse", "--no-merges", "${ctx.base}..${car.head}"]
+    let ra: Vec<str> = ["rev-list", "--reverse", "--no-merges", "--end-of-options", "${ctx.base}..${car.head}"]
     for p in prior { ra.push("^$p") }
+    ra.push("--")
     let (ok, list) = run_git_ok(ctx.root, move ra)
     if !ok { return .Err(list) }
     let shas: Vec<str> = []
@@ -358,7 +359,7 @@ priv fn mq_pick_all(ctx: TrainCtx, wt: str, cars: [TrainCar], idx: [u64], prior0
         let _ = mq_undo(wt, msg, "cherry-pick", start)
         return .None
     }
-    let (lok, raw) = run_git_ok(wt, ["rev-list", "--reverse", "--first-parent", "${start}..HEAD"])
+    let (lok, raw) = run_git_ok(wt, ["rev-list", "--reverse", "--first-parent", "--end-of-options", "${start}..HEAD", "--"])
     let made = px_nonempty_lines(raw)
     if !lok || made.len() != n {
         let _ = run_git_ok(wt, ["reset", "--hard", "--quiet", start.clone()])

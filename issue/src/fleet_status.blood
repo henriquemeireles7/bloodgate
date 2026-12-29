@@ -110,7 +110,7 @@ pub fn fleet_read_origin_sha(root: str, common: str, default_branch: str, genv: 
 
 priv fn fleet_ahead_behind(root: str, head_sha: str, origin_sha: str, genv: Option<Vec<str>>) -> (u64, u64) needs { std.sys.Process } {
     if head_sha.is_empty() || origin_sha.is_empty() || head_sha == origin_sha { return (0u64, 0u64) }
-    let (ok, out) = run_git_env(root, ["rev-list", "--left-right", "--count", "${head_sha}...${origin_sha}"], genv)
+    let (ok, out) = run_git_env(root, ["rev-list", "--left-right", "--count", "--end-of-options", "${head_sha}...${origin_sha}", "--"], genv)
     if !ok { return (0u64, 0u64) }
     let parts = std.text.split_whitespace(out)
     if parts.len() < 2u64 { return (0u64, 0u64) }

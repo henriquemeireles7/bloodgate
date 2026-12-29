@@ -81,3 +81,29 @@ test "parse a hand-written message with LF line ends and a preamble" {
     let flat = clot.lib.mime.parse(bytes("no headers here").view_of())
     assert flat.parts.is_empty()
 }
+
+test "r15: decode_words fast paths, unclosed and malformed edge cases" {
+    // Plain ASCII without "=?" fast path.
+    let plain = "Subject: plain header with = and ? and   spaces   "
+    assert clot.lib.mime.decode_words(plain) == plain
+
+    // Many unclosed encoded words: unchanged verbatim, linear time.
+    let unclosed = std.text.repeat("=?utf-8?q?x ", 1000u64)
+    assert clot.lib.mime.decode_words(unclosed) == unclosed
+
+    // Valid encoded word followed by FWS + unclosed encoded words preserves FWS.
+    assert clot.lib.mime.decode_words("=?utf-8?q?a?=   =?utf-8?q?x =?utf-8?q?y") == "a   =?utf-8?q?x =?utf-8?q?y"
+
+    // Bad encoding with trailing "?=": unchanged verbatim, linear time.
+    let bad_enc = "${std.text.repeat("=?utf-8?x?a ", 1000u64)}?="
+    assert clot.lib.mime.decode_words(bad_enc) == bad_enc
+
+    // Multi-char or empty encoding token (q2 != q1 + 2).
+    assert clot.lib.mime.decode_words("=?utf-8?qq?a?= =?utf-8??a?=") == "=?utf-8?qq?a?= =?utf-8??a?="
+
+    // Trailing FWS after encoded word dropped; double '=' before valid word; adjacent words without FWS.
+    assert clot.lib.mime.decode_words("=?utf-8?q?a?=   ") == "a"
+    assert clot.lib.mime.decode_words("==?utf-8?q?a?=") == "=a"
+    assert clot.lib.mime.decode_words("=?utf-8?q?a?==?utf-8?Q?b?=") == "ab"
+    assert clot.lib.mime.decode_words("=?UTF-8*en?B?SGVsbG8=?=   =?UTF-8?Q?_World?=") == "Hello World"
+}
