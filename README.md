@@ -1,15 +1,14 @@
+<!-- standalone-oss-split: henriquemeireles7/clot (Apache-2.0) from getzenyOS -->
 <div align="center">
 
-<img src="assets/clot-logo.svg" alt="clot" width="190">
+<img src="assets/clot-logo.svg" alt="clot" width="160">
 
 <p><strong>GitHub CI breaks when AI agents ship 100 commits an hour.</strong><br>
-Sub-100 ms local gate, AI anti-cheat linter, secret scanner, issue board, and serialized merge queue.<br>
+Sub-100 ms local gate, AI anti-cheat linter, secret scanner, issue board, and merge queue.<br>
 Written in <a href="https://blood-lang.org">Blood</a>. Zero <code>.Net</code> capability anywhere; the 0.8 MB <code>clot-scan</code> binary has no network or process permissions, proven by the compiler.</p>
 
 <p>
-  <a href="https://github.com/henriquemeireles7/clot/commits/main"><img alt="CI: self-hosted clot" src="https://img.shields.io/badge/CI-self--hosted%20clot-dc1f3a"></a>
   <a href="https://github.com/henriquemeireles7/clot/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/henriquemeireles7/clot?color=dc1f3a"></a>
-  <img alt="Blood 0.0.23" src="https://img.shields.io/badge/Blood-0.0.23-dc1f3a">
   <img alt="No .Net capability" src="https://img.shields.io/badge/.Net%20cap-none-18191b">
   <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache--2.0-18191b"></a>
 </p>
@@ -23,42 +22,40 @@ Written in <a href="https://blood-lang.org">Blood</a>. Zero <code>.Net</code> ca
   <a href="#good-to-know">Good to know</a>
 </p>
 
-<br>
-
-<img src="assets/demo.svg" alt="clot scanning 6,607 files in 66.8 ms, opening a warm worktree in 2.6 ms, and hitting a 0.1 ms AVX2 suite receipt" width="820">
-
 </div>
-
-GitHub Actions was designed for humans opening 3 PRs a day. When 5 to 24 coding agents (Claude Code, Codex, Gemini, Cursor) ship nonstop on one machine, slow cloud runners, JS/TS linters, and duplicate `node_modules` worktrees burn minutes and gigabytes of RAM. `clot` replaces the hot local gate with one native compiled binary:
-
-- **Sub-100 ms full-repo gate.** Scans 6,607 TypeScript files (57.3 MB) in **66.8 ms** using **7.2 MB RAM** with a signed `stat` cache on repeat runs (~80% less CPU), plus broken-path (`clot paths`), line-budget (`clot loc`), and AVX2 SHA-256 (`clot hash`) checks.
-- **AI anti-cheat, secrets & hygiene.** Catches `.skip(`, `.only(`, `@ts-ignore`, `eslint-disable`, `# noqa`, 226 gitleaks-compatible secret rules + Shannon entropy, swallowed `catch {}` blocks, blast-radius and protected-path edits, and non-conventional commits.
-- **Single-checkout OR instant warm worktrees.** Run agents on disjoint folders in one checkout (`GIT_INDEX_FILE` + `flock` + `/dev/shm` RAM verify), or recycle isolated worktrees (`clot wt`) in **2.6 ms** on Linux `ext4` with shared dependency symlinks.
-- **Serialized merge train & self-hosted CI (`gate` / `land` / `submit` / `ci`).** Runs declared steps in parallel waves with signed HMAC-SHA-256 receipts, enforces `min_tests` floors so agents cannot delete tests, batches queued branches, and bisects/reverts red `main`.
-- **Compiler-proven zero `.Net` & zero-`.Process` `clot-scan`.** No package in [`workspace.blood`](workspace.blood) grants `.Net`. The 0.8 MB `clot-scan` binary ([`core`](core/package.blood) + [`scan`](scan/package.blood)) omits both `.Net` and `.Process`, verified by `blood check`.
-- **Post-quantum signed releases.** Every release's `SHA256SUMS` is dual-signed with **SLH-DSA-SHAKE-128s** (FIPS 205) and **Ed25519**, verified by `install.sh` and offline via `clot verify-release`.
 
 ## Quickstart (60 seconds)
 
-### Terminal (prebuilt binaries, no Blood or Clang needed)
+### 1. Install (prebuilt binaries, no Blood or Clang needed)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/clot/main/install.sh | sh
 ```
 
-### AI Agent (paste straight into Claude Code, Codex, Gemini, or Cursor)
+### 2. See it catch a skipped test and verify the fix (10 seconds, zero changes to your repo)
 
-```text
-Install clot from https://github.com/henriquemeireles7/clot, run `clot check . --format json` and `clot init . --dry-run`, wire `clot hooks install .`, and never bypass guard/test-tamper or hardcoded-secret findings.
+```sh
+(
+  demo=$(mktemp -d) && trap 'rm -rf -- "$demo"' EXIT && cd "$demo" && git init -q
+  printf '%s\n' "test.skip('demo', () => {})" > demo.test.ts
+  clot check . || true          # catches demo.test.ts:1 [guard/test-tamper] (exit 1)
+  printf '%s\n' "test('demo', () => {})" > demo.test.ts
+  clot check .                  # PASS (exit 0)
+)
 ```
 
-### Try it on any repo right now (zero config)
+### 3. Run on your own repo (read-only first)
 
 ```sh
 clot check .                  # anti-cheat, secrets, hygiene in <100 ms
 clot doctor .                 # inspect environment & next setup step
-clot init . --dry-run         # auto-detect Node, Bun, Python, Go, or Rust test suites
-clot setup-agent              # print ready-to-paste rules for AGENTS.md / CLAUDE.md
+clot init . --dry-run         # preview auto-detected Node, Bun, Python, Go, or Rust suites
+```
+
+### AI Agent prompt (paste into Claude Code, Codex, Gemini, or Cursor — read-only first)
+
+```text
+Use the installed clot binary. Report `clot version`, run `clot doctor .` and `clot check . --format json`, and preview `clot init . --dry-run`. Summarize any findings with file, line, rule, and fix. Do not modify files or install git hooks until I confirm.
 ```
 
 <details>
@@ -73,6 +70,21 @@ CLOT_REQUIRE_SIG=1 sh install-clot.sh
 
 - Try a [5-minute Node, Bun, Python, Go, or Rust quickstart](docs/QUICKSTART-STACKS.md).
 - Want to contribute? Read [CONTRIBUTING.md](CONTRIBUTING.md) (PRs from forks are welcome).
+
+<br>
+
+<div align="center">
+<img src="assets/demo.svg" alt="clot scanning 6,607 files in 66.8 ms, opening a warm worktree in 2.6 ms, and hitting a 0.1 ms AVX2 suite receipt" width="820">
+</div>
+
+GitHub Actions was designed for humans opening 3 PRs a day. When 5 to 24 coding agents (Claude Code, Codex, Gemini, Cursor) ship nonstop on one machine, slow cloud runners, JS/TS linters, and duplicate `node_modules` worktrees burn minutes and gigabytes of RAM. `clot` replaces the hot local gate with one native compiled binary:
+
+- **Sub-100 ms full-repo gate.** Scans 6,607 TypeScript files (57.3 MB) in **66.8 ms** using **7.2 MB RAM** with a signed `stat` cache on repeat runs (~80% less CPU), plus broken-path (`clot paths`), line-budget (`clot loc`), and AVX2 SHA-256 (`clot hash`) checks.
+- **AI anti-cheat, secrets & hygiene.** Catches `.skip(`, `.only(`, `@ts-ignore`, `eslint-disable`, `# noqa`, 226 gitleaks-compatible secret rules + Shannon entropy, swallowed `catch {}` blocks, blast-radius and protected-path edits, and non-conventional commits.
+- **Single-checkout OR instant warm worktrees.** Run agents on disjoint folders in one checkout (`GIT_INDEX_FILE` + `flock` + `/dev/shm` RAM verify), or recycle isolated worktrees (`clot wt`) in **2.6 ms** on Linux `ext4` with shared dependency symlinks.
+- **Serialized merge train & self-hosted CI (`gate` / `land` / `submit` / `ci`).** Runs declared steps in parallel waves with signed HMAC-SHA-256 receipts, enforces `min_tests` floors so agents cannot delete tests, batches queued branches, and bisects/reverts red `main`.
+- **Compiler-proven zero `.Net` & zero-`.Process` `clot-scan`.** No package in [`workspace.blood`](workspace.blood) grants `.Net`. The 0.8 MB `clot-scan` binary ([`core`](core/package.blood) + [`scan`](scan/package.blood)) omits both `.Net` and `.Process`, verified by `blood check`.
+- **Post-quantum signed releases.** Every release's `SHA256SUMS` is dual-signed with **SLH-DSA-SHAKE-128s** (FIPS 205) and **Ed25519**, verified by `install.sh` and offline via `clot verify-release`.
 
 ## Zero-worktree CI
 
