@@ -30,6 +30,15 @@ for d in "$base"/*/; do
   esac
 done
 
+run_locked() {
+  lockfile=$1; shift
+  if command -v flock >/dev/null 2>&1; then
+    flock "$lockfile" "$@"
+  else
+    "$@"
+  fi
+}
+
 one() { # one TARGET: build it in its own locked store
   case $1 in
   clot) mod=clot.main bin=clot-next opt= ;;
@@ -40,13 +49,13 @@ one() { # one TARGET: build it in its own locked store
   esac
   log=$dir/$1.log
   # shellcheck disable=SC2086
-  BLOOD_DB="$dir/$1" flock "$dir/$1.lock" blood build "$mod" -o "$out/$bin" $opt 2>"$log" && cat "$log" >&2 && return 0
+  BLOOD_DB="$dir/$1" run_locked "$dir/$1.lock" blood build "$mod" -o "$out/$bin" $opt 2>"$log" && cat "$log" >&2 && return 0
   cat "$log" >&2
   # A kept store that Blood cannot open is a store fault, not a code error: start it over once.
   grep -q "query engine is unavailable" "$log" || return 1
   echo "build-all: $1 store fault; rebuilding it from scratch" >&2
   # shellcheck disable=SC2086
-  flock "$dir/$1.lock" sh -c 'd=$1 && shift && rm -rf "$d" && BLOOD_DB="$d" exec "$@"' _ "$dir/$1" blood build "$mod" -o "$out/$bin" $opt
+  run_locked "$dir/$1.lock" sh -c 'd=$1 && shift && rm -rf "$d" && BLOOD_DB="$d" exec "$@"' _ "$dir/$1" blood build "$mod" -o "$out/$bin" $opt
 }
 
 pids=
