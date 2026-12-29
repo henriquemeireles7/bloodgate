@@ -13,6 +13,19 @@ pub struct Hit {
     pub kind: str
 }
 
+@derive(Eq, Show)
+pub enum UrlUserinfoMode {
+    PasswordOnly
+    Whole
+}
+
+pub struct RedactOptions {
+    pub pii: bool = false
+    pub cards: bool = false
+    pub plain_marker: bool = false
+    pub url_userinfo: UrlUserinfoMode = .PasswordOnly
+}
+
 priv struct StagedHit {
     prio: u8
     from: u64
@@ -20,21 +33,25 @@ priv struct StagedHit {
     kind: str
 }
 
-// Byte flags: 1=word [0-9A-Za-z_-], 2=b64 [+ /], 4=token [. =], 8=digit, 16=alpha.
+// Byte flags: 1=word [0-9A-Za-z_-], 2=b64 [+ /], 4=token [. =], 8=digit, 16=alpha,
+// 32=email-local, 64=email-domain, 128=url-userinfo.
 const F_WORD: u8 = 1u8
 const F_B64: u8 = 2u8
 const F_TOKEN: u8 = 4u8
 const F_DIGIT_ALPHA: u8 = 24u8
+const F_ELOCAL: u8 = 32u8
+const F_EDOM: u8 = 64u8
+const F_UINFO: u8 = 128u8
 
 const CHAR_FLAGS: [u8; 256] = [
     0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 7, 4, 6,
-    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 0, 0, 0, 4, 0, 0,
-    0, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
-    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 0, 0, 0, 0, 7,
-    0, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
-    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 0, 0, 0, 0, 0,
+    0, 128, 0, 0, 128, 160, 128, 0, 128, 128, 128, 166, 128, 231, 228, 6,
+    239, 239, 239, 239, 239, 239, 239, 239, 239, 239, 128, 128, 0, 132, 0, 0,
+    0, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247,
+    247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 128, 0, 128, 128, 167,
+    128, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247,
+    247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 128, 128, 128, 128, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -111,34 +128,40 @@ priv fn token_end(b: [u8], from: u64) -> u64 {
 }
 
 // Every secret found, sorted by position; spans never overlap.
-pub fn find(text: str) -> Vec<Hit> {
+pub fn find(text: str) -> Vec<Hit> { find_with(text, RedactOptions {}) }
+
+pub fn find_with(text: str, opts: RedactOptions) -> Vec<Hit> {
     let hits: Vec<Hit> = []
     let b: [u8] = text
     if b.len() < 5u64 { return hits }
     if b.len() >= 27u64 { find_pem(text, mut hits) }
-    scan_single_pass(text, b, mut hits)
+    scan_single_pass(text, b, opts, mut hits)
     hits
 }
 
-pub fn redact(text: str) -> str {
-    let hits = find(text)
+pub fn redact(text: str) -> str { redact_with(text, RedactOptions {}) }
+
+pub fn redact_with(text: str, opts: RedactOptions) -> str {
+    let hits = find_with(text, opts)
     if hits.is_empty() { return text.clone() }
     let out = std.text.Builder.with_capacity(text.len())
     let at: u64 = 0
     for h in hits {
         out.push_str(text[at..h.from])
-        out.push_str("[REDACTED:${h.kind}]")
+        if opts.plain_marker { out.push_str("[REDACTED]") } else { out.push_str("[REDACTED:${h.kind}]") }
         at = h.to
     }
     out.push_str(text[at..text.len()])
     out.finish()
 }
 
-pub fn has_secret(text: str) -> bool {
+pub fn has_secret(text: str) -> bool { has_secret_with(text, RedactOptions {}) }
+
+pub fn has_secret_with(text: str, opts: RedactOptions) -> bool {
     let b: [u8] = text
     if b.len() < 5u64 { return false }
     if b.len() >= 27u64 && has_pem(text) { return true }
-    scan_has_secret(text, b)
+    scan_has_secret(text, b, opts)
 }
 
 // Earlier detectors win: a span that overlaps one already found is dropped. `hits` stays sorted
@@ -161,7 +184,7 @@ priv fn stage(mut extra: Vec<StagedHit>, prio: u8, from: u64, to: u64, kind: str
 
 priv fn flush_staged(mut hits: Vec<Hit>, extra: [StagedHit]) {
     let p: u8 = 3u8
-    while p <= 6u8 {
+    while p <= 8u8 {
         for h in extra {
             if h.prio == p { add(mut hits, h.from, h.to, h.kind) }
         }
@@ -169,24 +192,86 @@ priv fn flush_staged(mut hits: Vec<Hit>, extra: [StagedHit]) {
     }
 }
 
-// One pass over `b` for prefixed/JWT, Bearer/Basic/Token schemes, URL passwords, secret-named
-// keys, and high-entropy base64 runs. Lower-priority hits wait in one staging buffer and merge
-// in exact priority order: pem -> prefixed -> schemes -> url -> keyed -> entropic.
-priv fn scan_single_pass(text: str, b: [u8], mut hits: Vec<Hit>) {
+@inline
+priv fn find_word_end(b: [u8], start: u64) -> u64 {
+    let len = b.len()
+    let w = start + 1u64
+    while w < len && (CHAR_FLAGS[b[w].to_u64()] & F_WORD) != 0u8 { w = w + 1u64 }
+    w
+}
+
+@inline
+priv fn word_may_have_card(b: [u8], i: u64, w_end: u64) -> bool {
+    if w_end - i >= 13u64 { return true }
+    w_end + 1u64 < b.len() && b[w_end] == 32u8 && b[w_end + 1u64] >= 48u8 && b[w_end + 1u64] <= 57u8
+}
+
+@inline
+priv fn check_non_word_at(b: [u8], i: u64, c: u8, opts: RedactOptions, mut extra: Vec<StagedHit>) {
+    if c == 58u8 { check_url_colon(b, i, opts.url_userinfo, mut extra) }
+    else if opts.pii && c == 64u8 { check_email_at(b, i, mut extra) }
+}
+
+@inline
+priv fn non_word_has_secret(b: [u8], i: u64, c: u8, opts: RedactOptions) -> bool {
+    if c == 58u8 && url_has_colon_password(b, i, opts.url_userinfo) { return true }
+    opts.pii && c == 64u8 && email_has_at(b, i)
+}
+
+@inline
+priv fn finish_b64_run(b: [u8], b64_start: u64, end: u64, mut extra: Vec<StagedHit>) {
+    if b64_start <= b.len() && end - b64_start >= 30u64 {
+        maybe_add_entropic(b, b64_start, end, mut extra)
+    }
+}
+
+@inline
+priv fn step_word_scan(
+    text: str, b: [u8], i: u64, opts: RedactOptions, card_skip: u64,
+    mut hits: Vec<Hit>, mut extra: Vec<StagedHit>
+) -> (u64, u64) {
+    let we = find_word_end(b, i)
+    check_word_at(text, b, i, we, mut hits, mut extra)
+    if opts.cards && i >= card_skip && word_may_have_card(b, i, we) {
+        let (cs, ce) = find_card_in_word(b, i, we)
+        if ce > cs {
+            stage(mut extra, 7u8, cs, ce, "card")
+            return (we, ce)
+        }
+    }
+    (we, card_skip)
+}
+
+@inline
+priv fn step_word_has_secret(text: str, b: [u8], i: u64, opts: RedactOptions) -> (u64, bool) {
+    let we = find_word_end(b, i)
+    if word_has_secret(text, b, i, we) { return (we, true) }
+    if opts.cards && word_may_have_card(b, i, we) {
+        let (cs, ce) = find_card_in_word(b, i, we)
+        if ce > cs { return (we, true) }
+    }
+    (we, false)
+}
+
+// One pass over `b` for prefixed/JWT, Bearer/Basic/Token schemes, URL credentials, secret-named
+// keys, high-entropy base64 runs, and optional Luhn cards / PII emails. Lower-priority hits wait
+// in one staging buffer and merge in exact priority order:
+// pem -> prefixed -> schemes -> url -> keyed -> entropic -> card -> email.
+priv fn scan_single_pass(text: str, b: [u8], opts: RedactOptions, mut hits: Vec<Hit>) {
     let extra: Vec<StagedHit> = []
     let len = b.len()
     let no_run = len + 1u64
     let b64_start = no_run
+    let card_skip: u64 = 0u64
     let i: u64 = 0
     while i < len {
         let c = b[i]
         let fl = CHAR_FLAGS[c.to_u64()]
         if (fl & F_WORD) != 0u8 {
             if b64_start > len { b64_start = i }
-            let w_end = i + 1u64
-            while w_end < len && (CHAR_FLAGS[b[w_end].to_u64()] & F_WORD) != 0u8 { w_end = w_end + 1u64 }
-            check_word_at(text, b, i, w_end, mut hits, mut extra)
-            i = w_end
+            let (we, next_skip) = step_word_scan(text, b, i, opts, card_skip, mut hits, mut extra)
+            card_skip = next_skip
+            i = we
             continue
         }
         if (fl & F_B64) != 0u8 {
@@ -194,19 +279,17 @@ priv fn scan_single_pass(text: str, b: [u8], mut hits: Vec<Hit>) {
             i = i + 1u64
             continue
         }
-        if b64_start <= len {
-            if i - b64_start >= 30u64 { maybe_add_entropic(b, b64_start, i, mut extra) }
-            b64_start = no_run
-        }
-        if c == 58u8 { check_url_colon(b, i, mut extra) }
+        finish_b64_run(b, b64_start, i, mut extra)
+        b64_start = no_run
+        check_non_word_at(b, i, c, opts, mut extra)
         i = i + 1u64
     }
-    if b64_start <= len && len - b64_start >= 30u64 { maybe_add_entropic(b, b64_start, len, mut extra) }
+    finish_b64_run(b, b64_start, len, mut extra)
     if !extra.is_empty() { flush_staged(mut hits, extra.view_of()) }
 }
 
-// Zero-allocation, early-exit fast path for `has_secret`.
-priv fn scan_has_secret(text: str, b: [u8]) -> bool {
+// Zero-allocation, early-exit fast path for `has_secret` / `has_secret_with`.
+priv fn scan_has_secret(text: str, b: [u8], opts: RedactOptions) -> bool {
     let len = b.len()
     let no_run = len + 1u64
     let b64_start = no_run
@@ -216,10 +299,9 @@ priv fn scan_has_secret(text: str, b: [u8]) -> bool {
         let fl = CHAR_FLAGS[c.to_u64()]
         if (fl & F_WORD) != 0u8 {
             if b64_start > len { b64_start = i }
-            let w_end = i + 1u64
-            while w_end < len && (CHAR_FLAGS[b[w_end].to_u64()] & F_WORD) != 0u8 { w_end = w_end + 1u64 }
-            if word_has_secret(text, b, i, w_end) { return true }
-            i = w_end
+            let (we, found) = step_word_has_secret(text, b, i, opts)
+            if found { return true }
+            i = we
             continue
         }
         if (fl & F_B64) != 0u8 {
@@ -229,20 +311,20 @@ priv fn scan_has_secret(text: str, b: [u8]) -> bool {
         }
         if b64_start <= len && i - b64_start >= 30u64 && is_entropic_span(b, b64_start, i) { return true }
         b64_start = no_run
-        if c == 58u8 && url_has_colon_password(b, i) { return true }
+        if non_word_has_secret(b, i, c, opts) { return true }
         i = i + 1u64
     }
     b64_start <= len && len - b64_start >= 30u64 && is_entropic_span(b, b64_start, len)
 }
 
-priv fn check_url_colon(b: [u8], i: u64, mut extra: Vec<StagedHit>) {
+priv fn check_url_colon(b: [u8], i: u64, mode: UrlUserinfoMode, mut extra: Vec<StagedHit>) {
     if i + 2u64 < b.len() && b[i + 1u64] == 47u8 && b[i + 2u64] == 47u8 {
-        check_url_password_at(b, i + 3u64, mut extra)
+        check_url_userinfo_at(b, i, mode, mut extra)
     }
 }
 
-priv fn url_has_colon_password(b: [u8], i: u64) -> bool {
-    i + 2u64 < b.len() && b[i + 1u64] == 47u8 && b[i + 2u64] == 47u8 && url_has_password(b, i + 3u64)
+priv fn url_has_colon_password(b: [u8], i: u64, mode: UrlUserinfoMode) -> bool {
+    i + 2u64 < b.len() && b[i + 1u64] == 47u8 && b[i + 2u64] == 47u8 && url_has_userinfo(b, i, mode)
 }
 
 priv fn word_has_secret(text: str, b: [u8], i: u64, w_end: u64) -> bool {
@@ -371,7 +453,21 @@ priv fn scheme_span_end(b: [u8], w_end: u64) -> (u64, u64) {
     let v = w_end + 1u64
     while v < b.len() && b[v] == 32u8 { v = v + 1u64 }
     let end = token_end(b, v)
-    if end - v >= 8u64 && has_digit_and_alpha(b, v, end) { (v, end) } else { (0u64, 0u64) }
+    if end - v >= 8u64 && has_credential_shape(b, v, end) { (v, end) } else { (0u64, 0u64) }
+}
+
+priv fn has_credential_shape(b: [u8], from: u64, to: u64) -> bool {
+    if has_digit_and_alpha(b, from, to) { return true }
+    if to - from < 12u64 { return false }
+    let upper_mid: u64 = 0u64
+    let lower: u64 = 0u64
+    for i in from..to {
+        let c = b[i]
+        if c >= 97u8 && c <= 122u8 { lower = lower + 1u64 }
+        else if i > from && c >= 65u8 && c <= 90u8 { upper_mid = upper_mid + 1u64 }
+        if upper_mid >= 2u64 && lower >= 2u64 { return true }
+    }
+    false
 }
 
 priv fn check_scheme_at(text: str, b: [u8], i: u64, w_end: u64, mut extra: Vec<StagedHit>) {
@@ -395,6 +491,25 @@ priv fn has_digit_and_alpha(b: [u8], from: u64, to: u64) -> bool {
     false
 }
 
+priv fn is_redacted_marker_bytes(b: [u8], from: u64, to: u64) -> bool {
+    let n = to - from
+    if n < 10u64 || b[from] != 91u8 || b[to - 1u64] != 93u8 { return false }
+    if !clot.lib.ascii_eq_ci_bytes(b[from..(from + 9u64)], b"[redacted") { return false }
+    if n == 10u64 { return true }
+    if b[from + 9u64] != 58u8 { return false }
+    let k = from + 10u64
+    while k + 1u64 < to {
+        if b[k] == 93u8 { return false }
+        k = k + 1u64
+    }
+    true
+}
+
+priv fn is_url_scheme_char(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_DIGIT_ALPHA) != 0u8 || c == 43u8 || c == 45u8 || c == 46u8 }
+@inline
+priv fn is_url_userinfo_char(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_UINFO) != 0u8 }
+priv fn is_url_host_start(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_DIGIT_ALPHA) != 0u8 || c == 91u8 || c == 45u8 || c == 95u8 }
+
 // scheme://user:password@host keeps the user and masks the password.
 priv fn url_password_span(b: [u8], start: u64) -> (u64, u64) {
     let j = start
@@ -403,16 +518,34 @@ priv fn url_password_span(b: [u8], start: u64) -> (u64, u64) {
         if b[j] == 58u8 && colon == 0u64 { colon = j }
         j = j + 1u64
     }
-    if j < b.len() && b[j] == 64u8 && colon > 0u64 { (colon + 1u64, j) } else { (0u64, 0u64) }
+    if j < b.len() && b[j] == 64u8 && colon > 0u64 && !is_redacted_marker_bytes(b, colon + 1u64, j) { (colon + 1u64, j) } else { (0u64, 0u64) }
 }
 
-priv fn check_url_password_at(b: [u8], start: u64, mut extra: Vec<StagedHit>) {
-    let (from, to) = url_password_span(b, start)
-    if to > from { stage(mut extra, 4u8, from, to, "url-password") }
+// scheme://userinfo@host masks the entire userinfo span before '@'.
+priv fn url_whole_span(b: [u8], colon_pos: u64) -> (u64, u64) {
+    if colon_pos == 0u64 || !is_url_scheme_char(b[colon_pos - 1u64]) { return (0u64, 0u64) }
+    let start = colon_pos + 3u64
+    let j = start
+    while j < b.len() && is_url_userinfo_char(b[j]) { j = j + 1u64 }
+    if j == start || j + 1u64 >= b.len() || b[j] != 64u8 || !is_url_host_start(b[j + 1u64]) { return (0u64, 0u64) }
+    if is_redacted_marker_bytes(b, start, j) { return (0u64, 0u64) }
+    (start, j)
 }
 
-priv fn url_has_password(b: [u8], start: u64) -> bool {
-    let (from, to) = url_password_span(b, start)
+priv fn url_userinfo_span(b: [u8], colon_pos: u64, mode: UrlUserinfoMode) -> (u64, u64, str) {
+    match mode {
+        .PasswordOnly => { let (f, t) = url_password_span(b, colon_pos + 3u64); (f, t, "url-password") }
+        .Whole => { let (f, t) = url_whole_span(b, colon_pos); (f, t, "url-credentials") }
+    }
+}
+
+priv fn check_url_userinfo_at(b: [u8], colon_pos: u64, mode: UrlUserinfoMode, mut extra: Vec<StagedHit>) {
+    let (from, to, kind) = url_userinfo_span(b, colon_pos, mode)
+    if to > from { stage(mut extra, 4u8, from, to, kind) }
+}
+
+priv fn url_has_userinfo(b: [u8], colon_pos: u64, mode: UrlUserinfoMode) -> bool {
+    let (from, to, _) = url_userinfo_span(b, colon_pos, mode)
     to > from
 }
 
@@ -476,7 +609,18 @@ priv fn value_stops(c: u8, quote: u8, whole_line: bool) -> bool {
 
 priv fn is_not_secret(x: str) -> bool {
     for s in NOT_SECRET { if std.text.eq_ignore_ascii_case(x, s) { return true } }
-    false
+    let xb: [u8] = x
+    if is_redacted_marker_bytes(xb, 0u64, xb.len()) { return true }
+    is_redacted_scheme_val(xb)
+}
+
+priv fn is_redacted_scheme_val(b: [u8]) -> bool {
+    let n = b.len()
+    let off = if n > 16u64 && clot.lib.ascii_starts_ci_bytes(b, b"bearer ") { 7u64 }
+        else if n > 15u64 && (clot.lib.ascii_starts_ci_bytes(b, b"basic ") || clot.lib.ascii_starts_ci_bytes(b, b"token ")) { 6u64 }
+        else { return false }
+    while off < n && b[off] == 32u8 { off = off + 1u64 }
+    is_redacted_marker_bytes(b, off, n)
 }
 
 // Bits per character of the byte distribution.
@@ -509,4 +653,141 @@ priv fn maybe_add_entropic(b: [u8], from: u64, run_end: u64, mut extra: Vec<Stag
 
 priv fn is_entropic_span(b: [u8], from: u64, run_end: u64) -> bool {
     entropic_end(b, from, run_end) > from
+}
+
+// --- Email PII detection (opts.pii) ---
+@inline
+priv fn is_email_local_byte(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_ELOCAL) != 0u8 }
+@inline
+priv fn is_email_dom_byte(c: u8) -> bool { (CHAR_FLAGS[c.to_u64()] & F_EDOM) != 0u8 }
+
+priv fn email_domain_end(b: [u8], dom_start: u64) -> u64 {
+    let len = b.len()
+    let hi = dom_start
+    while hi < len && is_email_dom_byte(b[hi]) {
+        if b[hi] == 46u8 && hi > dom_start && b[hi - 1u64] == 46u8 { break }
+        hi = hi + 1u64
+    }
+    while hi > dom_start && (b[hi - 1u64] == 46u8 || b[hi - 1u64] == 45u8) { hi = hi - 1u64 }
+    if hi <= dom_start || b[dom_start] == 46u8 || b[dom_start] == 45u8 { return 0u64 }
+    let last_dot: u64 = 0u64
+    let k = dom_start
+    while k < hi {
+        if b[k] == 46u8 {
+            if b[k - 1u64] == 45u8 || (k + 1u64 < hi && b[k + 1u64] == 45u8) { return 0u64 }
+            last_dot = k
+        }
+        k = k + 1u64
+    }
+    if last_dot == 0u64 || hi - last_dot < 3u64 { return 0u64 }
+    for t in (last_dot + 1u64)..hi { if (CHAR_FLAGS[b[t].to_u64()] & 16u8) == 0u8 { return 0u64 } }
+    hi
+}
+
+priv fn email_span_at(b: [u8], at: u64) -> (u64, u64) {
+    if at == 0u64 || at + 4u64 >= b.len() || b[at - 1u64] == 46u8 { return (0u64, 0u64) }
+    let lo = at
+    while lo > 0u64 && is_email_local_byte(b[lo - 1u64]) {
+        if b[lo - 1u64] == 46u8 && lo < at && b[lo] == 46u8 { break }
+        lo = lo - 1u64
+    }
+    while lo < at && b[lo] == 46u8 { lo = lo + 1u64 }
+    if lo >= at { return (0u64, 0u64) }
+    let hi = email_domain_end(b, at + 1u64)
+    if hi > at + 1u64 { (lo, hi) } else { (0u64, 0u64) }
+}
+
+priv fn check_email_at(b: [u8], at: u64, mut extra: Vec<StagedHit>) {
+    let (lo, hi) = email_span_at(b, at)
+    if hi > lo { stage(mut extra, 8u8, lo, hi, "email") }
+}
+
+priv fn email_has_at(b: [u8], at: u64) -> bool { let (lo, hi) = email_span_at(b, at); hi > lo }
+
+// --- Luhn payment-card detection (opts.cards, zero-alloc parity sums) ---
+@inline
+priv fn luhn_boundary_valid(first: u8, dlen: u64, p4: u64, sum_even: u64, sum_odd: u64) -> bool {
+    if dlen < 13u64 || dlen > 19u64 { return false }
+    if first == 50u8 && (dlen != 16u64 || p4 < 2221u64 || p4 > 2720u64) { return false }
+    let lsum = if (dlen & 1u64) == 0u64 { sum_even } else { sum_odd }
+    (lsum % 10u64) == 0u64
+}
+
+@inline
+priv fn luhn_add_digit(d: u64, dlen: u64, sum_even: u64, sum_odd: u64) -> (u64, u64) {
+    let dbl = if d >= 5u64 { d * 2u64 - 9u64 } else { d * 2u64 }
+    if (dlen & 1u64) == 0u64 { (sum_even + dbl, sum_odd + d) } else { (sum_even + d, sum_odd + dbl) }
+}
+
+@inline
+priv fn is_card_sep_at(b: [u8], i: u64, c: u8) -> bool {
+    (c == 32u8 || c == 45u8) && i + 1u64 < b.len() && b[i + 1u64] >= 48u8 && b[i + 1u64] <= 57u8
+}
+
+priv fn scan_luhn_span(b: [u8], pos: u64, first: u8) -> u64 {
+    let len = b.len()
+    let dlen: u64 = 0u64
+    let sum_even: u64 = 0u64
+    let sum_odd: u64 = 0u64
+    let p4: u64 = 0u64
+    let sep: u8 = 0u8
+    let i = pos
+    let best: u64 = 0u64
+    while i < len && dlen < 20u64 {
+        let c = b[i]
+        if c >= 48u8 && c <= 57u8 {
+            let d = (c - 48u8).to_u64()
+            if dlen < 4u64 { p4 = p4 * 10u64 + d }
+            let (ne, no) = luhn_add_digit(d, dlen, sum_even, sum_odd)
+            sum_even = ne
+            sum_odd = no
+            dlen = dlen + 1u64
+            i = i + 1u64
+            let at_end = i >= len || (CHAR_FLAGS[b[i].to_u64()] & F_DIGIT_ALPHA) == 0u8
+            if at_end && luhn_boundary_valid(first, dlen, p4, sum_even, sum_odd) { best = i }
+            continue
+        }
+        if !is_card_sep_at(b, i, c) { break }
+        if sep == 0u8 { sep = c } else if c != sep { break }
+        i = i + 1u64
+    }
+    best
+}
+
+priv fn card_end_at(b: [u8], pos: u64) -> u64 {
+    let len = b.len()
+    if pos + 13u64 > len { return 0u64 }
+    let first = b[pos]
+    if first < 50u8 || first > 54u8 { return 0u64 }
+    if pos > 0u64 && (CHAR_FLAGS[b[pos - 1u64].to_u64()] & F_DIGIT_ALPHA) != 0u8 { return 0u64 }
+    let b1 = b[pos + 1u64]
+    if (b1 < 48u8 || b1 > 57u8) && b1 != 32u8 && b1 != 45u8 { return 0u64 }
+    if first == 50u8 && b1 >= 48u8 && b1 <= 57u8 && (b1 < 50u8 || b1 > 55u8) { return 0u64 }
+    scan_luhn_span(b, pos, first)
+}
+
+@inline
+priv fn card_scan_limit(b: [u8], w_end: u64) -> u64 {
+    let space_digit = w_end + 1u64 < b.len() && b[w_end] == 32u8 && b[w_end + 1u64] >= 48u8 && b[w_end + 1u64] <= 57u8
+    if space_digit { w_end } else if w_end >= 13u64 { w_end - 12u64 } else { 0u64 }
+}
+
+priv fn find_card_in_word(b: [u8], start: u64, w_end: u64) -> (u64, u64) {
+    if start + 13u64 > b.len() { return (0u64, 0u64) }
+    let c0 = b[start]
+    if c0 >= 50u8 && c0 <= 54u8 {
+        let end = card_end_at(b, start)
+        if end > start { return (start, end) }
+    }
+    let lim = card_scan_limit(b, w_end)
+    let j = start + 1u64
+    while j < lim {
+        let prev = b[j - 1u64]
+        if (prev == 45u8 || prev == 95u8) && b[j] >= 50u8 && b[j] <= 54u8 {
+            let e2 = card_end_at(b, j)
+            if e2 > j { return (j, e2) }
+        }
+        j = j + 1u64
+    }
+    (0u64, 0u64)
 }

@@ -102,3 +102,162 @@ test "detector precedence, base64 padding, utf8 boundaries and has_secret parity
         assert clot.lib.redact.has_secret(s) == !clot.lib.redact.find(s).is_empty()
     }
 }
+
+priv fn vault_opts() -> clot.lib.redact.RedactOptions {
+    clot.lib.redact.RedactOptions { pii: true, cards: true, plain_marker: true, url_userinfo: .Whole }
+}
+
+priv fn tagged_all_opts() -> clot.lib.redact.RedactOptions {
+    clot.lib.redact.RedactOptions { pii: true, cards: true, plain_marker: false, url_userinfo: .Whole }
+}
+
+test "vault parity: 17+ secret, email, card, url-whole, plain_marker and idempotency cases" {
+    let opts = vault_opts()
+    let skp = glue("sk-proj-", "0123456789abcdefghijkl")
+    let ghp = glue("ghp_", "Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56Qr78")
+    let akia = glue("AKIA", "IOSFODNN7EXAMPLE")
+    let xoxb = glue("xoxb-", "1234567890-abcdefghij")
+    let jwt = glue("eyJ", "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    let pem = "-----BEGIN RSA ${"PRIVATE"} KEY-----\nMIIabc\ndef\n-----END RSA PRIVATE KEY-----"
+    let skl = glue("sk_live_", "998877665544332211")
+    let aiza = glue("AIza", "SyDemoFakeKey0123456789abcdefghijk")
+    let visa_sp = glue("4111 1111 ", "1111 1111")
+    let visa_hy = glue("4111-1111-", "1111-1111")
+
+    // 1. Clean text stays untouched
+    let clean = "GET /api/v1/items status=200 duration_ms=12.4 ts=1735344000000"
+    assert !clot.lib.redact.has_secret_with(clean, opts)
+    assert clot.lib.redact.redact_with(clean, opts) == clean
+
+    // 2..17. Secret, PII email, Luhn card, URL whole userinfo, plain [REDACTED] marker
+    let cases = [
+        ("Authorization: Bearer tok_abc123456789", "Authorization: Bearer [REDACTED]"),
+        ("Authorization: Basic dXNlcjpwYXNzMTIz", "Authorization: Basic [REDACTED]"),
+        ("x-api-key: hdrsecret123", "x-api-key: [REDACTED]"),
+        ("https://api.test/v1?api_key=qrysecret456&ok=1", "https://api.test/v1?api_key=[REDACTED]&ok=1"),
+        ("key=$skp ok", "key=[REDACTED] ok"),
+        ("tok=$ghp ok", "tok=[REDACTED] ok"),
+        ("aws=$akia ok", "aws=[REDACTED] ok"),
+        ("slack=$xoxb ok", "slack=[REDACTED] ok"),
+        ("jwt=$jwt ok", "jwt=[REDACTED] ok"),
+        ("pem=$pem ok", "pem=[REDACTED] ok"),
+        ("postgres://admin:s3cr3tPass@localhost:5432/app", "postgres://[REDACTED]@localhost:5432/app"),
+        ("redis://:r3d1sPass@redis:6379", "redis://[REDACTED]@redis:6379"),
+        ("stripe=$skl ok", "stripe=[REDACTED] ok"),
+        ("google=$aiza ok", "google=[REDACTED] ok"),
+        ("contact someone@example.com now", "contact [REDACTED] now"),
+        ("card $visa_sp ok", "card [REDACTED] ok"),
+        ("card $visa_hy ok", "card [REDACTED] ok")
+    ]
+    for (inp, exp) in cases {
+        assert clot.lib.redact.has_secret_with(inp, opts)
+        let got = clot.lib.redact.redact_with(inp, opts)
+        assert got == exp
+        // Idempotent: second pass changes nothing and has_secret_with is false
+        assert clot.lib.redact.redact_with(got, opts) == got
+        assert !clot.lib.redact.has_secret_with(got, opts)
+    }
+
+    // Default find/redact/has_secret keep 100% backward compatibility (do not flag emails/cards)
+    assert !clot.lib.redact.has_secret("contact someone@example.com card $visa_sp")
+    assert r("contact someone@example.com card $visa_sp") == "contact someone@example.com card $visa_sp"
+}
+
+test "email pii edge cases, invalid emails, and url userinfo precedence" {
+    let pii_tagged = clot.lib.redact.RedactOptions { pii: true }
+    let pii_whole = clot.lib.redact.RedactOptions { pii: true, url_userinfo: .Whole }
+    let pii_whole_plain = clot.lib.redact.RedactOptions { pii: true, plain_marker: true, url_userinfo: .Whole }
+
+    // Valid emails
+    assert clot.lib.redact.redact_with("Sent to alice.ops+tag@sub.example.co.uk.", pii_tagged) == "Sent to [REDACTED:email]."
+    assert clot.lib.redact.redact_with("...alice@example.com", pii_tagged) == "...[REDACTED:email]"
+    assert clot.lib.redact.redact_with("alice@example.com,bob@example.org", pii_tagged) == "[REDACTED:email],[REDACTED:email]"
+    assert clot.lib.redact.redact_with("a@b.cd", pii_tagged) == "[REDACTED:email]"
+
+    // Invalid emails must not match
+    for bad in [
+        "a@b.c", "a@b.", "user@localhost", "user@127.0.0.1", "pkg@1.2.3",
+        "foo.@example.com", "@example.com", "a@-bad.com", "a@bad-.com", "a@b..com",
+        "see https://example.com:8080/a@b"
+    ] {
+        assert !clot.lib.redact.has_secret_with(bad, pii_tagged)
+        assert clot.lib.redact.redact_with(bad, pii_tagged) == bad
+    }
+
+    // URL userinfo has higher priority than email in both PasswordOnly and Whole modes
+    let url = "postgres://alice:hunter2@db.example.com/app"
+    assert clot.lib.redact.redact_with(url, pii_tagged) == "postgres://alice:[REDACTED:url-password]@db.example.com/app"
+    assert clot.lib.redact.redact_with(url, pii_whole) == "postgres://[REDACTED:url-credentials]@db.example.com/app"
+    assert clot.lib.redact.redact_with(url, pii_whole_plain) == "postgres://[REDACTED]@db.example.com/app"
+    // Token-only URL in Whole mode masks userinfo and keeps @host
+    assert clot.lib.redact.redact_with("https://tokuser@github.com/org/repo", pii_whole) == "https://[REDACTED:url-credentials]@github.com/org/repo"
+    assert clot.lib.redact.redact_with("https://tokuser@github.com/org/repo", pii_whole_plain) == "https://[REDACTED]@github.com/org/repo"
+    // Already-redacted URL stays idempotent; tampered password after [REDACTED] still caught
+    assert !clot.lib.redact.has_secret_with("postgres://[REDACTED]@db.example.com/app", pii_whole_plain)
+    assert clot.lib.redact.redact_with("postgres://[REDACTED]:realpass99@db.example.com/app", pii_whole_plain) == "postgres://[REDACTED]@db.example.com/app"
+}
+
+test "luhn payment-card detection, network ranges, boundaries and non-card rejections" {
+    let card_tagged = clot.lib.redact.RedactOptions { cards: true }
+    let card_plain = clot.lib.redact.RedactOptions { cards: true, plain_marker: true }
+
+    let visa16 = glue("41111111", "11111111")
+    let visa13 = glue("4111111", "111119")
+    let visa19 = glue("4111111111", "111111110")
+    let amex15 = glue("3782 8224", " 6310 005")
+    let mc16 = glue("5500-0000", "-0000-0004")
+    let mc2 = glue("2221 0000", " 0000 0009")
+    let disc16 = glue("6011 1111", " 1111 1117")
+    let visa_sp = glue("4111 1111", " 1111 1111")
+    let visa_hy = glue("4111-1111", "-1111-1111")
+
+    for pan in [visa16.clone(), visa13, visa19, amex15, mc16, mc2, disc16, visa_sp.clone(), visa_hy.clone()] {
+        assert clot.lib.redact.has_secret_with("pan=$pan", card_tagged)
+        assert clot.lib.redact.redact_with("pan=$pan", card_tagged) == "pan=[REDACTED:card]"
+        assert clot.lib.redact.redact_with("pan=$pan", card_plain) == "pan=[REDACTED]"
+    }
+
+    // Trailing HTTP status/year and hyphen-prefixed card
+    assert clot.lib.redact.redact_with("paid $visa_hy 200", card_plain) == "paid [REDACTED] 200"
+    assert clot.lib.redact.redact_with("paid $visa_sp 2026", card_plain) == "paid [REDACTED] 2026"
+    assert clot.lib.redact.redact_with("card-$visa_hy", card_plain) == "card-[REDACTED]"
+
+    // Non-Luhn, all-zeros, timestamps, 20-digit IDs, versions, mixed/double seps, word boundaries
+    let bad_luhn = glue("4111 1111", " 1111 1112")
+    let zeros = glue("0000 0000", " 0000 0000")
+    let mixed = glue("4111-1111", " 1111-1111")
+    let dbl_sep = glue("4111--1111", "--1111--1111")
+    let id20 = glue("4111111111", "1111119999")
+    for non_card in [
+        bad_luhn, zeros, "0000000000000000", "1735344000000", "1735344000000000000",
+        "4.1.1.1", "4111.1111.1111.1111", mixed, dbl_sep, "id=$id20",
+        "v$visa16", "${visa16}abcd", "2026-12-28 12:34:56", "2100 0000 0000 0001"
+    ] {
+        assert !clot.lib.redact.has_secret_with(non_card, card_tagged)
+        assert clot.lib.redact.redact_with(non_card, card_tagged) == non_card
+    }
+}
+
+test "has_secret_with agrees with find_with across all option modes" {
+    let visa = glue("4111 1111", " 1111 1111")
+    let samples = [
+        "", "ok", "plain log ts=1735344000000 status=200",
+        "alice@example.com", "card=$visa", "https://tok@example.com/a",
+        "postgres://u:p@db.example.com/x", "postgres://[REDACTED]@db.example.com/x",
+        "Authorization: Bearer [REDACTED]", "x-api-key: [REDACTED:secret-value]",
+        "zażółć alice@example.com $visa gęślą"
+    ]
+    let opt_sets = [
+        clot.lib.redact.RedactOptions {},
+        clot.lib.redact.RedactOptions { pii: true },
+        clot.lib.redact.RedactOptions { cards: true },
+        clot.lib.redact.RedactOptions { url_userinfo: .Whole },
+        vault_opts(),
+        tagged_all_opts()
+    ]
+    for o in opt_sets {
+        for s in samples {
+            assert clot.lib.redact.has_secret_with(s, o) == !clot.lib.redact.find_with(s, o).is_empty()
+        }
+    }
+}
