@@ -37,38 +37,13 @@ CREATE INDEX IF NOT EXISTS lineage_edges_to ON lineage_edges(to_id);
 CREATE INDEX IF NOT EXISTS lineage_edges_rel ON lineage_edges(relation);
 """
 
-priv fn lineage_ensure_parent(path: str) needs { std.sys.Fs } {
-    match try std.path.parent(path) {
-        .Ok(dir) => if !dir.is_empty() { let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () } }
-        .Err(_) => ()
-    }
-}
-
 pub fn lineage_open(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    lineage_ensure_parent(path)
-    lineage_open_retry(path, true)?
+    lineage_open_mode(path, true)?
 }
 
-priv fn lineage_open_retry(path: str, init_schema: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    for attempt in 0u64..41u64 {
-        match move try lineage_open_once(path, init_schema) {
-            .Ok(db) => { return move db }
-            .Err(.Busy) => if attempt >= 40u64 { fail bsqlite.Error.Busy }
-            .Err(e) => { fail e }
-        }
-        let wait_ms = if attempt < 6u64 { 1i64 << attempt.to_i64() } else { 50i64 }
-        std.time.sleep(std.time.millis(wait_ms))
-    }
-    fail bsqlite.Error.Busy
-}
-
-priv fn lineage_open_once(path: str, write_mode: bool) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw_trusted(path)?
-    db.set_busy_timeout(std.time.millis(5000i64))
-    let ready = try {
-        if write_mode { let _ = db.exec("PRAGMA synchronous=NORMAL")? }
-        lineage_schema_ready(mut db)?
-    }
+priv fn lineage_open_mode(path: str, write_mode: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = issue_open_sqlite_raw(path, write_mode)?
+    let ready = try lineage_schema_ready(mut db)
     if ready is .Err(e) {
         bsqlite.Database.close(move db)
         fail e
@@ -79,7 +54,7 @@ priv fn lineage_open_once(path: str, write_mode: bool) -> bsqlite.Database needs
 pub fn lineage_open_existing(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } {
     let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
     if !there { return .None }
-    match move try lineage_open_retry(path, false) {
+    match move try lineage_open_mode(path, false) {
         .Ok(db) => .Some(move db)
         .Err(_) => .None
     }
@@ -185,7 +160,7 @@ priv fn lineage_write_scan_in(mut db: bsqlite.Database, scan: LineageScanResult,
 // Atomic full-index build: writes into a fresh temp DB (zero WAL/freelist/DELETE overhead),
 // switches back to normal journal/sync, closes cleanly, and atomically renames over `db_path`.
 pub fn lineage_write_fresh_atomic_meta(db_path: str, scan: LineageScanResult, stamp: i64, meta: [(str, str)]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    lineage_ensure_parent(db_path)
+    issue_ensure_parent(db_path)
     let tmp_path = "${db_path}.tmp.${stamp}"
     let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
     let db = bsqlite.Database.open_rw_trusted(tmp_path)?

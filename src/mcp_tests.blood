@@ -63,9 +63,9 @@ test "mcp dispatch: initialize, ping, tools/list and notifications" {
         let list = mcp_handle_line(mut s, mcp_req("tools/list", "{}"))
         let want_tools = [
             "ready", "issue_show", "issue_claim", "issue_done", "issue_create", "issue_list",
-            "check", "secrets", "wt_open", "wt_finish", "submit", "submit_status", "lineage", "fleet_status", "pulse"
+            "check", "secrets", "wt_open", "wt_finish", "submit", "submit_status", "lineage", "fleet_status", "explain", "pulse"
         ]
-        assert mcp_tool_spec().ops.len() == 15u64
+        assert mcp_tool_spec().ops.len() == 16u64
         for t in want_tools {
             assert list.contains("{\"name\":\"$t\"")
         }
@@ -89,6 +89,16 @@ test "mcp errors: parse, invalid request, unknown method, unknown tool, bad argu
         assert mcp_code(mcp_handle_line(mut s, mcp_call_req("issue_show", "{\"id\":5}"))) == -32602i64
         assert mcp_code(mcp_handle_line(mut s, mcp_call_req("issue_show", "[1]"))) == -32602i64
         assert mcp_handle_line(mut s, mcp_call_req("issue_show", "{}")).contains("missing required argument 'id'")
+        // explain tool: valid rule, list, typo suggestion, and -32602 bad arguments
+        let ex_ok = mcp_handle_line(mut s, mcp_call_req("explain", "{\"rule\":\"guard/test-only\"}"))
+        assert ex_ok.contains("guard/test-only") && ex_ok.contains("\"isError\":false")
+        let ex_list = mcp_handle_line(mut s, mcp_call_req("explain", "{\"list\":true}"))
+        assert ex_list.contains("arch/no-internal-import-in-public") && ex_list.contains("\"isError\":false")
+        let ex_typo = mcp_handle_line(mut s, mcp_call_req("explain", "{\"rule\":\"guard/test-onl\"}"))
+        assert ex_typo.contains("did you mean") && ex_typo.contains("\"isError\":true")
+        assert mcp_code(mcp_handle_line(mut s, mcp_call_req("explain", "{}"))) == -32602i64
+        assert mcp_code(mcp_handle_line(mut s, mcp_call_req("explain", "{\"rule\":\"guard/test-only\",\"list\":true}"))) == -32602i64
+        assert mcp_code(mcp_handle_line(mut s, mcp_call_req("explain", "{\"rule\":\"--flag\"}"))) == -32602i64
     }
 }
 

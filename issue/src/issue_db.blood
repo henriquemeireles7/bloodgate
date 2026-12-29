@@ -85,15 +85,20 @@ pub fn issue_ctx(root: str, actor: str) -> IssueCtx needs { std.sys.Env, std.sys
 
 // --- opening ---
 
-// Opens (and on first use creates) the store. A writer that holds the lock makes us wait up to 5 s.
-pub fn issue_open(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn issue_ensure_parent(path: str) needs { std.sys.Fs } {
     let dir = std.path.parent(path) ?? ""
     if !dir.is_empty() {
         let _made = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
     }
+}
+
+// Shared bsqlite opener with exponential busy retry, 5 s busy timeout, and optional
+// parent-dir creation + `PRAGMA synchronous=NORMAL` (shared by `issue_db` and `lineage_db`).
+pub fn issue_open_sqlite_raw(path: str, write_mode: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if write_mode { issue_ensure_parent(path) }
     let tries = 0u64
     while true {
-        match move try issue_open_once(path) {
+        match move try issue_open_raw_once(path, write_mode) {
             .Ok(db) => { return move db }
             .Err(.Busy) => if tries >= 40u64 { fail bsqlite.Error.Busy }
             .Err(e) => { fail e }
@@ -104,12 +109,25 @@ pub fn issue_open(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clo
     fail bsqlite.Error.Busy
 }
 
-priv fn issue_open_once(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn issue_open_raw_once(path: str, write_mode: bool) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     // Trusted: the store is ours, under the git dir, so skip bsqlite's whole-file admission walk on every open.
     let db = bsqlite.Database.open_rw_trusted(path)?
     db.set_busy_timeout(std.time.millis(5000i64))
-    // WAL plus NORMAL: a commit skips its fsync, a power cut can lose only the last few writes, never the file.
-    let ready = try { let _ = db.exec("PRAGMA synchronous=NORMAL")?; issue_schema_ready(mut db)? }
+    if write_mode {
+        // WAL plus NORMAL: a commit skips its fsync, a power cut can lose only the last few writes, never the file.
+        let ok = try { let _ = db.exec("PRAGMA synchronous=NORMAL")? }
+        if ok is .Err(e) {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+    db
+}
+
+// Opens (and on first use creates) the store. A writer that holds the lock makes us wait up to 5 s.
+pub fn issue_open(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = issue_open_sqlite_raw(path, true)?
+    let ready = try issue_schema_ready(mut db)
     if ready is .Err(e) {
         bsqlite.Database.close(move db)
         fail e

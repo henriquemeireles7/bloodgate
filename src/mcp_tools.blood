@@ -28,6 +28,8 @@ pub struct McpArgs {
     pub label: str = ""
     pub mine: bool = false
     pub all: bool = false
+    pub rule: str = ""
+    pub list: bool = false
     pub name: str = ""
     pub path: str = ""
 }
@@ -115,6 +117,7 @@ pub fn mcp_tool_spec() -> ContractSpec {
     mcp_tool(mut spec, "submit_status", "The submit queue with ETAs", [])
     mcp_tool(mut spec, "lineage", "Query commit, task, brief, experiment, or decision lineage graph as JSON", [mcp_field("id", "str", true, "Issue id, commit SHA, decision id, or search term"), mcp_field("depth", "u64", false, "Graph traversal depth (1 to 20; default 2)")])
     mcp_tool(mut spec, "fleet_status", "Read-only status across registered fleet repositories", [mcp_field("repo", "str", false, "Filter to one repository name from fleet.json")])
+    mcp_tool(mut spec, "explain", "Offline built-in rule documentation with bad/good examples and fixes", [mcp_field("rule", "str", false, "Rule id such as guard/test-only or security/hardcoded-secret"), mcp_field("list", "bool", false, "Return all built-in rules when true")])
     mcp_tool(mut spec, "pulse", "One health view: CI, work board, flaky steps, caches, worktrees", [])
     spec
 }
@@ -519,7 +522,22 @@ priv fn mcp_issue_or_bad(root: str, move pair: (Vec<str>, str)) -> McpOut needs 
     if pair.1.is_empty() { mcp_issue(root, move pair.0) } else { mcp_bad(pair.1) }
 }
 
+priv fn mcp_explain(a: McpArgs, keys: Vec<str>) -> McpOut {
+    let has_rule = keys.contains("rule") && !a.rule.is_empty()
+    if a.list && has_rule { return mcp_bad("pass rule or list, not both") }
+    if a.list { return McpOut { ok: true, text: std.json.encode(explain_all_rules()) } }
+    if !has_rule { return mcp_bad("explain needs rule or list: true") }
+    if !mcp_word_ok(a.rule, 64u64, "/_-") { return mcp_bad("rule must be a rule id such as guard/test-only") }
+    if explain_lookup(a.rule) is .Some(doc) { return McpOut { ok: true, text: std.json.encode(doc) } }
+    let fix = match explain_suggest(a.rule) {
+        .Some(best) => "did you mean '$best'? (pass list: true for all rules)"
+        .None => "pass list: true to see all built-in rules"
+    }
+    McpOut { ok: false, text: std.json.encode(CliError { ok: false, violation: "unknown_rule", why: "unknown rule '${a.rule}'", fix }) }
+}
+
 priv fn mcp_run_non_secrets(s: McpSession, root: str, name: str, a: McpArgs, keys: Vec<str>) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    if name == "explain" { return mcp_explain(a, keys) }
     if name == "ready" { return mcp_issue(root, ["ready", "--json"]) }
     if name.starts_with("issue_") { return mcp_issue_or_bad(root, move mcp_issue_argv(name, a, keys)) }
     if name == "lineage" { return mcp_issue_or_bad(root, move mcp_lineage_argv(a, keys)) }
@@ -534,6 +552,12 @@ priv fn mcp_run_non_secrets(s: McpSession, root: str, name: str, a: McpArgs, key
 // Runs tool `name` with arguments already checked against its schema (`keys`: the ones given),
 // reusing the session's compiled secrets rule pack across calls.
 pub fn mcp_run_tool(mut s: McpSession, name: str, a: McpArgs, keys: Vec<str>) -> McpOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Env } {
+    if name == "explain" {
+        if !a.root.is_empty() {
+            if mcp_root(s, a.root) is .Err(msg) { return mcp_bad(msg) }
+        }
+        return mcp_explain(a, keys)
+    }
     let root = match mcp_root(s, a.root) { .Ok(r) => r, .Err(msg) => { return mcp_bad(msg) } }
     if name == "secrets" { return mcp_secrets(mut s.sec_cache, root, a, keys) }
     mcp_run_non_secrets(s, root, name, a, keys)

@@ -89,8 +89,8 @@ test "lsp session: a planted key is flagged on its line, a clean buffer clears, 
         assert lsp_one(mut st, "nope").contains("\"code\":-32700")
         assert lsp_handle(mut st, "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":null}").len() == 0u64
         assert lsp_one(mut st, lsp_req(3u64, "shutdown", "null")) == "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}"
-        assert st.shutdown && !st.exit
-        assert lsp_handle(mut st, lsp_note("exit", "null")).len() == 0u64 && st.exit
+        assert st.lifecycle == .Shutdown
+        assert lsp_handle(mut st, lsp_note("exit", "null")).len() == 0u64 && st.lifecycle == .ExitedClean
     }
 }
 

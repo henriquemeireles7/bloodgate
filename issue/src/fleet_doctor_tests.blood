@@ -233,3 +233,23 @@ test "fleet doctor detects lagging min_tests ratchet, missing floor, unknown rec
         }
     }
 }
+
+test "fd_parse_git_index_paths matches git ls-files -z byte-for-byte and rejects bad headers" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("clot-fdoc-idx-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let (repo, _) = ft_init_repo_with_origin(dir, "idxparity")
+        assert ft_sh(repo, "mkdir -p src/sub && echo 1 > src/a.txt && echo 2 > src/sub/very-long-filename-for-padding-check.blood && git add -A && git commit -qm 'add files'")
+        let (gd, _) = fleet_repo_git_dirs(repo, px_git_env())
+        let raw = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(std.path.join(gd, "index"), mut raw)?
+        let .Some(native) = fd_parse_git_index_paths(raw.view_of()) else { assert false; return }
+        let (ok, git_out) = run_git_env(repo, ["ls-files", "-z"], px_git_env())
+        assert ok && native == git_out
+        // Reject bad magic, unsupported version 4, and truncated headers.
+        assert fd_parse_git_index_paths(b"NOPE00000000") is .None
+        assert fd_parse_git_index_paths([68u8, 73u8, 82u8, 67u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8]) is .None
+        assert fd_parse_git_index_paths([68u8, 73u8, 82u8, 67u8]) is .None
+    }
+}

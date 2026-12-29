@@ -23,6 +23,14 @@ pub struct LspMsg {
     pub problem: str = ""
 }
 
+@derive(Eq, Show)
+pub enum LspLifecycle {
+    Running
+    Shutdown
+    ExitedClean
+    ExitedAbrupt
+}
+
 // One diagnostic produced for an open buffer, keeping whether it came from a secret rule so
 // `textDocument/codeAction` never offers an inline suppression quick-fix for a secret, plus the
 // pre-sliced line text so `codeAction` never splits or clones the full document buffer.
@@ -32,8 +40,7 @@ pub struct LspFinding {
     pub rule: str = ""
     pub message: str = ""
     pub is_secret: bool = false
-    pub line_text: str = ""
-    pub has_line: bool = false
+    pub line_text: Option<str> = .None
 }
 
 // What the server keeps between messages: the rules it scans with, precompiled matchers, and the
@@ -47,8 +54,7 @@ pub struct LspState {
     pub pack: Option<SecretPack> = .None
     pub docs: Map<str, str> = Map.new()
     pub doc_findings: Map<str, Vec<LspFinding>> = Map.new()
-    pub shutdown: bool = false
-    pub exit: bool = false
+    pub lifecycle: LspLifecycle = .Running
 }
 
 // Index just past the blank line that ends the header block, or 0 when it has not arrived.
@@ -330,8 +336,8 @@ priv fn lsp_tamper_actions(line_b: [u8], uri_json: str, diag_line: u64, mut out:
     }
 }
 
-priv fn lsp_finding_actions(f: LspFinding, rel: str, uri_json: str, diag_line: u64, mut out: std.text.Builder, mut count: u64) {
-    let line_b: [u8] = f.line_text
+priv fn lsp_finding_actions(f: LspFinding, line_text: str, rel: str, uri_json: str, diag_line: u64, mut out: std.text.Builder, mut count: u64) {
+    let line_b: [u8] = line_text
     if f.rule == "guard/test-tamper" {
         lsp_tamper_actions(line_b, uri_json, diag_line, mut out, mut count)
     }
@@ -374,8 +380,7 @@ priv fn lsp_attach_lines(text: str, mut findings: Vec<LspFinding>) {
         } else {
             n
         }
-        findings[i].line_text = std.text.from_utf8_lossy(lsp_trim_cr(b[s..raw_e]))
-        findings[i].has_line = true
+        findings[i].line_text = .Some(std.text.from_utf8_lossy(lsp_trim_cr(b[s..raw_e])))
     }
 }
 
@@ -392,8 +397,9 @@ priv fn lsp_code_actions(st: LspState, params: Option<std.json.Cursor>) -> str {
     let count = 0u64
     for f in findings {
         let diag_line = if f.line > 0u64 { f.line - 1u64 } else { 0u64 }
-        if !f.has_line || diag_line < start_line || diag_line > end_line { continue }
-        lsp_finding_actions(f, rel, uri_json, diag_line, mut out, mut count)
+        if diag_line < start_line || diag_line > end_line { continue }
+        let .Some(lt) = f.line_text else { continue }
+        lsp_finding_actions(f, lt, rel, uri_json, diag_line, mut out, mut count)
     }
     out.push_str("]")
     out.finish()
@@ -439,9 +445,16 @@ priv fn lsp_scan_doc(mut st: LspState, uri: str, text: str) -> str needs { std.s
     lsp_publish(uri, diags)
 }
 
+priv fn lsp_is_exited(lc: LspLifecycle) -> bool {
+    lc == .ExitedClean || lc == .ExitedAbrupt
+}
+
 // A document notification: the publish it causes, or "".
 priv fn lsp_notify(mut st: LspState, method: str, params: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Env } {
-    if method == "exit" { st.exit = true; return "" }
+    if method == "exit" {
+        st.lifecycle = if st.lifecycle == .Shutdown { .ExitedClean } else { .ExitedAbrupt }
+        return ""
+    }
     let uri = lsp_doc_field(params, "uri")
     if uri.is_empty() { return "" }
     if method == "textDocument/didOpen" { return lsp_scan_doc(mut st, uri, lsp_doc_field(params, "text")) }
@@ -468,7 +481,7 @@ priv fn lsp_request(mut st: LspState, id_json: str, method: str, params: Option<
         return mcp_rpc_ok(id_json, lsp_init_result())
     }
     if method == "textDocument/codeAction" { return mcp_rpc_ok(id_json, lsp_code_actions(st, params)) }
-    if method == "shutdown" { st.shutdown = true; return mcp_rpc_ok(id_json, "null") }
+    if method == "shutdown" { st.lifecycle = .Shutdown; return mcp_rpc_ok(id_json, "null") }
     mcp_rpc_err(id_json, -32601i64, "method not found: $method")
 }
 
@@ -498,7 +511,7 @@ pub fn lsp_handle(mut st: LspState, body: str) -> Vec<str> needs { std.sys.Fs, s
 
 priv fn lsp_answer(mut st: LspState, msgs: [LspMsg]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     for m in msgs {
-        if st.exit { return }
+        if lsp_is_exited(st.lifecycle) { return }
         let replies: Vec<str> = if m.problem.is_empty() { lsp_handle(mut st, m.body) } else { [mcp_rpc_err("null", -32700i64, "parse error: ${m.problem}")].to_vec() }
         for r in replies { write_stdout(lsp_frame(r)) }
     }
@@ -509,11 +522,11 @@ pub fn cmd_lsp() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let st = lsp_state_for(lsp_root_from(.None))
     let f = LspFrame {}
     let buf = std.bytes.Bytes.with_capacity(65536u64)
-    while !st.exit {
+    while !lsp_is_exited(st.lifecycle) {
         buf.clear()
         let n = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
         if n == 0u64 { break }
         lsp_answer(mut st, lsp_feed(mut f, buf.view_of()))
     }
-    if st.shutdown { 0u8 } else { 1u8 }
+    if st.lifecycle == .ExitedClean || st.lifecycle == .Shutdown { 0u8 } else { 1u8 }
 }

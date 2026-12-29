@@ -101,3 +101,24 @@ test "implicit root vs explicit subcommand flags distinguish unknown commands fr
     assert (clot.lib.cli.suggest_command("explian", all_clot_commands()) ?? "") == "explain"
     assert clot.lib.cli.suggest_command("bogus", all_clot_commands()) is .None
 }
+
+test "explain covers every canonical rule ID emitted by core scanner" {
+    let core_rules = [
+        "arch/no-internal-import-in-public",
+        "blood/sql-interpolation",
+        "blood/unsafe-csp-inline",
+        "blood/unsafe-walk-dir",
+        "blood/unscrubbed-child-spawn",
+        "blood/zero-sipkey",
+        "guard/test-tamper",
+        "hygiene/conflict-marker",
+        "hygiene/oversized-binary",
+        "hygiene/sensitive-file",
+        "security/hardcoded-secret",
+        "security/high-entropy",
+    ]
+    for id in core_rules {
+        let .Some(doc) = explain_lookup(id) else { assert false; return }
+        assert !doc.summary.is_empty() && !doc.fix.is_empty()
+    }
+}

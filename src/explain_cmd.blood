@@ -110,9 +110,9 @@ priv fn rule_hygiene(id: str) -> Option<RuleDoc> {
             suppressible: true
         })
     }
-    if id == "hygiene/binary-file" {
+    if id == "hygiene/binary-file" || id == "hygiene/oversized-binary" {
         return .Some(RuleDoc {
-            id: "hygiene/binary-file", category: "hygiene", severity: "warn"
+            id: id.clone(), category: "hygiene", severity: "warn"
             summary: "Flags oversized binary blobs exceeding max_binary_bytes (default 1 MiB)."
             why: "Large committed binaries permanently inflate every git clone and slow down worktree creation."
             bad_example: "// assets/demo-raw.mov (18 MiB) tracked in git"
@@ -253,12 +253,28 @@ priv fn rule_blood(id: str) -> Option<RuleDoc> {
     .None
 }
 
+priv fn rule_arch(id: str) -> Option<RuleDoc> {
+    if id == "arch/no-internal-import-in-public" {
+        return .Some(RuleDoc {
+            id: "arch/no-internal-import-in-public", category: "architecture", severity: "error"
+            summary: "Forbids public or cross-package modules from importing internal/private implementation paths."
+            why: "Leaking internal modules across package boundaries breaks encapsulation and causes cascading build breaks."
+            bad_example: "import { secretHelper } from '../other-pkg/internal/secret'"
+            good_example: "import { publicApi } from '../other-pkg'"
+            fix: "Import from the package's public entrypoint or move the shared helper to a lower-layer library."
+            suppressible: true
+        })
+    }
+    .None
+}
+
 priv fn explain_rule_ids() -> Vec<str> {
     [
+        "arch/no-internal-import-in-public",
         "guard/test-skip", "guard/test-only", "guard/lint-disable", "guard/type-ignore",
         "guard/empty-catch", "guard/test-tamper",
         "hygiene/max-lines", "hygiene/max-bytes", "hygiene/binary-file",
-        "hygiene/conflict-marker", "hygiene/sensitive-file",
+        "hygiene/oversized-binary", "hygiene/conflict-marker", "hygiene/sensitive-file",
         "secrets/hardcoded", "secrets/high-entropy",
         "blood/no-net", "blood/layer-wall", "blood/sql-interpolation",
         "blood/unsafe-walk-dir", "blood/zero-sipkey", "blood/unsafe-csp-inline",
@@ -284,6 +300,7 @@ pub fn explain_lookup(rule_id: str) -> Option<RuleDoc> {
     let kb: [u8] = key
     if kb.len() < 6u64 { return .None }
     let c0 = kb[0u64]
+    if c0 == 97u8 { return rule_arch(key) }
     if c0 == 103u8 { return rule_guard(key) }
     if c0 == 104u8 { return rule_hygiene(key) }
     if c0 == 98u8 { return rule_blood(key) }
