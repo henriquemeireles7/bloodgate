@@ -42,8 +42,8 @@ test "submit: a high-priority branch lands on its own train first; a queued bran
         assert enqueue_submit(state, "slow", git_rev(alice, "refs/heads/slow"), "normal")
         assert enqueue_submit(state, "gone", git_rev(alice, "refs/heads/gone"), "normal")
         assert enqueue_submit(state, "hot", git_rev(alice, "refs/heads/hot"), "high")
-        assert cancel_submit(state, "gone") == "cancelled"
-        assert cancel_submit(state, "gone") == "none"
+        assert cancel_submit(state, "gone") is .Cancelled(_)
+        assert cancel_submit(state, "gone") == .NoneQueued
         assert drain_submits(alice, state, TrainOptions {}) == 1u64
         let q = load_submits(state)
         assert q.items[2].status == "landed" && q.items[0].status == "queued" && q.items[1].status == "cancelled"

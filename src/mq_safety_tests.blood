@@ -56,17 +56,97 @@ test "the watcher distinguishes idle, paused, gathering and immediately runnable
         let cfg = MergeQueueCfg {}
         assert queue_wake("/q", cfg) == .Idle
         let it = SubmitItem { branch: "topic", head: "abc", at_s: now_epoch_s() }
-        save_submits("/q", SubmitQueue { items: [it.clone()] })
+        assert save_submits_strict("/q", SubmitQueue { items: [it.clone()] }).is_ok()
         assert queue_wake("/q", cfg) == .Ready
         assert queue_wake("/q", MergeQueueCfg { batch_min: 2u64 }) == .Delayed
         assert save_queue_pause("/q", QueuePause { paused: true, allow_high: true })
         assert queue_wake("/q", cfg) == .Delayed
         it.priority = "high"
-        save_submits("/q", SubmitQueue { items: [it.clone()] })
+        assert save_submits_strict("/q", SubmitQueue { items: [it.clone()] }).is_ok()
         assert queue_wake("/q", cfg) == .Ready
         it.status = "landed"
-        save_submits("/q", SubmitQueue { items: [it.clone()] })
+        assert save_submits_strict("/q", SubmitQueue { items: [it.clone()] }).is_ok()
         assert queue_wake("/q", cfg) == .Idle
+    }
+}
+
+test "submit fails closed on unreadable or corrupt queue and never wipes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-failclosed-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let alice = wf_fixture(std.test.TempDir.path(tmp), WF_RULES)
+        assert !alice.is_empty()
+        assert sh_ok(alice, "git checkout -q -b b1 && printf '1\\n' > a1.txt && git add -A && git commit -qm 'feat: b1' -m 'Task: j_abcdef' && git checkout -q main")
+        let state = resolve_state_dir(alice)
+        let qpath = submit_queue_path(state)
+        let head = git_rev(alice, "refs/heads/b1")
+        // 1. Corrupt JSON fails closed on enqueue, cancel, status, wait, and drain, leaving file untouched.
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.write_text(qpath, "{broken")?
+        assert load_submits_strict(state).is_err()
+        assert submit_enqueue(state, "b1", head, "normal", "") is .Failed(_)
+        assert cancel_submit(state, "b1") is .Failed(_)
+        assert submit_status_queue(state).is_err()
+        assert !submit_due(state, MergeQueueCfg {})
+        assert drain_submits(alice, state, TrainOptions {}) == 0u64
+        let (wres, _) = wait_submit_loop(state, "b1", 5u64)
+        assert wres is .Failed(_)
+        let sub_args: Vec<str> = ["submit", "b1", "--no-start", "--json"]
+        assert cmd_submit(parse_ext_args(sub_args, 1u64, ext_bool_flags()), alice) == 2u8
+        let can_args: Vec<str> = ["submit", "--cancel", "b1", "--json"]
+        assert cmd_submit(parse_ext_args(can_args, 1u64, ext_bool_flags()), alice) == 2u8
+        let st_args: Vec<str> = ["submit", "--status", "--json"]
+        assert cmd_submit(parse_ext_args(st_args, 1u64, ext_bool_flags()), alice) == 2u8
+        assert read_text_or_empty(qpath) == "{broken"
+        // 2. Truncated empty file also fails closed.
+        std.sys.write_text(qpath, "")?
+        assert load_submits_strict(state).is_err()
+        assert submit_enqueue(state, "b1", head, "normal", "") is .Failed(_)
+        // 3. Unreadable file (chmod 000) fails closed without overwriting.
+        std.sys.write_text(qpath, "{\"items\":[]}\n")?
+        assert sh_ok(alice, "chmod 000 ${sh_quote(qpath)}")
+        assert load_submits_strict(state).is_err()
+        assert submit_enqueue(state, "b1", head, "normal", "") is .Failed(_)
+        assert cancel_submit(state, "b1") is .Failed(_)
+        assert sh_ok(alice, "chmod 644 ${sh_quote(qpath)}")
+        // 4. Directory in place of submit.json fails closed (both read and atomic write).
+        std.sys.Fs.remove(qpath)?
+        std.sys.Fs.make_dir_all(qpath)?
+        assert load_submits_strict(state).is_err()
+        assert submit_enqueue(state, "b1", head, "normal", "") is .Failed(_)
+        assert cancel_submit(state, "b1") is .Failed(_)
+    }
+}
+
+test "submit propagates atomic write failures before acknowledging enqueue or cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("clot-nowrite-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let alice = wf_fixture(std.test.TempDir.path(tmp), WF_RULES)
+        assert !alice.is_empty()
+        assert sh_ok(alice, "git checkout -q -b w1 && printf '1\\n' > w1.txt && git add -A && git commit -qm 'feat: w1' -m 'Task: j_abcdef' && git checkout -q -b w2 main && printf '2\\n' > w2.txt && git add -A && git commit -qm 'feat: w2' -m 'Task: j_abcdef' && git checkout -q main")
+        let state = resolve_state_dir(alice)
+        let h1 = git_rev(alice, "refs/heads/w1")
+        let h2 = git_rev(alice, "refs/heads/w2")
+        // Enqueue w1 normally so submit.lock and submit.json both exist and are readable.
+        let q1: Vec<str> = ["submit", "w1", "--no-start", "--json"]
+        assert cmd_submit(parse_ext_args(q1, 1u64, ext_bool_flags()), alice) == 0u8
+        // Lock the directory read-only: locking existing submit.lock and reading submit.json still succeed,
+        // while write_pretty_json_atomic cannot create its temp file in state_dir.
+        assert sh_ok(alice, "chmod 0555 ${sh_quote(state)}")
+        defer { let _ = sh_ok(alice, "chmod 0755 ${sh_quote(state)}") }
+        // Enqueue of w2 must fail closed, leave submit.json unchanged, and leave no leaked pin ref.
+        let q2: Vec<str> = ["submit", "w2", "--no-start", "--json"]
+        assert cmd_submit(parse_ext_args(q2, 1u64, ext_bool_flags()), alice) == 2u8
+        assert submit_enqueue(state, "w2", h2, "normal", "") is .Failed(_)
+        assert git_rev(alice, pin_ref("w2")).is_empty()
+        // Cancel of w1 must fail closed, keep w1 queued on disk, and keep w1's pin ref intact.
+        let c1: Vec<str> = ["submit", "--cancel", "w1", "--json"]
+        assert cmd_submit(parse_ext_args(c1, 1u64, ext_bool_flags()), alice) == 2u8
+        assert cancel_submit(state, "w1") is .Failed(_)
+        assert git_rev(alice, pin_ref("w1")) == h1
+        let still = load_submits(state)
+        assert still.items.len() == 1u64 && still.items[0].branch == "w1" && still.items[0].status == "queued"
     }
 }
 

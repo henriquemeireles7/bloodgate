@@ -545,7 +545,12 @@ priv fn mcp_run_non_secrets(s: McpSession, root: str, name: str, a: McpArgs, key
     if name == "check" { return mcp_check(root, a) }
     if name == "submit" { return mcp_submit(root, a, keys) }
     if name.starts_with("wt_") { return mcp_wt(s, root, name, a) }
-    if name == "submit_status" { return McpOut { text: std.json.encode(submit_status_queue(resolve_state_dir(root))) } }
+    if name == "submit_status" {
+        return match submit_status_queue(resolve_state_dir(root)) {
+            .Ok(q) => McpOut { text: std.json.encode(q) }
+            .Err(m) => mcp_fail("submit queue unreadable: $m")
+        }
+    }
     McpOut { text: std.json.encode(pulse_read(root)) }
 }
 

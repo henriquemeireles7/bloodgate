@@ -74,53 +74,112 @@ pub fn submit_landed_head(root: str, head: str) -> bool needs { std.sys.Fs, std.
     false
 }
 
-pub fn load_submits(state_dir: str) -> SubmitQueue needs { std.sys.Fs } {
-    let raw = read_text_or_empty(submit_queue_path(state_dir))
-    if raw.is_empty() { return SubmitQueue {} }
-    try { std.json.decode<SubmitQueue>(raw)? } catch { std.json.Bad { .. } => SubmitQueue {} }
+// Fails closed when submit.json exists but cannot be read, is empty/truncated, or holds bad JSON.
+pub fn load_submits_strict(state_dir: str) -> Result<SubmitQueue, str> needs { std.sys.Fs } {
+    let path = submit_queue_path(state_dir)
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => { return .Err("could not stat $path") } }
+    if !exists { return .Ok(SubmitQueue {}) }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return .Err("could not read $path") }
+        std.Malformed { .. } => { return .Err("invalid UTF-8 in $path") }
+    }
+    if std.text.trim(raw).is_empty() { return .Err("empty submit queue file $path") }
+    try { .Ok(std.json.decode<SubmitQueue>(raw)?) } catch { std.json.Bad { .. } => .Err("corrupt submit queue JSON in $path") }
 }
 
-priv fn save_submits(state_dir: str, q: SubmitQueue) needs { std.sys.Fs } {
-    try { write_pretty_json_atomic(submit_queue_path(state_dir), std.json.encode(q))? } catch { std.sys.IoError { .. } => () }
+pub fn load_submits(state_dir: str) -> SubmitQueue needs { std.sys.Fs } {
+    match load_submits_strict(state_dir) {
+        .Ok(q) => q
+        .Err(_) => SubmitQueue {}
+    }
+}
+
+priv fn save_submits_strict(state_dir: str, q: SubmitQueue) -> Result<(), str> needs { std.sys.Fs } {
+    let path = submit_queue_path(state_dir)
+    try {
+        write_pretty_json_atomic(path, std.json.encode(q))?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("could not write $path")
+    }
+}
+
+@derive(Eq, Show)
+pub enum EnqueueOutcome {
+    Queued(SubmitItem, Vec<str>)
+    AlreadyRunning(SubmitItem)
+    AlreadyLanded(SubmitItem)
+    Failed(str)
+}
+
+@derive(Eq, Show)
+pub enum CancelOutcome {
+    Cancelled(Vec<str>)
+    Running
+    NoneQueued
+    Failed(str)
+}
+
+@derive(Eq, Show)
+priv enum WaitOutcome {
+    Done(SubmitItem)
+    TimedOut
+    Failed(str)
+}
+
+priv fn find_dup_item(items: [SubmitItem], branch: str, head: str) -> Option<SubmitItem> {
+    let found: Option<SubmitItem> = .None
+    for it in items {
+        if it.branch == branch && it.head == head && (it.status == "running" || it.status == "landed") {
+            found = .Some(it.clone())
+        }
+    }
+    found
 }
 
 // "running" or "landed" when this exact head of `branch` is already on a train or already on the target, else "".
 // Queuing it again would land a second, empty copy of the same commit.
 pub fn submit_dup_status(items: [SubmitItem], branch: str, head: str) -> str {
-    let res = ""
-    for it in items {
-        if it.branch == branch && it.head == head && (it.status == "running" || it.status == "landed") { res = it.status.clone() }
+    match find_dup_item(items, branch, head) {
+        .Some(it) => it.status.clone()
+        .None => ""
     }
-    res
 }
 
-priv fn enqueue_locked(state_dir: str, branch: str, head: str, priority: str, method: str) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let q = load_submits(state_dir)
-    let dup = submit_dup_status(q.items, branch, head)
-    if !dup.is_empty() { return dup }
+priv fn enqueue_locked(state_dir: str, branch: str, head: str, priority: str, method: str) -> EnqueueOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let q = match load_submits_strict(state_dir) {
+        .Ok(v) => v
+        .Err(why) => { return .Failed(why) }
+    }
+    if find_dup_item(q.items, branch, head) is .Some(dup) {
+        return if dup.status == "landed" { .AlreadyLanded(dup) } else { .AlreadyRunning(dup) }
+    }
+    let item = SubmitItem { branch: branch.clone(), head: head.clone(), at_s: now_epoch_s(), priority: priority.clone(), method: method.clone() }
     let found = false
     for i in 0u64..q.items.len() {
         if q.items[i].branch == branch && q.items[i].status == "queued" {
             q.items[i].head = head.clone()
             q.items[i].priority = priority.clone()
             q.items[i].method = method.clone()
+            item = q.items[i].clone()
             found = true
         }
     }
-    if !found { q.items.push(SubmitItem { branch: branch.clone(), head: head.clone(), at_s: now_epoch_s(), priority: priority.clone(), method: method.clone() }) }
-    save_submits(state_dir, q)
-    ""
+    if !found { q.items.push(item.clone()) }
+    match save_submits_strict(state_dir, q) {
+        .Ok(_) => .Queued(item, [])
+        .Err(why) => .Failed(why)
+    }
 }
 
-// Queue `branch` at `head` in lane `priority` (normal | high) with merge `method` ("" = the target's setting);
-// a branch already queued only moves to the new head. .Some("") when queued; .Some("running" | "landed") when
-// that head is already on a train or landed, so nothing new is queued; .None when the queue is not writable.
-pub fn submit_enqueue(state_dir: str, branch: str, head: str, priority: str, method: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+// Queue `branch` at `head` in lane `priority` (normal | high) with merge `method` ("" = the target's setting).
+// Fails closed when the queue file is unreadable/corrupt or cannot be written atomically.
+pub fn submit_enqueue(state_dir: str, branch: str, head: str, priority: str, method: str) -> EnqueueOutcome needs { std.sys.Fs, std.sys.Clock } {
     try {
         std.sys.Fs.make_dir_all(state_dir)?
-        .Some(std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => enqueue_locked(state_dir, branch, head, priority, method) })?)
+        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => enqueue_locked(state_dir, branch, head, priority, method) })?
     } catch {
-        std.sys.IoError { .. } => .None
+        std.sys.IoError { .. } => .Failed("could not lock submit queue in $state_dir")
     }
 }
 
@@ -161,15 +220,16 @@ pub fn submit_ready_lane(items: [SubmitItem], cfg: MergeQueueCfg, pause: QueuePa
     if now - oldest >= wait { .Some(lane) } else { .None }
 }
 
-// True when the watcher has work to take now (see submit_ready_lane).
+// True when the watcher has work to take now (see submit_ready_lane). Fails closed on unreadable queue.
 pub fn submit_due(state_dir: str, cfg: MergeQueueCfg) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    submit_ready_lane(load_submits(state_dir).items, cfg, load_queue_pause(state_dir), now_epoch_s()).is_some()
+    let .Ok(q) = load_submits_strict(state_dir) else { return false }
+    submit_ready_lane(q.items, cfg, load_queue_pause(state_dir), now_epoch_s()).is_some()
 }
 
 // Only one watcher drains, so an item still "running" when a drain starts was cut off by a crash: it runs again.
 // High-priority branches go first, on a train of their own; the rest wait for the next tick.
 priv fn take_queued_locked(state_dir: str, cfg: MergeQueueCfg) -> Vec<SubmitItem> needs { std.sys.Fs, std.sys.Clock } {
-    let q = load_submits(state_dir)
+    let .Ok(q) = load_submits_strict(state_dir) else { return [] }
     let now = now_epoch_s()
     let out: Vec<SubmitItem> = []
     let .Some(lane) = submit_ready_lane(q.items, cfg, load_queue_pause(state_dir), now) else { return out }
@@ -179,7 +239,7 @@ priv fn take_queued_locked(state_dir: str, cfg: MergeQueueCfg) -> Vec<SubmitItem
         q.items[i].started_s = now
         out.push(q.items[i].clone())
     }
-    if out.len() > 0u64 { save_submits(state_dir, q) }
+    if out.len() > 0u64 && save_submits_strict(state_dir, q).is_err() { return [] }
     out
 }
 
@@ -190,15 +250,18 @@ priv fn submit_has_newer(items: [SubmitItem], it: SubmitItem) -> bool {
     false
 }
 
-priv fn finish_locked(state_dir: str, ran: [SubmitItem]) needs { std.sys.Fs, std.sys.Clock } {
-    let q = load_submits(state_dir)
+priv fn finish_locked(state_dir: str, ran: [SubmitItem]) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let q = match load_submits_strict(state_dir) {
+        .Ok(v) => v
+        .Err(why) => { return .Err(why) }
+    }
     let now = now_epoch_s()
     let keep: Vec<SubmitItem> = []
     for it in q.items {
         let item = it.clone()
         if item.status == "running" {
             for r in ran {
-                if r.branch == item.branch && r.at_s == item.at_s { item = r.clone() }
+                if r.branch == item.branch && r.head == item.head && r.at_s == item.at_s { item = r.clone() }
             }
             // Sent back in line while the branch was submitted again: the newer entry lands it.
             if item.status == "queued" && submit_has_newer(q.items, item) {
@@ -210,7 +273,7 @@ priv fn finish_locked(state_dir: str, ran: [SubmitItem]) needs { std.sys.Fs, std
         // Finished entries stay a week for `--status` and `--wait`.
         if item.done_at_s == 0u64 || item.done_at_s + 604800u64 > now { keep.push(item) }
     }
-    save_submits(state_dir, SubmitQueue { items: keep })
+    save_submits_strict(state_dir, SubmitQueue { items: keep })
 }
 
 // The car to put on the train: the branch itself while it still points at the submitted head, else the pinned
@@ -243,7 +306,7 @@ pub fn drain_submits(root: str, state_dir: str, opts: TrainOptions) -> u64 needs
         if items[i].status != "queued" { let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(items[i].branch), items[i].head.clone()]) }
     }
     let _ = try {
-        std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => finish_locked(state_dir, items) })?
+        let _ = std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => finish_locked(state_dir, items) })?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -324,57 +387,84 @@ pub fn submit_with_eta(q: SubmitQueue, train_s: u64, now: u64) -> SubmitQueue {
     out
 }
 
-priv fn cancel_locked(state_dir: str, branch: str) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let q = load_submits(state_dir)
-    let res = "none"
+priv fn cancel_locked(state_dir: str, branch: str) -> CancelOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let q = match load_submits_strict(state_dir) {
+        .Ok(v) => v
+        .Err(why) => { return .Failed(why) }
+    }
+    let cancelled: Vec<str> = []
+    let has_running = false
+    let now = now_epoch_s()
     for i in 0u64..q.items.len() {
         if q.items[i].branch != branch { continue }
-        if q.items[i].status == "running" { res = "running" }
+        if q.items[i].status == "running" { has_running = true }
         if q.items[i].status == "queued" {
             q.items[i].status = "cancelled"
-            q.items[i].done_at_s = now_epoch_s()
-            res = "cancelled"
+            q.items[i].done_at_s = now
+            cancelled.push(q.items[i].head.clone())
         }
     }
-    if res == "cancelled" { save_submits(state_dir, q) }
-    res
+    if cancelled.len() > 0u64 {
+        return match save_submits_strict(state_dir, q) {
+            .Ok(_) => .Cancelled(cancelled)
+            .Err(why) => .Failed(why)
+        }
+    }
+    if has_running { .Running } else { .NoneQueued }
 }
 
-// Takes a queued branch off the queue: "cancelled", "running" (already on a train, so it cannot be pulled off),
-// "none" (not queued) or "error".
-pub fn cancel_submit(state_dir: str, branch: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+// Takes a queued branch off the queue; fails closed when the queue is unreadable or cannot be written atomically.
+pub fn cancel_submit(state_dir: str, branch: str) -> CancelOutcome needs { std.sys.Fs, std.sys.Clock } {
     try {
         std.sys.Fs.with_lock(submit_lock_path(state_dir), .Exclusive, { => cancel_locked(state_dir, branch) })?
     } catch {
-        std.sys.IoError { .. } => "error"
+        std.sys.IoError { .. } => .Failed("could not lock submit queue in $state_dir")
     }
 }
 
 priv fn cmd_submit_cancel(a: ExtArgs, root: str, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let branch = a.word(0u64, git_branch_name(root))
-    let res = cancel_submit(state_dir, branch)
-    if res == "cancelled" {
-        let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(branch)])
-        ext_emit(a, "{\"branch\":${std.json.encode(branch)},\"status\":\"cancelled\"}", "clot submit: cancelled $branch\n")
-        return 0u8
+    match cancel_submit(state_dir, branch) {
+        .Cancelled(_) => {
+            let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(branch)])
+            ext_emit(a, "{\"branch\":${std.json.encode(branch)},\"status\":\"cancelled\"}", "clot submit: cancelled $branch\n")
+            0u8
+        }
+        .Running => {
+            emit_cli_error(ext_format(a), "cannot cancel: $branch is already on a train", "Only a queued branch can be taken off the queue.", "It lands or fails on its own; follow it with `clot submit --wait $branch`.")
+            1u8
+        }
+        .NoneQueued => {
+            emit_cli_error(ext_format(a), "cannot cancel: $branch is not queued", "Only a queued branch can be taken off the queue.", "See `clot submit --status`.")
+            1u8
+        }
+        .Failed(why) => {
+            emit_cli_error(ext_format(a), "cannot cancel: $why", "The submit queue in $state_dir is unreadable or not writable.", "Check ${submit_queue_path(state_dir)} and the git common dir.")
+            2u8
+        }
     }
-    let why = if res == "running" { "$branch is already on a train" } else if res == "none" { "$branch is not queued" } else { "the submit queue in $state_dir is not writable" }
-    let fix = if res == "running" { "It lands or fails on its own; follow it with `clot submit --wait $branch`." } else { "See `clot submit --status`." }
-    emit_cli_error(ext_format(a), "cannot cancel: $why", "Only a queued branch can be taken off the queue.", fix)
-    1u8
 }
 
-// The submit queue with an ETA on each entry (`clot submit --status`, the mcp submit_status tool).
-pub fn submit_status_queue(state_dir: str) -> SubmitQueue needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
-    let q = load_submits(state_dir)
-    for it in q.items {
-        if is_waiting(it) { return submit_with_eta(q, queue_train_secs(state_dir), now_epoch_s()) }
+// The submit queue with an ETA on each entry, failing closed when submit.json is unreadable or corrupt.
+pub fn submit_status_queue(state_dir: str) -> Result<SubmitQueue, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let q = match load_submits_strict(state_dir) {
+        .Ok(v) => v
+        .Err(why) => { return .Err(why) }
     }
-    q
+    for it in q.items {
+        if is_waiting(it) { return .Ok(submit_with_eta(q, queue_train_secs(state_dir), now_epoch_s())) }
+    }
+    .Ok(q)
 }
 
 priv fn submit_status(a: ExtArgs, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
-    let q = submit_status_queue(state_dir)
+    let q = match submit_status_queue(state_dir) {
+        .Ok(v) => v
+        .Err(why) => {
+            emit_cli_error(ext_format(a), "unreadable submit queue: $why", "Could not read the submit queue in $state_dir.", "Inspect or repair ${submit_queue_path(state_dir)}.")
+            return 2u8
+        }
+    }
     let p = load_queue_pause(state_dir)
     let paused = if queue_pause_active(p, now_epoch_s()) { format_queue_pause(p, now_epoch_s()) } else { "" }
     ext_emit(a, std.json.encode(q), "$paused${format_submit_queue(q)}")
@@ -420,8 +510,8 @@ priv fn wait_submit_should_read(sig: str, seen: str, elapsed_ms: u64, last_read_
     first || sig != seen || elapsed_ms >= last_read_ms + 5000u64
 }
 
-// Wait for `branch` to leave queued/running; returns the terminal item (or .None on timeout) and decode count.
-priv fn wait_submit_loop(state_dir: str, branch: str, timeout_s: u64) -> (Option<SubmitItem>, u64) needs { std.sys.Fs, std.sys.Clock } {
+// Wait for `branch` to leave queued/running; returns the terminal item (or TimedOut/Failed) and decode count.
+priv fn wait_submit_loop(state_dir: str, branch: str, timeout_s: u64) -> (WaitOutcome, u64) needs { std.sys.Fs, std.sys.Clock } {
     let timeout_ms = timeout_s * 1000u64
     let elapsed_ms = 0u64
     let last_read_ms = 0u64
@@ -435,26 +525,42 @@ priv fn wait_submit_loop(state_dir: str, branch: str, timeout_s: u64) -> (Option
             last_read_ms = elapsed_ms
             first = false
             reads = reads + 1u64
-            if last_for(state_dir, branch) is .Some(it) {
-                if it.status != "queued" && it.status != "running" { return (.Some(it), reads) }
+            let q = match load_submits_strict(state_dir) {
+                .Ok(v) => v
+                .Err(why) => { return (.Failed(why), reads) }
+            }
+            let found: Option<SubmitItem> = .None
+            for it in q.items {
+                if it.branch == branch { found = .Some(it.clone()) }
+            }
+            if found is .Some(it) {
+                if it.status != "queued" && it.status != "running" { return (.Done(it), reads) }
             }
         }
         let step = wait_submit_step_ms(elapsed_ms)
         std.sys.Clock.sleep(std.time.Duration { ns: (step * 1000000u64).to_i64() })
         elapsed_ms = elapsed_ms + step
     }
-    (.None, reads)
+    (.TimedOut, reads)
 }
 
 priv fn wait_submit(a: ExtArgs, state_dir: str, branch: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let timeout_s = a.num("timeout", 3600u64)
     let (res, _) = wait_submit_loop(state_dir, branch, timeout_s)
-    if res is .Some(it) {
-        ext_emit(a, std.json.encode(it), "clot submit: ${format_submit_item(it)}\n")
-        return if it.status == "landed" { 0u8 } else { 1u8 }
+    match res {
+        .Done(it) => {
+            ext_emit(a, std.json.encode(it), "clot submit: ${format_submit_item(it)}\n")
+            if it.status == "landed" { 0u8 } else { 1u8 }
+        }
+        .Failed(why) => {
+            emit_cli_error(ext_format(a), "unreadable submit queue: $why", "Could not read the submit queue in $state_dir.", "Inspect or repair ${submit_queue_path(state_dir)}.")
+            2u8
+        }
+        .TimedOut => {
+            write_stdout("clot submit: still queued after ${timeout_s}s (clot submit --status)\n")
+            4u8
+        }
     }
-    write_stdout("clot submit: still queued after ${timeout_s}s (clot submit --status)\n")
-    4u8
 }
 
 priv fn submit_refusal(root: str, target: str, branch: str, head: str, base: str) -> str needs { std.sys.Process, std.sys.Env } {
@@ -526,17 +632,34 @@ pub fn cmd_submit(a: ExtArgs, root: str) -> u8 needs { std.sys.Fs, std.sys.Proce
 // stale resubmit cannot move the pin off a newer queued head, and again under the queue lock).
 // .Some("" | "running" | "landed"); .None, already reported, when the queue is not writable.
 priv fn submit_queue_head(a: ExtArgs, root: str, state_dir: str, branch: str, head: str, prio: str, method: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
-    let seen = submit_dup_status(load_submits(state_dir).items, branch, head)
+    let q = match load_submits_strict(state_dir) {
+        .Ok(v) => v
+        .Err(why) => {
+            emit_cli_error(ext_format(a), "could not queue $branch: $why", "The submit queue in $state_dir is unreadable or corrupt.", "Inspect or repair ${submit_queue_path(state_dir)}.")
+            return .None
+        }
+    }
+    let seen = submit_dup_status(q.items, branch, head)
     if !seen.is_empty() { return .Some(seen) }
-    let (pinned, _) = run_git_ok(root, ["update-ref", pin_ref(branch), head.clone()])
-    let res: Option<str> = if pinned { submit_enqueue(state_dir, branch, head, prio, method) } else { .None }
-    let .Some(dup) = res else {
-        emit_cli_error(ext_format(a), "could not queue $branch", "The submit queue in $state_dir is not writable.", "Check the git common dir.")
+    let had_pin = git_rev(root, pin_ref(branch)) == head
+    let (pinned, _) = if had_pin { (true, "") } else { run_git_ok(root, ["update-ref", pin_ref(branch), head.clone()]) }
+    if !pinned {
+        emit_cli_error(ext_format(a), "could not queue $branch", "Could not pin $branch at ${short_sha(head)}.", "Check the git common dir.")
         return .None
     }
-    // It landed between the read above and the lock: the drain already dropped its pin, so drop the one just made.
-    if dup == "landed" { let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(branch), head.clone()]) }
-    .Some(dup)
+    match submit_enqueue(state_dir, branch, head, prio, method) {
+        .Queued(_, _) => .Some("")
+        .AlreadyRunning(_) => .Some("running")
+        .AlreadyLanded(_) => {
+            if !had_pin { let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(branch), head.clone()]) }
+            .Some("landed")
+        }
+        .Failed(why) => {
+            if !had_pin { let _ = run_git_ok(root, ["update-ref", "-d", pin_ref(branch), head.clone()]) }
+            emit_cli_error(ext_format(a), "could not queue $branch: $why", "The submit queue in $state_dir is unreadable or not writable.", "Check ${submit_queue_path(state_dir)} and the git common dir.")
+            .None
+        }
+    }
 }
 
 // A resubmit of a head the queue already landed: report that landing and queue nothing (exit 0).
